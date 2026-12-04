@@ -306,6 +306,11 @@ float surfaceFadeVisible;
 #ifdef SURFACE_VERTEX
     void surfaceVertex(vec3 worldPosition, vec3 worldNormal, vec4 color, vec2 uv);
 #endif
+#ifdef SURFACE_CLIP_POSITION
+    // the clip-space position after the MVP, every varying written; returns the position drawn.
+    // The shader's depth program must move it the same way (includes/surface_depth_vs.glsl)
+    vec4 surfaceClipPosition(vec4 clip);
+#endif
 
 // the vertex colour attribute, white without one
 vec4 surfaceRawVertexColor(){
@@ -583,6 +588,9 @@ void main() {
     #endif
 
     gl_Position = pbrParams.mvpMatrix * pos;
+    #ifdef SURFACE_CLIP_POSITION
+        gl_Position = surfaceClipPosition(gl_Position);
+    #endif
     #ifdef PIXEL_SNAP
         #if defined(HAS_INSTANCING) && defined(HAS_SNAP_PIVOT)
             // S52 'Spv' on a Sprite Batch: the instance's own pivot (its matrix's origin carries

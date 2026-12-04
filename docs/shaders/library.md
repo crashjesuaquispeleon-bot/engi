@@ -126,6 +126,8 @@ alpha blended, Decal's Multiply makes it multiply. A material value always wins.
 | [Posterize](#libraryposterize) `library:posterize` | postprocess | Post-processing | none | - |
 | [Procedural Sky](#libraryprocedural_sky) `library:procedural_sky` | sky | Sky | none | - |
 | [Projected decal](#libraryprojected_decal) `library:projected_decal` | mesh | Effects | none | alpha |
+| [PS1 Style](#libraryps1) `library:ps1` | mesh | Stylized | vertex, none | opaque |
+| [PS1 Screen](#libraryps1_screen) `library:ps1_screen` | postprocess | Post-processing | none | - |
 | [Rim](#libraryrim) `library:rim` | mesh | Effects | none | additive |
 | [Silhouette](#librarysilhouette) `library:silhouette` | mesh | Outline and stencil | none | alpha |
 | [Simple Lit](#librarysimple_lit) `library:simple_lit` | mesh | Lit | pixel, vertex, mixed | opaque |
@@ -429,6 +431,34 @@ Material capture: the colour comes from a matcap image looked up by the view-spa
 | Keyword group | Values (first is the default) | Description |
 |---|---|---|
 | `MATCAP_MODE` | `MATCAP_MODE_REPLACE`, `MATCAP_MODE_MULTIPLY`, `MATCAP_MODE_ADD` | Mode |
+
+<a id="libraryps1"></a>
+### PS1 Style (`library:ps1`)
+
+PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp (affine mapping) and show hard texels, lights are per vertex. Pair it with the library:ps1_screen post pass.
+
+- **Type**: mesh (a material's shader); category Stylized.
+- **Lighting**: per vertex (default), none.
+- **Inputs**: `uv1`, `color`.
+- **Default state**: blend opaque.
+- **Depth program**: yes (shadows and depth follow its vertices and clipping).
+
+| Property | Kind | Default | Description |
+|---|---|---|---|
+| `baseColor` | colour | (1, 1, 1, 1) | Base colour |
+| `tiling` | vector4 | (1, 1, 0, 0) | Tiling (xy) and offset (zw) |
+| `snapWidth` | range 32 to 1280 | 320 | Vertex grid width |
+| `snapHeight` | range 24 to 960 | 240 | Vertex grid height |
+| `snapStrength` | range 0 to 1 | 1 | Vertex wobble |
+| `affine` | range 0 to 1 | 1 | Texture warping |
+
+| Texture | Default | Description |
+|---|---|---|
+| `u_baseTexture` | white | Base map |
+
+| Feature | Default | Description |
+|---|---|---|
+| `VERTEX_COLOR` | off | Vertex colour |
 
 <a id="librarytoon"></a>
 ### Toon (`library:toon`)
@@ -1758,6 +1788,19 @@ Fewer colours: each channel rounded to a few levels, with an optional ordered di
 | `levels` | range 2 to 32 | 5 | Levels per channel |
 | `dither` | range 0 to 1 | 0.5 | Dither |
 | `saturation` | range 0 to 2 | 1 | Saturation |
+
+<a id="libraryps1_screen"></a>
+### PS1 Screen (`library:ps1_screen`)
+
+PlayStation-era picture: low resolution with hard pixels and 15-bit colour (32 levels per channel) with the console's 4x4 dither.
+
+- **Type**: post-process (a pass of the scene's post-process chain); category Post-processing.
+- **Inputs**: the previous pass's colour (`u_sceneColorTexture`) (the engine also binds `u_originalSceneTexture`, `u_depthTexture`, `u_gbufferTexture`, `u_ssaoTexture` to a pass declaring them).
+
+| Property | Kind | Default | Description |
+|---|---|---|---|
+| `lines` | range 120 to 720 | 240 | Vertical resolution |
+| `dither` | range 0 to 1 | 1 | Dither |
 
 <a id="libraryunderwater"></a>
 ### Underwater (`library:underwater`)

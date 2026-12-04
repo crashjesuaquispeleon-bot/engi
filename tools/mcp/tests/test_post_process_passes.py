@@ -20,7 +20,7 @@ TIMEOUT = 600
 
 SCENE = "scenes/PostPasses.scene"
 LIBRARY_POST = {"library:blur", "library:crt", "library:duotone", "library:edge_neon", "library:gameboy", "library:halftone",
-                "library:pixelate", "library:posterize"}
+                "library:pixelate", "library:posterize", "library:ps1_screen"}
 
 
 def write_png(path, size=4):

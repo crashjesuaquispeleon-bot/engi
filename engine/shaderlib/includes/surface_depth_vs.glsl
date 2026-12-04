@@ -65,6 +65,11 @@
 
 invariant gl_Position;
 
+#ifdef SURFACE_CLIP_POSITION
+    // as includes/surface_vs.glsl's hook: the same movement, or the passes disagree
+    vec4 surfaceClipPosition(vec4 clip);
+#endif
+
 #ifdef USE_INSTANCE_FADE
     #include "includes/instance_fade.glsl"
 #endif
@@ -316,6 +321,9 @@ void main() {
     #endif
 
     gl_Position = depthParams.mvpMatrix * pos;
+    #ifdef SURFACE_CLIP_POSITION
+        gl_Position = surfaceClipPosition(gl_Position);
+    #endif
     #ifdef PIXEL_SNAP
         #if defined(HAS_INSTANCING) && defined(HAS_SNAP_PIVOT)
             // S52 'Spv' on a Sprite Batch: the instance's own pivot (its matrix's origin carries

@@ -265,7 +265,7 @@ Stop (or Pause) releases the scale and the GPU time.
 
 `post_process` (a scene setting, a list) runs fullscreen passes on the scene image before the
 uber pass, in order. A pass is a library post shader (`library:crt`, `pixelate`, `posterize`,
-`edge_neon`, `gameboy`, `blur`, `underwater`, `halftone`, `duotone`: `list_shaders
+`edge_neon`, `gameboy`, `blur`, `underwater`, `halftone`, `duotone`, `ps1_screen`: `list_shaders
 type=postprocess`) or a fork
 (`fork_shader target=post_process`). Each item: `shader`, `enabled`, `uniforms` (the
 manifest's `@property` names; unset ones take its defaults), `textures` ({uniform: path}),
