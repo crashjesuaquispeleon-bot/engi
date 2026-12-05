@@ -1,0 +1,41 @@
+name: PS1 Windows editor
+
+# The Windows editor of the PS1 branch, as a downloadable artifact (not a release: no prebuilt players).
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/ps1-graphics]
+    paths: [.github/workflows/ps1-windows-editor.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    runs-on: windows-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: LF checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: Build the editor
+        env:
+          EDITOR_TESTS: '0'
+        run: tools/ci/windows.sh editor
+      - name: Launch check
+        run: tools/ci/windows.sh check-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: JasperEngine-PS1-windows-x64
+          path: instdir/bin
+          if-no-files-found: error
+          retention-days: 30
