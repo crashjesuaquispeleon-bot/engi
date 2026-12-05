@@ -8,6 +8,7 @@
 #include "ecs/Entity.h"
 #include "math/Vector3.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 

@@ -26,6 +26,7 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <share.h>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
