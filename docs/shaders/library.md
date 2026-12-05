@@ -440,7 +440,7 @@ PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp 
 - **Type**: mesh (a material's shader); category Stylized.
 - **Lighting**: per vertex (default), none.
 - **Inputs**: `uv1`, `color`.
-- **Default state**: blend opaque; with `CUTOUT`: shadows off; with `SEMI_ADD`: blend custom factors, depth write off, shadows off; with `SEMI_SUBTRACT`: blend custom factors, depth write off, shadows off; with `SEMI_AVERAGE`: blend alpha, depth write off, shadows off.
+- **Default state**: blend opaque; with `CUTOUT`: shadows off; with `SEMI_ADD`: blend custom factors, depth write off, shadows off; with `SEMI_SUBTRACT`: blend custom factors, depth write off, shadows off; with `SEMI_AVERAGE`: blend alpha, depth write off, shadows off; with `SEMI_QUARTER`: blend custom factors, depth write off, shadows off.
 - **Depth program**: yes (shadows and depth follow its vertices and clipping).
 
 | Property | Kind | Default | Description |
@@ -451,6 +451,8 @@ PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp 
 | `snapHeight` | range 24 to 960 | 240 | Vertex grid height |
 | `snapStrength` | range 0 to 1 | 1 | Vertex wobble |
 | `affine` | range 0 to 1 | 1 | Texture warping |
+| `texturePixels` | range 0 to 512 | 0 | Texture size limit (0: off) |
+| `textureLevels` | range 0 to 64 | 0 | Texture colour levels (0: off) |
 
 | Texture | Default | Description |
 |---|---|---|
@@ -460,9 +462,11 @@ PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp 
 |---|---|---|
 | `VERTEX_COLOR` | off | Vertex colour |
 | `CUTOUT` | off | Cut out transparent texels |
+| `MODULATE_2X` | off | Double brightness (mid grey is neutral) |
 | `SEMI_ADD` | off | Semi-transparency: add |
 | `SEMI_SUBTRACT` | off | Semi-transparency: subtract |
 | `SEMI_AVERAGE` | off | Semi-transparency: average |
+| `SEMI_QUARTER` | off | Semi-transparency: add a quarter |
 
 <a id="librarytoon"></a>
 ### Toon (`library:toon`)
@@ -1804,6 +1808,7 @@ PlayStation-era picture: low resolution with hard pixels and 15-bit colour (32 l
 | Property | Kind | Default | Description |
 |---|---|---|---|
 | `lines` | range 120 to 720 | 240 | Vertical resolution |
+| `columns` | range 0 to 640 | 0 | Horizontal resolution (0: from the aspect) |
 | `dither` | range 0 to 1 | 1 | Dither |
 | `barsX` | range 0 to 0.25 | 0 | Side borders |
 | `barsY` | range 0 to 0.25 | 0 | Top and bottom borders |

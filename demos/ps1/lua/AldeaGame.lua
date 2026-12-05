@@ -1,4 +1,12 @@
 local common = require("common")
+local ps1cam = require("ps1cam")
+
+-- the camera's rail along the village street: low at the start, higher through the stalls
+local RAIL = {
+    { at = 2, eye = { 0, 3.1, 8.2 }, target = { 0, 1.0, 0.5 } },
+    { at = -8, eye = { 0, 3.8, -2.0 }, target = { 0, 0.8, -10 } },
+    { at = -24, eye = { 0, 3.0, -17.5 }, target = { 0, 1.2, -26 } },
+}
 
 ---@class AldeaGame : ScriptInstance
 local AldeaGame = {}
@@ -57,7 +65,7 @@ function AldeaGame:onUpdate()
             self.hud.text = "GEMAS " .. self.count .. "/8"
         end
     end
-    common.camera(self, self.x * 0.7, 3.1, self.z + 6.2, self.x * 0.85, 1.0, self.z - 1.5)
+    ps1cam.rail(self, RAIL, self.x, self.z)
 end
 
 return AldeaGame

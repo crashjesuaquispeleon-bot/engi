@@ -1,4 +1,5 @@
 local common = require("common")
+local ps1cam = require("ps1cam")
 
 local RX, RZ, HALF = 34, 22, 4.5 -- the track: an ellipse and its half width
 local LAPS = 3
@@ -93,7 +94,7 @@ function CarreraGame:onUpdate()
     self.hudSpeed.text = string.format("%3d KM/H", math.floor(math.abs(self.speed) * 8))
     self.dot.position = Vector3(self.mapX + self.x / RX * 62, self.mapY + self.z / RZ * 40, 0)
 
-    common.camera(self, self.x - fx * 6.5, 2.7, self.z - fz * 6.5, self.x + fx * 3, 0.9, self.z + fz * 3)
+    ps1cam.chase(self, self.x, self.z, fx, fz)
 end
 
 return CarreraGame

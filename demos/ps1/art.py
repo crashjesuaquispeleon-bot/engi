@@ -260,7 +260,21 @@ class Mesh:
                 self.poly(pts, [(p[0] / per_tile, -p[2] / per_tile) for p in pts])
         return self
 
-    def save(self, path: Path):
+    def save(self, path: Path, smooth=False):
+        """smooth shares each corner's normal between its faces (Gouraud shading over a rounded limb)"""
+        def key(p):
+            return tuple(round(x, 4) for x in p)
+
+        shared = {}
+        if smooth:
+            for points, _ in self.faces:
+                a, b, c = points[0], points[1], points[2]
+                e1, e2 = [b[i] - a[i] for i in range(3)], [c[i] - a[i] for i in range(3)]
+                face = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                for p in points:
+                    total = shared.setdefault(key(p), [0.0, 0.0, 0.0])
+                    for i in range(3):
+                        total[i] += face[i]
         v, t, n, f = [], [], [], []
         for points, uvs in self.faces:
             a, b, c = points[0], points[1], points[2]
@@ -272,6 +286,10 @@ class Mesh:
             for p, uv in zip(points, uvs):
                 v.append("v %.4f %.4f %.4f" % p)
                 t.append("vt %.5f %.5f" % uv)
+                if smooth:
+                    total = shared[key(p)]
+                    size = math.sqrt(sum(x * x for x in total)) or 1.0
+                    n.append("vn %.4f %.4f %.4f" % tuple(x / size for x in total))
                 idx.append(f"{len(v)}/{len(t)}/{len(n)}")
             f.append("f " + " ".join(idx))
         path.parent.mkdir(parents=True, exist_ok=True)

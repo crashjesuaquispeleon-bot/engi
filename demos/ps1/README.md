@@ -1,13 +1,14 @@
 # Demo PS1
 
-Tres niveles originales con los shaders `library:ps1` y `library:ps1_screen`
-(ver `docs/shaders/ps1.es.md`):
+Cuatro niveles originales con los shaders `library:ps1` y `library:ps1_screen`
+(ver `docs/shaders/ps1.es.md` y `docs/shaders/ps1-guia.es.md`):
 
 | Tecla | Nivel | Controles |
 | --- | --- | --- |
 | 1 | Aldea (plataformas) | flechas/WASD mover, espacio saltar |
 | 2 | Carrera | flechas/WASD conducir |
 | 3 | Sótano (terror, cámaras fijas) | flechas/WASD girar y andar, espacio disparar |
+| 4 | Mansión (galería de personajes) | flechas/WASD girar y acercar la cámara |
 
 `Esc` cierra el juego.
 

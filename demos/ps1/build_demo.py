@@ -1,4 +1,4 @@
-"""Builds the PS1 demo project (three levels) with the editor's own MCP tools.
+"""Builds the PS1 demo project (three levels and a character gallery) with the editor's own MCP tools.
 
     JASPER_EDITOR=<jasperengine-editor> python3 demos/ps1/build_demo.py <empty output folder>
 """
@@ -12,6 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "mcp"))
+import characters  # noqa: E402
+import mansion  # noqa: E402
 from art import Mesh, textures  # noqa: E402
 from harness import Editor  # noqa: E402
 
@@ -23,28 +25,8 @@ def models(folder: Path):
     def save(name, mesh):
         mesh.save(folder / f"{name}.obj")
 
-    # characters (they face -Z): body and limbs apart, each limb's origin at its joint
-    hero = Mesh().box((0, 1.15, 0), (0.72, 0.7, 0.4), "jacket", top=1.15).box((0, 0.78, 0), (0.5, 0.16, 0.34), "dark")
-    hero.box((0, 1.78, 0), (0.46, 0.46, 0.44), "skin", top=0.85).box((0, 2.03, 0), (0.52, 0.16, 0.5), "cap", top=0.7)
-    hero.box((0, 1.98, -0.32), (0.34, 0.05, 0.22), "cap").box((0, 1.78, 0.2), (0.48, 0.4, 0.1), "hair")
-    hero.box((-0.11, 1.8, -0.23), (0.08, 0.08, 0.02), "dark").box((0.11, 1.8, -0.23), (0.08, 0.08, 0.02), "dark")
-    hero.box((0, 1.2, 0.27), (0.46, 0.5, 0.18), "wood")
-    save("hero_body", hero)
-    save("hero_leg", Mesh().box((0, -0.36, 0), (0.22, 0.72, 0.26), "pants", top=1.2).box((0, -0.74, -0.07), (0.26, 0.2, 0.44), "boot"))
-    save("hero_arm", Mesh().box((0, -0.28, 0), (0.17, 0.56, 0.2), "jacket", top=1.3).box((0, -0.64, 0), (0.18, 0.2, 0.18), "skin"))
-    officer = Mesh().box((0, 1.15, 0), (0.68, 0.72, 0.38), "navy", top=1.18).box((0, 0.76, 0), (0.5, 0.14, 0.32), "dark")
-    officer.box((0, 1.76, 0), (0.42, 0.46, 0.42), "skin", top=0.88).box((0, 2.0, 0.03), (0.48, 0.2, 0.5), "hair", top=0.75)
-    officer.box((-0.5, 1.25, -0.2), (0.18, 0.18, 0.6), "navy").box((0.5, 1.25, -0.2), (0.18, 0.18, 0.6), "navy")
-    officer.box((-0.28, 1.28, -0.58), (0.5, 0.14, 0.16), "skin").box((0.28, 1.28, -0.58), (0.5, 0.14, 0.16), "skin")
-    officer.box((0, 1.34, -0.75), (0.12, 0.16, 0.5), "metal").box((0.18, 1.3, -0.195), (0.16, 0.2, 0.02), "gold")
-    save("officer_body", officer)
-    save("officer_leg", Mesh().box((0, -0.36, 0), (0.22, 0.72, 0.26), "dark", top=1.2).box((0, -0.74, -0.07), (0.26, 0.18, 0.44), "tire"))
-    creature = Mesh().box((0, 0.35, 0), (0.55, 0.7, 0.34), "dark", top=0.9).box((0, 1.05, -0.08), (0.74, 0.72, 0.44), "green", top=1.2)
-    creature.box((0, 1.62, -0.22), (0.4, 0.42, 0.4), "leaf").box((-0.1, 1.66, -0.43), (0.08, 0.06, 0.02), "tail")
-    creature.box((0.1, 1.66, -0.43), (0.08, 0.06, 0.02), "tail").box((0, 1.48, -0.43), (0.22, 0.07, 0.02), "red")
-    for side in (-1, 1):
-        creature.box((side * 0.48, 1.2, -0.45), (0.16, 0.16, 0.8), "green").box((side * 0.48, 1.18, -0.92), (0.2, 0.1, 0.2), "paper")
-    save("creature", creature)
+    for kind in characters.LOOKS:
+        characters.save(folder, kind)
 
     # props
     save("crate", Mesh().box((0, 0.5, 0), (1, 1, 1)))
@@ -194,6 +176,8 @@ class Level:
         if scale is not None:
             extra["scale"] = list(scale)
         values = {M + "shader": "library:ps1", M + "shaderTextures": {"u_baseTexture": f"assets/ps1/{texture}.png"}}
+        # the console's 15-bit textures: 32 levels a channel
+        params = {"textureLevels": 32, **(params or {})}
         if features:
             values[M + "shaderFeatures"] = {f: True for f in features}
         if params:
@@ -205,14 +189,12 @@ class Level:
         await self.ed.call("set_properties", scene=self.scene, entity=eid, values={"mesh": values})
         return eid
 
-    async def person(self, kind, pos, arms=True):
-        root = await self.make("Hero", pos=pos)
-        await self.mesh("Body", f"{kind}_body", parent=root)
-        for name, x in (("LegL", -0.17), ("LegR", 0.17)):
-            await self.mesh(name, f"{kind}_leg", pos=(x, 0.82, 0), parent=root)
-        if arms:
-            for name, x in (("ArmL", -0.52), ("ArmR", 0.52)):
-                await self.mesh(name, "hero_arm", pos=(x, 1.45, 0), parent=root)
+    async def person(self, kind, pos, name="Hero", rot=None):
+        extra = {} if rot is None else {"rotation": {"euler": [0, rot, 0]}}
+        root = await self.make(name, pos=pos, **extra)
+        for part, (model, _, offset) in characters.parts(kind).items():
+            texture = kind
+            await self.mesh(part, model, texture, offset, parent=root)
 
     async def shadow(self, name, pos, scale=(1, 1, 1)):
         await self.mesh(name, "shadow", "shadow", pos, ("SEMI_SUBTRACT",), scale=scale)
@@ -308,7 +290,7 @@ async def village(ed):
     await lv.person("hero", (0, 0, 2))
     await lv.shadow("HeroShadow", (0, 0.03, 2))
     lv.text("HudGems", "GEMAS 0/8", "top_left", (28, 48), 36, [1.0, 0.82, 0.2, 1])
-    lv.text("HudHelp", "FLECHAS mover  ESPACIO saltar  1 2 3 nivel", "bottom_left", (24, -44), 18, [1, 1, 1, 1])
+    lv.text("HudHelp", "FLECHAS mover  ESPACIO saltar  1 2 3 4 nivel", "bottom_left", (24, -44), 18, [1, 1, 1, 1])
     await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [0, 3.1, 8.2]}, "camera": {"target": [0, 1, 0.5]}})
     await save(ed, lv, "Aldea", 0)
     return lv
@@ -339,7 +321,7 @@ async def race(ed):
     lv.text("HudTime", "TIEMPO 0:00.00", "top_left", (28, 72), 27, white)
     lv.text("HudPos", "3RO", "top_center", (-50, 24), 54, orange)
     lv.text("HudSpeed", "  0 KM/H", "bottom_right", (-30, -60), 45, white)
-    lv.text("HudHelp", "FLECHAS conducir  1 2 3 nivel", "bottom_center", (0, -16), 18, white)
+    lv.text("HudHelp", "FLECHAS conducir  1 2 3 4 nivel", "bottom_center", (0, -16), 18, white)
     for i in range(28):
         a = math.tau * i / 28
         lv.text(f"Map{i}", ".", "bottom_left", (110 + 62 * math.cos(a), -100 - 40 * math.sin(a)), 36, white)
@@ -372,33 +354,71 @@ async def basement(ed):
         if name.startswith("Fire"):
             values["light"]["effect"] = "fire"
         await lv.make(name, "point_light", pos, values)
-    await lv.person("officer", (0, 0, 2.5), arms=False)
-    await lv.mesh("Creature", "creature", pos=(-1.5, 0, -6.5))
+    await lv.person("officer", (0, 0, 2.5))
+    await lv.person("creature", (-1.5, 0, -6.5), name="Creature")
     await lv.shadow("HeroShadow", (0, 0.03, 2.5))
     await lv.shadow("CreatureShadow", (-1.5, 0.03, -6.5))
     await lv.mesh("Flash", "fire", "flash", (0, 1.35, 1.6), ("SEMI_ADD",), scale=(0.7, 0.6, 0.7))
     lv.text("HudAmmo", "BALAS 15", "bottom_right", (-30, -50), 36, [0.9, 0.9, 0.8, 1])
     lv.text("HudState", "ESTADO: BIEN", "top_left", (36, 32), 27, [0.4, 1.0, 0.5, 1])
-    lv.text("HudHelp", "FLECHAS girar y andar  ESPACIO disparar  1 2 3", "bottom_left", (30, -34), 18, [0.8, 0.8, 0.8, 1])
+    lv.text("HudHelp", "FLECHAS girar y andar  ESPACIO disparar  1 2 3 4", "bottom_left", (30, -34), 18, [0.8, 0.8, 0.8, 1])
     await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [4.6, 3.6, 5.6]}, "camera": {"target": [-0.8, 0.8, 0]}})
     await save(ed, lv, "Sotano", 2)
+    return lv
+
+
+async def manor(ed):
+    lv, camera = await level(ed, "Mansion", "MansionGame", [0.07, 0.12, 0.32], 0.62, 0.85,
+                             ([0.22, 0.24, 0.40], 20.0, 95.0), {"barsY": [0.04, 0, 0, 0]})
+    await lv.mesh("SkyDome", "sky_dome", "sky", features=(), lit=False)
+    await lv.mesh("Lawn", "lawn", "grass")
+    await lv.mesh("Walk", "walk", "cobble")
+    await lv.mesh("Walls", "manor_walls", "manor_wall")
+    await lv.mesh("Roof", "manor_roof", "shingles")
+    await lv.mesh("Trim", "manor_trim")
+    await lv.mesh("Door", "door", "door", (0, 0.35, -7.96))
+    await lv.mesh("Windows", "windows", "window", lit=False)
+    await lv.mesh("Fence", "fence")
+    rnd = random.Random(12)
+    for i in range(18):
+        side = -1 if i % 2 else 1
+        kind = "oak" if i % 3 == 0 else "pine"
+        await lv.mesh(f"Tree{i}", kind, kind, (side * (11 + rnd.random() * 6), 0, 9 - i * 1.55), ("CUTOUT",))
+    for i, x in enumerate((-8.4, -6.8, -5.4, -2.4, 2.4, 5.4, 6.8, 8.4)):
+        await lv.mesh(f"Bush{i}", "bush", "bush", (x, 0, -6.4), ("CUTOUT",))
+    for i, x in enumerate((-3.2, 3.2)):
+        await lv.mesh(f"Lamp{i}", "lamp", pos=(x, 0, -3), lit=False)
+        await lv.make(f"LampLight{i}", "point_light", (x, 3.0, -2.6),
+                      {"light": {"color": [1.0, 0.72, 0.38], "intensity": 2.0, "range": 7.0}})
+    for i, (kind, name) in enumerate((("hero", "Hero"), ("officer", "Officer"), ("survivor", "Survivor"), ("creature", "Creature"))):
+        x = -2.4 + i * 1.6
+        # they face the first camera, on +Z
+        await lv.person(kind, (x, 0, 0), name=name, rot=180)
+        await lv.shadow(f"{name}Shadow", (x, 0.03, 0))
+    lv.text("HudTitle", "PERSONAJES", "top_left", (28, 40), 36, [1.0, 0.85, 0.4, 1])
+    lv.text("HudHelp", "FLECHAS girar y acercar  1 2 3 4 nivel", "bottom_left", (24, -40), 18, [1, 1, 1, 1])
+    await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [0, 2.7, 8.5]}, "camera": {"target": [0, 1.15, 0]}})
+    await save(ed, lv, "Mansion", 3)
     return lv
 
 
 async def main(out: Path):
     async with Editor(create=True, name="PS1 Demo") as ed:
         textures(ed.project / "assets" / "ps1")
+        mansion.textures(ed.project / "assets" / "ps1")
         models(ed.project / "assets" / "ps1")
+        mansion.models(ed.project / "assets" / "ps1")
         lua_dir = ed.project / "lua"
         lua_dir.mkdir(exist_ok=True)
-        shutil.copy(HERE / "lua" / "common.lua", lua_dir / "common.lua")
+        for module in ("common.lua", "ps1cam.lua"):
+            shutil.copy(HERE / "lua" / module, lua_dir / module)
         await ed.call("set_project_settings", values={
             "player.product_name": "PS1 Demo", "player.window_title": "PS1 Demo - engi",
             "player.window_width": 960, "player.window_height": 720})
         shots = out.parent / "shots_demo"
         shots.mkdir(parents=True, exist_ok=True)
         await ed.call("configure_game_view", aspect="4:3")
-        for name, builder in (("Aldea", village), ("Carrera", race), ("Sotano", basement)):
+        for name, builder in (("Aldea", village), ("Carrera", race), ("Sotano", basement), ("Mansion", manor)):
             await builder(ed)
             opened = await ed.call("open_scene", scene=f"{name}.scene", close_previous=True, unsaved="discard")
             print("opened", name, opened.get("scene", opened))

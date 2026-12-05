@@ -1,10 +1,11 @@
--- shared by the three levels of the PS1 demo
+-- shared by the levels of the PS1 demo
 local common = {}
 
 function common.switchLevel()
     if Input.getKeyDown("1") then SceneManager.loadScene("Aldea") end
     if Input.getKeyDown("2") then SceneManager.loadScene("Carrera") end
     if Input.getKeyDown("3") then SceneManager.loadScene("Sotano") end
+    if Input.getKeyDown("4") then SceneManager.loadScene("Mansion") end
     if Input.getKeyDown("escape") then System.quit() end
 end
 

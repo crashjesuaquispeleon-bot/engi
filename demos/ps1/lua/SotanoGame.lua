@@ -1,4 +1,5 @@
 local common = require("common")
+local ps1cam = require("ps1cam")
 
 ---@class SotanoGame : ScriptInstance
 local SotanoGame = {}
@@ -103,12 +104,7 @@ function SotanoGame:onUpdate()
     self.hud.text = "BALAS " .. self.ammo
     self.state.text = self.health == 0 and "HAS CAIDO - ENTER" or self.health > 60 and "ESTADO: BIEN"
         or self.health > 25 and "ESTADO: CUIDADO" or "ESTADO: PELIGRO"
-    for _, shot in ipairs(SHOTS) do
-        if self.z <= shot.maxZ and self.z > shot.minZ then
-            local e, t = shot.eye, shot.target
-            common.camera(self, e[1], e[2], e[3], t[1], t[2], t[3])
-        end
-    end
+    ps1cam.fixed(self, SHOTS, self.x, self.z)
 end
 
 return SotanoGame
