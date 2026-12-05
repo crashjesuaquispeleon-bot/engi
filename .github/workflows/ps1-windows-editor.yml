@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [claude/ps1-graphics]
-    paths: [.github/workflows/ps1-windows-editor.yml]
+    paths: [.github/workflows/ps1-windows-editor.yml, 'engine/shaderlib/**']
 
 permissions:
   contents: read
