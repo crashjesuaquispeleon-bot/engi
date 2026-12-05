@@ -440,7 +440,7 @@ PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp 
 - **Type**: mesh (a material's shader); category Stylized.
 - **Lighting**: per vertex (default), none.
 - **Inputs**: `uv1`, `color`.
-- **Default state**: blend opaque.
+- **Default state**: blend opaque; with `CUTOUT`: shadows off; with `SEMI_ADD`: blend custom factors, depth write off, shadows off; with `SEMI_SUBTRACT`: blend custom factors, depth write off, shadows off; with `SEMI_AVERAGE`: blend alpha, depth write off, shadows off.
 - **Depth program**: yes (shadows and depth follow its vertices and clipping).
 
 | Property | Kind | Default | Description |
@@ -459,6 +459,10 @@ PlayStation-era surface: vertices wobble on a coarse screen grid, textures warp 
 | Feature | Default | Description |
 |---|---|---|
 | `VERTEX_COLOR` | off | Vertex colour |
+| `CUTOUT` | off | Cut out transparent texels |
+| `SEMI_ADD` | off | Semi-transparency: add |
+| `SEMI_SUBTRACT` | off | Semi-transparency: subtract |
+| `SEMI_AVERAGE` | off | Semi-transparency: average |
 
 <a id="librarytoon"></a>
 ### Toon (`library:toon`)
@@ -1801,6 +1805,8 @@ PlayStation-era picture: low resolution with hard pixels and 15-bit colour (32 l
 |---|---|---|---|
 | `lines` | range 120 to 720 | 240 | Vertical resolution |
 | `dither` | range 0 to 1 | 1 | Dither |
+| `barsX` | range 0 to 0.25 | 0 | Side borders |
+| `barsY` | range 0 to 0.25 | 0 | Top and bottom borders |
 
 <a id="libraryunderwater"></a>
 ### Underwater (`library:underwater`)

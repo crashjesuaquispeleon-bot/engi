@@ -10,6 +10,9 @@ Dos shaders de la biblioteca dan el aspecto de la primera PlayStation.
 | Luz por vértice (Gouraud) | `library:ps1` | siempre; modo `none` para no usar luces |
 | Baja resolución | `library:ps1_screen` (post-proceso) | `lines` (240) |
 | Color de 15 bits con dithering 4x4 | `library:ps1_screen` | `dither` (1) |
+| Bordes negros | `library:ps1_screen` | `barsX` (0), `barsY` (0) |
+| Recorte de téxeles transparentes (banderines, vallas) | `library:ps1`, opción `CUTOUT` | |
+| Semitransparencia: suma (fuego), resta (sombras), promedio (agua, humo) | `library:ps1`, opciones `SEMI_ADD`, `SEMI_SUBTRACT`, `SEMI_AVERAGE` (una a la vez) | |
 
 ## Cómo usarlo
 

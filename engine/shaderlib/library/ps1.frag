@@ -7,6 +7,10 @@
 // @lighting vertex none
 // @require uv1 color
 // @state blend=opaque
+// @state[CUTOUT] shadows=off
+// @state[SEMI_ADD] blend=one,one zwrite=off shadows=off
+// @state[SEMI_SUBTRACT] blend=one,one blendop=revsub zwrite=off shadows=off
+// @state[SEMI_AVERAGE] blend=alpha zwrite=off shadows=off
 // @property baseColor color (1, 1, 1, 1) "Base colour"
 // @property tiling vector4 (1, 1, 0, 0) "Tiling (xy) and offset (zw)"
 // @property snapWidth range(32, 1280) 320 "Vertex grid width"
@@ -15,6 +19,10 @@
 // @property affine range(0, 1) 1 "Texture warping"
 // @texture u_baseTexture white "Base map"
 // @feature VERTEX_COLOR "Vertex colour"
+// @feature CUTOUT "Cut out transparent texels"
+// @feature SEMI_ADD "Semi-transparency: add"
+// @feature SEMI_SUBTRACT "Semi-transparency: subtract"
+// @feature SEMI_AVERAGE "Semi-transparency: average"
 // @depth
 
 // The wobble is in library/ps1.glsl. Hard texels are read at mip 0 from the texel's centre,
@@ -48,11 +56,23 @@ void main() {
     vec2 size = vec2(textureSize(sampler2D(u_baseTexture, u_base_smp), 0));
     uv = (floor(uv * size) + 0.5) / size;
     vec4 base = customParams.baseColor * sRGBToLinear(textureLod(sampler2D(u_baseTexture, u_base_smp), uv, 0.0)) * v_color;
+    #ifdef CUTOUT
+        if (base.a < 0.5)
+            discard;
+    #endif
     vec3 color = base.rgb;
 
     #ifdef USE_VERTEX_LIGHTS
         color *= v_vertexLight;
     #endif
 
-    g_finalColor = finalizeColor(vec4(color, base.a));
+    vec4 result = finalizeColor(vec4(color, base.a));
+    // the console had no per-texel alpha: additive and subtractive texels fade by colour, here
+    // scaled by the alpha; average is half of each (B/2 + F/2) wherever the texel is not clear
+    #if defined(SEMI_ADD) || defined(SEMI_SUBTRACT)
+        result.rgb *= base.a;
+    #elif defined(SEMI_AVERAGE)
+        result.a = step(0.5, base.a) * 0.5;
+    #endif
+    g_finalColor = result;
 }
