@@ -381,7 +381,9 @@ bool installPlatform(const Config&) {
     CloseHandle(worker);
     previousFilter = SetUnhandledExceptionFilter(filter);
     previousAbort = std::signal(SIGABRT, onAbort);
+#ifndef __MINGW32__ // msvcrt, which MinGW links, does not have it
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     _set_purecall_handler(onPureCall);
     _set_invalid_parameter_handler(onInvalidParameter);
     return true;

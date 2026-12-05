@@ -205,12 +205,18 @@ std::string SystemWin::getAssetPath() {
 std::string SystemWin::getUserDataPath() {
 #ifdef JASPERENGINE_APP_IDENTIFIER
     static const std::string path = []() {
+        std::string base;
+#ifdef __MINGW32__ // msvcrt, which MinGW links, has no _wdupenv_s
+        const wchar_t* appData = _wgetenv(L"APPDATA");
+        if (appData && appData[0])
+            base = winWideToUtf8(appData, static_cast<int>(wcslen(appData)));
+#else
         wchar_t* appData = nullptr;
         size_t appDataLength = 0;
-        std::string base;
         if (_wdupenv_s(&appData, &appDataLength, L"APPDATA") == 0 && appData && appData[0])
             base = winWideToUtf8(appData, static_cast<int>(wcslen(appData)));
         free(appData);
+#endif
         if (base.empty()) return std::string(".");
         const std::string dir = base + "\\" + JASPERENGINE_APP_IDENTIFIER;
         return FileUtils::prepareUserDataFolder(dir) ? dir : std::string(".");
