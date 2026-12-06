@@ -49,8 +49,11 @@ jobs:
       - name: Zip
         run: |
           set -eu
-          (cd editor && zip -qr9 "../$ZIP" .)
-          ls -l "$ZIP"
+          pwd
+          out="$GITHUB_WORKSPACE/$ZIP"
+          (cd editor && zip -r9 "$out" . > "$GITHUB_WORKSPACE/zip.log" 2>&1) || { tail -20 zip.log; exit 1; }
+          tail -3 zip.log
+          ls -l "$out"
           sha256sum "$ZIP" | tee sha256.txt
 
       - name: Publish the pre-release
