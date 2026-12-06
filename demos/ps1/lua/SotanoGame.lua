@@ -18,6 +18,7 @@ function SotanoGame:init()
 end
 
 function SotanoGame:start()
+    common.setStatic("help_sotano")
     self.hero = GameObject.find("Hero")
     self.shadow = GameObject.find("HeroShadow")
     self.legs = { GameObject.find("Hero/LegL"), GameObject.find("Hero/LegR") }
@@ -101,9 +102,9 @@ function SotanoGame:onUpdate()
         flame.scale = Vector3(1, s, 1)
     end
 
-    self.hud.text = "BALAS " .. self.ammo
-    self.state.text = self.health == 0 and "HAS CAIDO - ENTER" or self.health > 60 and "ESTADO: BIEN"
-        or self.health > 25 and "ESTADO: CUIDADO" or "ESTADO: PELIGRO"
+    self.hud.text = common.text("ammo", self.ammo)
+    self.state.text = common.text(self.health == 0 and "dead" or self.health > 60 and "fine"
+        or self.health > 25 and "caution" or "danger")
     ps1cam.fixed(self, SHOTS, self.x, self.z)
 end
 

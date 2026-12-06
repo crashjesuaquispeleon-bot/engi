@@ -10,7 +10,9 @@ Cuatro niveles originales con los shaders `library:ps1` y `library:ps1_screen`
 | 3 | Sótano (terror, cámaras fijas) | flechas/WASD girar y andar, espacio disparar |
 | 4 | Mansión (galería de personajes) | flechas/WASD girar y acercar la cámara |
 
-`Esc` cierra el juego.
+`L` cambia el idioma de los textos del juego entre español e inglés (se guarda con `PlayerPrefs`, clave
+`ps1demo.lang`). Los textos viven en la tabla `TEXT` de `lua/common.lua`: para añadir un idioma se copia
+una de las dos entradas. `Esc` cierra el juego.
 
 ## Generar el proyecto
 

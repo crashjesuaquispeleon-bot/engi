@@ -27,6 +27,7 @@ function CarreraGame:init()
 end
 
 function CarreraGame:start()
+    common.setStatic("help_carrera")
     self.car = GameObject.find("Car")
     self.shadow = GameObject.find("CarShadow")
     self.rivals = {
@@ -88,10 +89,10 @@ function CarreraGame:onUpdate()
     end
 
     local lap = math.max(1, math.min(LAPS, math.floor(self.total / TAU) + 1))
-    self.hudLap.text = done and "META" or ("VUELTA " .. lap .. "/" .. LAPS)
-    self.hudPos.text = position .. (position == 1 and "RO" or position == 2 and "DO" or "RO")
-    self.hudTime.text = "TIEMPO " .. clock(self.time)
-    self.hudSpeed.text = string.format("%3d KM/H", math.floor(math.abs(self.speed) * 8))
+    self.hudLap.text = done and common.text("finish") or common.text("lap", lap, LAPS)
+    self.hudPos.text = common.text("ordinal")[position] or tostring(position)
+    self.hudTime.text = common.text("time", clock(self.time))
+    self.hudSpeed.text = common.text("speed", math.floor(math.abs(self.speed) * 8))
     self.dot.position = Vector3(self.mapX + self.x / RX * 62, self.mapY + self.z / RZ * 40, 0)
 
     ps1cam.chase(self, self.x, self.z, fx, fz)

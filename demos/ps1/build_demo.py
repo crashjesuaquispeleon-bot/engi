@@ -290,7 +290,7 @@ async def village(ed):
     await lv.person("hero", (0, 0, 2))
     await lv.shadow("HeroShadow", (0, 0.03, 2))
     lv.text("HudGems", "GEMAS 0/8", "top_left", (28, 48), 36, [1.0, 0.82, 0.2, 1])
-    lv.text("HudHelp", "FLECHAS mover  ESPACIO saltar  1 2 3 4 nivel", "bottom_left", (24, -44), 18, [1, 1, 1, 1])
+    lv.text("HudHelp", "FLECHAS mover  ESPACIO saltar  1 2 3 4 nivel  L idioma", "bottom_left", (24, -44), 18, [1, 1, 1, 1])
     await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [0, 3.1, 8.2]}, "camera": {"target": [0, 1, 0.5]}})
     await save(ed, lv, "Aldea", 0)
     return lv
@@ -321,7 +321,7 @@ async def race(ed):
     lv.text("HudTime", "TIEMPO 0:00.00", "top_left", (28, 72), 27, white)
     lv.text("HudPos", "3RO", "top_center", (-50, 24), 54, orange)
     lv.text("HudSpeed", "  0 KM/H", "bottom_right", (-30, -60), 45, white)
-    lv.text("HudHelp", "FLECHAS conducir  1 2 3 4 nivel", "bottom_center", (0, -16), 18, white)
+    lv.text("HudHelp", "FLECHAS conducir  1 2 3 4 nivel  L idioma", "bottom_center", (0, -16), 18, white)
     for i in range(28):
         a = math.tau * i / 28
         lv.text(f"Map{i}", ".", "bottom_left", (110 + 62 * math.cos(a), -100 - 40 * math.sin(a)), 36, white)
@@ -361,7 +361,7 @@ async def basement(ed):
     await lv.mesh("Flash", "fire", "flash", (0, 1.35, 1.6), ("SEMI_ADD",), scale=(0.7, 0.6, 0.7))
     lv.text("HudAmmo", "BALAS 15", "bottom_right", (-30, -50), 36, [0.9, 0.9, 0.8, 1])
     lv.text("HudState", "ESTADO: BIEN", "top_left", (36, 32), 27, [0.4, 1.0, 0.5, 1])
-    lv.text("HudHelp", "FLECHAS girar y andar  ESPACIO disparar  1 2 3 4", "bottom_left", (30, -34), 18, [0.8, 0.8, 0.8, 1])
+    lv.text("HudHelp", "FLECHAS girar y andar  ESPACIO disparar  1 2 3 4  L idioma", "bottom_left", (30, -34), 18, [0.8, 0.8, 0.8, 1])
     await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [4.6, 3.6, 5.6]}, "camera": {"target": [-0.8, 0.8, 0]}})
     await save(ed, lv, "Sotano", 2)
     return lv
@@ -396,7 +396,7 @@ async def manor(ed):
         await lv.person(kind, (x, 0, 0), name=name, rot=180)
         await lv.shadow(f"{name}Shadow", (x, 0.03, 0))
     lv.text("HudTitle", "PERSONAJES", "top_left", (28, 40), 36, [1.0, 0.85, 0.4, 1])
-    lv.text("HudHelp", "FLECHAS girar y acercar  1 2 3 4 nivel", "bottom_left", (24, -40), 18, [1, 1, 1, 1])
+    lv.text("HudHelp", "FLECHAS girar y acercar  1 2 3 4 nivel  L idioma", "bottom_left", (24, -40), 18, [1, 1, 1, 1])
     await ed.call("set_properties", scene=lv.scene, entity=camera, values={"transform": {"position": [0, 2.7, 8.5]}, "camera": {"target": [0, 1.15, 0]}})
     await save(ed, lv, "Mansion", 3)
     return lv

@@ -18,6 +18,7 @@ function AldeaGame:init()
 end
 
 function AldeaGame:start()
+    common.setStatic("help_aldea")
     self.hero = GameObject.find("Hero")
     self.shadow = GameObject.find("HeroShadow")
     self.legs = { GameObject.find("Hero/LegL"), GameObject.find("Hero/LegR") }
@@ -62,9 +63,9 @@ function AldeaGame:onUpdate()
             gem:setActive(false)
             self.gems[i] = nil
             self.count = self.count + 1
-            self.hud.text = "GEMAS " .. self.count .. "/8"
         end
     end
+    self.hud.text = common.text("gems", self.count)
     ps1cam.rail(self, RAIL, self.x, self.z)
 end
 

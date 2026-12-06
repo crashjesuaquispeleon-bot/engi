@@ -13,6 +13,7 @@ function MansionGame:init()
 end
 
 function MansionGame:start()
+    common.setStatic("help_mansion", "title")
     self.cast = {}
     for i, name in ipairs(NAMES) do
         self.cast[i] = {
