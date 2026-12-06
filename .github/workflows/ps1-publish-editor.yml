@@ -1,0 +1,74 @@
+name: PS1 publish editor
+
+# Publishes the Windows editor that "PS1 Windows editor" built (run 47566739348, commit 27dde82a)
+# as a pre-release anyone can download without signing in. It rebuilds nothing.
+on:
+  push:
+    branches: [claude/ps1-graphics]
+    paths: [.github/workflows/ps1-publish-editor.yml]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: '47566739348'
+      ARTIFACT: JasperEngine-PS1-windows-x64
+      TAG: ps1-editor-windows-x64
+      ZIP: JasperEngine-PS1-Editor-windows-x64.zip
+    steps:
+      - name: Download the editor build
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir editor
+
+      - name: Check it and add a note for the person who unzips it
+        run: |
+          set -eu
+          test -f editor/jasperengine-editor.exe
+          ls editor | head -40
+          printf '%s\r\n' \
+            "JasperEngine con graficos PS1 - Windows 64 bits (editor)" \
+            "" \
+            "1. Descomprime TODA la carpeta (no abras el exe desde dentro del zip)." \
+            "2. Abre jasperengine-editor.exe." \
+            "3. Si Windows SmartScreen avisa: Mas informacion > Ejecutar de todas formas (no esta firmado)." \
+            "4. Si pide 'VCRUNTIME140.dll' o similar, instala Microsoft Visual C++ Redistributable x64." \
+            "" \
+            "Esta compilacion NO trae los reproductores (players) ya hechos: para exportar un juego" \
+            "usa Build Method = Compile, que necesita Visual Studio con 'Desktop development with C++'." \
+            "Jugar dentro del editor (boton Play) funciona sin nada mas." \
+            "" \
+            "PS1: material 'PS1 Style' (library:ps1) y post-proceso 'PS1 Screen' (library:ps1_screen)." \
+            "Guias: docs/shaders/ps1.es.md y docs/shaders/ps1-guia.es.md en el repositorio." \
+            > editor/LEEME.txt
+
+      - name: Zip
+        run: |
+          set -eu
+          (cd editor && zip -qr9 "../$ZIP" .)
+          ls -l "$ZIP"
+          sha256sum "$ZIP" | tee sha256.txt
+
+      - name: Publish the pre-release
+        run: |
+          set -eu
+          sha=$(cut -d' ' -f1 sha256.txt)
+          cat > notes.md <<NOTES
+          Editor de JasperEngine para Windows 64 bits con los graficos PS1 (commit 27dde82a de la rama claude/ps1-graphics).
+
+          - Descomprime todo y abre \`jasperengine-editor.exe\`. No esta firmado: SmartScreen puede avisar.
+          - No trae los players ya compilados: para exportar un juego usa Build Method = Compile (necesita Visual Studio con C++). El boton Play del editor funciona sin eso.
+          - No se ha probado en un Windows real: el flujo solo comprueba que la linea de comandos del editor arranca.
+
+          SHA-256 del zip: \`$sha\`
+          NOTES
+          gh release create "$TAG" "$ZIP" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Editor con graficos PS1 (Windows x64)" \
+            --notes-file notes.md \
+            --prerelease
