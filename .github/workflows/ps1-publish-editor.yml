@@ -49,11 +49,22 @@ jobs:
       - name: Zip
         run: |
           set -eu
-          pwd
-          out="$GITHUB_WORKSPACE/$ZIP"
-          (cd editor && zip -r9 "$out" . > "$GITHUB_WORKSPACE/zip.log" 2>&1) || { tail -20 zip.log; exit 1; }
-          tail -3 zip.log
+          out="$RUNNER_TEMP/$ZIP"
+          df -h "$RUNNER_TEMP" | tail -1
+          python3 - "$out" <<'PY'
+          import os, sys, zipfile
+          out = sys.argv[1]
+          count = 0
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as z:
+              for root, dirs, files in os.walk("editor"):
+                  for name in sorted(files):
+                      path = os.path.join(root, name)
+                      z.write(path, os.path.relpath(path, "editor"))
+                      count += 1
+          print("files:", count, "bytes:", os.path.getsize(out))
+          PY
           ls -l "$out"
+          cp "$out" "$GITHUB_WORKSPACE/$ZIP"
           sha256sum "$ZIP" | tee sha256.txt
 
       - name: Publish the pre-release
