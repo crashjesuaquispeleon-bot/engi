@@ -40,3 +40,13 @@ cursor), `imgui_widgets.cpp`, `DragScalar()`: while the field is hovered or bein
 it is a text input), `SetMouseCursor(ImGuiMouseCursor_ResizeEW)` before the frame is drawn.
 `ImGuiDragCursor.*` in `jasperengine-editor-tests` fails without it.
 
+
+## Display-text translation (editor language)
+
+So the editor can show its menus and windows in Spanish without changing a call site
+(`editor/i18n/EditorLanguage.h`, Preferences > General > Editor Language):
+
+- `imgui_internal.h`: `ImGui::TextTranslateHook` and `ImGui::SetTextTranslateHook(hook)`.
+- `imgui_draw.cpp`: `ImDrawList::AddText()` and `ImFont::CalcTextSizeA()` (only with no
+  `out_remaining`) ask the hook for a replacement of the text first; with no hook (English) they cost
+  one pointer test. Widget IDs are hashed before drawing, so they never change.

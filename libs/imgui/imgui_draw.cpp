@@ -1728,6 +1728,9 @@ void ImDrawList::AddBezierQuadratic(const ImVec2& p1, const ImVec2& p2, const Im
     PathStroke(col, thickness);
 }
 
+static ImGui::TextTranslateHook GTextTranslateHook = NULL; // [JasperEngine patch]
+void ImGui::SetTextTranslateHook(TextTranslateHook hook) { GTextTranslateHook = hook; }
+
 void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32 col, const char* text_begin, const char* text_end, float wrap_width, const ImVec4* cpu_fine_clip_rect)
 {
     if ((col & IM_COL32_A_MASK) == 0)
@@ -1736,6 +1739,12 @@ void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32
     // Accept null ranges
     if (text_begin == text_end || text_begin[0] == 0)
         return;
+    if (GTextTranslateHook) // [JasperEngine patch]
+        if (const char* translated = GTextTranslateHook(text_begin, text_end))
+        {
+            text_begin = translated;
+            text_end = NULL;
+        }
     // No need to strlen() here: font->RenderText() will do it and may early out.
 
     // Pull default font/size from the shared ImDrawListSharedData instance
@@ -5740,6 +5749,12 @@ ImVec2 ImFontCalcTextSizeEx(ImFont* font, float size, float max_width, float wra
 
 ImVec2 ImFont::CalcTextSizeA(float size, float max_width, float wrap_width, const char* text_begin, const char* text_end, const char** out_remaining)
 {
+    if (GTextTranslateHook && out_remaining == NULL && text_begin != NULL) // [JasperEngine patch]
+        if (const char* translated = GTextTranslateHook(text_begin, text_end))
+        {
+            text_begin = translated;
+            text_end = NULL;
+        }
     return ImFontCalcTextSizeEx(this, size, max_width, wrap_width, text_begin, text_end, text_end, out_remaining, NULL, ImDrawTextFlags_None);
 }
 

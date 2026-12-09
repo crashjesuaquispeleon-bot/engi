@@ -56,3 +56,11 @@ A game draws text with its own fonts: the default font holds Latin and Arabic. A
 Chinese, Japanese, Korean or emoji gives its Text components (or its HTML UI) a font with those
 glyphs. Input Fields keep any character typed into them, emoji included, on every platform
 (`jasper://docs/ui`).
+
+## The editor's own language
+
+**Edit > Preferences > General > Editor Language** (`preferences.editor_language`) shows the editor's menus,
+window titles and buttons in English (the default) or Spanish. It saves to the editor settings
+(`editor_language`). A text with no Spanish entry stays English (the table is
+`editor/i18n/EditorLanguageEs.inc`); the Inspector's component and property names are mostly still English.
+The menu bar of macOS is native and stays English.

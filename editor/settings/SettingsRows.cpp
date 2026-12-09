@@ -69,6 +69,7 @@
 #include <cctype>
 #include <functional>
 #include <map>
+#include "i18n/EditorLanguage.h"
 #include <regex>
 #include <set>
 #include <sstream>
@@ -4839,6 +4840,29 @@ std::vector<Setting> mcpSettingsTable() {
                 }
                 if (apply) {
                     AppSettings::setProjectHubAlways(value.get<std::string>() == "always");
+                    AppSettings::saveSettings();
+                }
+                return true;
+            };
+            add(s);
+        }
+        {
+            Setting s;
+            s.key = "preferences.editor_language";
+            s.type = "enum";
+            s.values = {"en", "es"};
+            s.preference = true;
+            s.description = "General: the language of the editor's menus, windows and buttons (en: English, es: "
+                            "Spanish). A text without a Spanish translation stays in English. The menu bar of macOS "
+                            "is native and stays in English.";
+            s.get = [](SettingsContext&) { return Json(AppSettings::getEditorLanguage()); };
+            s.set = [](SettingsContext&, const Json& value, bool apply, std::string& error) {
+                if (!value.is_string() || !EditorLanguage::isLanguageCode(value.get<std::string>())) {
+                    error = "must be en or es";
+                    return false;
+                }
+                if (apply) {
+                    AppSettings::setEditorLanguage(value.get<std::string>());
                     AppSettings::saveSettings();
                 }
                 return true;

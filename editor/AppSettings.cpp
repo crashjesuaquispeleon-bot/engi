@@ -12,6 +12,7 @@
 #include "io/ScopedFileLock.h"
 #include "util/FileUtils.h"
 #include "util/SystemFonts.h"
+#include "i18n/EditorLanguage.h"
 #include "util/SafeWrite.h"
 #include "subsystem/UIDocumentSystem.h"
 #include "htmlui/VideoImporter.h"
@@ -165,6 +166,7 @@ bool AppSettings::poseDockGrown = false;
 bool AppSettings::editorVSyncEnabled = true;
 bool AppSettings::projectHubAlways = false;
 std::string AppSettings::cjkFontLanguage = "auto";
+std::string AppSettings::editorLanguage = "en";
 bool AppSettings::soundBrowserAutoplay = false;
 bool AppSettings::soundBrowserMatchLoudness = true;
 std::filesystem::path AppSettings::hubLastLocation;
@@ -476,6 +478,10 @@ bool AppSettings::applySettings(const YAML::Node& node) {
                 // an unknown value (a newer editor's) reads as auto
                 cjkFontLanguage = SystemFonts::isLanguageSetting(editorNode["cjk_font_language"].as<std::string>())
                     ? editorNode["cjk_font_language"].as<std::string>() : "auto";
+            }
+            if (editorNode["editor_language"] && editorNode["editor_language"].IsScalar()) {
+                // an unknown value (a newer editor's) reads as English
+                setEditorLanguage(editorNode["editor_language"].as<std::string>());
             }
             if (editorNode["sound_browser_autoplay"]) soundBrowserAutoplay = editorNode["sound_browser_autoplay"].as<bool>();
             if (editorNode["sound_browser_match_loudness"]) soundBrowserMatchLoudness = editorNode["sound_browser_match_loudness"].as<bool>();
@@ -827,6 +833,7 @@ bool AppSettings::saveSettings() {
         editorNode["vsync"] = editorVSyncEnabled;
         editorNode["project_hub_at_startup"] = projectHubAlways ? "always" : "when_no_project";
         editorNode["cjk_font_language"] = cjkFontLanguage;
+        if (editorLanguage != "en") editorNode["editor_language"] = editorLanguage;
         if (soundBrowserAutoplay) editorNode["sound_browser_autoplay"] = true;
         if (!soundBrowserMatchLoudness) editorNode["sound_browser_match_loudness"] = false;
         if (!hubLastLocation.empty()) editorNode["hub_last_location"] = FileUtils::pathToGenericUtf8(hubLastLocation);
@@ -1495,6 +1502,15 @@ bool AppSettings::getEditorVSyncEnabled() {
 
 void AppSettings::setEditorVSyncEnabled(bool enabled) {
     editorVSyncEnabled = enabled;
+}
+
+std::string AppSettings::getEditorLanguage() {
+    return editorLanguage;
+}
+
+void AppSettings::setEditorLanguage(const std::string& language) {
+    editorLanguage = EditorLanguage::isLanguageCode(language) ? language : "en";
+    EditorLanguage::set(editorLanguage);
 }
 
 std::string AppSettings::getCjkFontLanguage() {

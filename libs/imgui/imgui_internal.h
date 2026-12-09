@@ -3996,6 +3996,12 @@ namespace ImGui
     // [JasperEngine patch, libs/imgui/JASPER_PATCHES.md] consulted first by DataTypeApplyFromText: >= 0 handled (1 = changed), < 0 = parse as usual
     typedef int (*DataTypeApplyFromTextHook)(const char* buf, ImGuiDataType data_type, void* p_data, const char* format, void* user_data);
     IMGUI_API void          SetDataTypeApplyFromTextHook(DataTypeApplyFromTextHook hook, void* user_data);
+
+    // [JasperEngine patch] Display-text translation: called with the text about to be drawn or measured
+    // (ImDrawList::AddText, ImFont::CalcTextSizeA). Returns the replacement (NUL-terminated, valid until
+    // the next call to SetTextTranslateHook) or NULL to keep the text. IDs are never affected.
+    typedef const char* (*TextTranslateHook)(const char* text_begin, const char* text_end);
+    IMGUI_API void          SetTextTranslateHook(TextTranslateHook hook);
     IMGUI_API int           DataTypeCompare(ImGuiDataType data_type, const void* arg_1, const void* arg_2);
     IMGUI_API bool          DataTypeClamp(ImGuiDataType data_type, void* p_data, const void* p_min, const void* p_max);
     IMGUI_API bool          DataTypeIsZero(ImGuiDataType data_type, const void* p_data);

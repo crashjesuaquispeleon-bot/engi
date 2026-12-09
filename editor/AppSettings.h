@@ -359,6 +359,8 @@ private:
     // Preferences > General > Editor Font > CJK Font Language: auto, japanese, korean,
     // simplified_chinese or traditional_chinese (SystemFonts)
     static std::string cjkFontLanguage;
+    // Preferences > General > Editor Language: en or es (i18n/EditorLanguage.h)
+    static std::string editorLanguage;
     static bool soundBrowserAutoplay;
     static bool soundBrowserMatchLoudness;
     static std::filesystem::path hubLastLocation;
@@ -513,6 +515,8 @@ public:
     // Preferences > General > Editor Font > CJK Font Language (SystemFonts::isLanguageSetting)
     static std::string getCjkFontLanguage();
     static void setCjkFontLanguage(const std::string& language);
+    static std::string getEditorLanguage();
+    static void setEditorLanguage(const std::string& language);
     // Show Project Hub at Startup: Always (true) or When No Project (false, the default)
     static bool getProjectHubAlways();
     static void setProjectHubAlways(bool always);

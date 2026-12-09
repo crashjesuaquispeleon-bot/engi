@@ -1288,6 +1288,7 @@ set(JASPERENGINE_EDITOR_SOURCES
     ${EDITOR_DIR}/util/CommandRunner.cpp
     ${EDITOR_DIR}/util/TextEncoding.cpp
     ${EDITOR_DIR}/util/SystemFonts.cpp
+    ${EDITOR_DIR}/i18n/EditorLanguage.cpp
     ${EDITOR_DIR}/util/ShellEnv.cpp
     ${EDITOR_DIR}/material/MaterialChange.cpp
     ${EDITOR_DIR}/pose/PoseAnimationDocument.cpp
