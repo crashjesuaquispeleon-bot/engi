@@ -53,8 +53,7 @@ Para algo pequeño, una tabla de Lua también sirve: `demos/ps1/lua/common.lua` 
 
 ## 10.3 El idioma del editor
 
-La documentación consultada no menciona un selector de idioma para los menús del editor. Este manual los
-deja en inglés.
+**Edit > Preferences > General > Editor Language**: `en` (inglés, por defecto) o `es` (español). Traduce menús, ventanas y botones principales; el resto sigue en inglés. Se guarda en los ajustes del editor. En macOS la barra de menús es nativa y queda en inglés.
 
 ## 10.4 Ajustes pequeños: PlayerPrefs
 

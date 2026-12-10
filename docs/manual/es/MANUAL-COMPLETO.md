@@ -52,9 +52,7 @@ Si solo te interesa el estilo PS1, lee los capítulos 1 y 2 y salta al 12.
 ## Idioma: español e inglés
 
 - **Tu juego** puede tener textos en varios idiomas: capítulo 10 (tablas de cadenas, `Localization`).
-- **El editor** viene con menús en inglés. En la documentación consultada no se encontró un selector de
-  idioma para los menús del editor, así que no se promete. El manual en español sirve para
-  entender cada menú inglés.
+- **El editor** viene en inglés. En esta versión (la de la rama PS1) puedes cambiarlo a español en **Edit > Preferences > General > Editor Language** (`es`). Traduce los menús, los títulos de ventana y los botones principales; lo que no tiene traducción sigue en inglés (por ejemplo muchos nombres del Inspector). Por eso este manual deja los nombres en inglés y los explica.
 - **La demo PS1** (`demos/ps1`) tiene español e inglés: la tecla `L` cambia el idioma y la elección se
   recuerda.
 - Este manual solo existe en español por ahora.
@@ -68,7 +66,7 @@ La lista de herramientas está en `docs/mcp/TOOLS.md`.
 
 ## Lo que este capítulo no pudo comprobar
 
-- Que el editor no tenga selector de idioma: solo se comprobó que la documentación no lo menciona.
+- La opción de idioma del editor se compiló en GitHub, pero no se abrió en un Windows real.
 
 ## Fuentes en el repositorio
 
@@ -1115,8 +1113,7 @@ Para algo pequeño, una tabla de Lua también sirve: `demos/ps1/lua/common.lua` 
 
 ## 10.3 El idioma del editor
 
-La documentación consultada no menciona un selector de idioma para los menús del editor. Este manual los
-deja en inglés.
+**Edit > Preferences > General > Editor Language**: `en` (inglés, por defecto) o `es` (español). Traduce menús, ventanas y botones principales; el resto sigue en inglés. Se guarda en los ajustes del editor. En macOS la barra de menús es nativa y queda en inglés.
 
 ## 10.4 Ajustes pequeños: PlayerPrefs
 
