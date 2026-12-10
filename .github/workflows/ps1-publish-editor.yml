@@ -1,6 +1,6 @@
 name: PS1 publish editor
 
-# Publishes the Windows editor that "PS1 Windows editor" built (run 47566739348, commit 27dde82a)
+# Publishes the Windows editor that "PS1 Windows editor" built (run 48220296636, commit 414bd9b3)
 # as a pre-release anyone can download without signing in. It rebuilds nothing.
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      RUN_ID: '47566739348'
+      RUN_ID: '48220296636'
       ARTIFACT: JasperEngine-PS1-windows-x64
       TAG: ps1-editor-windows-x64
       ZIP: JasperEngine-PS1-Editor-windows-x64.zip
@@ -42,6 +42,7 @@ jobs:
             "usa Build Method = Compile, que necesita Visual Studio con 'Desktop development with C++'." \
             "Jugar dentro del editor (boton Play) funciona sin nada mas." \
             "" \
+            "Idioma del editor: Edit > Preferences > General > Editor Language (en / es). Menus, ventanas y botones principales; lo que no tiene traduccion sigue en ingles." \
             "PS1: material 'PS1 Style' (library:ps1) y post-proceso 'PS1 Screen' (library:ps1_screen)." \
             "Guias: docs/shaders/ps1.es.md y docs/shaders/ps1-guia.es.md en el repositorio." \
             > editor/LEEME.txt
@@ -72,14 +73,16 @@ jobs:
           set -eu
           sha=$(cut -d' ' -f1 sha256.txt)
           cat > notes.md <<NOTES
-          Editor de JasperEngine para Windows 64 bits con los graficos PS1 (commit 27dde82a de la rama claude/ps1-graphics).
+          Editor de JasperEngine para Windows 64 bits con los graficos PS1 (commit 414bd9b3 de la rama claude/ps1-graphics).
 
           - Descomprime todo y abre \`jasperengine-editor.exe\`. No esta firmado: SmartScreen puede avisar.
           - No trae los players ya compilados: para exportar un juego usa Build Method = Compile (necesita Visual Studio con C++). El boton Play del editor funciona sin eso.
+          - Idioma del editor en espanol: Edit > Preferences > General > Editor Language (es). Traduce menus, ventanas y botones principales; el resto sigue en ingles.
           - No se ha probado en un Windows real: el flujo solo comprueba que la linea de comandos del editor arranca.
 
           SHA-256 del zip: \`$sha\`
           NOTES
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create "$TAG" "$ZIP" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
