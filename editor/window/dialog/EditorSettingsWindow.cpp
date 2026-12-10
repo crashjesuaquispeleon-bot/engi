@@ -503,6 +503,29 @@ void EditorSettingsWindow::drawGeneralSettings() {
             }
         }
 
+        if (settingsui::beginRow("preferences.editor_language")) {
+            const std::string language = AppSettings::getEditorLanguage();
+            if (prefsBeginSettingsRow("Editor Language",
+                                 "Language of the editor's menus, windows and buttons. A text without a translation stays in English.",
+                                 language != "en")) {
+                AppSettings::setEditorLanguage("en");
+                AppSettings::saveSettings();
+            }
+            ImGui::SetNextItemWidth(Theme::dpi(160.0f));
+            // the language names are written in their own language, so they are not translated
+            if (ImGui::BeginCombo("##EditorLanguage", language == "es" ? "Español" : "English")) {
+                for (const char* code : {"en", "es"}) {
+                    const bool selected = language == code;
+                    if (ImGui::Selectable(std::string(code) == "es" ? "Español" : "English", selected)) {
+                        AppSettings::setEditorLanguage(code);
+                        AppSettings::saveSettings();
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+        }
+
         sectionRow("Auto Save");
         if (settingsui::beginRow("preferences.auto_save")) {
             if (prefsBeginSettingsRow("Auto Save Scenes",

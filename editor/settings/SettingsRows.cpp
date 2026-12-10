@@ -5350,6 +5350,7 @@ const Placement placements[] = {
     {"preferences.textures.uncompressed_previews", "General", "Textures", "Uncompressed Desktop Previews", "texture cook bc7 bc1 compression software renderer llvmpipe ci uncompressed rgba8 preview"},
     {"preferences.project_hub_at_startup", "General", "", "Show Project Hub at Startup", "project hub startup launcher templates"},
     {"preferences.scene_view.two_finger_drag", "Scene View", "Navigation", "Two-Finger Drag", "trackpad touchpad gesture pinch scroll pan zoom magic mouse"},
+    {"preferences.editor_language", "General", "", "Editor Language", "language spanish espanol english idioma translation"},
     {"preferences.cjk_font_language", "General", "Editor Font", "CJK Font Language", "cjk chinese japanese korean kanji hanja han font language glyphs"},
     {"preferences.cmake_path", "External Tools", "Desktop Build", "CMake", "cmake executable"},
     {"preferences.build_c_compiler", "External Tools", "Desktop Build", "Compiler", "compiler kit c"},
