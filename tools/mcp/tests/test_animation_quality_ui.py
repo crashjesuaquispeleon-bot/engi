@@ -37,7 +37,7 @@ def evidence(ed: Editor) -> Path:
 
 
 async def shot(ed: Editor, name: str) -> None:
-    await ed.call("wait", frames=4)
+    await ui_input.frames(ed)
     await ed.screenshot("editor", path=str(evidence(ed) / f"{name}.png"))
 
 
@@ -113,7 +113,7 @@ async def inspect_asset(ed: Editor, ui, folder: str, name: str) -> None:
     rect = entry(state)
     ed.check(rect, f"{name} listed in {state['directory']}: {[e['name'] for e in state['entries']]}")
     await ui.click((int(rect[0] + rect[2] / 2), int(rect[1] + rect[3] / 2)))
-    await ed.call("wait", frames=10)
+    await ui.frames()
 
 
 async def drawn(ed: Editor, ui, label: str, window: str | None = None, frames: int = 600) -> dict:
@@ -166,14 +166,14 @@ async def test_root_motion_toggles_are_one_undo_step(ed: Editor):
     file = Path(ed.project) / CLIP
     before = file.read_bytes()
     await ui.click_revealed("##clip_asset_root_motion", "Inspector")
-    await ed.call("wait", frames=5)
+    await ui.frames()
     await shot(ed, "ac18-2-root-motion-open")
     await ui.click_revealed("##clip_root_bake_xz", "Inspector")
-    await ed.call("wait", frames=10)
+    await ui.frames()
     after = json.loads(file.read_text())
     ed.check_eq(after["root_motion"]["bake_position_xz"], True, "the toggle wrote the block")
     await ed.call("undo", scope="project")
-    await ed.call("wait", frames=5)
+    await ui.frames()
     ed.check_eq(file.read_bytes(), before, "one undo step restores the bytes")
     await shot(ed, "ac18-3-root-motion-undone")
 
@@ -266,10 +266,16 @@ async def test_statistics_rows_equal_the_tools(ed: Editor):
     ed.check(f"Memory {bytes_text(tool['totals']['runtime_bytes'])}" in totals, f"{totals}")
     await shot(ed, "ac18-7-statistics")
 
-    # double-click selects: the Inspector shows the clip's file
-    item = await drawn(ed, ui, f"##stat_clip_{CLIP}", window)
-    await ui.double_click(ui.centre(item["rect"]))
-    await ed.call("wait", frames=20)
+    # double-click selects: the Inspector shows the clip's file. The other row first, so that the
+    # Project window's selection (an earlier test's dense.anim) moves only by the double click
+    def selects(clip: str):
+        async def selected() -> bool:
+            return (await ed.call("editor_status"))["ui"]["project_window"]["selected"] == Path(clip).name
+        return selected
+
+    for clip in (OUTPUT, CLIP):
+        item = await drawn(ed, ui, f"##stat_clip_{clip}", window)
+        ed.check(await ui.double_click(ui.centre(item["rect"]), until=selects(clip)), f"the double click selects {clip}")
     await ed.call("focus_window", window="inspector")
     await drawn(ed, ui, "##clip_info_line", "Inspector")
     await shot(ed, "ac18-8-statistics-selects")

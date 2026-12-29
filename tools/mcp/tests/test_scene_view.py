@@ -20,9 +20,9 @@ import pngdiff
 from harness import Editor
 
 CI = True
-# background mesh BVH builds stay pending 30 s (only meshes of 256+ triangles have one): a
-# click waits for them (R33); a loaded host takes several seconds to import the test's lattice
-EDITOR = {"create": True, "name": "Scene View", "env": {"JASPER_PICK_BUILD_DELAY_MS": "30000"}}
+# Keep each background BVH pending until the blocking pick waits for it (R33).
+EDITOR = {"create": True, "name": "Scene View",
+          "env": {"JASPER_PICK_BUILD_DELAY_MS": "until-wait"}}
 TIMEOUT = 1500
 
 GOLDEN_DIR = harness.REPO / "tools" / "mcp" / "tests" / "golden" / "scene_view"
@@ -213,13 +213,17 @@ async def test_selection_undo(ed: Editor):
 
 async def test_prefab_mode_root_not_swallowing(ed: Editor):
     await build_robot(ed)
-    stage = (await ed.call("prefab_mode", action="open", prefab="prefabs/Robot.prefab", auto_save=False))["scene_id"]
+    opened = await ed.call("prefab_mode", action="open", prefab="prefabs/Robot.prefab", auto_save=False)
+    stage = opened["scene_id"]
     try:
-        await ed.call("wait", frames=10)
         await ed.call("set_scene_camera", scene=stage, position=[0, 0, 5], target=[0, 0, 0])
-        got = await ed.call("pick_at", scene=stage, u=0.5, v=0.5)
+        got = await ed.call("pick_at", scene=stage, u=0.5, v=0.5, exact=False)
         ed.check(got["would_select"] is not None, f"the stage's arm is hit: {got}")
         ed.check(got["would_select"]["path"].endswith("Arm"), f"in Prefab Mode the stage root is never a pick root: {got['would_select']}")
+        # Opening the stage selects its root, so a click can drill through a spurious root candidate.
+        candidates = [c["entity"] for c in got["candidates"]]
+        ed.check(got["would_select"]["entity"] in candidates and opened["root"]["id"] not in candidates,
+                 f"the arm is a pick candidate without the stage root: {got['candidates']}")
     finally:
         await ed.call("prefab_mode", action="close", unsaved="discard")
 
@@ -237,7 +241,7 @@ async def test_pick_waits_for_pending_bvh(ed: Editor):
     sid = await new_scene(ed, "Pending")
     path = ed.project / "assets" / "models" / "lattice.obj"
     path.parent.mkdir(parents=True, exist_ok=True)
-    n = 400
+    n = 288  # 72,576 bar triangles stay above the Heavy threshold of 65,536.
     c = n * 0.05
     lines = []
     for i in range(n + 1):
@@ -414,6 +418,27 @@ async def test_alt_f_frames_all(ed: Editor):
     ed.check(spread > 0.3, f"framed on the boxes, not the terrain: {uvs}")
 
 
+async def test_frame_selected_keeps_the_side(ed: Editor):
+    """Frame Selected (F, frame_entity on the selection) backs the camera away from the selection along
+    the view: it stays on the side it looked from, and a second press lands where the first did (it put
+    the camera past the selection, looking back, every other press: getWorldDirection points back)."""
+    sid = await new_scene(ed, "FrameSide")
+    await cube(ed, sid, "Body", (0, 0, 0), (2, 1, 1))
+    await cube(ed, sid, "Marker", (1.5, 0.9, 0), (0.6, 0.6, 0.6), kind="sphere")
+    await look(ed, sid, (0, 3, 10), (0, 0, 0))
+    back = [0, 3 / math.sqrt(109), 10 / math.sqrt(109)]
+    await ed.call("select_entities", scene=sid, entities=["Body", "Marker"])
+    poses = []
+    for press in (1, 2):
+        cam = (await ed.call("frame_entity", scene=sid))["camera"]
+        offset = [p - t for p, t in zip(cam["position"], cam["target"])]
+        side = sum(o * b for o, b in zip(offset, back))
+        ed.check(side > 0, f"press {press}: the camera stays on the side it looked from ({side:.3f}): {cam}")
+        poses.append((cam["position"], cam["target"]))
+    ed.check(close(poses[0][0], poses[1][0], 1e-2) and close(poses[0][1], poses[1][1], 1e-2),
+             f"a second press lands where the first did: {poses}")
+
+
 async def test_ortho_top_golden(ed: Editor):
     """The grid lies in the plane an orthographic axis view looks at (golden, glcore)."""
     sid = await new_scene(ed, "OrthoTop")
@@ -440,6 +465,24 @@ async def test_ortho_top_golden(ed: Editor):
     ok, fraction, _diff = pngdiff.compare(img, ref, channel_tolerance=24, max_fraction=0.03)
     (ed.scratch.root / "scene_view_ortho_top.png").write_bytes(pngdiff.encode(img))
     ed.check(ok, f"ortho top view differs from its golden: {fraction:.4f} of the pixels")
+
+
+async def test_shot_does_not_depend_on_the_last_camera_move(ed: Editor):
+    """The same view shot before and right after a camera move is the same image: the distance gauge,
+    highlighted by a move and faded by the clock, is drawn at rest (#1492)."""
+    sid = await new_scene(ed, "ShotAtRest")
+    before = pngdiff.decode(await ed.screenshot("scene", scene=sid, max_width=0))
+    home = (await ed.call("set_scene_camera", scene=sid))["camera"]
+    far = [home["target"][i] + 3 * (home["position"][i] - home["target"][i]) for i in range(3)]
+    await look(ed, sid, far, home["target"])
+    moved = pngdiff.decode(await ed.screenshot("scene", scene=sid, max_width=0))
+    ed.check(not pngdiff.compare(before, moved, max_fraction=0.0005)[0], "the camera moved between the shots")
+    await look(ed, sid, home["position"], home["target"])
+    after = pngdiff.decode(await ed.screenshot("scene", scene=sid, max_width=0))
+    same, fraction, diff = pngdiff.compare(before, after, max_fraction=0.0005)
+    if not same and diff:
+        (ed.scratch.root / "shot_at_rest_diff.png").write_bytes(diff)
+    ed.check(same, f"the same view differs after a camera move in {fraction:.4f} of the pixels")
 
 
 # -- bookmarks (AC12) -------------------------------------------------------------
@@ -518,18 +561,21 @@ async def test_quad_layout(ed: Editor):
     # idle panes do not redraw: once the editor is idle (the Project window's thumbnails and the
     # new meshes' loading make the view redraw for a while), 60 frames redraw no inactive pane
     draws = {p["pane"]: p["draws"] for p in layout["panes"]}
-    later = None
-    for _ in range(5):
-        await ed.call("wait", frames=60)
-        later = {p["pane"]: p["draws"] for p in (await ed.call("set_scene_view_layout", scene=sid))["panes"]}
-        if later == draws:
+    # Reading the layout tool requests another redraw. Observe the resource instead.
+    quiet = 0
+    for _ in range(0, 300, 4):
+        await ed.call("wait", frames=4)
+        later = {p["pane"]: p["draws"] for p in (await scene_view_state(ed, sid))["layout"]["panes"]}
+        quiet = quiet + 4 if later == draws else 0
+        if quiet == 60:
             break
         draws = later
-    ed.check_eq(later, draws, "nothing changed: no inactive pane redrew over 60 frames (within 300)")
+    else:
+        ed.fail(f"the inactive panes kept redrawing over 300 frames: {draws}")
     # a change in the scene redraws them
     await ed.call("set_transform", scene=sid, entity="Box", position=[0, 1, 0])
     await ed.call("wait", frames=4)
-    moved = {p["pane"]: p["draws"] for p in (await ed.call("set_scene_view_layout", scene=sid))["panes"]}
+    moved = {p["pane"]: p["draws"] for p in (await scene_view_state(ed, sid))["layout"]["panes"]}
     ed.check(any(moved[p] > draws[p] for p in moved if p != 1), f"a scene change redraws the inactive panes: {draws} -> {moved}")
     # pane settings and maximize
     got = await ed.call("set_scene_view_layout", scene=sid, pane_settings=[{"pane": 2, "axis": "back", "shading": "shaded_shadows"}],

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "TitleRenderJob.h"
+#include "TitlePlanner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -48,6 +49,11 @@ float TitleRenderJob::progress() const {
     return (float)std::min(1.0, (double)doneUs / (double)totalUs);
 }
 
+const std::string& TitleRenderJob::nextStepLabel() const {
+    static const std::string none;
+    return next < steps.size() ? steps[next].label : none;
+}
+
 uint32_t TitleRenderJob::predictUs(const TitleRenderStep& step) const {
     return costModel ? costModel->predictUs(step) : estimateUs(step);
 }
@@ -64,6 +70,12 @@ uint32_t TitleRenderJob::nextStepCostUs() const {
 bool TitleRenderJob::step(const StepBudget& budget, StepReport* report) {
     StepReport local;
     blocked = false;
+    // Readiness can request a shader on the new device. Fail the old job before
+    // it queues that work or waits for a cache read for targets it can no longer use.
+    if (renderState && failure.empty() && next < steps.size() && !renderState->alive(failure)) {
+        if (report) *report = local;
+        return false;
+    }
     const double callStart = nowUs();
     while (failure.empty() && next < steps.size()) {
         TitleRenderStep& s = steps[next];
@@ -121,6 +133,12 @@ bool TitleRenderJob::step(const StepBudget& budget, StepReport* report) {
             passesRun += s.passes;
         }
         doneUs += estimate;
+        // a step that ran keeps nothing alive: what it captured (a result it handed to the node
+        // cache, a source it read) is the cache's and the slots' from now on, so an eviction gives
+        // the target back to the pool while the job still runs (a preview stepped a few ms a frame
+        // lives through many renders beside it)
+        s.run = nullptr;
+        s.ready = nullptr;
         next++;
     }
     if (report) *report = local;

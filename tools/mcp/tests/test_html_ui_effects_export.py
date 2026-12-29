@@ -19,18 +19,17 @@ a project effect (`tint-wave`, with a project include), and a stateful effect wi
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 import yaml
 
 import harness
 from harness import Editor, build_jobs, skip, REPO
+from job_result import wait_build, wait_job
 from htmlui_pixels import decode_png, near
 
 # its compile: a fixed compile-tree path and ccache (harness.compile_env)
@@ -168,17 +167,6 @@ def cli_export(ed: Editor, project: Path, out: Path, *args: str) -> subprocess.C
     return r
 
 
-async def wait_job(ed: Editor, job_id: str, timeout: float, poll: float = 3.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while True:
-        job = await ed.call("get_job", job_id=job_id, log_lines=10)
-        if job["status"] != "running":
-            return job
-        if time.monotonic() > deadline:
-            ed.fail(f"job {job_id} still running after {timeout}s: {job}")
-        await asyncio.sleep(poll)
-
-
 async def _setup_effects(ed: Editor):
     if "scene" in S:
         return
@@ -227,10 +215,10 @@ async def test_export_without_effects_has_no_notice(ed: Editor):
     project = copy_project(ed.project)
     out = project.parent / "export-plain"
     cli_export(ed, project, out, "--shader", "mesh", "--shader", "htmlui")
-    # every game ships S18's OpenEngine notice (the spline module) and S105's Dynamic
-    # Lighting one (the light effects and presets): nothing else
+    # Every game links splines, lighting presets and the renderer's CORTAO table.
     shipped = sorted(p.name for p in (out / "licenses").iterdir()) if (out / "licenses").is_dir() else []
-    ed.check(shipped == ["OpenEngine-LICENSE.txt", "dynamiclighting-LICENSE.txt"], f"no UI effect: no notice of its own: {shipped}")
+    ed.check_eq(shipped, ["CORTAO-LICENSE.txt", "OpenEngine-LICENSE.txt", "dynamiclighting-LICENSE.txt"],
+                "a game without UI effects ships only the shared notices")
     out = project.parent / "export-one"
     cli_export(ed, project, out, "--shader", "uieffect/pixelate:Flt")
     ed.check((out / "licenses" / "shaders.com-LICENSE.txt").is_file(), "the notice with the effect")
@@ -240,11 +228,11 @@ async def test_build_settings_addition_persists(ed: Editor):
     await _setup_effects(ed)
     out = ed.scratch.root / "export-in-editor"
     raw = await ed.call_raw("build_project", {"mode": "source", "output_dir": str(out), "platform": "linux", "overwrite": True,
-                                              "backends": ["opengl"], "timeout_seconds": 1800,
+                                              "backends": ["opengl"], "timeout_seconds": 30,
                                               "shaders": {"add": ["uieffect/cursor-trail:Flt"]}})
     r = raw.value
-    if isinstance(r, dict) and r.get("status") == "running":
-        r = await wait_job(ed, r["job_id"], 1800)
+    if isinstance(r, dict) and r.get("status") in ("running", "pending"):
+        r = await wait_job(ed, r)
     ed.check_eq(r["status"], "succeeded", raw.text[:2000])
     ed.check((out / "licenses" / "shaders.com-LICENSE.txt").is_file(), "the in-editor export has the notice")
     data = yaml.safe_load((ed.project / "project.yaml").read_text())
@@ -276,9 +264,10 @@ async def test_desktop_player_draws_the_effects(ed: Editor):
     # (every prebuilt runtime carries it), so only it shows the exported variants are all it needs
     # the container's CPU allowance, and the memory free as the compile starts (harness.build_jobs):
     # Docker's cap is what shares the host, so the compile needs no cap of its own
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     r = await ed.call("build_project", mode="desktop", output_dir=str(out), build_jobs=build_jobs(), timeout_seconds=30,
                       shaders={"reset": True}, method="compile")
-    job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], TIMEOUT - 300, poll=15.0)
+    job = await wait_build(ed, r, cursor)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq(job["result"]["method_used"], "compile", f"{job}")
     ed.check((out / "licenses" / "shaders.com-LICENSE.txt").is_file(), "the player ships the notice")

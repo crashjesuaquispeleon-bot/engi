@@ -30,6 +30,7 @@
 #include "recorder/RecorderSession.h"
 #include "registry/EntityCloner.h"
 #include "script/LuaBinding.h"
+#include "script/LuaHooks.h"
 #include "script/ScriptRuntime.h"
 #include "render/OffscreenDraw.h"
 #include "render/SystemRender.h"
@@ -42,6 +43,7 @@
 #include "util/ScopedDefaultEntityPool.h"
 
 #include "lua.hpp"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <chrono>
@@ -73,25 +75,19 @@ void previewTimeoutHook(lua_State* state, lua_Debug*) {
         luaL_error(state, "render_ui_frames: Lua exceeded 5 seconds; fix the loop or use bounded anime callbacks");
 }
 
+// a client of the shared hook (LuaHooks) for the preview's duration; other clients keep theirs
 struct PreviewLuaBudget {
-    lua_State* state = LuaBinding::getLuaState();
-    uint64_t generation = LuaBinding::getLuaStateGeneration();
-    lua_Hook previousHook = nullptr;
-    int previousMask = 0;
-    int previousCount = 0;
+    bool armedHere = false;
     std::optional<Clock::time_point> previousDeadline = previewLuaDeadline;
 
     PreviewLuaBudget() {
-        if (!state) return;
-        previousHook = lua_gethook(state);
-        previousMask = lua_gethookmask(state);
-        previousCount = lua_gethookcount(state);
+        if (!LuaBinding::getLuaState()) return;
         previewLuaDeadline = Clock::now() + std::chrono::seconds(5);
-        lua_sethook(state, previewTimeoutHook, LUA_MASKCOUNT, 10000);
+        armedHere = !LuaHooks::armed(LuaHooks::Client::UiFrameTimeout);
+        if (armedHere) LuaHooks::arm(LuaHooks::Client::UiFrameTimeout, LUA_MASKCOUNT, 10000, previewTimeoutHook);
     }
     ~PreviewLuaBudget() {
-        if (state && state == LuaBinding::getLuaState() && generation == LuaBinding::getLuaStateGeneration())
-            lua_sethook(state, previousHook, previousMask, previousCount);
+        if (armedHere) LuaHooks::disarm(LuaHooks::Client::UiFrameTimeout);
         previewLuaDeadline = previousDeadline;
     }
 };
@@ -581,7 +577,7 @@ private:
         std::vector<uint8_t> rgba;
         std::string waiting;
         auto readyAfterDraw = [&system](std::string& pending) {
-            if (!system->isAllLoaded() || !SystemRender::isGpuCreationIdle() || TextureDataPool::getLoadingCount() != 0) {
+            if (!system->isAllLoaded() || !Engine::isSettledForCapture()) {
                 pending = "UI documents, textures or rendering resources";
                 return false;
             }
@@ -696,8 +692,8 @@ void renderUiFrames(const CallPtr& call) {
         call->fail("times must contain 1 to 64 finite seconds in [0, 3600].");
         return;
     }
-    args.width = input.value("width", (int)project->getCanvasWidth());
-    args.height = input.value("height", (int)project->getCanvasHeight());
+    args.width = input.value("width", (int)project->settings().getCanvasWidth());
+    args.height = input.value("height", (int)project->settings().getCanvasHeight());
     if (args.width < 16 || args.width > 4096 || args.height < 16 || args.height > 4096 ||
         (int64_t)args.width * args.height * (int64_t)args.times.size() > fx::kCaptureMaxPixels) {
         call->fail("Use width/height from 16 to 4096 and at most 32 million pixels across all frames; reduce the size or times count.");

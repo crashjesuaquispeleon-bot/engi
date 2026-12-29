@@ -4,6 +4,7 @@
 #pragma once
 
 #include "render/CapsuleShadows.h"
+#include "component/SpringBonesComponent.h"
 
 #include "GizmoBatch.h"
 #include "SceneDisplaySettings.h"
@@ -26,6 +27,8 @@ namespace jasperengine{
     class Sprite;
     struct InstancedMeshComponent;
     struct MeshComponent;
+    struct TextComponent;
+    struct TextMeshComponent;
 }
 
 namespace jasperengine::editor{
@@ -125,6 +128,11 @@ namespace jasperengine::editor{
         // the caster's capsules when the handle drag began: each drag frame edits from them, so
         // an end that fromWorld snaps to a bone axis does not drift the other end
         std::vector<CapsuleShadowShape> capsuleDragBase;
+        // Spring Bones collider handle sub-selection (index = collider * SPRING_HANDLES + handle:
+        // 0 the centre, 1 the radius); the colliders when a drag started
+        Entity selectedSpringHandleEntity = 0;  // NULL_ENTITY
+        int selectedSpringHandleIndex = -1;
+        std::vector<SpringBoneCollider> springDragBase;
 
         // Area Light size handle sub-selection (S99 R38): a Rectangle's width (0) and height (1)
         // handles, a Disc's radius (0)
@@ -464,6 +472,10 @@ namespace jasperengine::editor{
 
         // bounds as drawn: a skinned mesh is posed by its bones, so skinnedAABB and not aabb
         static AABB getMeshLocalAABB(const MeshComponent& mesh);
+        // a Text Mesh's box in its local metres (S107 R20): the fixed box, else the laid-out text's
+        // size, placed by the Text's Anchor and scaled by 1 / Pixels Per Unit; null before the
+        // first layout
+        static AABB getTextMeshLocalBox(const TextComponent& text, const TextMeshComponent& textMesh);
 
         // A Scene-view rect edit of a custom-anchored UI element (usingAnchors, no preset): its new
         // Transform position (parent space, pivot shift removed) and size as anchor offsets added
@@ -758,6 +770,21 @@ namespace jasperengine::editor{
         // other stays), the radius handle sets the radius to its distance from the segment
         bool capsulesWithHandleAt(Entity entity, int index, const Vector3& world, const std::vector<CapsuleShadowShape>& base,
                                   std::vector<CapsuleShadowShape>& capsules);
+
+        // Spring Bones collider handles (the Move tool drags them; skeleton-sharing-spring-bones-variations.md
+        // R36): each collider's centre and a point on its surface for the radius. A drag is one
+        // undo step on the whole colliders list
+        static constexpr int SPRING_HANDLES = 2;
+        int getSelectedSpringHandleIndex() const { return selectedSpringHandleIndex; }
+        Entity getSelectedSpringHandleEntity() const { return selectedSpringHandleEntity; }
+        void selectSpringHandle(Entity entity, int index);
+        void clearSpringHandleSelection();
+        int hitTestSpringHandle(Entity entity, float x, float y);
+        OBB getSpringHandleOBB(Entity entity, int index);
+        bool getSpringHandleWorld(Entity entity, int index, Vector3& worldPoint);
+        // `base` with the handle's collider moved so the handle is at `world`
+        bool springCollidersWithHandleAt(Entity entity, int index, const Vector3& world, const std::vector<SpringBoneCollider>& base,
+                                         std::vector<SpringBoneCollider>& colliders);
 
         // Area Light size handles (the Move tool drags them, S99 R38): a Rectangle's right edge
         // (Width) and top edge (Height), a Disc's edge (Radius), in the light's plane

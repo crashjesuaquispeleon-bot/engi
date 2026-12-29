@@ -23,6 +23,9 @@
 #include "texture/Texture.h"
 #include "util/Sha256.h"
 #include "util/TestJobHold.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectSettings.h"
+#include "pixelart/PixelArtSettings.h"
 
 #include <algorithm>
 #include <cctype>
@@ -362,10 +365,11 @@ namespace jasperengine::editor::sprite {
             builds.clear();
         }
         project = newProject;
+        sheetsOwner = newProject;
         SpriteSheetBuilder::get().attach(project);
         PsdLayerImporter::get().attach(project);
         if (!project) return;
-        currentMode = atlasModeFromName(project->getSpriteAtlasMode());
+        currentMode = atlasModeFromName(project->settings().getSpriteAtlasMode());
         ImportedAssets::setSheetProvider([this](const std::string& ref, std::string& out) { return resolve(ref, out); });
         // a texture's Sprite Mode or import settings (and their undo): its sheet and the atlases packing it
         SetAssetMetaCmd::addWriteListener(this, [this](Project* writer, const fs::path& asset, const std::string& key) {
@@ -377,6 +381,23 @@ namespace jasperengine::editor::sprite {
         });
         pixelart::aseprite::AsepriteImporter::get().addImportListener(this, [this](const std::string& assetPath) { memberChanged(assetPath); });
         requestAll();
+    }
+
+    void SpriteAtlasBuilder::provideSheets(Project* owner) {
+        if (project) return;
+        sheetsOwner = owner;
+        SpriteSheetBuilder::get().attach(owner);
+        PsdLayerImporter::get().attach(owner);
+        // (no atlas is built yet: resolve() answers from the textures' own sheets until attach())
+        if (owner) {
+            ImportedAssets::setSheetProvider([this](const std::string& ref, std::string& out) { return resolve(ref, out); });
+        } else {
+            ImportedAssets::setSheetProvider(nullptr);
+        }
+    }
+
+    void SpriteAtlasBuilder::releaseSheets(Project* owner) {
+        if (!project && owner && sheetsOwner == owner) provideSheets(nullptr);
     }
 
     void SpriteAtlasBuilder::forget(const std::string& path, bool removeCache) {
@@ -432,7 +453,7 @@ namespace jasperengine::editor::sprite {
 
     void SpriteAtlasBuilder::modeChanged() {
         if (!project) return;
-        currentMode = atlasModeFromName(project->getSpriteAtlasMode());
+        currentMode = atlasModeFromName(project->settings().getSpriteAtlasMode());
         if (currentMode == AtlasMode::Disabled) {
             cancelAll();
             refreshRemaps();
@@ -582,7 +603,7 @@ namespace jasperengine::editor::sprite {
             out.members.push_back(std::move(member));
         }
         // R16: Auto is lossless in Pixel Art Mode (S42) too
-        bool pixelArt = project.getPixelArtSettings().enabled;
+        bool pixelArt = project.settings().getPixelArtSettings().enabled;
         for (const AtlasMemberInput& m : out.members) pixelArt = pixelArt || m.pixelArt;
         const std::string& compression = doc.settings.compression;
         out.compression = compression == "lossless" || (compression == "auto" && pixelArt) ? "lossless" : "platform_default";
@@ -865,10 +886,12 @@ namespace jasperengine::editor::sprite {
             row.file = "page" + std::to_string(p) + "-" + row.hash + ".png";
             if (!input.outDir.empty()) {
                 const fs::path file = input.outDir / row.file;
-                std::error_code ec;
-                if (!fs::exists(file, ec)) {
-                    fs::create_directories(input.outDir, ec);
-                    if (!image.savePng(file)) {
+                // the name is the pixels' hash, so a file of that name holds them unless it was
+                // damaged (a power cut): its pixels are compared, never trusted by its name, and an
+                // equal one is left as it is (decoding costs less than encoding the page again)
+                const std::optional<PixelImage> onDisk = PixelImage::loadPng(file, nullptr);
+                if (!onDisk || !(*onDisk == image)) {
+                    if (!io::writeFileAtomic(file, image.encodePng()).ok()) {
                         result->error = {"write_failed", "", "cannot write " + file.generic_string(), "check the project's .jasperengine folder is writable"};
                         return result;
                     }

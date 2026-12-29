@@ -77,6 +77,17 @@ namespace jasperengine {
             float scale = 1.0f;
             bool invert = false;
             std::optional<float> deadzone;
+            std::optional<float> deadzoneMax;
+            std::optional<InputResponseCurve> responseCurve;
+            std::optional<InputLookAcceleration> lookAcceleration;
+            // the player's run-time scale and invert (setBindingProcessorOverride)
+            InputProcessorOverride processorOverride;
+            // look acceleration: seconds held past the threshold, and the factor applied
+            float accelHeld = 0.0f;
+            float multiplier = 1.0f;
+            // the last evaluation's control value and the value after the binding's processing
+            Vector2 raw;
+            Vector2 processed;
             int requiredMods = 0;
             int forbiddenMods = 0;
             std::vector<std::string> groups;
@@ -158,6 +169,8 @@ namespace jasperengine {
         // InputAction objects outlive reloads, so scripts keep theirs: "Map/Action" -> object
         std::map<std::string, std::unique_ptr<InputAction>> actionObjects;
         std::map<std::string, std::string> overrides;
+        // the players' per-binding scale and invert, saved with the overrides ("processors")
+        std::map<std::string, InputProcessorOverride> processorOverrides;
         VirtualControl virtuals[MAX_VIRTUALS];
         int virtualCount = 0;
         std::bitset<KEY_COUNT> consumed;
@@ -347,20 +360,55 @@ namespace {
         return value;
     }
 
-    float scalarDeadzone(float value, float deadzone){
+    // the magnitude past the inner deadzone, rescaled to reach 1 at the outer one (max <= the inner:
+    // no outer deadzone), then the response curve (none: linear)
+    float deadzoneMagnitude(float magnitude, float deadzone, float max, const InputResponseCurve* curve){
+        if (max <= deadzone || max > 1.0f)
+            max = 1.0f;
+        float scaled = std::min(1.0f, (magnitude - deadzone) / (max - deadzone));
+        if (curve)
+            scaled = curve->apply(scaled);
+        return scaled;
+    }
+
+    float scalarDeadzone(float value, float deadzone, float max = 1.0f, const InputResponseCurve* curve = nullptr){
         const float magnitude = std::fabs(value);
         if (magnitude <= deadzone || deadzone >= 1.0f)
             return 0.0f;
-        const float scaled = std::min(1.0f, (magnitude - deadzone) / (1.0f - deadzone));
+        const float scaled = deadzoneMagnitude(magnitude, deadzone, max, curve);
         return value < 0.0f ? -scaled : scaled;
     }
 
-    Vector2 radialDeadzone(Vector2 value, float deadzone){
+    Vector2 radialDeadzone(Vector2 value, float deadzone, float max = 1.0f, const InputResponseCurve* curve = nullptr){
         const float length = std::sqrt(value.x * value.x + value.y * value.y);
         if (length <= deadzone || deadzone >= 1.0f || length <= 0.0f)
             return Vector2(0.0f, 0.0f);
-        const float scaled = std::min(1.0f, (length - deadzone) / (1.0f - deadzone));
+        const float scaled = deadzoneMagnitude(length, deadzone, max, curve);
         return value * (scaled / length);
+    }
+
+    // scale and invert, the player's override first (the asset's otherwise), then the per-axis flips
+    Vector2 scaleAndInvert(Vector2 value, float scale, bool invert, const InputProcessorOverride& player){
+        value = value * (player.scale ? *player.scale : scale);
+        if (player.invert ? *player.invert : invert)
+            value = -value;
+        if (player.invertX)
+            value.x = -value.x;
+        if (player.invertY)
+            value.y = -value.y;
+        return value;
+    }
+
+    // look acceleration (R25): held past the threshold the factor ramps from 1 to the maximum over
+    // the ramp time of evaluation dt; under it, 1 at once
+    float lookMultiplier(float& held, float magnitude, const InputLookAcceleration& acceleration, float dt){
+        if (magnitude < acceleration.threshold){
+            held = 0.0f;
+            return 1.0f;
+        }
+        held += std::max(0.0f, dt);
+        const float ramp = acceleration.rampTime > 0.0f ? std::min(1.0f, held / acceleration.rampTime) : 1.0f;
+        return 1.0f + (acceleration.maxMultiplier - 1.0f) * ramp;
     }
 
     // the slots a binding reads: its pad (else its map's), or every slot with a pad (or a
@@ -632,39 +680,59 @@ namespace {
         return s;
     }
 
-    // a binding's own processing: modifiers, scale, invert, deadzone (gamepad: the pad it reads)
-    Sample sampleBinding(InputActionsRuntime& r, RBinding& binding, const RMap& map, const RAction& action, int heldMods, int gamepad){
+    // nothing read this window: no value, and look acceleration starts again
+    void restBinding(RBinding& binding){
+        binding.raw = Vector2(0.0f, 0.0f);
+        binding.processed = Vector2(0.0f, 0.0f);
+        binding.accelHeld = 0.0f;
+        binding.multiplier = 1.0f;
+    }
+
+    // a binding's own processing: modifiers, deadzones, response curve, look acceleration, scale,
+    // invert (gamepad: the pad it reads); dt: the evaluation's (unscaled)
+    Sample sampleBinding(InputActionsRuntime& r, RBinding& binding, const RMap& map, const RAction& action, int heldMods, int gamepad,
+                         float dt){
         Sample s = sampleControl(r, binding, map, heldMods, gamepad);
         binding.satisfied = false;
-        if (!s.actuated)
+        if (!s.actuated){
+            restBinding(binding);
             return s;
+        }
         if ((binding.forbiddenMods & s.mods) != 0 ||
             (binding.requiredMods != 0 && (binding.requiredMods & s.mods) != binding.requiredMods)){
             const int blockedBy = s.blockedBy;
             s = Sample();
             s.blockedBy = blockedBy;
+            restBinding(binding);
             return s;
         }
         binding.satisfied = binding.requiredMods != 0;
+        binding.raw = s.value;
         const InputControlKind kind = binding.control.kind;
+        const bool processors = binding.deadzoneMax || binding.responseCurve || binding.lookAcceleration;
         if (kind == InputControlKind::GAMEPAD_AXIS || kind == InputControlKind::GAMEPAD_STICK ||
-            (kind == InputControlKind::VIRTUAL && binding.deadzone)){
+            (kind == InputControlKind::VIRTUAL && (binding.deadzone || processors))){
             const float deadzone = binding.deadzone ? *binding.deadzone : action.deadzone ? *action.deadzone : r.defaultDeadzone;
+            const float max = binding.deadzoneMax ? *binding.deadzoneMax : 1.0f;
+            const InputResponseCurve* curve = binding.responseCurve ? &*binding.responseCurve : nullptr;
             if (kind == InputControlKind::GAMEPAD_STICK || (kind == InputControlKind::VIRTUAL && s.value.y != 0.0f))
-                s.value = radialDeadzone(s.value, deadzone);
+                s.value = radialDeadzone(s.value, deadzone, max, curve);
             else
-                s.value = Vector2(scalarDeadzone(s.value.x, deadzone), 0.0f);
+                s.value = Vector2(scalarDeadzone(s.value.x, deadzone, max, curve), 0.0f);
             if (s.value.x == 0.0f && s.value.y == 0.0f)
                 s.actuated = false;
+            if (binding.lookAcceleration){
+                binding.multiplier = lookMultiplier(binding.accelHeld, s.magnitude(), *binding.lookAcceleration, dt);
+                s.value = s.value * binding.multiplier;
+            }
         }
-        s.value = s.value * binding.scale;
-        if (binding.invert)
-            s.value = -s.value;
+        s.value = scaleAndInvert(s.value, binding.scale, binding.invert, binding.processorOverride);
+        binding.processed = s.actuated ? s.value : Vector2(0.0f, 0.0f);
         return s;
     }
 
     Sample sampleComposite(InputActionsRuntime& r, RBinding& binding, const RMap& map, const RAction& action, int heldMods,
-                           bool ignoreNegative){
+                           bool ignoreNegative, float dt){
         Sample s;
         s.digital = true;
         float magnitudes[4] = {};
@@ -676,7 +744,7 @@ namespace {
             // a BUTTON action's Input Manager entry ignores its negative list
             if (!part.control.isValid() || part.role < 0 || part.role >= 4 || (ignoreNegative && part.role == 0))
                 continue;
-            const Sample one = sampleBinding(r, part, map, action, heldMods, gamepad);
+            const Sample one = sampleBinding(r, part, map, action, heldMods, gamepad, dt);
             if (one.blockedBy >= 0 && s.blockedBy < 0)
                 s.blockedBy = one.blockedBy;
             if (!one.actuated)
@@ -701,9 +769,9 @@ namespace {
                 s.value = s.value * (1.0f / length);
         }
         s.tapped = anyTapped && s.magnitude() == 0.0f;
-        s.value = s.value * binding.scale;
-        if (binding.invert)
-            s.value = -s.value;
+        binding.raw = s.actuated ? s.value : Vector2(0.0f, 0.0f);
+        s.value = scaleAndInvert(s.value, binding.scale, binding.invert, binding.processorOverride);
+        binding.processed = s.actuated ? s.value : Vector2(0.0f, 0.0f);
         if (!s.actuated)
             s.digital = false;
         return s;
@@ -741,6 +809,11 @@ namespace {
         binding.scale = desc.scale;
         binding.invert = desc.invert;
         binding.deadzone = desc.deadzone;
+        binding.deadzoneMax = desc.deadzoneMax;
+        binding.responseCurve = desc.responseCurve;
+        binding.lookAcceleration = desc.lookAcceleration;
+        if (auto player = r.processorOverrides.find(desc.id); player != r.processorOverrides.end())
+            binding.processorOverride = player->second;
         binding.requiredMods = desc.requiredMods;
         binding.forbiddenMods = desc.forbiddenMods;
         binding.groups = desc.groups;
@@ -759,52 +832,6 @@ namespace {
         if (!ok)
             return std::string();
         return std::string(reinterpret_cast<const char*>(data.getMemPtr()), data.length());
-    }
-
-    std::string titleWords(const std::string& name){
-        std::string out;
-        bool start = true;
-        for (char c : name){
-            if (c == '_'){
-                out += ' ';
-                start = true;
-                continue;
-            }
-            out += start ? (char)std::toupper(static_cast<unsigned char>(c)) : c;
-            start = false;
-        }
-        return out;
-    }
-
-    std::string keyDisplayName(int key){
-        if (key >= D_KEY_A && key <= D_KEY_Z) return std::string(1, (char)('A' + key - D_KEY_A));
-        if (key >= D_KEY_0 && key <= D_KEY_9) return std::string(1, (char)('0' + key - D_KEY_0));
-        if (key >= D_KEY_KP_0 && key <= D_KEY_KP_9) return "Numpad " + std::to_string(key - D_KEY_KP_0);
-        if (key >= D_KEY_F1 && key <= D_KEY_F25) return "F" + std::to_string(key - D_KEY_F1 + 1);
-        switch (key){
-            case D_KEY_APOSTROPHE: return "'";
-            case D_KEY_COMMA: return ",";
-            case D_KEY_MINUS: return "-";
-            case D_KEY_PERIOD: return ".";
-            case D_KEY_SLASH: return "/";
-            case D_KEY_SEMICOLON: return ";";
-            case D_KEY_EQUAL: return "=";
-            case D_KEY_LEFT_BRACKET: return "[";
-            case D_KEY_BACKSLASH: return "\\";
-            case D_KEY_RIGHT_BRACKET: return "]";
-            case D_KEY_GRAVE_ACCENT: return "`";
-            case D_KEY_LEFT_CONTROL: return "Left Ctrl";
-            case D_KEY_RIGHT_CONTROL: return "Right Ctrl";
-            case D_KEY_KP_DECIMAL: return "Numpad .";
-            case D_KEY_KP_DIVIDE: return "Numpad /";
-            case D_KEY_KP_MULTIPLY: return "Numpad *";
-            case D_KEY_KP_SUBTRACT: return "Numpad -";
-            case D_KEY_KP_ADD: return "Numpad +";
-            case D_KEY_KP_ENTER: return "Numpad Enter";
-            case D_KEY_KP_EQUAL: return "Numpad =";
-            default: break;
-        }
-        return titleWords(InputControlNames::keyName(key));
     }
 
     // the family the names follow: the map's pad, else the pad last used, else the first connected
@@ -914,7 +941,7 @@ namespace {
         std::string name;
         const GamepadFamily family = displayFamily(gamepad);
         switch (control.kind){
-            case InputControlKind::KEY: name = keyDisplayName(control.index); break;
+            case InputControlKind::KEY: name = Input::getKeyLabel(control.index); break;
             case InputControlKind::MOUSE_BUTTON:
                 switch (control.index){
                     case D_MOUSE_BUTTON_LEFT: name = "Left Button"; break;
@@ -985,14 +1012,54 @@ namespace {
         return std::string();
     }
 
-    std::string overridesJson(const std::map<std::string, std::string>& overrides){
+    // {"version": 1, "overrides": {id: path}, "processors": {id: {scale, invert, invertX, invertY}}}:
+    // "processors" only when a player set one (builds before it ignore the key)
+    std::string overridesJson(const std::map<std::string, std::string>& overrides,
+                              const std::map<std::string, InputProcessorOverride>& processors){
         InputJson json = InputJson::object();
         json["version"] = 1;
         InputJson list = InputJson::object();
         for (const auto& [id, path] : overrides)
             list[id] = path;
         json["overrides"] = list;
+        InputJson players = InputJson::object();
+        for (const auto& [id, player] : processors){
+            if (player.empty())
+                continue;
+            InputJson entry = InputJson::object();
+            if (player.scale) entry["scale"] = *player.scale;
+            if (player.invert) entry["invert"] = *player.invert;
+            if (player.invertX) entry["invertX"] = true;
+            if (player.invertY) entry["invertY"] = true;
+            players[id] = entry;
+        }
+        if (!players.empty())
+            json["processors"] = players;
         return json.dump();
+    }
+
+    // one stored "processors" entry; false for one that is not readable (it is skipped)
+    bool processorOverrideFromJson(const InputJson& json, InputProcessorOverride& out){
+        if (!json.is_object())
+            return false;
+        out = InputProcessorOverride();
+        if (json.contains("scale")){
+            if (!json["scale"].is_number() || !std::isfinite(json["scale"].get<float>())) return false;
+            out.scale = json["scale"].get<float>();
+        }
+        if (json.contains("invert")){
+            if (!json["invert"].is_boolean()) return false;
+            out.invert = json["invert"].get<bool>();
+        }
+        if (json.contains("invertX")){
+            if (!json["invertX"].is_boolean()) return false;
+            out.invertX = json["invertX"].get<bool>();
+        }
+        if (json.contains("invertY")){
+            if (!json["invertY"].is_boolean()) return false;
+            out.invertY = json["invertY"].get<bool>();
+        }
+        return true;
     }
 
     // the map an action of the asset belongs to (by its runtime index)
@@ -1083,6 +1150,7 @@ void InputActionsRuntime::updateAction(RAction& ra, int mapIndex, bool active, f
     active = active && action.enabled;
     Vector2 bounded;            // the bindings' bounded sum (smoothed)
     Vector2 delta;              // their deltas
+    Vector2 accelerated;        // what look acceleration adds past the bounded value (not clamped)
     float buttonValue = 0.0f;   // BUTTON: the largest magnitude
     float managerRaw = 0.0f;
     bool managerHeld = false;
@@ -1122,6 +1190,13 @@ void InputActionsRuntime::updateAction(RAction& ra, int mapIndex, bool active, f
             delta += value;
             buttonValue = std::max(buttonValue, std::sqrt(value.x * value.x + value.y * value.y));
             continue;
+        }
+        // look acceleration (R25) goes on top of the clamp, as a delta does: the bounded part is
+        // the value before the factor
+        if (binding.multiplier > 1.0f){
+            const Vector2 base = value * (1.0f / binding.multiplier);
+            accelerated += value - base;
+            value = base;
         }
         bounded += value;
         managerRaw += target.x;
@@ -1169,14 +1244,14 @@ void InputActionsRuntime::updateAction(RAction& ra, int mapIndex, bool active, f
                 break;
             case InputActionType::AXIS:
                 // bounded values are summed then clamped, deltas added unclamped on top
-                value.x = std::clamp(bounded.x + sourceBounded, -1.0f, 1.0f) + delta.x + sourceDelta;
+                value.x = std::clamp(bounded.x + sourceBounded, -1.0f, 1.0f) + delta.x + sourceDelta + accelerated.x;
                 break;
             case InputActionType::VECTOR2: {
                 Vector2 sum(bounded.x + sourceBounded, bounded.y);
                 const float length = std::sqrt(sum.x * sum.x + sum.y * sum.y);
                 if (length > 1.0f)
                     sum = sum * (1.0f / length);
-                value = sum + delta + Vector2(sourceDelta, 0.0f);
+                value = sum + delta + Vector2(sourceDelta, 0.0f) + accelerated;
                 break;
             }
         }
@@ -1444,6 +1519,7 @@ bool InputActions::loadFromText(const std::string& path, const std::string& text
     r.builtin = false;
     if (!same){
         r.overrides.clear();
+        r.processorOverrides.clear();
         loadOverrides();
     }
     r.build(same);
@@ -1486,6 +1562,7 @@ void InputActions::unload(){
     r.path.clear();
     r.asset = InputActionAssetDesc();
     r.overrides.clear();
+    r.processorOverrides.clear();
     r.maps.clear();
     r.actions.clear();
     r.bindings.clear();
@@ -1770,7 +1847,7 @@ bool InputActions::saveOverrides(){
     InputActionsRuntime& r = rt();
     if (!r.loaded && !r.builtin)
         return false;
-    r.overrideStore().write(getOverridesKey(), overridesJson(r.overrides));
+    r.overrideStore().write(getOverridesKey(), overridesJson(r.overrides, r.processorOverrides));
     return true;
 }
 
@@ -1801,6 +1878,51 @@ bool InputActions::loadOverrides(){
         if (found != r.overrides.end())
             part.control = InputControlPath::parse(found->second);
     }
+    // the players' scale and invert; an unreadable entry is skipped
+    if (json.contains("processors") && json["processors"].is_object()){
+        for (auto it = json["processors"].begin(); it != json["processors"].end(); ++it){
+            InputProcessorOverride player;
+            if (processorOverrideFromJson(it.value(), player) && !player.empty())
+                setBindingProcessorOverride(it.key(), player);
+        }
+    }
+    return true;
+}
+
+void InputActions::setBindingProcessorOverride(const std::string& bindingId, const InputProcessorOverride& player){
+    InputActionsRuntime& r = rt();
+    if (player.empty()){
+        removeBindingProcessorOverride(bindingId);
+        return;
+    }
+    r.processorOverrides[bindingId] = player;
+    if (RBinding* binding = r.findBinding(bindingId))
+        binding->processorOverride = player;
+}
+
+bool InputActions::getBindingProcessorOverride(const std::string& bindingId, InputProcessorOverride& out){
+    const InputActionsRuntime& r = rt();
+    auto it = r.processorOverrides.find(bindingId);
+    if (it == r.processorOverrides.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+void InputActions::removeBindingProcessorOverride(const std::string& bindingId){
+    InputActionsRuntime& r = rt();
+    r.processorOverrides.erase(bindingId);
+    if (RBinding* binding = r.findBinding(bindingId))
+        binding->processorOverride = InputProcessorOverride();
+}
+
+bool InputActions::getBindingValues(const std::string& bindingId, Vector2& raw, Vector2& processed, float& multiplier){
+    const RBinding* binding = rt().findBinding(bindingId);
+    if (!binding)
+        return false;
+    raw = binding->raw;
+    processed = binding->processed;
+    multiplier = binding->multiplier;
     return true;
 }
 
@@ -1810,6 +1932,11 @@ void InputActions::resetOverrides(){
     for (const auto& entry : previous)
         removeOverride(entry.first);
     r.overrides.clear();
+    for (RBinding& binding : r.bindings)
+        binding.processorOverride = InputProcessorOverride();
+    for (RBinding& part : r.parts)
+        part.processorOverride = InputProcessorOverride();
+    r.processorOverrides.clear();
     if (r.loaded || r.builtin)
         r.overrideStore().remove(getOverridesKey());
 }
@@ -2076,14 +2203,17 @@ void InputActions::evaluateWindow(float dt){
                     if (!active){
                         binding.sample = Sample();
                         binding.satisfied = false;
+                        restBinding(binding);
+                        for (int p = 0; p < binding.partCount; p++)
+                            restBinding(r.parts[binding.firstPart + p]);
                         continue;
                     }
                     // a BUTTON's Input Manager entry (a smoothed axis1d) ignores its negative list
                     const bool ignoreNegative = action.action->type == InputActionType::BUTTON && binding.smoothing &&
                                                 binding.composite == InputCompositeType::AXIS_1D;
                     binding.sample = binding.partCount > 0 || binding.composite != InputCompositeType::NONE
-                        ? sampleComposite(r, binding, map, action, heldMods, ignoreNegative)
-                        : sampleBinding(r, binding, map, action, heldMods, binding.gamepad >= 0 ? binding.gamepad : map.gamepad);
+                        ? sampleComposite(r, binding, map, action, heldMods, ignoreNegative, dt)
+                        : sampleBinding(r, binding, map, action, heldMods, binding.gamepad >= 0 ? binding.gamepad : map.gamepad, dt);
                 }
             }
         }

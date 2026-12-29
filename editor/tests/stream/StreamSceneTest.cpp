@@ -8,7 +8,9 @@
 #include "component/MeshComponent.h"
 #include "Project.h"
 #include "component/LightComponent.h"
+#include "component/ModelComponent.h"
 #include "component/Transform.h"
+#include "DocumentFile.h"
 #include "Stream.h"
 #include "support/EditorTestSupport.h"
 #include "Catalog.h"
@@ -16,6 +18,8 @@
 #include "util/Angle.h"
 
 #include "LogCapture.h"
+#include "TempDir.h"
+#include "project/ProjectPrefabs.h"
 
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
@@ -23,6 +27,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -288,6 +293,246 @@ TEST(StreamScene, SceneProjectRoundTrips){
     EXPECT_EQ(loaded.project.sceneType, SceneType::SCENE_2D);
     EXPECT_EQ(loaded.project.entities, std::vector<Entity>{entity});
     EXPECT_EQ(loaded.dump(), first);
+}
+
+// #1456: a save's GameObjects of plain values are copied and encoded by its worker. The file is the
+// one an encode in one go gives: which are taken, their keys and order, what the file kept unknown
+TEST(StreamScene, PlainObjectsEncodedLaterGiveTheSameFile){
+    LoadedScene loaded(YAML::Load(
+        "id: 7\nname: Level\nsceneType: scene_3d\nentities:\n"
+        "  - {type: Entity, entity: 101, name: \"\", active: false, tag: Enemy, layer: 3, components: {transform: {position: [1, 2.5, -3]}}, children: [\n"
+        "      {type: Entity, entity: 102, name: Lamp, components: {transform: {}, light: {type: point}}, children: [\n"
+        "        {type: Entity, entity: 103, name: \"yes: 'no'\", components: {transform: {visible: false, billboard: true}}}]},\n"
+        "      {type: Entity, entity: 104, name: Leaf, components: {transform: {scale: [2, 2, 2]}}}]}\n"
+        "  - {type: Entity, entity: 105, name: Unknown component, components: {transform: {}, jumpable: {height: 2}}}\n"
+        "  - {type: Entity, entity: 106, name: Unknown field, components: {transform: {wobble: 3}}}\n"
+        "  - {type: Entity, entity: 107, name: Unknown key, stance: low, components: {transform: {}}}\n"
+        "  - {type: Entity, entity: 108, name: Unreadable value, components: {transform: {position: [a, b]}}}\n"
+        "  - {type: Entity, entity: 109, name: No components}\n"));
+    const std::string atOnce = loaded.dump();
+    for (const char* kept : {"jumpable", "wobble", "stance", "[a, b]"}){
+        ASSERT_NE(atOnce.find(kept), std::string::npos) << kept << "\n" << atOnce;
+    }
+
+    Stream::PlainObjects later;
+    const YAML::Node root = Stream::encodeSceneProject(nullptr, &loaded.project, &later);
+    EXPECT_EQ(later.size(), 3u) << "101, 103 and 104";
+    // what the scene becomes meanwhile is not read
+    for (const Entity entity : loaded.project.entities){
+        loaded.scene->setEntityName(entity, "Later");
+        loaded.scene->setEntityActive(entity, true);
+        if (Transform* transform = loaded.scene->findComponent<Transform>(entity)) transform->position = Vector3(9, 9, 9);
+    }
+    loaded.project.entities.clear();
+    loaded.scene = std::make_unique<Scene>();
+    later.encode();
+    EXPECT_EQ(YAML::Dump(root), atOnce);
+}
+
+namespace {
+
+    // a mesh with geometry of its own and a texture of the project
+    MeshComponent savedMesh(){
+        MeshComponent mesh;
+        mesh.numSubmeshes = 1;
+        mesh.submeshes[0].material.baseColorTexture.setPath("textures/wall.png");
+        mesh.buffer.addAttribute(AttributeType::POSITION, 3, 0);
+        mesh.buffer.setStride(3 * sizeof(float));
+        for (int i = 0; i < 3; i++) mesh.buffer.addVector3(AttributeType::POSITION, Vector3(static_cast<float>(i), 1, 2));
+        return mesh;
+    }
+
+    // pixels that no file has: a scene embeds them
+    Texture embeddedTexture(const std::string& id){
+        Texture texture;
+        std::string error;
+        EXPECT_TRUE(texture.createPixels(2, 2, id, &error)) << error;
+        return texture;
+    }
+
+    struct SavedLater {
+        size_t taken = 0;
+        std::string text;
+    };
+
+    // the file with its plain GameObjects encoded after the scene is gone
+    SavedLater savedLater(LoadedScene& loaded){
+        Stream::PlainObjects later;
+        const YAML::Node root = Stream::encodeSceneProject(nullptr, &loaded.project, &later);
+        SavedLater saved{later.size(), {}};
+        loaded.project.entities.clear();
+        loaded.scene = std::make_unique<Scene>();
+        later.encode();
+        saved.text = YAML::Dump(root);
+        later.clear();
+        EXPECT_EQ(later.size(), 0u);
+        EXPECT_EQ(YAML::Dump(root), saved.text) << "the document needs the copies no more";
+        return saved;
+    }
+
+    const char* const ONE_OBJECT = "id: 7\nname: Level\nsceneType: scene_3d\nentities:\n"
+                                   "  - {type: Entity, entity: 101, name: Wall, components: {transform: {position: [1, 2, 3]}}}\n";
+
+}
+
+// ...a Mesh's values and geometry, a Model's, and a mesh of a model file, whose geometry is not written
+TEST(StreamScene, MeshesAndModelsEncodedLaterGiveTheSameFile){
+    editor::test::ensureEngine();
+    LoadedScene loaded(YAML::Load(
+        "id: 7\nname: Level\nsceneType: scene_3d\nentities:\n"
+        "  - {type: Entity, entity: 101, name: Wall, components: {transform: {}}, children: [\n"
+        "      {type: Entity, entity: 102, name: Post, components: {transform: {}}}]}\n"
+        "  - {type: Entity, entity: 103, name: Tree, components: {transform: {}}, children: [\n"
+        "      {type: Entity, entity: 104, name: Leaves, components: {transform: {}}},\n"
+        "      {type: Entity, entity: 105, name: Added, components: {transform: {}}}]}\n"
+        "  - {type: Entity, entity: 106, name: Lamp, components: {transform: {}, light: {type: point}}}\n"));
+    MeshComponent wall = savedMesh();
+    wall.castShadows = false;
+    wall.submeshes[0].material.metallicFactor = 0.25f;
+    wall.submeshes[0].material.extraPass.edit().shaderTextures.push_back({"u_mask", wall.submeshes[0].material.baseColorTexture});
+    for (const Entity entity : {101u, 102u, 104u, 105u, 106u}) loaded.scene->addComponent<MeshComponent>(entity, wall);
+    ModelComponent tree;
+    tree.filename = "models/tree.glb";
+    tree.meshNodesMapping[0] = 104;
+    loaded.scene->addComponent<ModelComponent>(103, tree);
+    // (its geometry is the file's, held elsewhere: not written, so no reason to keep it back)
+    static unsigned char bytes[12] = {};
+    MeshComponent& leaves = loaded.scene->getComponent<MeshComponent>(104);
+    leaves.eBuffers[0].setData(bytes, sizeof(bytes));
+    leaves.numExternalBuffers = 1;
+
+    const std::string atOnce = loaded.dump();
+    const SavedLater saved = savedLater(loaded);
+    EXPECT_EQ(saved.taken, 5u) << "all but the Lamp";
+    EXPECT_EQ(saved.text, atOnce);
+}
+
+// ...and a mesh whose encode writes bytes it only points at stays with the main thread: an embedded
+// texture in any slot of its material, a buffer whose bytes another owns
+TEST(StreamScene, AMeshThatWritesBytesItDoesNotOwnIsEncodedAtOnce){
+    editor::test::ensureEngine();
+    struct Slot {
+        std::string name;
+        std::function<void(MeshComponent&, const Texture&)> set;
+    };
+    std::vector<Slot> slots = {
+        {"base color", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.baseColorTexture = texture; }},
+        {"emissive", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.emissiveTexture = texture; }},
+        {"metallic roughness", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.metallicRoughnessTexture = texture; }},
+        {"occlusion", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.occlusionTexture = texture; }},
+        {"normal", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.normalTexture = texture; }},
+        {"second submesh", [](MeshComponent& mesh, const Texture& texture) {
+            mesh.numSubmeshes = 2;
+            mesh.submeshes[1].material.baseColorTexture = texture;
+        }},
+        {"shader texture", [](MeshComponent& mesh, const Texture& texture) { mesh.submeshes[0].material.shaderTextures.push_back({"u_map", texture}); }},
+        {"extra pass", [](MeshComponent& mesh, const Texture& texture) {
+            mesh.submeshes[0].material.extraPass.edit().shaderTextures.push_back({"u_map", texture});
+        }},
+        {"submesh override", [](MeshComponent& mesh, const Texture& texture) {
+            mesh.submeshes[0].propertyOverrides.edit().textures.push_back({"u_map", texture});
+        }},
+        {"mesh override", [](MeshComponent& mesh, const Texture& texture) { mesh.propertyOverrides.edit().textures.push_back({"u_map", texture}); }},
+    };
+    for (const PbrField& field : MaterialPbr::getFields()){
+        if (field.type != PbrFieldType::Texture) continue;
+        slots.push_back({"pbr " + std::string(field.name), [&field](MeshComponent& mesh, const Texture& texture) {
+            *static_cast<Texture*>(field.ref(mesh.submeshes[0].material.pbr.edit())) = texture;
+        }});
+    }
+    EXPECT_GT(slots.size(), 11u) << "the PBR lobes have maps";
+    int number = 0;
+    for (const Slot& slot : slots){
+        SCOPED_TRACE(slot.name);
+        LoadedScene loaded(YAML::Load(ONE_OBJECT));
+        MeshComponent mesh = savedMesh();
+        slot.set(mesh, embeddedTexture("saved-later-" + std::to_string(number++)));
+        loaded.scene->addComponent<MeshComponent>(101, mesh);
+        const std::string atOnce = loaded.dump();
+        EXPECT_NE(atOnce.find("source: data"), std::string::npos) << "its pixels are in the file";
+        const SavedLater saved = savedLater(loaded);
+        EXPECT_EQ(saved.taken, 0u);
+        EXPECT_EQ(saved.text, atOnce);
+    }
+
+    LoadedScene loaded(YAML::Load(ONE_OBJECT));
+    MeshComponent mesh = savedMesh();
+    std::vector<unsigned char> bytes(12, 7);
+    mesh.eBuffers[0].setData(bytes.data(), bytes.size());
+    mesh.numExternalBuffers = 1;
+    loaded.scene->addComponent<MeshComponent>(101, mesh);
+    const std::string atOnce = loaded.dump();
+    const SavedLater saved = savedLater(loaded);
+    EXPECT_EQ(saved.taken, 0u) << "a buffer another owns";
+    EXPECT_EQ(saved.text, atOnce);
+}
+
+// ...in every scene of the fixture and test projects, their prefabs loaded
+TEST(StreamScene, PlainObjectsEncodedLaterGiveTheSameFilesOfEveryProject){
+    editor::test::ensureEngine();
+    std::vector<std::filesystem::path> projects;
+    for (const char* folder : {"tools/fixtures", "tools/test-projects"}){
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(std::filesystem::path(JASPER_TEST_REPO_DIR) / folder)){
+            if (entry.path().filename() == "project.yaml") projects.push_back(entry.path().parent_path());
+        }
+    }
+    std::sort(projects.begin(), projects.end());
+    size_t scenes = 0;
+    size_t taken = 0;
+    size_t instances = 0;
+    for (const std::filesystem::path& source : projects){
+        SCOPED_TRACE(source.string());
+        TempDir dir;
+        std::filesystem::copy(source, dir.path(), std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+        Project project;
+        project.setSkipProjectLock(true);
+        ASSERT_TRUE(project.loadProject(dir.path(), false));
+        std::vector<std::filesystem::path> files;
+        for (const SceneProject& scene : project.getScenes()) files.push_back(scene.filepath);
+        for (const std::filesystem::path& file : files){
+            SCOPED_TRACE(file.string());
+            const auto find = [&]() -> const SceneProject* {
+                for (const SceneProject& scene : project.getScenes()){
+                    if (scene.filepath == file) return &scene;
+                }
+                return nullptr;
+            };
+            if (!find()->scene) project.loadScene(file, false, false, true);
+            SceneProject* scene = project.getScene(find()->id);
+            ASSERT_NE(scene->scene, nullptr);
+            // a plain GameObject with a child, below each prefab instance: its instance's block adds to its node
+            std::vector<Entity> roots;
+            for (const Entity entity : scene->entities){
+                if (project.prefabs().isPrefabInstanceRoot(scene->id, entity)) roots.push_back(entity);
+            }
+            for (const Entity root : roots){
+                Entity parent = root;
+                for (int i = 0; i < 2; i++){
+                    const Entity added = scene->scene->createUserEntity();
+                    scene->scene->setEntityName(added, "Added");
+                    scene->scene->addComponent<Transform>(added, {});
+                    scene->scene->addEntityChild(parent, added, false);
+                    scene->entities.push_back(added);
+                    parent = added;
+                }
+            }
+            const std::string atOnce = DocumentFiles::text(Stream::encodeSceneProject(&project, scene));
+            Stream::PlainObjects later;
+            const YAML::Node root = Stream::encodeSceneProject(&project, scene, &later);
+            taken += later.size();
+            later.encode();
+            EXPECT_TRUE(DocumentFiles::text(root) == atOnce);
+            later.clear();
+            instances += atOnce.find("prefabInstance:") != std::string::npos;
+            scenes++;
+        }
+        editor::test::closeProject(project);
+    }
+    std::printf("[ plain    ] %zu scenes of %zu projects, %zu with prefab instances: %zu GameObjects encoded later\n",
+                scenes, projects.size(), instances, taken);
+    EXPECT_GE(scenes, 60u);
+    EXPECT_GE(instances, 5u);
+    EXPECT_GT(taken, 300u) << "the meshes and models too";
 }
 
 class StreamFixtureScene : public ::testing::TestWithParam<std::string> {};

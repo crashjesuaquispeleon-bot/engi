@@ -12,17 +12,47 @@
 #include "support/EditorTestSupport.h"
 #include "support/TextureCorpus.h"
 
+#include "Engine.h"
+#include "Project.h"
+#include "io/AssetIOService.h"
+#include "io/AtomicFile.h"
+#include "jobs/JobSystem.h"
+#include "pool/TextureDataPool.h"
+#include "support/SystemTestAccess.h"
+#include "terrain/TerrainMapPersistence.h"
 #include "texture/Ktx2.h"
 #include "texture/TextureCookQueue.h"
 #include "texture/TextureCooker.h"
 #include "texture/TextureDecode.h"
 #include "texture/TextureEncoders.h"
 #include "texture/TexturePrepare.h"
+#include "util/FloatImage.h"
+#include "util/PngWriter.h"
+#include "util/TerrainMapFileWriter.h"
+#include "asset/AssetIndex.h"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <vector>
+
+namespace jasperengine::editor {
+    struct TextureCookQueueTestAccess {
+        static void expireRereads(TextureCookQueue& queue){
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            for (auto& pending : queue.rereads) pending.second = (std::chrono::steady_clock::time_point::min)();
+        }
+    };
+}
 
 namespace TextureCookTest_cpp {
 
@@ -40,6 +70,7 @@ namespace {
         ScratchDir scratch;
         TextureCookCache cache;
         explicit CookBench(const std::string& name): scratch(name){
+            registerEditorTextureCodecs(); // as the cook queue does: without it a cook reads no .exr
             cache.open(scratch.path / "cache", "", 1ull << 32);
         }
         ~CookBench(){ cache.close(); }
@@ -115,6 +146,72 @@ namespace {
         double floor;
     };
 
+    std::string pngChunk(const char* type, const std::string& data){
+        std::string chunk;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            chunk += (char)((data.size() >> shift) & 0xff);
+        chunk += std::string(type, 4) + data;
+        uint32_t crc = 0xffffffffu;
+        for (size_t i = 4; i < chunk.size(); i++){
+            crc ^= (uint8_t)chunk[i];
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+        crc ^= 0xffffffffu;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            chunk += (char)((crc >> shift) & 0xff);
+        return chunk;
+    }
+
+    // An RGBA8 PNG with stored (uncompressed) deflate blocks and an iTXt chunk holding `recipe`,
+    // as a title-art bake carries its recipe: another file than writePng's for the same pixels
+    bool writeTestPng(const fs::path& path, const CorpusImage& image, const std::string& recipe){
+        std::string raw;
+        for (int y = 0; y < image.height; y++){
+            raw += '\0';
+            raw.append(reinterpret_cast<const char*>(image.rgba.data()) + (size_t)y * image.width * 4, (size_t)image.width * 4);
+        }
+        std::string zlib = "\x78\x01";
+        for (size_t at = 0; at < raw.size() || at == 0; at += 65535){
+            const size_t length = std::min<size_t>(65535, raw.size() - at);
+            zlib += (char)(at + length >= raw.size() ? 1 : 0);
+            zlib += (char)(length & 0xff);
+            zlib += (char)(length >> 8);
+            zlib += (char)(~length & 0xff);
+            zlib += (char)((~length >> 8) & 0xff);
+            zlib += raw.substr(at, length);
+        }
+        uint32_t s1 = 1, s2 = 0;
+        for (char ch : raw){
+            s1 = (s1 + (uint8_t)ch) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        const uint32_t adler = (s2 << 16) | s1;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            zlib += (char)((adler >> shift) & 0xff);
+        std::string header;
+        for (uint32_t value : {(uint32_t)image.width, (uint32_t)image.height})
+            for (int shift = 24; shift >= 0; shift -= 8)
+                header += (char)((value >> shift) & 0xff);
+        header += std::string("\x08\x06\x00\x00\x00", 5);
+        const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + pngChunk("IHDR", header) +
+                                pngChunk("iTXt", std::string("jasperengine.recipe\0\0\0\0\0", 24) + recipe) + pngChunk("IDAT", zlib) +
+                                pngChunk("IEND", std::string());
+        std::error_code ec;
+        fs::create_directories(path.parent_path(), ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(png.data(), (std::streamsize)png.size());
+        return (bool)out;
+    }
+
+    bool readTestFile(const fs::path& path, std::string& out){
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return false;
+        out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return true;
+    }
+
     const std::vector<std::string>& colourCorpus(){
         static const std::vector<std::string> names = {"photo", "albedo", "gradient"};
         return names;
@@ -154,7 +251,10 @@ TEST(TextureCookKey, EveryInputChangesIt){
     auto differs = [&](const std::string& key, const char* what){
         EXPECT_TRUE(keys.insert(key).second) << what;
     };
-    differs(TextureCookCache::key(std::string(63, 'a') + "b", settings, TextureFamily::Desktop, choice), "source");
+    differs(TextureCookCache::key(std::string(63, 'a') + "b", settings, TextureFamily::Desktop, choice), "pixels");
+    // under a step the file's own hash joins (the step's outcome reads it, S46 R33)
+    differs(TextureCookCache::key(sha, settings, TextureFamily::Desktop, choice, "step", sha), "step");
+    differs(TextureCookCache::key(sha, settings, TextureFamily::Desktop, choice, "step", std::string(64, 'c')), "the file under a step");
     differs(TextureCookCache::key(sha, settings, TextureFamily::Mobile, choice), "family");
     TextureFormatChoice other = choice;
     other.format = GpuTextureFormat::BC7;
@@ -198,25 +298,143 @@ TEST(TextureCookKey, FollowsTheContentNotTheName){
     EXPECT_EQ(second.plan.key, first.plan.key);
     EXPECT_TRUE(second.cacheHit);
 
-    // one byte of the source: another key
-    std::fstream file(b, std::ios::in | std::ios::out | std::ios::binary);
-    file.seekp(-20, std::ios::end);
-    char byte = 0;
-    file.seekg(-20, std::ios::end);
-    file.read(&byte, 1);
-    byte = (char)(byte ^ 0x01);
-    file.seekp(-20, std::ios::end);
-    file.write(&byte, 1);
-    file.close();
-    // a new mtime too: the source table hashes again
-    fs::last_write_time(b, fs::last_write_time(b) + std::chrono::seconds(2));
+    // one decoded pixel of the source: another key (a byte the decoder does not read, such as
+    // the zlib checksum, no longer is one: owner decision 2026-12-08)
+    CorpusImage image = corpusImage("albedo", 64, 64);
+    image.rgba[0] = (uint8_t)(image.rgba[0] ^ 0x01);
+    const fs::path changedDir = bench.scratch.path / "changed";
+    const fs::path changed = writeCorpusImage(image, changedDir);
     TextureCookPlan plan;
     std::string error;
     TextureCookRequest request;
-    request.source = b;
+    request.source = changed;
     request.settings = settings;
     ASSERT_TRUE(TextureCooker::plan(bench.cache, request, plan, error)) << error;
     EXPECT_NE(plan.key, first.plan.key);
+}
+
+TEST(TextureCookKey, FollowsThePixelsNotTheFileBytes){
+    // the title3d-fixed case: a re-bake writes the same pixels with another editor_version in its
+    // recipe chunk, and another encoder may compress them otherwise
+    CookBench bench("cook-key-pixels");
+    const CorpusImage image = corpusImage("albedo", 64, 64);
+    const fs::path dir = bench.scratch.path / "src";
+    const fs::path a = dir / "a.png", b = dir / "b.png", c = dir / "c.png";
+    ASSERT_TRUE(writeTestPng(a, image, "{\"editor_version\":\"nightly-20261207\"}"));
+    ASSERT_TRUE(writeTestPng(b, image, "{\"editor_version\":\"nightly-20261208\"}"));
+    ASSERT_TRUE(writePng(c, image.width, image.height, 4, image.rgba.data(), image.width * 4, io::Durability::Cache));
+    std::string bytesA, bytesB, bytesC;
+    ASSERT_TRUE(readTestFile(a, bytesA) && readTestFile(b, bytesB) && readTestFile(c, bytesC));
+    ASSERT_NE(bytesA, bytesB);
+    ASSERT_NE(bytesA, bytesC);
+
+    const TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    const TextureCookResult first = bench.cook(a, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(first.ok) << first.error;
+    EXPECT_FALSE(first.cacheHit);
+    for (const fs::path& other : {b, c}){
+        const TextureCookResult again = bench.cook(other, settings, TextureFamily::Desktop);
+        ASSERT_TRUE(again.ok) << again.error;
+        EXPECT_EQ(again.plan.key, first.plan.key) << other.filename();
+        EXPECT_NE(again.plan.sourceSha256, first.plan.sourceSha256) << other.filename();
+        EXPECT_TRUE(again.cacheHit) << other.filename();
+        // the report's source size is the file's own
+        EXPECT_EQ(again.record.sourceBytes, (uint64_t)fs::file_size(other)) << other.filename();
+    }
+
+    // the same pixels with another import setting: another key
+    const TextureCookResult high = bench.cook(b, cookSettings(TextureImportType::Default, TextureCookQuality::High), TextureFamily::Desktop);
+    ASSERT_TRUE(high.ok) << high.error;
+    EXPECT_NE(high.plan.key, first.plan.key);
+}
+
+TEST(TextureCook, AnUnchangedSourceIsNotDecodedAgain){
+    CookBench bench("cook-decodes");
+    const CorpusImage image = corpusImage("albedo", 64, 64);
+    const fs::path file = bench.scratch.path / "src" / "logo.png";
+    ASSERT_TRUE(writeTestPng(file, image, "{\"editor_version\":\"nightly-20261207\"}"));
+    const TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    const TextureCookResult first = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(first.ok) << first.error;
+
+    uint64_t decodes = TextureCooker::sourceDecodes(), encodes = TextureCooker::encodes();
+    const TextureCookResult unchanged = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(unchanged.ok) << unchanged.error;
+    EXPECT_TRUE(unchanged.cacheHit);
+    EXPECT_EQ(TextureCooker::sourceDecodes() - decodes, 0u);
+    EXPECT_EQ(TextureCooker::encodes() - encodes, 0u);
+
+    // a re-bake with the same pixels: decoded once to hash them, nothing encoded
+    ASSERT_TRUE(writeTestPng(file, image, "{\"editor_version\":\"nightly-20261208\"}"));
+    fs::last_write_time(file, fs::last_write_time(file) + std::chrono::seconds(2));
+    decodes = TextureCooker::sourceDecodes();
+    encodes = TextureCooker::encodes();
+    const TextureCookResult rebaked = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(rebaked.ok) << rebaked.error;
+    EXPECT_TRUE(rebaked.cacheHit);
+    EXPECT_EQ(rebaked.plan.key, first.plan.key);
+    EXPECT_EQ(TextureCooker::sourceDecodes() - decodes, 1u);
+    EXPECT_EQ(TextureCooker::encodes() - encodes, 0u);
+}
+
+TEST(TextureCookCache, AdoptsAnArtifactCookedUnderTheFileBytesKey){
+    // a cache of an editor before cooks were named by their pixels: its artifacts are reused
+    CookBench bench("cook-legacy");
+    const fs::path file = bench.source("albedo", 64);
+    const TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    const TextureCookResult first = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(first.ok) << first.error;
+    const TextureCookPlan& plan = first.plan;
+    const std::string legacy = TextureCookCache::legacyKey(plan.sourceSha256, plan.resolved, TextureFamily::Desktop, plan.choice);
+    ASSERT_NE(legacy, plan.key);
+    // move the artifact to the key the editor before named it by
+    TextureCookRecord record = first.record;
+    record.key = legacy;
+    const std::vector<uint8_t> ktx2 = bench.artifact(plan.key);
+    ASSERT_FALSE(ktx2.empty());
+    std::string error;
+    ASSERT_TRUE(bench.cache.store(legacy, ktx2, nullptr, record, error)) << error;
+    for (const char* suffix : {".json", ".ktx2"})
+        fs::remove(bench.cache.artifactPath(plan.key, suffix));
+    ASSERT_FALSE(bench.cache.has(plan.key));
+
+    const uint64_t encodes = TextureCooker::encodes();
+    const TextureCookResult again = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(again.ok) << again.error;
+    EXPECT_TRUE(again.cacheHit);
+    EXPECT_EQ(again.plan.key, plan.key);
+    EXPECT_EQ(again.record.key, plan.key);
+    EXPECT_EQ(TextureCooker::encodes() - encodes, 0u);
+    EXPECT_EQ(bench.artifact(plan.key), ktx2);
+}
+
+TEST(TextureCookCache, ASourcesEntryWithoutPixelsIsDecodedAgain){
+    // a sources.json of an editor before cooks were named by their pixels
+    CookBench bench("cook-old-sources");
+    const fs::path file = bench.source("albedo", 64);
+    const TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    const TextureCookResult first = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(first.ok) << first.error;
+    bench.cache.close();
+    const fs::path table = bench.scratch.path / "cache" / "sources.json";
+    std::string text;
+    ASSERT_TRUE(readTestFile(table, text));
+    Json json = Json::parse(text);
+    ASSERT_EQ(json["sources"].size(), 1u);
+    for (Json& entry : json["sources"])
+        entry["analysis"].erase("pixels");
+    std::ofstream(table, std::ios::binary | std::ios::trunc) << json.dump(1);
+    bench.cache.open(bench.scratch.path / "cache", "", 1ull << 32);
+
+    const uint64_t decodes = TextureCooker::sourceDecodes();
+    TextureCookPlan plan;
+    std::string error;
+    TextureCookRequest request;
+    request.source = file;
+    request.settings = settings;
+    ASSERT_TRUE(TextureCooker::plan(bench.cache, request, plan, error)) << error;
+    EXPECT_EQ(TextureCooker::sourceDecodes() - decodes, 1u);
+    EXPECT_EQ(plan.key, first.plan.key);
 }
 
 // ---- AC2 (the cook side): the raw path and an uncompressed cook give the same bytes
@@ -402,6 +620,80 @@ TEST(TextureCook, CubeCrossesCookSixFacesAndACpuCopy){
     EXPECT_EQ(info.faces, 6u);
 }
 
+// #995: a face of a six-file sky keeps its block-compressed GPU cook and carries the one-face
+// RGBA8 copy IBL reads, under its own key; the same face without the flag has no copy
+TEST(TextureCook, SkyFacesKeepTheirFormatAndCarryACpuCopy){
+    CookBench bench("cook-sky-face");
+    const fs::path file = bench.source("photo", 512);
+    const TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    const TextureCookResult plain = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(plain.ok) << plain.error;
+    EXPECT_EQ(plain.record.cpuBytes, 0u);
+
+    TextureCookRequest request;
+    request.source = file;
+    request.assetPath = file.filename().generic_string();
+    request.settings = settings;
+    request.family = TextureFamily::Desktop;
+    request.cpuCopy = true;
+    const TextureCookResult face = TextureCooker::cook(bench.cache, request, nullptr);
+    ASSERT_TRUE(face.ok) << face.error;
+    EXPECT_NE(face.record.key, plain.record.key);
+    EXPECT_EQ(face.record.format, plain.record.format) << "the GPU format is the settings' own";
+    EXPECT_EQ(face.record.faces, 1);
+    EXPECT_EQ(face.record.flags & TEXTURE_FLAG_CPU_READABLE, 0u);
+    EXPECT_GT(face.record.cpuBytes, 0u);
+    std::vector<uint8_t> cpu;
+    ASSERT_TRUE(bench.cache.readArtifact(face.record.key, cpu, ".cpu.ktx2"));
+    Ktx2Info info;
+    std::string error;
+    ASSERT_TRUE(Ktx2::parseInfo(cpu, cpu.size(), info, error)) << error;
+    EXPECT_EQ(info.format, GpuTextureFormat::RGBA8);
+    EXPECT_EQ(info.faces, 1u);
+    EXPECT_EQ(info.width, 256u) << "IBL's copy is at most 256 px";
+    EXPECT_EQ(info.keyValues.at("JE.flags"), "cpu");
+}
+
+TEST(TextureCook, SpecularConvolutionWritesGgxChain){
+    // docs/specs/baked-probes-and-indirect.md R27: a cube with Convolution Type Specular cooks every level
+    CookBench bench("cook-ggx");
+    const int face = 32;
+    CorpusImage cross;
+    cross.name = "ggx";
+    cross.width = face * 4;
+    cross.height = face * 3;
+    cross.rgba.assign((size_t)cross.width * cross.height * 4, 0);
+    const int cells[6][2] = {{2, 1}, {0, 1}, {1, 0}, {1, 2}, {1, 1}, {3, 1}};   // +X -X +Y -Y +Z -Z
+    for (int f = 0; f < 6; f++)
+        for (int y = 0; y < face; y++)
+            for (int x = 0; x < face; x++){
+                uint8_t* p = &cross.rgba[(((size_t)cells[f][1] * face + y) * cross.width + cells[f][0] * face + x) * 4];
+                const uint8_t v = f == 2 ? 255 : 0;
+                p[0] = v;
+                p[1] = v;
+                p[2] = v;
+                p[3] = 255;
+            }
+    const fs::path file = writeCorpusImage(cross, bench.scratch.path / "src");
+    TextureImportSettings settings = cookSettings(TextureImportType::Default, TextureCookQuality::Normal);
+    settings.shape = TextureShape::Cube;
+    const TextureCookResult plain = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(plain.ok) << plain.error;
+    EXPECT_EQ(plain.record.flags & TEXTURE_FLAG_GGX, 0u);
+
+    settings.convolution = TextureConvolution::Specular;
+    const TextureCookResult result = bench.cook(file, settings, TextureFamily::Desktop);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_NE(result.record.key, plain.record.key);
+    EXPECT_EQ(result.record.faces, 6);
+    EXPECT_EQ(result.record.width, face);
+    EXPECT_EQ(result.record.levels, 6);                    // 32 down to 1
+    EXPECT_NE(result.record.flags & TEXTURE_FLAG_GGX, 0u);
+    EXPECT_NE(result.record.flags & TEXTURE_FLAG_CUBE, 0u);
+    EXPECT_EQ(result.record.flags & TEXTURE_FLAG_STREAMABLE, 0u);
+    EXPECT_EQ(result.record.cpuBytes, 0u);                 // nothing prefilters it at load
+}
+
 TEST(TextureCook, CancelStopsTheEncode){
     CookBench bench("cook-cancel");
     const fs::path file = bench.source("photo", 256);
@@ -508,6 +800,215 @@ TEST(TextureEncodeQuality, HdrStaysWithinThreePercent){
         std::printf("[ quality ] %-6s relative RMSE %.4f\n", c.what, result.record.hdrRelativeRmse);
         EXPECT_GT(result.record.hdrRelativeRmse, 0.0);
         EXPECT_LE(result.record.hdrRelativeRmse, 0.03) << c.what;
+    }
+}
+
+// #1466: the version of a float image a shader's `linear` slot reads
+TEST(TextureCooker, FileValuesAreTheFilesOwn){
+    CookBench bench("cook-values");
+    fs::create_directories(bench.scratch.path / "src");
+    struct Cooked { TextureCookResult result; std::vector<float> texels; };
+    auto cook = [&](const char* name, const std::vector<float>& texel, bool fileValues, TextureFamily family = TextureFamily::Desktop){
+        const fs::path file = bench.scratch.path / "src" / (std::string(name) + ".exr");
+        FloatImage image;
+        image.width = image.height = 8;
+        for (int i = 0; i < 64; i++) image.rgba.insert(image.rgba.end(), texel.begin(), texel.end());
+        image.sourceChannels = 4;
+        std::string error;
+        EXPECT_TRUE(writeExr(file.string(), image, false, &error)) << error;
+        TextureCookRequest request;
+        request.source = file;
+        request.assetPath = file.filename().generic_string();
+        request.settings = cookSettings(TextureImportType::HDR, TextureCookQuality::Normal);
+        request.family = family;
+        request.fileValues = fileValues;
+        Cooked out{TextureCooker::cook(bench.cache, request, nullptr), {}};
+        EXPECT_TRUE(out.result.ok) << out.result.error;
+        GpuTextureFormat format;
+        int width = 0, height = 0, faces = 0;
+        std::vector<uint8_t> pixels;
+        EXPECT_TRUE(decodeKtx2ForPreview(bench.artifact(out.result.record.key), 0, format, width, height, faces, pixels, error)) << error;
+        for (size_t i = 0; i < 4 && pixels.size() >= 8; i++){
+            uint16_t half;
+            std::memcpy(&half, &pixels[i * 2], 2);
+            out.texels.push_back(halfToFloat(half));
+        }
+        return out;
+    };
+
+    // the issue's image: 0.18 reads 0.459 encoded, and 0.18 as the file has it
+    const Cooked encoded = cook("flat", {0.18f, 0.18f, 0.18f, 1.0f}, false), values = cook("flat", {0.18f, 0.18f, 0.18f, 1.0f}, true);
+    ASSERT_EQ(encoded.texels.size(), 4u);
+    ASSERT_EQ(values.texels.size(), 4u);
+    EXPECT_NEAR(encoded.texels[0], 0.459f, 0.005f);
+    EXPECT_NEAR(values.texels[0], 0.18f, 0.002f);
+    EXPECT_NE(encoded.result.record.key, values.result.record.key);
+    EXPECT_NE(encoded.result.record.flags & TEXTURE_FLAG_DISPLAY_ENCODED, 0u);
+    EXPECT_EQ(values.result.record.flags & TEXTURE_FLAG_DISPLAY_ENCODED, 0u);
+
+    // a sign, an alpha: the format that keeps them, on every family. Past a half's range: its largest value
+    const struct { const char* name; std::vector<float> texel, read; } kept[] = {
+        {"negative", {-0.25f, 0.5f, 2.0f, 1.0f}, {-0.25f, 0.5f, 2.0f, 1.0f}},
+        {"alpha", {0.25f, 0.5f, 2.0f, 0.5f}, {0.25f, 0.5f, 2.0f, 0.5f}},
+        {"alpha above one", {0.25f, 0.5f, 2.0f, 5.0f}, {0.25f, 0.5f, 2.0f, 5.0f}},
+        {"alpha below zero", {0.25f, 0.5f, 2.0f, -3.0f}, {0.25f, 0.5f, 2.0f, -3.0f}},
+        {"alpha that is no number", {0.25f, 0.5f, 2.0f, std::numeric_limits<float>::quiet_NaN()}, {0.25f, 0.5f, 2.0f, 0.0f}},
+        {"huge", {-1e6f, 1e6f, 1.0f, 1.0f}, {-65504.0f, 65504.0f, 1.0f, 1.0f}},
+    };
+    for (const auto& c : kept)
+        for (TextureFamily family : {TextureFamily::Desktop, TextureFamily::Mobile, TextureFamily::AndroidEtc2, TextureFamily::Web}){
+            const Cooked cooked = cook(c.name, c.texel, true, family);
+            EXPECT_EQ(cooked.result.record.format, "RGBA16F") << c.name;
+            EXPECT_EQ(cooked.texels, c.read) << c.name << " " << textureFamilyName(family);
+        }
+}
+
+// the analysis a step's cook stored may be of before the file's values were asked for: their cook makes its own,
+// and a step that left the float source as it is (a guard) doesn't lose its sign
+TEST(TextureCooker, FileValuesWithAStepHaveTheirOwnAnalysis){
+    CookBench bench("cook-values-step");
+    fs::create_directories(bench.scratch.path / "src");
+    FloatImage image;
+    image.width = image.height = 8;
+    for (int i = 0; i < 64; i++) image.rgba.insert(image.rgba.end(), {-0.25f, 0.5f, 2.0f, 1.0f});
+    image.sourceChannels = 4;
+    const fs::path file = bench.scratch.path / "src" / "step.exr";
+    std::string error;
+    ASSERT_TRUE(writeExr(file.string(), image, false, &error)) << error;
+    TextureCookRequest request;
+    request.source = file;
+    request.assetPath = "step.exr";
+    request.settings = cookSettings(TextureImportType::HDR, TextureCookQuality::Normal);
+    int runs = 0;
+    request.step.key = "a step";
+    request.step.run = [&](const uint8_t*, int, int, const std::string&){
+        runs++;
+        TextureCookStep::Outcome outcome;
+        outcome.guard = "a person must look";
+        return outcome;
+    };
+    TextureCookPlan plan;
+    ASSERT_TRUE(TextureCooker::plan(bench.cache, request, plan, error)) << error;
+    ASSERT_TRUE(TextureCooker::plan(bench.cache, request, plan, error)) << error;
+    EXPECT_EQ(runs, 1) << "the second plan reads the stored analysis";
+    request.fileValues = true;
+    ASSERT_TRUE(TextureCooker::plan(bench.cache, request, plan, error)) << error;
+    EXPECT_EQ(runs, 2);
+    EXPECT_EQ(plan.choice.format, GpuTextureFormat::RGBA16F);
+}
+
+// a table of data keeps its numbers, and they are the same ones on every family
+TEST(TextureEncodeQuality, FileValuesKeepATable){
+    CookBench bench("cook-file-values");
+    fs::create_directories(bench.scratch.path / "src");
+    const int size = 64;
+    FloatImage table;
+    table.width = table.height = size;
+    table.sourceChannels = 3;
+    uint32_t seed = 1;
+    for (int i = 0; i < size * size * 4; i++){
+        seed = seed * 1664525u + 1013904223u;
+        table.rgba.push_back(i % 4 == 3 ? 1.0f : (float)(seed >> 16) / 65535.0f * 10.0f);
+    }
+    const fs::path file = bench.scratch.path / "src" / "table.exr";
+    std::string error;
+    ASSERT_TRUE(writeExr(file.string(), table, false, &error)) << error;
+    const struct { TextureCookQuality quality; const char* explicitFormat; const char* format; double atLeast, atMost; } cases[] = {
+        {TextureCookQuality::Low, "", "RGB9E5", 0.0, 0.003},
+        {TextureCookQuality::Normal, "", "RGB9E5", 0.0, 0.003},
+        {TextureCookQuality::High, "", "RGBA16F", 0.0, 0.0005},
+        // the default isn't a block format because of this; one that is asked for is cooked
+        {TextureCookQuality::Normal, "BC6H", "BC6H", 0.1, 10.0},
+    };
+    for (const auto& c : cases){
+        std::vector<uint8_t> first;
+        for (TextureFamily family : {TextureFamily::Desktop, TextureFamily::Mobile, TextureFamily::AndroidEtc2, TextureFamily::Web}){
+            if (*c.explicitFormat && family != TextureFamily::Desktop) continue;
+            TextureCookRequest request;
+            request.source = file;
+            request.assetPath = "table.exr";
+            request.settings = cookSettings(TextureImportType::HDR, c.quality, c.explicitFormat, family);
+            request.family = family;
+            request.fileValues = true;
+            const TextureCookResult result = TextureCooker::cook(bench.cache, request, nullptr);
+            ASSERT_TRUE(result.ok) << result.error;
+            const std::string where = std::string(c.format) + " " + textureFamilyName(family);
+            EXPECT_EQ(result.record.format, c.format) << where;
+            EXPECT_GE(result.record.hdrRelativeRmse, c.atLeast) << where;
+            EXPECT_LE(result.record.hdrRelativeRmse, c.atMost) << where;
+            GpuTextureFormat format;
+            int width = 0, height = 0, faces = 0;
+            std::vector<uint8_t> pixels;
+            ASSERT_TRUE(decodeKtx2ForPreview(bench.artifact(result.record.key), 0, format, width, height, faces, pixels, error)) << error;
+            if (first.empty()) first = pixels;
+            EXPECT_TRUE(pixels == first) << where;
+        }
+    }
+}
+
+// the smaller levels are the averages of the file's values, and a texel no format can hold is replaced before
+// they are made, with a warning that counts it
+TEST(TextureCooker, FileValuesLevelsAverageTheValues){
+    CookBench bench("cook-values-levels");
+    fs::create_directories(bench.scratch.path / "src");
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const int size = 8;
+    // a 2x2 block of `bad` at (0, 0); the others hold 1, 3, 5 and 7 (times 1, 10 and 0.1)
+    auto cook = [&](const char* name, float bad, TextureCookResult& result, std::vector<float>& level){
+        FloatImage image;
+        image.width = image.height = size;
+        image.sourceChannels = 3;
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++){
+                const float v = x < 2 && y < 2 ? bad : 1.0f + 2.0f * (float)((x & 1) + 2 * (y & 1));
+                image.rgba.insert(image.rgba.end(), {v, x < 2 && y < 2 ? 0.0f : v * 10.0f, x < 2 && y < 2 ? 0.0f : v * 0.1f, 1.0f});
+            }
+        const fs::path file = bench.scratch.path / "src" / (std::string(name) + ".exr");
+        std::string error;
+        ASSERT_TRUE(writeExr(file.string(), image, false, &error)) << error;
+        TextureCookRequest request;
+        request.source = file;
+        request.assetPath = file.filename().generic_string();
+        request.settings = cookSettings(TextureImportType::HDR, TextureCookQuality::Normal);
+        request.settings.mipmaps = true;
+        request.settings.mipFilter = MipFilter::Box;
+        request.fileValues = true;
+        result = TextureCooker::cook(bench.cache, request, nullptr);
+        ASSERT_TRUE(result.ok) << result.error;
+        GpuTextureFormat format;
+        int width = 0, height = 0, faces = 0;
+        std::vector<uint8_t> pixels;
+        ASSERT_TRUE(decodeKtx2ForPreview(bench.artifact(result.record.key), 1, format, width, height, faces, pixels, error)) << error;
+        ASSERT_EQ(width, size / 2);
+        level.clear();
+        for (size_t i = 0; i < pixels.size() / 2; i++){
+            uint16_t half;
+            std::memcpy(&half, &pixels[i * 2], 2);
+            level.push_back(halfToFloat(half));
+        }
+    };
+    const struct { const char* name; float bad, average; size_t altered; const char* format; } cases[] = {
+        {"plain", 4.0f, 4.0f, 0, "RGB9E5"},
+        {"nan", nan, 0.0f, 4, "RGB9E5"},
+        {"infinite", inf, 65504.0f, 4, "RGB9E5"},
+        {"past", 1e6f, 65504.0f, 4, "RGB9E5"},
+        {"minus", -inf, -65504.0f, 4, "RGBA16F"},
+    };
+    for (const auto& c : cases){
+        TextureCookResult result;
+        std::vector<float> level;
+        ASSERT_NO_FATAL_FAILURE(cook(c.name, c.bad, result, level)) << c.name;
+        EXPECT_EQ(result.record.format, c.format) << c.name;
+        EXPECT_NEAR(level[0], c.average, std::abs(c.average) * 0.002f) << c.name;
+        for (size_t i = 1; i < level.size() / 4; i++){
+            EXPECT_NEAR(level[i * 4], 4.0f, 0.05f) << c.name << " " << i;
+            EXPECT_NEAR(level[i * 4 + 1], 40.0f, 0.05f) << c.name << " " << i;
+            EXPECT_NEAR(level[i * 4 + 2], 0.4f, 0.05f) << c.name << " " << i;
+        }
+        const auto& warnings = result.record.warnings;
+        const bool warned = std::any_of(warnings.begin(), warnings.end(), [&](const std::string& w){
+            return w.rfind(std::to_string(c.altered) + " texel(s) have a value a texture cannot hold", 0) == 0; });
+        EXPECT_EQ(warned, c.altered > 0) << c.name;
     }
 }
 
@@ -668,6 +1169,377 @@ TEST(TextureCook, NamesThatAreNotUtf8AreNotCooked){
     EXPECT_TRUE(isCookableTexture("textures/caf\xc3\xa9.png"));
     EXPECT_FALSE(isCookableTexture("textures/stal\xe9.png"));
     EXPECT_FALSE(isCookableTexture("textures/notes.txt"));
+}
+
+namespace {
+    // With no workers a cache miss runs in two jobs: plan and cook. Stop before pumping
+    // the swap's decode, even when the plan finds an existing cooked artifact.
+    void drainTextureCook(TextureCookQueue& queue, const std::string& path, bool shown){
+        for (int stage = 0; stage < 2 && queue.isPending(path, TextureFamily::Desktop); ++stage){
+            if (shown) {
+                EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 1u) << "cooking " << path;
+                EXPECT_FALSE(Engine::isSettledForCapture()) << "cooking " << path;
+            }
+            jobs::pump(10000.0);
+            queue.update();
+        }
+    }
+}
+
+// #1060: a texture copied into assets/ (scp) was read while it was still being written: the cook
+// of the half file failed, and the queue kept it Failed although the file was whole a moment
+// later. A cook that fails on a file that changed since it read it goes again by itself. With no
+// job worker the cook runs only from pump(), so it reads the first half before the second lands.
+TEST(TextureCookQueue, ACookThatReadAFileStillBeingWrittenCooksItAgain){
+    ensureEngine();
+    ScratchDir scratch("cook-still-written");
+    const fs::path whole = writeCorpusImage(corpusImage("photo", 64, 64), scratch.path / "src");
+    std::vector<char> bytes;
+    {
+        std::ifstream in(whole, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_GT(bytes.size(), 1000u);
+    const fs::path root = scratch.path / "project";
+    const fs::path file = root / "assets" / "textures" / "wall.png";
+    fs::create_directories(file.parent_path());
+    std::ofstream(root / "project.yaml") << "name: cookstillwritten\nassetsDir: assets\n";
+    const size_t half = bytes.size() / 2;
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), (std::streamsize)half);
+    }
+
+    auto project = std::make_unique<Project>();
+    project->setSkipProjectLock(true);
+    ASSERT_TRUE(project->loadProject(root, false));
+    project->getAssetIndex().waitUntilReady();
+    // the asset readers stop and start with the job system they took
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::Config single;
+    single.workers = 0;
+    jobs::initialize(single);
+    AssetIOService::instance().start();
+
+    TextureCookQueue& queue = TextureCookQueue::get();
+    queue.attach(project.get());
+    const std::string texture = "textures/wall.png";
+    queue.request(texture, TextureFamily::Desktop, TextureCookQueue::Selected);
+    queue.update();
+    const uint64_t decodes = TextureCooker::sourceDecodes();
+    jobs::pump(10000.0);
+    EXPECT_GT(TextureCooker::sourceDecodes(), decodes) << "the cook read the first half";
+
+    // the copy goes on
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::app);
+        out.write(bytes.data() + half, (std::streamsize)(bytes.size() - half));
+    }
+    TextureCookState state;
+    queue.update(); // take the failed half-file read
+    TextureCookQueueTestAccess::expireRereads(queue);
+    queue.update(); // only a reread the queue itself scheduled can run
+    drainTextureCook(queue, texture, false);
+    const bool found = queue.getState(texture, TextureFamily::Desktop, state);
+    queue.attach(nullptr);
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::initialize(jobs::Config{});
+    AssetIOService::instance().start();
+    closeProject(*project);
+    ASSERT_TRUE(found);
+    EXPECT_EQ(state.status, TextureCookStatus::Cooked) << textureCookStatusName(state.status) << ": " << state.error;
+}
+
+// The cache drops its least recently used cooks when it is over its size limit, also ones this session
+// made: the source loads then, and it cooks again
+TEST(TextureCookQueue, ACookTheCacheDroppedLoadsFromItsSourceAndCooksAgain){
+    ensureEngine();
+    ScratchDir scratch("cook-dropped");
+    const fs::path root = scratch.path / "project";
+    const std::string texture = "textures/wall.png";
+    fs::create_directories(root / "assets" / "textures");
+    fs::copy_file(writeCorpusImage(corpusImage("photo", 64, 64), scratch.path / "src"), root / "assets" / texture);
+    std::ofstream(root / "project.yaml") << "name: cookdropped\nassetsDir: assets\n";
+    auto project = std::make_unique<Project>();
+    project->setSkipProjectLock(true);
+    ASSERT_TRUE(project->loadProject(root, false));
+    project->getAssetIndex().waitUntilReady();
+    // no job worker: the cooks run from drainTextureCook
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::Config single;
+    single.workers = 0;
+    jobs::initialize(single);
+    AssetIOService::instance().start();
+
+    TextureCookQueue& queue = TextureCookQueue::get();
+    queue.attach(project.get());
+    queue.request(texture, TextureFamily::Desktop, TextureCookQueue::Selected);
+    queue.update();
+    drainTextureCook(queue, texture, false);
+    CookedTextureEntry before, dropped, after;
+    const bool cooked = CookedTextures::find(texture, before);
+    std::error_code ec;
+    const bool removed = cooked && fs::remove(before.file, ec) && fs::remove(fs::path(before.file).replace_extension(".json"), ec);
+    const bool offered = CookedTextures::find(texture, dropped);
+    queue.update();
+    drainTextureCook(queue, texture, false);
+    const bool again = CookedTextures::find(texture, after);
+    const bool there = again && fs::is_regular_file(after.file, ec);
+    queue.attach(nullptr);
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::initialize(jobs::Config{});
+    AssetIOService::instance().start();
+    closeProject(*project);
+
+    ASSERT_TRUE(cooked);
+    ASSERT_TRUE(removed);
+    EXPECT_FALSE(offered) << "a load was sent to a cook that is gone: " << dropped.file;
+    EXPECT_TRUE(there) << "it was not cooked again";
+}
+
+namespace {
+    // the editor's Platform answers the project's assets folder: the same here, so the raw load's
+    // path is the cook queue's asset path (restored at the end of the test)
+    class CookShownAssetsSystem : public System {
+    public:
+        std::string assets;
+        std::string getAssetPath() override { return assets; }
+        int getScreenWidth() override { return 1280; }
+        int getScreenHeight() override { return 720; }
+    };
+}
+
+// #1001: a texture loaded raw (its cook not there yet) shows raw until its cook swaps in. A
+// capture of loaded content (Engine::isSettledForCapture: the screenshot, a game test's capture,
+// the recorder) waits for it through every step: queued, cooking, its swap decoding, its swap
+// decoded but not taken yet. The game does not (getLoadingCount: Play starts on the raw image). A
+// cook of a texture nobody shows does not count, and a failed cook of a shown one leaves the count.
+// Each step asserts the pending count itself too: this binary draws no frames, so the frame stamp
+// of a load another test replaced may hold isSettledForCapture false on its own.
+// With no job worker the cooks and the swap run only from pump(): each step is held as long as the
+// test needs.
+TEST(TextureCookQueue, AShownRawTexturesCookCountsForACaptureUntilItSwapsIn){
+    ensureEngine();
+    ScratchDir scratch("cook-shown-raw");
+    const fs::path root = scratch.path / "project";
+    const fs::path textures = root / "assets" / "textures";
+    fs::create_directories(textures);
+    std::ofstream(root / "project.yaml") << "name: cookshownraw\nassetsDir: assets\n";
+    const fs::path wall = writeCorpusImage(corpusImage("photo", 64, 64), scratch.path / "src");
+    fs::copy_file(wall, textures / "wall.png");
+    fs::copy_file(wall, textures / "unshown.png");
+
+    auto project = std::make_unique<Project>();
+    project->setSkipProjectLock(true);
+    ASSERT_TRUE(project->loadProject(root, false));
+    project->getAssetIndex().waitUntilReady();
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::Config single;
+    single.workers = 0;
+    jobs::initialize(single);
+    AssetIOService::instance().start();
+    CookShownAssetsSystem assets;
+    assets.assets = project->getAssetsPath().string();
+    System* previousSystem = SystemTestAccess::swap(&assets);
+    const bool asyncLoading = Engine::isAsyncLoading();
+    Engine::setAsyncLoading(false);
+
+    TextureCookQueue& queue = TextureCookQueue::get();
+    queue.attach(project.get());
+    queue.update();   // the project scan: unshown.png (and the others) queued in the background
+    // (the pending count itself: the frame stamp of a load another test replaced stays in a binary
+    // that draws no frames)
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 0u) << "a cook of a texture nobody shows held a capture";
+
+    // the scene shows wall.png raw (by the path the queue swaps it in by)
+    const fs::path shown = project->getAssetsPath() / "textures";
+    std::array<std::string, 6> paths;
+    paths[0] = (shown / "wall.png").lexically_normal().string();
+    const TextureLoadResult raw = TextureDataPool::loadFromFile("p1001-wall", paths, 1);
+    ASSERT_EQ(raw.state, ResourceLoadState::Finished) << raw.errorMessage;
+    queue.update();
+    EXPECT_EQ(TextureDataPool::getLoadingCount(), 0u) << "the game waits for the cook";
+    std::string pending;
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(&pending), 1u) << pending;
+    EXPECT_NE(pending.find("textures/wall.png"), std::string::npos) << pending;
+    EXPECT_FALSE(Engine::isSettledForCapture()) << "queued: the capture would take the raw image";
+
+    // cook it: the update that takes the cook starts the swap (its decode not run yet)
+    const uint32_t generation = TextureDataPool::generation("p1001-wall");
+    TextureCookState state;
+    drainTextureCook(queue, "textures/wall.png", true);
+    ASSERT_TRUE(queue.getState("textures/wall.png", TextureFamily::Desktop, state));
+    ASSERT_EQ(state.status, TextureCookStatus::Cooked) << state.error;
+    EXPECT_EQ(TextureDataPool::generation("p1001-wall"), generation) << "swapped in already: the case shows nothing";
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 1u) << "the swap is decoding";
+    EXPECT_FALSE(Engine::isSettledForCapture()) << "the swap is decoding";
+    // its decode done, not taken yet
+    jobs::pump(10000.0);
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 1u) << "the swap is decoded, the next update takes it";
+    EXPECT_FALSE(Engine::isSettledForCapture()) << "the swap is decoded, the next update takes it";
+    queue.update();
+    EXPECT_GT(TextureDataPool::generation("p1001-wall"), generation) << "the cook never swapped in";
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 0u);
+
+    // a shown texture whose cook fails leaves the count (the capture shows what it can); a file
+    // the scan never saw, so no background cook failed it first
+    std::ofstream(shown / "broken.png", std::ios::binary) << "not a png at all";
+    paths[0] = (shown / "broken.png").lexically_normal().string();
+    (void)TextureDataPool::loadFromFile("p1001-broken", paths, 1);
+    queue.update();
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 1u);
+    drainTextureCook(queue, "textures/broken.png", false);
+    EXPECT_TRUE(queue.getState("textures/broken.png", TextureFamily::Desktop, state));
+    EXPECT_EQ(state.status, TextureCookStatus::Failed);
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 0u) << "a failed cook held the capture";
+
+    queue.attach(nullptr);
+    EXPECT_EQ(TextureDataPool::getPendingReplacementCount(), 0u);
+    TextureDataPool::remove("p1001-wall");
+    TextureDataPool::remove("p1001-broken");
+    Engine::setAsyncLoading(asyncLoading);
+    SystemTestAccess::swap(previousSystem);
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::initialize(jobs::Config{});
+    AssetIOService::instance().start();
+    closeProject(*project);
+}
+
+// A terrain map is edited in memory, in the pool's entry, and its file follows a while later. The
+// editor cooks the project's textures in the background: the cook of a map must not take the place
+// of the pixels being edited, nor of a file the editor has written since. No job worker, as above.
+TEST(TextureCookQueue, ATerrainMapBeingEditedKeepsItsPixels){
+    ensureEngine();
+    ScratchDir scratch("cook-terrain-map");
+    const fs::path root = scratch.path / "project";
+    const std::string mapPath = "terrain_maps/terrain_edit_1_2_height_0.png";
+    const fs::path file = root / "assets" / mapPath;
+    fs::create_directories(file.parent_path());
+    std::ofstream(root / "project.yaml") << "name: cookterrainmap\nassetsDir: assets\n";
+    const int side = 65;
+    const std::vector<unsigned char> flat(side * side * 2, 0x40), written(side * side * 2, 0x60);
+    ASSERT_TRUE(writeGray16Png(file, side, side, flat.data(), flat.size()));
+
+    auto project = std::make_unique<Project>();
+    project->setSkipProjectLock(true);
+    ASSERT_TRUE(project->loadProject(root, false));
+    project->getAssetIndex().waitUntilReady();
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::Config single;
+    single.workers = 0;
+    jobs::initialize(single);
+    AssetIOService::instance().start();
+    CookShownAssetsSystem assets;
+    assets.assets = project->getAssetsPath().string();
+    System* previousSystem = SystemTestAccess::swap(&assets);
+    const bool asyncLoading = Engine::isAsyncLoading();
+    Engine::setAsyncLoading(false);
+    TextureCookQueue& queue = TextureCookQueue::get();
+    queue.attach(project.get());
+
+    std::array<std::string, 6> paths;
+    paths[0] = mapPath;
+    const std::string id = "terrain-map-being-edited";
+    const auto firstByte = [&id](){
+        const std::shared_ptr<std::array<TextureData, 6>> entry = TextureDataPool::get(id);
+        const unsigned char* pixels = entry ? static_cast<const unsigned char*>(entry->at(0).getData()) : nullptr;
+        return pixels ? static_cast<int>(pixels[0]) : -1;
+    };
+    ASSERT_EQ(TextureDataPool::loadFromFile(id, paths, 1).state, ResourceLoadState::Finished);
+    ASSERT_EQ(firstByte(), 0x40);
+    // a stroke, in memory
+    std::memset(TextureDataPool::get(id)->at(0).getData(), 0x50, 2);
+    const auto settle = [&](){
+        for (int i = 0; i < 8; i++){
+            queue.update();
+            jobs::pump(10000.0);
+        }
+        queue.update();
+    };
+    queue.request(mapPath, TextureFamily::Desktop, TextureCookQueue::Selected);
+    settle();
+    EXPECT_EQ(firstByte(), 0x50) << "the cook took the stroke away";
+
+    // the map's file is written, and the scene that shows it is opened again
+    TextureCookRequest build;
+    build.source = file;
+    build.assetPath = mapPath;
+    build.cpuReadable = true;
+    TextureCookPlan older, newer, fresh;
+    std::string why;
+    ASSERT_TRUE(TextureCooker::plan(queue.getCache(), build, older, why)) << why;
+    ASSERT_TRUE(writeGray16Png(file, side, side, written.data(), written.size()));
+    TextureDataPool::remove(id);
+    ASSERT_EQ(TextureDataPool::loadFromFile(id, paths, 1).state, ResourceLoadState::Finished);
+    EXPECT_EQ(firstByte(), 0x60) << "the map as it was before the file was written";
+    settle();
+    EXPECT_EQ(firstByte(), 0x60);
+
+    // new import settings, a Reimport or another family in the Game view read a texture again: a
+    // stroke made meanwhile stays, one still in progress too, and so does one whose write failed
+    const auto paint = [&id](int value){ std::memset(TextureDataPool::get(id)->at(0).getData(), value, 2); };
+    const uint32_t generation = TextureDataPool::generation(id);
+    queue.invalidate(mapPath);
+    paint(0x70);
+    settle();
+    EXPECT_EQ(firstByte(), 0x70) << "a Reimport took the stroke away";
+    EXPECT_EQ(TextureDataPool::generation(id), generation) << "the same pixels again: the strokes' undo steps stay valid";
+    queue.setViewFamily(TextureFamily::Web);
+    paint(0x71);
+    settle();
+    EXPECT_EQ(firstByte(), 0x71) << "another family took the stroke away";
+    queue.setViewFamily(TextureFamily::Desktop);
+    TerrainMapPersistence::get().beginStroke();
+    queue.invalidate(mapPath);
+    settle();
+    TerrainMapPersistence::get().endStroke();
+    EXPECT_EQ(firstByte(), 0x71) << "the stroke in progress went";
+    const std::string mapFile = project->resolveAssetPath(mapPath).string();
+    jasperengine::io::setAtomicFileFaultInjector([](std::string_view step, const fs::path& path){
+        const bool map = path.filename().string().find("terrain_edit_") != std::string::npos;
+        return step == "write" && map ? std::make_error_code(std::errc::io_error) : std::error_code();
+    });
+    // as a terrain that loaded it does: the strokes were made on this file
+    std::ifstream onDisk(file, std::ios::binary);
+    const std::string asLoaded((std::istreambuf_iterator<char>(onDisk)), std::istreambuf_iterator<char>());
+    onDisk.close();
+    TerrainMapFileWriter::get().noteFile(mapFile, {reinterpret_cast<const uint8_t*>(asLoaded.data()), asLoaded.size()});
+    TerrainMapFileWriter::get().enqueue(mapFile, side, side, 1, 2, std::vector<unsigned char>(side * side * 2, 0x71));
+    queue.invalidate(mapPath);
+    settle();
+    jasperengine::io::setAtomicFileFaultInjector(nullptr);
+    EXPECT_EQ(firstByte(), 0x71) << "the stroke that could not be written went";
+    ASSERT_TRUE(TerrainMapFileWriter::get().flushAll());
+    // with nothing unwritten, Reimport shows what another program made of the file
+    ASSERT_TRUE(writeGray16Png(file, side, side, written.data(), written.size()));
+    queue.invalidate(mapPath);
+    EXPECT_EQ(firstByte(), 0x60);
+
+    // a build cooks the file as it is now, whatever was cooked before
+    TextureCookCache empty;
+    empty.open(scratch.path / "empty-cache", "", 1ull << 32);
+    ASSERT_TRUE(TextureCooker::plan(queue.getCache(), build, newer, why)) << why;
+    ASSERT_TRUE(TextureCooker::plan(empty, build, fresh, why)) << why;
+    empty.close();
+    EXPECT_NE(newer.key, older.key);
+    EXPECT_EQ(newer.key, fresh.key);
+
+    queue.attach(nullptr);
+    TextureDataPool::remove(id);
+    Engine::setAsyncLoading(asyncLoading);
+    SystemTestAccess::swap(previousSystem);
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::initialize(jobs::Config{});
+    AssetIOService::instance().start();
+    closeProject(*project);
 }
 
 }  // namespace TextureCookTest_cpp

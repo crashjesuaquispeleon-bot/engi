@@ -1,7 +1,8 @@
 """W4 docs: jasper://guide and jasper://docs/* resources, the project resources, engine API search,
 prompts; and the docs gate of docs/mcp/TOOLS.md (S31 R22): `gen_tool_docs.py --check` passes on
 the committed file and fails after a description edit that was not regenerated (red control), the
-header names the editor version, each tool shows its group and the sections follow _meta modules."""
+header names the editor but not its version (a commit: every regeneration would rewrite the line and
+branches would conflict on it), each tool shows its group and the sections follow _meta modules."""
 
 import asyncio
 import os
@@ -9,6 +10,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from mcp.shared.exceptions import MCPError
 
@@ -60,8 +62,24 @@ async def test_read_docs(ed: Editor):
     ed.check("RegisterEngineEvent" in await read_text(ed, events), "lua-api section content")
     listed = {str(r.uri) for r in (await ed.session.list_resources()).resources}
     ed.check(all(u in listed for u in sections), "sections are listed resources")
-    hits = await ed.call("search_engine_api", query="RegisterEngineEvent", max_results=1)
-    ed.check(any(h["doc"].startswith("jasper://docs/lua-api/") for h in hits["docs"]), f"doc hits point at sections: {hits['docs']!r}")
+    # a symbol's own reference comes before the guides that only name it: in a window of one, too
+    # (guides ahead of lua-api by name mention RegisterEngineEvent in examples)
+    one = (await ed.call("search_engine_api", query="RegisterEngineEvent", max_doc_results=1))["docs"]
+    ed.check(len(one) == 1 and one[0]["doc"] == events and "RegisterEngineEvent(" in one[0]["text"] and "tag" in one[0]["text"],
+             f"the defining row first: {one!r}")
+    # The symbol limit leaves room for guides in the default documentation window.
+    window = (await ed.call("search_engine_api", query="RegisterEngineEvent", max_results=1))["docs"]
+    ed.check(window and window[0]["doc"] == events and window[0]["text"] == one[0]["text"],
+             f"the reference leads the window: {window!r}")
+    ed.check(any(not h["doc"].startswith("jasper://docs/lua-api") for h in window), f"guides still follow: {window!r}")
+    # several words: a line that defines one of them (and holds them all) leads, a reference's first
+    both = (await ed.call("search_engine_api", query="Input getKey", max_doc_results=3))["docs"]
+    ed.check(both[0]["doc"].startswith("jasper://docs/lua-api") and "Input.getKey(" in both[0]["text"],
+             f"getKey's reference row first: {both!r}")
+    # nothing defines a prose word: the order stays the docs' (by name), as before
+    prose = (await ed.call("search_engine_api", query="however", max_doc_results=40))["docs"]
+    names = [h["doc"].removeprefix("jasper://docs/").split("/")[0] for h in prose]
+    ed.check(len(set(names)) >= 2 and names == sorted(names), f"prose hits keep the docs' order: {names!r}")
     try:
         await ed.session.read_resource("jasper://docs/nope")
     except MCPError as e:
@@ -167,11 +185,14 @@ async def run_gen_check(out: Path) -> tuple[int, str]:
 
 
 async def test_tool_docs_current(ed: Editor):
+    tools = await ed.tools(groups="all")
+    info, protocol = ed.init_result.server_info, ed.init_result.protocol_version
+    text = gen_tool_docs.render(tools, info, protocol)
+    other = gen_tool_docs.render(tools, SimpleNamespace(name=info.name, version=info.version + "-other"), protocol)
+    ed.check(text == other, f"the editor version is not in the file: {text.splitlines()[2]}")
+    ed.check(f"of jasperengine-editor (protocol {protocol})" in text.splitlines()[2], "the header names the editor and the protocol")
     code, out = await run_gen_check(TOOLS_MD)
     ed.check(code == 0, f"docs/mcp/TOOLS.md is stale: regenerate it with tools/mcp/gen_tool_docs.py\n{out[-2000:]}")
-    text = gen_tool_docs.render(await ed.tools(groups="all"), ed.init_result.server_info, ed.init_result.protocol_version)
-    version = ed.init_result.server_info.version
-    ed.check(f"jasperengine-editor {version} (protocol" in text.splitlines()[2], f"the header names the version {version}")
     ed.check("Group: `core`" in text and "## Core" in text and "## HTML/CSS UI" in text, "groups and _meta sections")
 
 
@@ -187,11 +208,6 @@ async def test_tool_docs_red_control(ed: Editor):
         copy.write_text(text.replace(description, description + " Changed."), encoding="utf-8")
         code, out = await run_gen_check(copy)
         ed.check(code == 1 and "is stale" in out and "Changed." in out, f"a stale file fails --check: {code}\n{out[-1500:]}")
-        # the version in the header alone is not staleness
-        lines = text.splitlines(keepends=True)
-        lines[2] = lines[2].replace(" (protocol", "-other-version (protocol", 1)
-        copy.write_text("".join(lines), encoding="utf-8")
-        ed.check(gen_tool_docs.stale_diff(copy, text) == [], "a different version in the header is not stale")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

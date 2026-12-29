@@ -30,9 +30,15 @@
 #include "component/FluidSimulationComponent.h"
 #include "component/FogComponent.h"
 #include "component/FogZoneComponent.h"
+#include "component/PostProcessingVolumeComponent.h"
+#include "component/LaunchPadComponent.h"
+#include "component/EffectorComponents.h"
 #include "component/AudioListenerComponent.h"
 #include "component/AudioReverbZoneComponent.h"
+#include "component/LightProbeGroupComponent.h"
+#include "component/AmbienceZoneComponent.h"
 #include "component/VisualEffectComponent.h"
+#include "component/WorldMarkerComponent.h"
 #include "component/ForceFieldComponent.h"
 #include "component/ImageComponent.h"
 #include "component/InputFieldComponent.h"
@@ -89,6 +95,7 @@
 #include "component/ScaleTweenComponent.h"
 #include "component/ScriptComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/ShadowCaster2DComponent.h"
 #include "component/SkyboxComponent.h"
 #include "component/SplineAnimateComponent.h"
@@ -101,6 +108,7 @@
 #include "component/TerrainWorldComponent.h"
 #include "component/TextComponent.h"
 #include "component/TextEffectComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/TilemapComponent.h"
 #include "component/TrailRendererComponent.h"
 #include "component/Transform.h"
@@ -116,6 +124,7 @@
 #include "component/WaterWakeComponent.h"
 #include "component/WheelColliderComponent.h"
 #include "component/VehicleDrivetrainComponent.h"
+#include "component/SpringBonesComponent.h"
 #include "script/AsyncOwner.h"
 
 #include <algorithm>
@@ -167,6 +176,7 @@ EntityRegistry::EntityRegistry() {
     registerComponent<PanelComponent>(ComponentOrder::Insertion, "PanelComponent");
     registerComponent<ScrollbarComponent>(ComponentOrder::Insertion, "ScrollbarComponent");
     registerComponent<ProgressbarComponent>(ComponentOrder::Insertion, "ProgressbarComponent");
+    registerComponent<SliderComponent>(ComponentOrder::Insertion, "SliderComponent");
     registerComponent<InputFieldComponent>(ComponentOrder::Insertion, "InputFieldComponent");
     registerComponent<MeshPolygonComponent>(ComponentOrder::Insertion, "MeshPolygonComponent");
     registerComponent<PolygonComponent>(ComponentOrder::Hierarchy, "PolygonComponent");
@@ -283,6 +293,25 @@ EntityRegistry::EntityRegistry() {
     registerComponent<MapImportComponent>(ComponentOrder::Insertion, "MapImportComponent");
     // docs/specs/VFX-visual-effects.md R24, R104: appended, so no ComponentType moves (registered without the module too)
     registerComponent<VisualEffectComponent>(ComponentOrder::Insertion, "VisualEffectComponent");
+    // docs/specs/baked-probes-and-indirect.md R11: appended, so no ComponentType moves
+    registerComponent<LightProbeGroupComponent>(ComponentOrder::Insertion, "LightProbeGroupComponent");
+    // skeleton-sharing-spring-bones-variations.md R17: appended, so no ComponentType moves
+    registerComponent<SpringBonesComponent>(ComponentOrder::Insertion, "SpringBonesComponent");
+    // docs/specs/ambience-zones.md R7: appended, so no ComponentType moves (registered without the sound layer too)
+    registerComponent<AmbienceZoneComponent>(ComponentOrder::Insertion, "AmbienceZoneComponent");
+    // indicators-camera-avoidance-stick-response R8: appended, so no ComponentType moves
+    registerComponent<WorldMarkerComponent>(ComponentOrder::Insertion, "WorldMarkerComponent");
+    // docs/specs/scene-rendering-controls.md R1, R14: appended, so no ComponentType moves
+    registerComponent<PostProcessingVolumeComponent>(ComponentOrder::Insertion, "PostProcessingVolumeComponent");
+    // docs/specs/physics-gameplay-volumes.md: appended, so no ComponentType moves
+    registerComponent<LaunchPadComponent>(ComponentOrder::Insertion, "LaunchPadComponent");
+    registerComponent<LaunchPad2DComponent>(ComponentOrder::Insertion, "LaunchPad2DComponent");
+    registerComponent<AreaEffectorComponent>(ComponentOrder::Insertion, "AreaEffectorComponent");
+    registerComponent<AreaEffector2DComponent>(ComponentOrder::Insertion, "AreaEffector2DComponent");
+    registerComponent<SurfaceEffectorComponent>(ComponentOrder::Insertion, "SurfaceEffectorComponent");
+    registerComponent<SurfaceEffector2DComponent>(ComponentOrder::Insertion, "SurfaceEffector2DComponent");
+    // docs/specs/S107-text-mesh.md: appended, so no ComponentType moves
+    registerComponent<TextMeshComponent>(ComponentOrder::Insertion, "TextMeshComponent");
     // complete: markChangedComponent may look into it
     std::lock_guard<std::mutex> lock(liveRegistriesMutex());
     liveRegistries().push_back(this);
@@ -780,14 +809,64 @@ const std::string& EntityRegistry::getEntityNameRef(Entity entity) const {
     return entityManager.getNameRef(entity);
 }
 
+namespace {
+    // the lowest-id entity whose path below 'root' is 'path' (a name with '/'), NULL_ENTITY when none
+    Entity findEntityAtPath(const EntityRegistry& registry, const EntityManager& names, const std::string& path, Entity root) {
+        const size_t slash = path.rfind('/');
+        if (slash + 1 >= path.size()) {
+            return NULL_ENTITY; // "A/", "/": no name to find
+        }
+        return names.findByName(path.substr(slash + 1), [&registry, &path, root](Entity entity){
+            return registry.matchesEntityPath(entity, path, root);
+        });
+    }
+}
+
+// a name some entity has wins over a path: an entity named "A/B" (saved before paths) is still found
 Entity EntityRegistry::findEntity(const std::string& name) const {
-    return entityManager.findByName(name);
+    const Entity found = entityManager.findByName(name);
+    if (found != NULL_ENTITY || name.find('/') == std::string::npos) {
+        return found;
+    }
+    return findEntityAtPath(*this, entityManager, name, NULL_ENTITY);
 }
 
 Entity EntityRegistry::findEntity(const std::string& name, Entity parent) const {
-    return entityManager.findByName(name, [this, parent](Entity entity){
+    const Entity found = entityManager.findByName(name, [this, parent](Entity entity){
         return isParentOf(parent, entity);
     });
+    if (found != NULL_ENTITY || parent == NULL_ENTITY || name.find('/') == std::string::npos) {
+        return found;
+    }
+    return findEntityAtPath(*this, entityManager, name, parent);
+}
+
+bool EntityRegistry::matchesEntityPath(Entity entity, std::string_view path, Entity root) const {
+    const bool fromRoot = !path.empty() && path.front() == '/';
+    if (fromRoot) {
+        path.remove_prefix(1);
+    }
+    // the names from the last one up, each against the next ancestor
+    Entity current = entity;
+    size_t end = path.size();
+    while (true) {
+        const size_t slash = end == 0 ? std::string_view::npos : path.rfind('/', end - 1);
+        const size_t begin = slash == std::string_view::npos ? 0 : slash + 1;
+        if (current == NULL_ENTITY || current == root || !isEntityCreated(current) ||
+                std::string_view(getEntityNameRef(current)) != path.substr(begin, end - begin)) {
+            return false;
+        }
+        const Transform* transform = componentManager.findComponent<Transform>(current);
+        current = transform ? transform->parent : NULL_ENTITY;
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        end = slash;
+    }
+    if (fromRoot) {
+        return current == root;
+    }
+    return root == NULL_ENTITY || current == root || (current != NULL_ENTITY && isParentOf(root, current));
 }
 
 void EntityRegistry::setEntityActive(Entity entity, bool active) {
@@ -897,6 +976,9 @@ Entity EntityRegistry::findOldestParent(Entity entity){
 
     size_t index = transforms->getIndex(entity);
     Entity lastParent = transforms->getComponentFromIndex(index).parent;
+    // a root is its own oldest parent (the walk below would end on whatever entity is first)
+    if (lastParent == NULL_ENTITY)
+        return entity;
 
     for (int i = index - 1; i >= 0; i--){
         entity = transforms->getEntity(i);

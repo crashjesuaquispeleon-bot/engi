@@ -20,6 +20,7 @@
 #include "App.h"
 #include "AppSettings.h"
 #include "Catalog.h"
+#include "Engine.h"
 #include "Project.h"
 #include "SceneSettings.h"
 #include "component/ParticleSystemComponent.h"
@@ -32,6 +33,7 @@
 #include "mcp/McpRefs.h"
 #include "mcp/McpRegistry.h"
 #include "mcp/McpSchema.h"
+#include "mcp/McpValues.h"
 #include "math/CurveJson.h"
 #include "particles/ParticleEffectCodec.h"
 #include "recorder/InputCapture.h"
@@ -53,6 +55,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <future>
 
 namespace jasperengine::editor::mcp {
@@ -156,12 +159,26 @@ void recordGameTool(const CallPtr& call) {
     }
     recorder::Settings settings = ctx.app().getRecorderWindow().settings();
     const std::string format = args.value("format", std::string("png"));
-    settings.kind = format == "png" ? recorder::Kind::ImageSequence : recorder::Kind::Movie;
+    settings.kind = format == "png" || format == "exr" ? recorder::Kind::ImageSequence : recorder::Kind::Movie;
+    settings.imageFormat = format == "exr" ? recorder::ImageFormat::Exr : recorder::ImageFormat::Png;
     settings.format = format == "mov" ? recorder::Format::Mov : recorder::Format::Mp4;
     const std::string quality = args.value("quality", std::string("high"));
     settings.quality = quality == "low" ? recorder::Quality::Low : (quality == "medium" ? recorder::Quality::Medium : recorder::Quality::High);
+    settings.encoder = args.value("encoder", std::string("auto"));
+    settings.constantQuality = std::clamp(args.value("constant_quality", 0), 0, recorder::kMaxConstantQuality);
+    settings.chroma = args.value("chroma", std::string("420")) == "444" ? recorder::Chroma::Yuv444 : recorder::Chroma::Yuv420;
+    const bool h264 = format == "mp4" && FileUtils::pathFromUtf8(args.value("output", std::string())).extension() != ".mov";
+    if (!h264 && (settings.encoder != "auto" || settings.constantQuality > 0 || settings.chroma != recorder::Chroma::Yuv420)) {
+        call->fail("encoder, constant_quality and chroma are an MP4's: set format \"mp4\" (mov is ProRes 422 HQ).");
+        return;
+    }
     const int askedFps = args.value("fps", 30);
-    settings.frameRate = std::clamp(askedFps, recorder::kMinFrameRate, recorder::kMaxFrameRate);
+    settings.frameRate = std::clamp(askedFps, recorder::kMinFrameRate, recorder::maxFrameRate(settings.kind));
+    const int askedSamples = args.value("samples", 1);
+    settings.samples = std::clamp(askedSamples, 1, recorder::kMaxSamples);
+    const float askedShutter = args.value("shutter", 0.5f);
+    settings.shutter = std::clamp(askedShutter, recorder::kMinShutter, 1.0f);
+    settings.subPixelJitter = args.value("jitter", false);
     settings.captureAudio = args.value("audio", false);
     settings.exitPlayMode = args.value("exit_play", true);
     settings.recordOnPlay = false;
@@ -195,6 +212,14 @@ void recordGameTool(const CallPtr& call) {
                    ": give input (a .input.json).");
         return;
     }
+    if (settings.samples <= 1 && (args.contains("shutter") || settings.subPixelJitter)) {
+        call->fail("shutter and jitter are of the sub-frames averaged: give samples (2 or more).");
+        return;
+    }
+    if (hasInput && settings.samples > 1) {
+        call->fail("An input file replays one game frame per recorded frame: record it without samples.");
+        return;
+    }
     if (hasInput) {
         recordGameWithInput(call, settings, format);
         return;
@@ -203,7 +228,20 @@ void recordGameTool(const CallPtr& call) {
     std::vector<JobFallback> clamped;
     if (askedFps != settings.frameRate) {
         clamped.push_back({"frame_rate", std::to_string(askedFps), std::to_string(settings.frameRate),
-                           "the Recorder records " + std::to_string(recorder::kMinFrameRate) + "-" + std::to_string(recorder::kMaxFrameRate) + " fps"});
+                           "the Recorder records " + std::to_string(recorder::kMinFrameRate) + "-" + std::to_string(recorder::maxFrameRate(settings.kind)) + " fps" + (settings.kind == recorder::Kind::Movie ? " in a movie" : "")});
+    }
+    if (askedSamples > settings.samples) {
+        clamped.push_back({"samples", std::to_string(askedSamples), std::to_string(settings.samples),
+                           "the Recorder averages up to " + std::to_string(recorder::kMaxSamples) + " game frames"});
+    }
+    if (askedShutter != settings.shutter) {
+        const auto decimals = [](float value) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%.4g", static_cast<double>(value));
+            return std::string(text);
+        };
+        clamped.push_back({"shutter", decimals(askedShutter), decimals(settings.shutter),
+                           "the shutter is open for " + decimals(recorder::kMinShutter) + "-1 of the frame"});
     }
     if (settings.resolution == recorder::Resolution::Custom &&
         (args.value("width", 1920) != settings.customWidth || args.value("height", 1080) != settings.customHeight)) {
@@ -241,16 +279,26 @@ void recordGameTool(const CallPtr& call) {
     JobPtr job = ctx.jobs().create("record", "Record " + std::to_string(frames) + " frame(s) to " + format);
     // S99 R13: frames x the output size, corrected by this project's last recordings of the format
     const int outputWidth = session.outputWidth(), outputHeight = session.outputHeight();
-    job->estimateFor(ctx.project()->getProjectPath(), "record_game:" + format,
-                     jobmodel::recordSeconds(frames, outputWidth, outputHeight, settings.kind == recorder::Kind::Movie),
+    job->estimateFor(ctx.project()->getProjectPath(), "record_game:" + format + (settings.samples > 1 ? ":samples" : ""),
+                     jobmodel::recordSeconds(frames, outputWidth, outputHeight, settings.kind == recorder::Kind::Movie, settings.samples),
                      recorder::estimateRecordingBytes(session.settings(), outputWidth, outputHeight, frames));
     for (const JobFallback& fallback : clamped) job->addFallback(fallback);
     job->setCancelHandler([]() { recorder::RecorderSession::get().stop(); });
+    // the take of a scene with no camera rendering (the Background Color and the UI alone): said in `next`
+    auto noCamera = std::make_shared<std::string>();
+    Project* project = ctx.project();
     // get_job's progress: the frames recorded of those asked for
-    session.setOnProgress([job, frames](int64_t recorded) {
+    session.setOnProgress([job, frames, noCamera, project](int64_t recorded) {
         job->setProgress(std::min(1.0, (double)recorded / (double)frames), std::to_string(recorded) + " of " + std::to_string(frames) + " frames");
+        const uint32_t playing = project->getPlaySessionSceneId();
+        if (noCamera->empty() && playing != NULL_PROJECT_SCENE && project->isNoCameraRendering(playing))
+            *noCamera = McpValues::noCameraNext(project->getScene(playing));
     });
-    session.setOnFinished([job, settings](const recorder::Result& result) {
+    session.setOnWaiting([job, frames](int64_t recorded, const std::string& loading) {
+        job->setProgress(std::min(1.0, (double)recorded / (double)frames),
+                         std::to_string(recorded) + " of " + std::to_string(frames) + " frames, waiting for " + loading);
+    });
+    session.setOnFinished([job, settings, noCamera](const recorder::Result& result) {
         for (const recorder::Result::Downgrade& d : result.downgrades) job->addFallback({d.step, d.from, d.to, d.reason});
         Json data = result.sidecarJson();
         Json files = Json::array();
@@ -275,6 +323,11 @@ void recordGameTool(const CallPtr& call) {
         }
         if (result.ok) {
             std::string message = "Recorded " + std::to_string(result.frames) + " frames to " + output + ".";
+            if (!result.leftOut.empty()) {
+                message += " Not in the EXR files: ";
+                for (size_t i = 0; i < result.leftOut.size(); i++) message += (i ? "; " : "") + result.leftOut[i];
+                message += ".";
+            }
             if (!result.requested.empty()) {
                 // in the text and `next`: a pipeline reading the name it asked for would read the old take
                 const std::string requested = FileUtils::pathToGenericUtf8(result.requested);
@@ -295,6 +348,8 @@ void recordGameTool(const CallPtr& call) {
                 const std::string next = errors + ". Check the frames, read_console for the rest.";
                 data["next"] = data.contains("next") ? data["next"].get<std::string>() + " " + next : next;
             }
+            if (!noCamera->empty())
+                data["next"] = data.contains("next") ? data["next"].get<std::string>() + " " + *noCamera : *noCamera;
             job->succeed(message, data);
             return;
         }
@@ -322,7 +377,7 @@ void sampleViewColorNow(const CallPtr& call);
 // the pixel of a frame drawn with every shader and pipeline created (S32) and every texture
 // loaded: it waits for them as screenshot does (up to 30 s), then fails naming them
 void sampleViewColorTool(const CallPtr& call) {
-    auto idle = []() { return SystemRender::isGpuCreationIdle() && TextureDataPool::getLoadingCount() == 0; };
+    auto idle = []() { return Engine::isSettledForCapture(); };
     if (idle()) {
         sampleViewColorNow(call);
         return;
@@ -331,11 +386,11 @@ void sampleViewColorTool(const CallPtr& call) {
     call->waitUntil(idle, 30000, [call](bool timedOut) {
         if (timedOut) {
             std::string pending = SystemRender::isGpuCreationIdle() ? "" : "shaders or pipelines being made";
-            if (const size_t textures = TextureDataPool::getLoadingCount()) {
-                std::string list;
-                for (const std::string& id : TextureDataPool::getLoadingIds(8)) list += (list.empty() ? "" : ", ") + id;
-                pending += (pending.empty() ? "" : "; ") + std::to_string(textures) + " texture load(s): " + list;
-            }
+            if (const std::string textures = TextureDataPool::describeLoading(8, true); !textures.empty())
+                pending += (pending.empty() ? "" : "; ") + textures;
+            std::string cooks;
+            if (TextureDataPool::getPendingReplacementCount(&cooks) > 0)
+                pending += (pending.empty() ? "" : "; ") + cooks;
             call->fail("No colour sampled: still loading after 30 s (a stand-in is never sampled): " + pending + ". Retry.");
             return;
         }
@@ -580,7 +635,7 @@ void evaluateCurveTool(const CallPtr& call) {
         // a particle effect field by its keyed path ("sizeOverLifetime.size", "main.startColor")
         const ParticleSystemComponent* particles = scene->scene->findComponent<ParticleSystemComponent>(entity);
         particles::ParticleEffectDocument document;
-        if (!particles || !ParticleEffectEdit::read(*particles, document, nullptr)) {
+        if (!particles || !ParticleEffectEdit::read(scene->scene, entity, document, nullptr)) {
             call->fail("The GameObject's effect cannot be read (get_particle_effect shows why).");
             return;
         }
@@ -862,22 +917,28 @@ void registerEditorToolsTools(McpRegistry& registry) {
         tool.name = "record_game";
         tool.title = "Record Game";
         tool.description =
-            "The Recorder as a job: enters Play when needed and records the Game view from start_frame at a fixed fps "
-            "to a PNG sequence or an MP4 (H.264) / MOV (ProRes). cancel_job stops and finalises. "
+            "A job: enters Play when needed and records the Game view from start_frame at a fixed fps "
+            "to a PNG or EXR (linear HDR, no post-processing) sequence, an MP4 (H.264) or a MOV (ProRes). cancel_job stops and finalises. "
             "input: replays a .input.json, a new session per run; shots: only its shot steps.";
         tool.inputSchema = object({
-            {"frames", integer("Frames to record.", 1, 100000)},
+            {"frames", integer("", 1, 100000)},
             {"seconds", number("Or game seconds (frames = seconds x fps).")},
             {"start_frame", withDefault(integer("Frame 0: Play's first.", 0, 1000000), 0)},
-            {"fps", withDefault(integer("", 1, 240), 30)},
+            {"fps", withDefault(integer("", 1, recorder::kMaxSequenceFrameRate), 30)},
+            {"samples", withDefault(integer("", 1, recorder::kMaxSamples), 1)},
+            {"shutter", withDefault(number("", 0.01, 1), 0.5)},
+            {"jitter", boolean("")},
             {"width", integer("", 16, 8192)},
             {"height", integer("", 16, 8192)},
-            {"format", withDefault(stringEnum("", {"png", "mp4", "mov", "shots"}), "png")},
+            {"format", withDefault(stringEnum("", {"png", "exr", "mp4", "mov", "shots"}), "png")},
             {"input", string("")},
             {"resolutions", array(Json{{"type", "string"}}, "A run per WxH.")},
             {"quality", withDefault(stringEnum("", {"low", "medium", "high"}), "high")},
+            {"encoder", withDefault(string("mp4: e.g. h264_nvenc (GPU)."), "auto")},
+            {"constant_quality", integer("mp4: CRF/CQ.", 1, recorder::kMaxConstantQuality)},
+            {"chroma", withDefault(stringEnum("", {"420", "444"}), "420")},
             {"audio", withDefault(boolean("Movies; from Play's start."), false)},
-            {"output", string("png: a folder; movie: a file.")},
+            {"output", string("Movie: a file; else a folder.")},
             {"exit_play", withDefault(boolean(""), true)},
             {"overwrite", withDefault(boolean(""), false)},
             {"shadows_debug_view", withDefault(stringEnum("", {"none", "shadow_factor", "cascades"}), "none")},

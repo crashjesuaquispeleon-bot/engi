@@ -5,6 +5,7 @@
 #include "pixelart/PixelColor.h"
 
 #include "audio/AudioMixer.h"
+#include "audio/Microphone.h"
 #include "pool/SoundPool.h"
 #include "subsystem/AudioSystem.h"
 
@@ -116,7 +117,7 @@ json PlayerConfig::toJson() const {
         out["scenes"].push_back({{"id", scene.id}, {"name", scene.name}, {"file", scene.file}, {"involved", scene.involved}, {"active", scene.active}});
     out["prefabs"] = json::array();
     for (const GamePrefab& prefab : prefabs)
-        out["prefabs"].push_back({{"id", prefab.id}, {"name", prefab.name}, {"guid", prefab.guid}, {"file", prefab.file}});
+        out["prefabs"].push_back({{"guid", prefab.guid}, {"name", prefab.name}, {"file", prefab.file}});
     out["window"] = {{"mode", kWindowModes[std::clamp(windowMode, 0, 2)]}, {"width", windowWidth}, {"height", windowHeight},
                      {"resizable", resizable}, {"title", title}, {"vsync", vsync}, {"icon", icon}, {"storageId", storageId}};
     out["canvas"] = {{"width", canvasWidth}, {"height", canvasHeight}, {"scaling", nameOf(kScaling, scaling)},
@@ -125,11 +126,17 @@ json PlayerConfig::toJson() const {
     // written only when Point, so a bilinear game's config is what it was before S42
     if (defaultFilterPoint)
         out["canvas"]["defaultFilterMode"] = "point";
+    // written only when set, so a game without one has the config it had
+    if (!uiDefaultFont.empty())
+        out["ui"] = {{"defaultFont", uiDefaultFont}};
     out["loading"] = {{"scene", loadingScene}, {"delay", loadingDelay}, {"timeout", loadingTimeout}, {"async", asyncLoading}};
     out["threading"] = {{"workers", threading.workers}, {"reservedFrameWorkers", threading.reservedFrameWorkers},
                         {"ioThreads", threading.ioThreads}, {"webPumpBudgetMs", threading.webPumpBudgetMs}};
     if (particleWorldBudget != 0)
         out["particleWorldBudget"] = particleWorldBudget;
+    // written only when changed: an older player reads the config it always read
+    if (maxDecals != 256)
+        out["maxDecals"] = maxDecals;
     if (vfxReduceFlashing != 1.0f)
         out["vfx"] = {{"reduceFlashing", vfxReduceFlashing}};
     out["atmosphereQuality"] = {nameOf(kAtmosphere, atmosphereQuality[0]), nameOf(kAtmosphere, atmosphereQuality[1]),
@@ -142,8 +149,12 @@ json PlayerConfig::toJson() const {
     if (simulateTouchFromMouse)
         out["input"]["simulateTouchFromMouse"] = true;
     // (only when set: a game at the defaults keeps its file)
-    if (fixedTimestep != PlayerConfig().fixedTimestep || maximumDeltaTime != PlayerConfig().maximumDeltaTime)
+    if (fixedTimestep != PlayerConfig().fixedTimestep || maximumDeltaTime != PlayerConfig().maximumDeltaTime || smoothStartFrames != 0) {
         out["time"] = {{"fixedTimestep", fixedTimestep}, {"maximumDeltaTime", maximumDeltaTime}};
+        if (smoothStartFrames != 0) out["time"]["smoothStartFrames"] = smoothStartFrames;
+    }
+    if (sharedScriptModules)
+        out["scripting"] = {{"sharedModules", true}};
     if (!localization.empty()) out["localization"] = localization;
     if (!shaderForkAssetsDir.empty()) out["shaderForkAssetsDir"] = shaderForkAssetsDir;
     if (gamepadCursor != GamepadCursorSettings()){
@@ -205,6 +216,9 @@ json PlayerConfig::toJson() const {
     // written only when off: an older player and a game.json without them read true
     if (!queriesHitTriggers3D) out["queries_hit_triggers_3d"] = false;
     if (!queriesHitTriggers2D) out["queries_hit_triggers_2d"] = false;
+    // written only when on: an older player and a game.json without them read off
+    if (newSceneContinuousChains) out["new_scene_continuous_chains"] = true;
+    if (newSceneContinuousPairs) out["new_scene_continuous_pairs"] = true;
     out["logging"] = {{"level", logLevel}, {"file", logFile}, {"backtrace", logBacktrace}};
     out["crash"] = {{"handler", crashHandler}, {"logTail", crashLogTail}, {"dumpWithHeap", crashDumpWithHeap},
                     {"hangWatchdog", hangWatchdog}, {"hangMs", hangMs}, {"webOverlay", crashWebOverlay},
@@ -212,6 +226,8 @@ json PlayerConfig::toJson() const {
     out["audio"] = {{"mixer", audioMixer}, {"maxRealVoices", audioMaxRealVoices}, {"maxVoices", audioMaxVoices},
                     {"sampleRate", audioSampleRate}, {"outputStage", audioOutputStage}, {"iosSessionCategory", audioIosSession}, {"seed", audioSeed},
                     {"musicGroup", audioMusicGroup}, {"unusedClipCacheMb", audioUnusedClipCacheMb}};
+    // written only when on: an older player and a game.json without it have no microphone
+    if (audioMicrophone) out["audio"]["microphone"] = true;
     if (!nativePlatformOnly.empty()) out["nativePlatformOnly"] = nativePlatformOnly;
     if (!nativePlatformOnlyByTarget.empty()) out["nativePlatformOnlyByTarget"] = nativePlatformOnlyByTarget;
     if (hasPlayerSettings) {
@@ -224,7 +240,8 @@ json PlayerConfig::toJson() const {
     // (each only when not the default: a game without them keeps its file)
     if (shaderCreation != ShaderCreationSettings()) {
         out["shaderCreation"] = {{"asyncCreation", shaderCreation.asyncCreation}, {"mainThreadBudgetMs", shaderCreation.mainThreadBudgetMs},
-                                 {"glWarmDraws", shaderCreation.glWarmDraws}, {"holdFirstSceneForWarmup", shaderCreation.holdFirstSceneForWarmup}};
+                                 {"glWarmDraws", shaderCreation.glWarmDraws}, {"holdFirstSceneForWarmup", shaderCreation.holdFirstSceneForWarmup},
+                                 {"cacheCompiledShaders", shaderCreation.cacheCompiledShaders}};
     }
     if (!gpuInstancing) out["gpuInstancing"] = false;
     if (!shaderGlobals.empty()) {
@@ -255,11 +272,15 @@ json PlayerConfig::toJson() const {
                         {"openOnError", debugOverlay.openOnError}, {"stats", nameOf(kStats, debugOverlay.stats)},
                         {"statsCorner", nameOf(kCorners, debugOverlay.statsCorner)}, {"logBufferSize", logBufferSize},
                         {"logStackTraces", nameOf(kStackTraces, logStackTraces)}};
+        // written away from their defaults only: an older player reads the rest as before
+        if (debugDrawMode != BuildMode::Development) out["debug"]["draw"] = nameOf(kBuildModes, debugDrawMode);
+        if (logEvents) out["debug"]["logEvents"] = true;
     }
     if (!buildProfile.empty()) out["buildProfile"] = buildProfile;
     if (!buildProfile.empty()) out["defines"] = defines;
     if (consoleCommands != "development") out["consoleCommands"] = consoleCommands;
     if (saveGame != savegame::SaveSettings()) out["saveGame"] = {{"backups", saveGame.backups}, {"maxSlotMiB", saveGame.maxSlotMiB}};
+    if (applyUpdates == ApplyUpdates::WhenMounted) out["bundles"] = {{"applyUpdates", "when_mounted"}};
     return out;
 }
 
@@ -276,6 +297,11 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
         }
         if (schema > SCHEMA_VERSION) {
             error = "game.json is schema " + std::to_string(schema) + ", this player reads " + std::to_string(SCHEMA_VERSION) +
+                    " (build the game with the editor of this player's version)";
+            return false;
+        }
+        if (schema < SCHEMA_VERSION) {
+            error = "game.json is schema " + std::to_string(schema) + " of an older editor, this player reads " + std::to_string(SCHEMA_VERSION) +
                     " (build the game with the editor of this player's version)";
             return false;
         }
@@ -297,10 +323,13 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
         }
         for (const json& prefab : in.value("prefabs", json::array())) {
             GamePrefab item;
-            item.id = prefab.at("id").get<uint32_t>();
+            item.guid = prefab.at("guid").get<std::string>();
             item.name = prefab.value("name", "");
-            item.guid = prefab.value("guid", "");
             item.file = prefab.at("file").get<std::string>();
+            if (item.guid.empty()) {
+                error = "game.json: prefab " + item.file + " has no guid";
+                return false;
+            }
             config.prefabs.push_back(std::move(item));
         }
         if (const auto window = in.find("window"); window != in.end()) {
@@ -323,6 +352,9 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             config.defaultFilterPoint = canvas->value("defaultFilterMode", std::string("bilinear")) == "point";
             config.bitmapTextCacheMiB = canvas->value("bitmapTextCacheMiB", 0);
         }
+        if (const auto ui = in.find("ui"); ui != in.end() && ui->is_object()) {
+            config.uiDefaultFont = ui->value("defaultFont", std::string());
+        }
         if (const auto loading = in.find("loading"); loading != in.end()) {
             config.loadingScene = loading->value("scene", 0u);
             config.loadingDelay = loading->value("delay", config.loadingDelay);
@@ -330,6 +362,7 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             config.asyncLoading = loading->value("async", config.asyncLoading);
         }
         config.particleWorldBudget = in.value("particleWorldBudget", config.particleWorldBudget);
+        config.maxDecals = in.value("maxDecals", config.maxDecals);
         if (const auto effects = in.find("vfx"); effects != in.end() && effects->is_object()) {
             const float reduce = effects->value("reduceFlashing", 1.0f);
             config.vfxReduceFlashing = std::isfinite(reduce) ? std::clamp(reduce, 0.0f, 1.0f) : 1.0f;
@@ -351,6 +384,10 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             for (size_t i = 0; i < 3 && i < foliage->size(); i++){
                 if ((*foliage)[i].is_number()) config.foliageDistanceScale[i] = (*foliage)[i].get<float>();
             }
+        }
+        if (const auto scripting = in.find("scripting"); scripting != in.end() && scripting->is_object()) {
+            const auto shared = scripting->find("sharedModules");
+            config.sharedScriptModules = shared != scripting->end() && shared->is_boolean() && shared->get<bool>();
         }
         if (const auto input = in.find("input"); input != in.end()) {
             config.inputDeadzone = input->value("deadzone", config.inputDeadzone);
@@ -380,6 +417,8 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             };
             config.fixedTimestep = seconds("fixedTimestep", config.fixedTimestep);
             config.maximumDeltaTime = seconds("maximumDeltaTime", config.maximumDeltaTime);
+            if (const auto frames = time->find("smoothStartFrames"); frames != time->end() && frames->is_number_integer())
+                config.smoothStartFrames = std::clamp(frames->get<int>(), 0, 1000);
         }
         if (const auto voxel = in.find("voxel"); voxel != in.end()) {
             config.voxelMaxDimension = voxel->value("maxDimension", 0);
@@ -479,6 +518,8 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
         for (size_t i = 0; i < collision2D.size() && i < config.collision2D.size(); i++) config.collision2D[i] = collision2D[i];
         config.queriesHitTriggers3D = in.value("queries_hit_triggers_3d", config.queriesHitTriggers3D);
         config.queriesHitTriggers2D = in.value("queries_hit_triggers_2d", config.queriesHitTriggers2D);
+        config.newSceneContinuousChains = in.value("new_scene_continuous_chains", config.newSceneContinuousChains);
+        config.newSceneContinuousPairs = in.value("new_scene_continuous_pairs", config.newSceneContinuousPairs);
         if (const auto logging = in.find("logging"); logging != in.end()) {
             config.logLevel = logging->value("level", "");
             config.logFile = logging->value("file", config.logFile);
@@ -506,6 +547,7 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             config.audioIosSession = audio->value("iosSessionCategory", config.audioIosSession);
             config.audioMusicGroup = audio->value("musicGroup", config.audioMusicGroup);
             config.audioUnusedClipCacheMb = audio->value("unusedClipCacheMb", config.audioUnusedClipCacheMb);
+            config.audioMicrophone = audio->value("microphone", config.audioMicrophone);
         }
         // absent (an older editor's game.json): development
         config.consoleCommands = in.value("consoleCommands", config.consoleCommands);
@@ -542,6 +584,7 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             config.shaderCreation.mainThreadBudgetMs = creation->value("mainThreadBudgetMs", config.shaderCreation.mainThreadBudgetMs);
             config.shaderCreation.glWarmDraws = creation->value("glWarmDraws", config.shaderCreation.glWarmDraws);
             config.shaderCreation.holdFirstSceneForWarmup = creation->value("holdFirstSceneForWarmup", config.shaderCreation.holdFirstSceneForWarmup);
+            config.shaderCreation.cacheCompiledShaders = creation->value("cacheCompiledShaders", config.shaderCreation.cacheCompiledShaders);
         }
         config.gpuInstancing = in.value("gpuInstancing", config.gpuInstancing);
         if (const auto globals = in.find("shaderGlobals"); globals != in.end() && globals->is_array()) {
@@ -582,6 +625,8 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
             config.hasDebugSettings = true;
             valueOf(kBuildModes, debug->value("overlay", std::string("development")), config.debugOverlayMode);
             valueOf(kBuildModes, debug->value("allowLua", std::string("development")), config.debugAllowLuaMode);
+            valueOf(kBuildModes, debug->value("draw", std::string("development")), config.debugDrawMode);
+            config.logEvents = debug->value("logEvents", false);
             DebugOverlaySettings& overlay = config.debugOverlay;
             overlay.toggleKey = debug->value("toggleKey", overlay.toggleKey);
             overlay.statsKey = debug->value("statsKey", overlay.statsKey);
@@ -599,6 +644,12 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
         if (const auto saveGame = in.find("saveGame"); saveGame != in.end() && saveGame->is_object()) {
             config.saveGame.backups = saveGame->value("backups", config.saveGame.backups);
             config.saveGame.maxSlotMiB = saveGame->value("maxSlotMiB", config.saveGame.maxSlotMiB);
+        }
+        // absent, or a value this player does not know: At Next Start, which changes nothing already loaded
+        if (const auto bundles = in.find("bundles"); bundles != in.end() && bundles->is_object()) {
+            const auto apply = bundles->find("applyUpdates");
+            if (apply != bundles->end() && apply->is_string() && apply->get<std::string>() == "when_mounted")
+                config.applyUpdates = ApplyUpdates::WhenMounted;
         }
         if (config.title.empty()) config.title = config.name;
         if (config.storageId.empty()) config.storageId = config.appId.empty() ? config.name : config.appId;
@@ -635,6 +686,7 @@ void applyAudio(const PlayerConfig& game) {
     if (!game.audioMixer.empty()) {
         AudioMixer::load(game.audioMixer);
     }
+    Microphone::setDeclared(game.audioMicrophone);
 }
 
 const GameScene* PlayerConfig::findScene(uint32_t id) const {

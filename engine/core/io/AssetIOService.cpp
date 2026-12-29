@@ -12,12 +12,17 @@
 // and fires onFailure instead.
 
 #include "AssetIOService.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/support/AssetIORetryClock.h"
+#endif
 
 #include "Log.h"
 #include "io/Data.h"
 #include "io/File.h"
 #include "io/FileData.h"
+#include "jobs/JobSystem.h"
 #include "jobs/detail/Scheduler.h"
+#include "profiler/LoadTiming.h"
 #include "thread/ThreadUtil.h"
 #include "jobs/detail/TimedWait.h"
 
@@ -58,6 +63,10 @@ namespace jasperengine { namespace detail {
         bool rejected = false;
         // the gate a reader's slot comes from (set when the request is queued)
         jobs::BackgroundGate* gate = nullptr;
+        // the submitting thread's load context (docs/specs/profiler-attribution.md R10): whether
+        // the game asked for it outside a load, and the load it is part of
+        loadtiming::ReadContext loadContext;
+        bool hasLoadContext = false;
 
         // ExternalGate::help: a waiter runs the queued read itself
         static bool helpImpl(jobs::detail::ExternalGate* gate){
@@ -81,10 +90,11 @@ namespace{
     // a half-written or renamed file is retried for this long (S05 hot reload)
     constexpr double kRetryWindowMs = 200.0;
     constexpr int kRetrySleepMs = 10;
-    // the test hooks (setRetryHookForTesting, setRetryWindowForTesting): read on the retry path only
+#ifdef JASPERENGINE_TEST_RECEIPTS
     std::mutex retryHookMutex;
     std::function<void(const std::string&)> retryHook;
-    std::atomic<int> retryWindowForTestingMs{0};
+    std::function<void(int)> retryWait;
+#endif
 
     jobs::detail::Scheduler* schedulerOf(jobs::JobSystem* system){
         return system->getScheduler();
@@ -189,10 +199,38 @@ void jasperengine::detail::ioTakeBytes(IoRequest* request, std::vector<uint8_t>&
     }
     if (request->rejected)
         throw AssetIOError("Asset read rejected: AssetIOService not running: " + request->request.path);
-    // no reader threads: the read is part of the continuation
+    // no reader threads: the read is part of the continuation, whose CancelToken readFile polls
     std::string error;
+#if JASPERENGINE_PROFILER
+    const bool timed = loadtiming::isRecording();
+    const uint64_t start = timed ? loadtiming::nowNs() : 0;
+#endif
     if (!AssetIOService::readFile(request->request.path, request->request.offset, request->request.size, bytes, error))
         throw AssetIOError(error);
+#if JASPERENGINE_PROFILER
+    if (timed){
+        const double ms = (double)(loadtiming::nowNs() - start) / 1.0e6;
+        loadtiming::noteRead(request->request.path.c_str(), bytes.size(), start, ms, jobs::isMainThread() ? ms : 0.0, true, request->loadContext);
+    }
+#endif
+}
+
+bool jasperengine::detail::ioContinuationBegin(IoRequest* request){
+#if JASPERENGINE_PROFILER
+    if (request && request->hasLoadContext){
+        loadtiming::pushInheritedContext(request->loadContext);
+        return true;
+    }
+#else
+    (void)request;
+#endif
+    return false;
+}
+
+void jasperengine::detail::ioContinuationEnd(){
+#if JASPERENGINE_PROFILER
+    loadtiming::popInheritedContext();
+#endif
 }
 
 void jasperengine::detail::ioPublish(AssetIOService* service, IoRequest* io, jobs::detail::TaskState* task){
@@ -209,6 +247,12 @@ void jasperengine::detail::ioPublish(AssetIOService* service, IoRequest* io, job
         service->system = &jobs::system();
     jobs::detail::Scheduler* scheduler = schedulerOf(service->system);
     io->id = service->nextId.fetch_add(1, std::memory_order_relaxed);
+#if JASPERENGINE_PROFILER
+    if (loadtiming::isRecording()){
+        io->loadContext = loadtiming::currentContext();
+        io->hasLoadContext = true;
+    }
+#endif
     bool gated = false;
     {
         std::lock_guard<std::mutex> lock(service->mutex);
@@ -431,7 +475,14 @@ bool AssetIOService::helpRead(IoRequest* io){
 }
 
 void AssetIOService::execute(IoRequest* io, bool holdsSlot){
-    (void)holdsSlot;
+#ifdef JASPERENGINE_EDITOR
+    // the read is the work of whoever asked for it (jobs::threadMark: the editor's Play trace)
+    struct ReadMark {
+        bool previous;
+        explicit ReadMark(bool mark): previous(jobs::setThreadMark(mark)) {}
+        ~ReadMark() { jobs::setThreadMark(previous); }
+    } readMark(io->task && (io->task->flags & jobs::detail::kFlagMarked));
+#endif
     if (io->isDead()){
         fail(io, AssetIOService::cancelledError(), true);
         return;
@@ -439,7 +490,12 @@ void AssetIOService::execute(IoRequest* io, bool holdsSlot){
     std::vector<uint8_t> data;
     std::string error;
     const auto start = std::chrono::steady_clock::now();
-    if (!readFile(io->request.path, io->request.offset, io->request.size, data, error)){
+    if (!readFile(io->request.path, io->request.offset, io->request.size, data, error, io)){
+        // cancelled during the retry window: a cancellation, not a read failure worth a log line
+        if (io->isDead()){
+            fail(io, AssetIOService::cancelledError(), true);
+            return;
+        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         Log::error("AssetIOService: read failed for %s after %.1f ms: %s", io->request.path.c_str(), ms, error.c_str());
         fail(io, error, false);
@@ -450,6 +506,19 @@ void AssetIOService::execute(IoRequest* io, bool holdsSlot){
         fail(io, AssetIOService::cancelledError(), true);
         return;
     }
+#if JASPERENGINE_PROFILER
+    // the asset read (docs/specs/profiler-attribution.md R9): a waiter that ran it on the main
+    // thread (helpRead, no reader slot) blocked the main thread the whole time
+    if (loadtiming::isRecording()){
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const uint64_t ns = loadtiming::nowNs();
+        const uint64_t startNs = ns > (uint64_t)(ms * 1.0e6) ? ns - (uint64_t)(ms * 1.0e6) : 0;
+        loadtiming::noteRead(io->request.path.c_str(), data.size(), startNs, ms, (!holdsSlot && jobs::isMainThread()) ? ms : 0.0, true,
+                             io->loadContext);
+    }
+#else
+    (void)holdsSlot;
+#endif
     io->bytes = std::move(data);
     io->hasBytes.store(true, std::memory_order_release);
     io->state.store((int)IoState::Done, std::memory_order_release);
@@ -556,10 +625,10 @@ AssetIOService::IOStats AssetIOService::stats() const{
     for (size_t level = 0; level < kIOPriorityCount; level++){
         result.queuedByPriority[level] = (uint32_t)queues[level].size();
         for (const IoRequest* io : queues[level])
-            result.inFlight.push_back({io->id, io->request.path, io->request.priority, false});
+            result.inFlight.push_back({io->id, io->request.path, io->request.priority, false, io->request.cancel.getState()});
     }
     for (const IoRequest* io : claimedReads)
-        result.inFlight.push_back({io->id, io->request.path, io->request.priority, true});
+        result.inFlight.push_back({io->id, io->request.path, io->request.priority, true, io->request.cancel.getState()});
     result.readers = (int)readers.size();
     result.inlineMode = inlineMode;
     result.running = running;
@@ -583,6 +652,13 @@ namespace{
 
 bool AssetIOService::readFile(const std::string& path, uint64_t offset, uint32_t size,
                               std::vector<uint8_t>& out, std::string& error){
+    return readFile(path, offset, size, out, error, nullptr);
+}
+
+bool AssetIOService::readFile(const std::string& path, uint64_t offset, uint32_t size,
+                              std::vector<uint8_t>& out, std::string& error, const IoRequest* io){
+    // the read is recorded once, by whoever asked the service (not again by Data::open)
+    const loadtiming::SuppressScope notAgain;
     out.clear();
     error.clear();
     if (size > 0){
@@ -610,6 +686,9 @@ bool AssetIOService::readFile(const std::string& path, uint64_t offset, uint32_t
 
     // a whole file: a half-written, truncated or renamed file is retried for a while
     const auto start = std::chrono::steady_clock::now();
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    int virtualMs = 0;
+#endif
     for (;;){
         std::unique_ptr<FileData> file;
         if (openRead(path, file)){
@@ -629,25 +708,44 @@ bool AssetIOService::readFile(const std::string& path, uint64_t offset, uint32_t
             error = "Failed to read file: " + path;
         }
         const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        const int windowForTesting = retryWindowForTestingMs.load(std::memory_order_relaxed);
-        if (elapsed >= (windowForTesting > 0 ? (double)windowForTesting : kRetryWindowMs))
-            return false;
+#ifdef JASPERENGINE_TEST_RECEIPTS
         std::function<void(const std::string&)> hook;
+        std::function<void(int)> wait;
         {
             std::lock_guard<std::mutex> lock(retryHookMutex);
             hook = retryHook;
+            wait = retryWait;
         }
+        if ((wait ? virtualMs : elapsed) >= kRetryWindowMs)
+            return false;
         if (hook)
             hook(path);
+#else
+        if (elapsed >= kRetryWindowMs)
+            return false;
+#endif
+        // the window waits for a file being replaced; a cancelled load waits for nothing. A queued
+        // request asks its own state: a waiter helping it may be a job with another CancelToken
+        if (io ? io->isDead() : jobs::cancelRequested()){
+            out.clear();
+            error = cancelledError();
+            return false;
+        }
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        if (wait){
+            wait(kRetrySleepMs);
+            virtualMs += kRetrySleepMs;
+            continue;
+        }
+#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(kRetrySleepMs));
     }
 }
 
-void AssetIOService::setRetryHookForTesting(std::function<void(const std::string& path)> hook){
+#ifdef JASPERENGINE_TEST_RECEIPTS
+void AssetIORetryClock::setRetryHooks(std::function<void(const std::string&)> retry, std::function<void(int)> wait){
     std::lock_guard<std::mutex> lock(retryHookMutex);
-    retryHook = std::move(hook);
+    retryHook = std::move(retry);
+    retryWait = std::move(wait);
 }
-
-void AssetIOService::setRetryWindowForTesting(int windowMs){
-    retryWindowForTestingMs.store(std::max(windowMs, 0), std::memory_order_relaxed);
-}
+#endif

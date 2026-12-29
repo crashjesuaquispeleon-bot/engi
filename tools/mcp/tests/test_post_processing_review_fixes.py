@@ -26,7 +26,6 @@ from htmlui_pixels import decode_png
 
 CI = True
 EDITOR = {"create": True, "name": "Post Processing Review Fixes"}
-TIMEOUT = 600
 
 STATE: dict = {}
 
@@ -61,7 +60,7 @@ def mean_rgb(png: bytes) -> tuple:
 
 
 async def shot(ed: Editor) -> bytes:
-    await ed.call("wait", frames=20)
+    # The screenshot waits for the refreshed assets and a current Game view.
     r = await ed.call_raw("screenshot", {"view": "game", "scene": STATE["sid"]}, timeout=300)
     ed.check(not r.is_error and r.images, f"no game screenshot: {r.text[:300]}")
     return r.images[0][0]
@@ -75,6 +74,9 @@ async def setup(ed: Editor):
     ed.require_tools("create_scene", "create_entity", "save_scene", "set_scene_settings", "get_scene_settings")
     made = await ed.call("create_scene", name="ReviewFixes", type="3d")
     STATE["sid"] = made["scene"]["id"]
+    # a camera of its own, at the Scene view's start pose (no-camera spec)
+    await ed.call("create_entity", scene=STATE["sid"], type="camera", name="Main Camera", position=[10, 4, 10], select=False,
+                  values={"camera": {"target": [0, 0, 0], "near": 0.3, "far": 4000}})
     await ed.call("save_scene", scene=STATE["sid"], path="scenes/ReviewFixes.scene")
     await ed.call("create_entity", scene=STATE["sid"], name="Ball", type="sphere")
 

@@ -3,12 +3,16 @@
 
 #include "PlayInput.h"
 
+#include "io/StrippedAssets.h"
+
 #include "Project.h"
 #include "Engine.h"
 #include "Input.h"
+#include "backend/KeyPositions.h"
 #include "window/StatusBar.h"
 
 #include "imgui_internal.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 
@@ -35,6 +39,8 @@ bool editor::PlayInput::escapeWentDown() {
 }
 
 bool editor::PlayInput::forward(uint32_t sceneId, ImVec2 canvasMin, ImVec2 scale, bool hovered, bool focused) {
+    // the game's input callbacks run here: their loads are checked as the game's (PlayContentCheck)
+    const StrippedAssets::GameScope gameScope;
     ImGuiIO& io = ImGui::GetIO();
     const int mods = currentMods();
     const ImVec2 mouseDelta = io.MouseDelta;
@@ -127,7 +133,7 @@ bool editor::PlayInput::forward(uint32_t sceneId, ImVec2 canvasMin, ImVec2 scale
             mousePos = ImVec2(x, y);
         }
 
-        if (project->isSimulateTouch()) {
+        if (project->settings().isSimulateTouch()) {
             // the left button is one finger, which never hovers. Released with Alt held, finger 0
             // stays down where it is (pinned) and the next press is finger 1: one mouse holds a
             // stick and looks around. Releasing Alt lifts the pinned finger.
@@ -189,6 +195,8 @@ bool editor::PlayInput::forward(uint32_t sceneId, ImVec2 canvasMin, ImVec2 scale
 }
 
 void editor::PlayInput::updateMouseInside(uint32_t sceneId, bool inside) {
+    // the game's input callbacks run here: their loads are checked as the game's (PlayContentCheck)
+    const StrippedAssets::GameScope gameScope;
     if (inside && (!mouseInside || mouseInsideSceneId != sceneId)) {
         mouseInside = true;
         mouseInsideSceneId = sceneId;
@@ -200,6 +208,8 @@ void editor::PlayInput::updateMouseInside(uint32_t sceneId, bool inside) {
 }
 
 void editor::PlayInput::release(uint32_t sceneId) {
+    // the game's input callbacks run here: their loads are checked as the game's (PlayContentCheck)
+    const StrippedAssets::GameScope gameScope;
     if (mouseInside && mouseInsideSceneId == sceneId) {
         mouseInside = false;
         Engine::systemMouseLeave();
@@ -210,6 +220,8 @@ void editor::PlayInput::release(uint32_t sceneId) {
 }
 
 void editor::PlayInput::releaseCursor() {
+    // the game's input callbacks run here: their loads are checked as the game's (PlayContentCheck)
+    const StrippedAssets::GameScope gameScope;
     const MouseMode mouseMode = Engine::getMouseMode();
     if (cursorReleased || (mouseMode != MouseMode::CAPTURED && mouseMode != MouseMode::CONFINED)) {
         return;
@@ -227,6 +239,8 @@ bool editor::PlayInput::wantsEditorCursor() const {
 }
 
 void editor::PlayInput::releaseAll() {
+    // the game's input callbacks run here: their loads are checked as the game's (PlayContentCheck)
+    const StrippedAssets::GameScope gameScope;
     cursorReleased = false;
     releaseKeys(0);
     releaseMouseButtons(0);
@@ -264,23 +278,29 @@ void editor::PlayInput::forwardKeyboard(ImGuiIO& io, int mods){
         // repeats included; only imgui_impl_osx leaves them out
         charInput = 0;
 #endif
+        // the game gets the key's position; a held key keeps the one it went down as
+        const auto held = pressedKeys.find(imguiKey);
+        const int position = KeyPositions::engineKeyAt(imguiKey);
+        if (held != pressedKeys.end()) engineKey = held->second;
+        else if (position != D_KEY_UNKNOWN) engineKey = position;
+
         if (ImGui::IsKeyPressed(imguiKey, false)){
             if (charInput != 0){
                 Engine::systemCharInput(charInput);
             }
             Engine::systemKeyDown(engineKey, false, mods);
-            pressedKeys.insert(engineKey);
+            pressedKeys[imguiKey] = engineKey;
         }else if (allowRepeat && ImGui::IsKeyPressed(imguiKey, true)){
             if (charInput != 0){
                 Engine::systemCharInput(charInput);
             }
             Engine::systemKeyDown(engineKey, true, mods);
-            pressedKeys.insert(engineKey);
+            pressedKeys[imguiKey] = engineKey;
         }
 
         if (ImGui::IsKeyReleased(imguiKey)){
             Engine::systemKeyUp(engineKey, false, mods);
-            pressedKeys.erase(engineKey);
+            pressedKeys.erase(imguiKey);
         }
     };
 
@@ -349,8 +369,8 @@ void editor::PlayInput::forwardKeyboard(ImGuiIO& io, int mods){
 }
 
 void editor::PlayInput::releaseKeys(int mods){
-    for (int key : pressedKeys){
-        Engine::systemKeyUp(key, false, mods);
+    for (const auto& [key, engineKey] : pressedKeys){
+        Engine::systemKeyUp(engineKey, false, mods);
     }
     pressedKeys.clear();
 }
@@ -361,7 +381,7 @@ void editor::PlayInput::releaseMouseButtons(int mods){
     const float x = std::clamp(mousePos.x, view.getX(), view.getX() + std::max(0.0f, view.getWidth()));
     const float y = std::clamp(mousePos.y, view.getY(), view.getY() + std::max(0.0f, view.getHeight()));
     for (int button : pressedMouseButtons){
-        if (project->isSimulateTouch()) {
+        if (project->settings().isSimulateTouch()) {
             Engine::systemTouchEnd(touchFinger, x, y);
         } else {
             Engine::systemMouseUp(button, x, y, mods);
@@ -376,6 +396,7 @@ void editor::PlayInput::releaseMouseButtons(int mods){
 }
 
 int editor::PlayInput::engineKey(ImGuiKey key) {
+    if (const int position = KeyPositions::engineKeyAt(key); position != D_KEY_UNKNOWN) return position;
     if (key >= ImGuiKey_0 && key <= ImGuiKey_9) return D_KEY_0 + (key - ImGuiKey_0);
     if (key >= ImGuiKey_A && key <= ImGuiKey_Z) return D_KEY_A + (key - ImGuiKey_A);
     if (key >= ImGuiKey_F1 && key <= ImGuiKey_F24) return D_KEY_F1 + (key - ImGuiKey_F1);

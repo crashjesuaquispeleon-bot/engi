@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "support/EditorTestSupport.h"
+#include "support/ScriptPropertyRuns.h"
 #include "support/TwoPartGltf.h"
 
 #include "AppSettings.h"
@@ -43,8 +44,12 @@
 #include "LogCapture.h"
 
 #include "support/PosixCompat.h"
+#include "support/QueuedEditorHost.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectScripts.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -52,6 +57,25 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+namespace jasperengine::editor {
+    struct CodeEditorTestAccess {
+        // openFile without the window
+        static CustomTextEditor& open(CodeEditor& code, const std::string& path) {
+            EditorInstance& instance = code.editors[path];
+            instance.filepath = path;
+            instance.editor = std::make_unique<CustomTextEditor>();
+            EXPECT_TRUE(code.loadFileContent(instance)) << path;
+            return *instance.editor;
+        }
+        static void edit(CodeEditor& code, const std::string& path, const std::string& text) {
+            EditorInstance& instance = code.editors[path];
+            instance.editor->SetTextUndoable(text);
+            // as each frame of the window does
+            instance.isModified = code.isFileModified(path);
+        }
+    };
+}
 
 namespace ScriptingEditorTest_cpp {
 
@@ -152,10 +176,10 @@ namespace {
         EditorHost host;
         void SetUp() override {
             ASSERT_TRUE(scriptingHeadless().ready);
-            setEditorHost(&host);
+            editor::test::useEditorHost(&host);
         }
         void TearDown() override {
-            setEditorHost(nullptr);
+            editor::test::useEditorHost(nullptr);
         }
         fs::path lua(const std::string& name) { return scriptingProject()->getProjectPath() / "lua" / name; }
     };
@@ -167,11 +191,11 @@ TEST_F(ScriptingEditor, SavedFileWithoutTableClears) {
     std::vector<Entity> entities;
     SceneProject* scene = scriptingNewScene("Clears", entities, 1);
     std::vector<ScriptEntry> scripts = {luaEntry("clears.lua")};
-    scriptingProject()->updateScriptProperties(scene, entities[0], scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts);
     ASSERT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
 
     scriptingWriteFile(lua("clears.lua"), "return { update = function() end }\n");
-    EXPECT_TRUE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts));
+    EXPECT_TRUE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts));
     EXPECT_TRUE(scripts[0].properties.empty());
 }
 
@@ -191,10 +215,10 @@ TEST_F(ScriptingEditor, MissingCppHeaderKeepsFields) {
     std::vector<ScriptEntry> scripts = {entry};
 
     // a header that is not there says nothing about the fields: a refresh keeps them, cached or not
-    EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts));
+    EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts));
     EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
     ScriptPropertyCache cache;
-    EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts, "", "", &cache));
+    EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts, "", "", &cache));
     EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
 }
 
@@ -203,12 +227,12 @@ TEST_F(ScriptingEditor, NonTablePropertiesKeepFieldsCachedOrNot) {
     std::vector<Entity> entities;
     SceneProject* scene = scriptingNewScene("Odd", entities, 1);
     std::vector<ScriptEntry> scripts = {luaEntry("odd.lua")};
-    scriptingProject()->updateScriptProperties(scene, entities[0], scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts);
     scriptingWriteFile(lua("odd.lua"), "return { properties = 5 }\n");
-    EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts));
+    EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts));
     EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
     ScriptPropertyCache cache;
-    EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts, "", "", &cache));
+    EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts, "", "", &cache));
     EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
 }
 
@@ -217,13 +241,13 @@ TEST_F(ScriptingEditor, LiveBufferWithoutTableKeeps) {
     std::vector<Entity> entities;
     SceneProject* scene = scriptingNewScene("Live", entities, 1);
     std::vector<ScriptEntry> scripts = {luaEntry("live.lua")};
-    scriptingProject()->updateScriptProperties(scene, entities[0], scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts);
 
     // the table cut from the buffer (to paste it back): kept until the file is saved
-    EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts, "return {}\n", lua("live.lua").string()));
+    EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts, "return {}\n", lua("live.lua").string()));
     EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"});
     // an empty table is a script without properties, edited or saved
-    EXPECT_TRUE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts, "return { properties = {} }\n", lua("live.lua").string()));
+    EXPECT_TRUE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts, "return { properties = {} }\n", lua("live.lua").string()));
     EXPECT_TRUE(scripts[0].properties.empty());
 }
 
@@ -232,10 +256,10 @@ TEST_F(ScriptingEditor, ErrorsKeepLastProperties) {
     std::vector<Entity> entities;
     SceneProject* scene = scriptingNewScene("Errors", entities, 1);
     std::vector<ScriptEntry> scripts = {luaEntry("errors.lua")};
-    scriptingProject()->updateScriptProperties(scene, entities[0], scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts);
     for (const char* broken : {"return {\n", "error('at load')\n", "return 5\n"}) {
         scriptingWriteFile(lua("errors.lua"), broken);
-        EXPECT_FALSE(scriptingProject()->updateScriptProperties(scene, entities[0], scripts)) << broken;
+        EXPECT_FALSE(scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scripts)) << broken;
         EXPECT_EQ(scriptingNames(scripts[0].properties), std::vector<std::string>{"speed"}) << broken;
     }
 }
@@ -247,17 +271,162 @@ TEST_F(ScriptingEditor, CustomLuaRootMatchesLiveEdit) {
     ScriptComponent component;
     component.scripts = {luaEntry("enemy.lua")};
     scene->scene->addComponent<ScriptComponent>(entities[0], component);
-    scriptingProject()->updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
 
     const ScriptEntry& entry = scene->scene->getComponent<ScriptComponent>(entities[0]).scripts[0];
-    EXPECT_TRUE(scriptingProject()->scriptEntryUsesFile(entry, lua("enemy.lua")));
-    EXPECT_EQ(scriptingProject()->scriptPropertyFile(entry), lua("enemy.lua").lexically_normal());
+    EXPECT_TRUE(scriptingProject()->scripts().scriptEntryUsesFile(entry, lua("enemy.lua")));
+    EXPECT_EQ(scriptingProject()->scripts().scriptPropertyFile(entry), lua("enemy.lua").lexically_normal());
 
     // the code editor's live refresh: its path is project-relative, the entry's Lua-root-relative
     CodeEditor codeEditor(scriptingProject());
     codeEditor.updateScriptPropertiesForPath("lua/enemy.lua", kSpeedJumpScript);
     EXPECT_EQ(scriptingNames(scene->scene->getComponent<ScriptComponent>(entities[0]).scripts[0].properties),
               (std::vector<std::string>{"speed", "jump"}));
+}
+
+// #1639: Save compares the file with what the buffer was read from, whatever the watcher has said so far
+TEST_F(ScriptingEditor, ASaveOverAnotherProgramsChangeAsks) {
+    const fs::path file = scriptingProject()->getProjectPath() / "assets" / "crate.prefab";
+    const std::string path = "assets/crate.prefab";
+    const auto textOf = [&file]() {
+        std::ostringstream out;
+        out << std::ifstream(file, std::ios::binary).rdbuf();
+        return out.str();
+    };
+    scriptingWriteFile(file, "ours: 1\n");
+    CodeEditor code(scriptingProject());
+    CodeEditorTestAccess::open(code, path);
+    CodeEditorTestAccess::edit(code, path, "ours: 2\n");
+    ASSERT_TRUE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "ours: 2\n");
+    EXPECT_TRUE(code.filesChangedOnDisk().empty());
+
+    CodeEditorTestAccess::edit(code, path, "ours: 3\n");
+    scriptingWriteFile(file, "theirs: 1\n");
+    code.saveAll();
+    EXPECT_EQ(textOf(), "theirs: 1\n") << "Save All wrote over it";
+    EXPECT_TRUE(code.hasUnsavedChanges());
+    EXPECT_EQ(code.filesChangedOnDisk(), path);
+    // it changes once more: the answer to the first question does not count for this one
+    scriptingWriteFile(file, "theirs: 2\n");
+    EXPECT_FALSE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "theirs: 2\n");
+    // told, the user keeps the buffer
+    EXPECT_TRUE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "ours: 3\n");
+    EXPECT_FALSE(code.hasUnsavedChanges());
+    EXPECT_TRUE(code.filesChangedOnDisk().empty());
+
+    // the same bytes written again are no change, and a clean buffer takes the disk's
+    CodeEditorTestAccess::edit(code, path, "ours: 4\n");
+    scriptingWriteFile(file, "ours: 3\n");
+    code.saveAll();
+    EXPECT_EQ(textOf(), "ours: 4\n");
+    scriptingWriteFile(file, "theirs: 3\n");
+    fs::last_write_time(file, fs::last_write_time(file) + std::chrono::seconds(2));
+    std::vector<std::string> reloaded, conflicts;
+    code.onFilesChanged({file}, reloaded, conflicts);
+    EXPECT_EQ(reloaded, std::vector<std::string>{path});
+    EXPECT_EQ(code.bufferText(path), "theirs: 3\n");
+}
+
+// The watcher's report opens the prompt, which an agent does not see: its first save says so
+TEST_F(ScriptingEditor, AnAgentsSaveIsRefusedUntilItIsTold) {
+    const fs::path file = scriptingProject()->getProjectPath() / "assets" / "told.prefab";
+    const std::string path = "assets/told.prefab";
+    const auto textOf = [&file]() {
+        std::ostringstream out;
+        out << std::ifstream(file, std::ios::binary).rdbuf();
+        return out.str();
+    };
+    scriptingWriteFile(file, "ours: 1\n");
+    CodeEditor code(scriptingProject());
+    std::vector<std::string> reloaded, conflicts;
+    const auto theyWrite = [&](const std::string& text) {
+        const fs::file_time_type before = fs::last_write_time(file);
+        scriptingWriteFile(file, text);
+        fs::last_write_time(file, before + std::chrono::seconds(2));
+        code.onFilesChanged({file}, reloaded, conflicts);
+    };
+    CodeEditorTestAccess::open(code, path);
+    CodeEditorTestAccess::edit(code, path, "ours: 2\n");
+    theyWrite("theirs: 1\n");
+    EXPECT_EQ(conflicts, std::vector<std::string>{path});
+    EXPECT_TRUE(code.isFileChangedOnDisk(path));
+    EXPECT_FALSE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "theirs: 1\n") << "the first save wrote over a change only the prompt had shown";
+    // it changes once more before the answer
+    theyWrite("theirs: 2\n");
+    EXPECT_FALSE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "theirs: 2\n");
+    EXPECT_TRUE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "ours: 2\n");
+    EXPECT_FALSE(code.isFileChangedOnDisk(path));
+
+    // a refused project save tells it too
+    CodeEditorTestAccess::edit(code, path, "ours: 3\n");
+    theyWrite("theirs: 3\n");
+    code.agentToldOfChanges();
+    EXPECT_TRUE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "ours: 3\n");
+
+    // the same lines with other line endings are no change, and the file keeps its own
+    CodeEditorTestAccess::edit(code, path, "ours: 4\n");
+    theyWrite("ours: 3\r\n");
+    EXPECT_TRUE(code.saveFile(path));
+    EXPECT_EQ(textOf(), "ours: 4\r\n");
+
+    // one that is there and cannot be read (a directory here) is not written over
+    CodeEditorTestAccess::edit(code, path, "ours: 5\n");
+    fs::remove(file);
+    fs::create_directories(file);
+    EXPECT_FALSE(code.saveFile(path));
+    EXPECT_TRUE(code.isFileChangedOnDisk(path));
+    EXPECT_FALSE(code.saveFile(path));
+    EXPECT_TRUE(code.hasUnsavedChanges());
+}
+
+// What the buffer holds decides whether it is saved, not how many steps can be undone
+TEST_F(ScriptingEditor, AnEditAfterASaveIsUnsaved) {
+    const std::string path = "scripts/saved_mark.lua";
+    scriptingWriteFile(scriptingProject()->getProjectPath() / path, "a = 1\n");
+    CodeEditor code(scriptingProject());
+    CustomTextEditor& text = CodeEditorTestAccess::open(code, path);
+    EXPECT_FALSE(code.isFileModified(path));
+
+    // an edit in the place of the undone one
+    text.SetTextUndoable("a = 2\n");
+    EXPECT_TRUE(code.isFileModified(path));
+    ASSERT_TRUE(code.saveFile(path));
+    text.Undo();
+    EXPECT_TRUE(code.isFileModified(path));
+    text.Redo();
+    EXPECT_FALSE(code.isFileModified(path)) << "the saved text again";
+    text.Undo();
+    text.SetTextUndoable("a = 3\n");
+    EXPECT_TRUE(code.isFileModified(path)) << "an edit after an undo";
+
+    // typed at once after the save: the two join in one undo step
+    ASSERT_TRUE(code.saveFile(path));
+    text.SetTextUndoable("a = 4\n");
+    EXPECT_TRUE(code.isFileModified(path)) << "an edit that joined the saved step";
+
+    // redo of a step that leaves no text
+    text.SetTextUndoable("");
+    ASSERT_TRUE(code.saveFile(path));
+    text.Undo();
+    text.Redo();
+    EXPECT_EQ(code.bufferText(path), "");
+    EXPECT_FALSE(code.isFileModified(path));
+
+    // a full undo history drops its oldest step at each new one (up to two edits join in one)
+    for (int i = 0; i < 2100; i++) text.SetTextUndoable("a = " + std::to_string(i) + "\n");
+    ASSERT_TRUE(code.saveFile(path));
+    EXPECT_FALSE(code.isFileModified(path));
+    for (const char* edit : {"b = 1\n", "b = 2\n", "b = 3\n"}) {
+        text.SetTextUndoable(edit);
+        EXPECT_TRUE(code.isFileModified(path)) << edit;
+    }
 }
 
 TEST_F(ScriptingEditor, SceneOpenRefreshes) {
@@ -267,7 +436,7 @@ TEST_F(ScriptingEditor, SceneOpenRefreshes) {
     ScriptComponent component;
     component.scripts = {luaEntry("opened.lua")};
     scene->scene->addComponent<ScriptComponent>(entities[0], component);
-    scriptingProject()->updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
     const fs::path path = scriptingProject()->getProjectPath() / "Opened.scene";
     const uint32_t openedId = scene->id;
     ASSERT_TRUE(scriptingProject()->saveSceneToPath(openedId, path));
@@ -302,9 +471,9 @@ TEST_F(ScriptingEditor, CacheRunsEachFileOnce) {
         component.scripts = {luaEntry("shared.lua")};
         scene->scene->addComponent<ScriptComponent>(entity, component);
     }
-    const int before = ScriptPropertyCache::runsForTest();
-    scriptingProject()->updateAllScriptsProperties(scene->id);
-    EXPECT_EQ(ScriptPropertyCache::runsForTest() - before, 1);
+    const int before = editor::test::cachedLuaRuns.load();
+    scriptingProject()->scripts().updateAllScriptsProperties(scene->id);
+    EXPECT_EQ(editor::test::cachedLuaRuns.load() - before, 1);
     for (Entity entity : entities) {
         EXPECT_EQ(scriptingNames(scene->scene->getComponent<ScriptComponent>(entity).scripts[0].properties), std::vector<std::string>{"speed"});
     }
@@ -323,15 +492,15 @@ TEST_F(ScriptingEditor, FollowedDefaultsAreLogged) {
         scene->scene->addComponent<ScriptComponent>(entity, component);
     }
     // this project's project.yaml has no changedPropertyDefaults: an older project, which follows
-    ASSERT_TRUE(scriptingProject()->followsPropertyDefaults());
-    scriptingProject()->updateAllScriptsProperties(scene->id);
+    ASSERT_TRUE(scriptingProject()->settings().followsPropertyDefaults());
+    scriptingProject()->scripts().updateAllScriptsProperties(scene->id);
     auto accel = [&](size_t i) -> ScriptProperty& { return scene->scene->getComponent<ScriptComponent>(entities[i]).scripts[0].properties[0]; };
     accel(2).value = 7.0f;
 
     // one pass (a scene opened, Play): one line for the values that held the old default
     scriptingWriteFile(lua("tuned.lua"), tuned("8"));
     jasperengine::test::LogCapture log;
-    scriptingProject()->updateAllScriptsProperties(scene->id);
+    scriptingProject()->scripts().updateAllScriptsProperties(scene->id);
     Logger::flush();
     EXPECT_EQ(std::get<float>(accel(0).value), 8.0f);
     EXPECT_EQ(std::get<float>(accel(1).value), 8.0f);
@@ -342,16 +511,16 @@ TEST_F(ScriptingEditor, FollowedDefaultsAreLogged) {
     // a refresh outside a pass (the Inspector, the code editor) logs at once
     scriptingWriteFile(lua("tuned.lua"), tuned("9"));
     jasperengine::test::LogCapture single;
-    scriptingProject()->updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[0], scene->scene->getComponent<ScriptComponent>(entities[0]).scripts);
     Logger::flush();
     EXPECT_TRUE(single.contains("from 8.0 to 9.0; 1 GameObject holding the old default now holds the new one"));
 }
 
 TEST_F(ScriptingEditor, KeptStoredValuesIgnoreChangedDefaults) {
     struct Restore {
-        ~Restore() { scriptingProject()->setChangedPropertyDefaults(ChangedPropertyDefaults::Follow); }
+        ~Restore() { scriptingProject()->settings().setChangedPropertyDefaults(ChangedPropertyDefaults::Follow); }
     } restore;
-    scriptingProject()->setChangedPropertyDefaults(ChangedPropertyDefaults::Keep);
+    scriptingProject()->settings().setChangedPropertyDefaults(ChangedPropertyDefaults::Keep);
     const auto kept = [](const char* accel) {
         return std::string("return { properties = { { name = 'accel', type = 'float', default = ") + accel + " } } }\n";
     };
@@ -363,15 +532,15 @@ TEST_F(ScriptingEditor, KeptStoredValuesIgnoreChangedDefaults) {
         component.scripts = {luaEntry("kept.lua")};
         scene->scene->addComponent<ScriptComponent>(entity, component);
     }
-    scriptingProject()->updateAllScriptsProperties(scene->id);
+    scriptingProject()->scripts().updateAllScriptsProperties(scene->id);
     auto accel = [&](size_t i) -> ScriptProperty& { return scene->scene->getComponent<ScriptComponent>(entities[i]).scripts[0].properties[0]; };
     ASSERT_EQ(std::get<float>(accel(0).value), 5.0f);
 
     // Unity: a stored value never follows a default changed in code; nothing to log
     scriptingWriteFile(lua("kept.lua"), kept("8"));
     jasperengine::test::LogCapture log;
-    scriptingProject()->updateAllScriptsProperties(scene->id);
-    scriptingProject()->updateScriptProperties(scene, entities[1], scene->scene->getComponent<ScriptComponent>(entities[1]).scripts);
+    scriptingProject()->scripts().updateAllScriptsProperties(scene->id);
+    scriptingProject()->scripts().updateScriptProperties(scene, entities[1], scene->scene->getComponent<ScriptComponent>(entities[1]).scripts);
     Logger::flush();
     for (size_t i = 0; i < entities.size(); i++) {
         EXPECT_EQ(std::get<float>(accel(i).value), 5.0f) << "the stored value stays";
@@ -564,7 +733,7 @@ namespace {
         ScriptComponent component;
         component.scripts = {luaEntry(file)};
         object.scene->scene->addComponent<ScriptComponent>(object.entity, component);
-        scriptingProject()->updateScriptProperties(object.scene, object.entity, object.scene->scene->getComponent<ScriptComponent>(object.entity).scripts);
+        scriptingProject()->scripts().updateScriptProperties(object.scene, object.entity, object.scene->scene->getComponent<ScriptComponent>(object.entity).scripts);
         return object;
     }
 
@@ -655,6 +824,10 @@ TEST_F(ScriptingEditor, AttributeMistakesAreScriptErrors) {
         {"{ name = 'a', type = 'enum', options = { 'A' }, default = 'B' }", "its default"},
         {"{ name = 'a', type = 'float', options = { 'A' } }", "go with type = \"enum\""},
         {"{ name = 'a', type = 'string', tooltip = 5 }", "`tooltip` must be a string"},
+        {"{ name = 'a', type = 'int', default = 'x' }", "default must be an integer, got string"},
+        {"{ name = 'a', type = 'vec2', default = { 1, 'x' } }", "default component 2 must be a number, got string"},
+        {"{ name = 'a', type = 'list', of = 'int', default = { 1, 2.5 } }", "default element 2 must be an integer, got 2.5"},
+        {"{ name = 'a', type = 'list' }", "`of` names the type of its elements"},
     };
     for (const auto& mistake : mistakes) {
         ScriptEntry entry = luaEntry("mistake.lua");
@@ -742,7 +915,7 @@ TEST_F(ScriptingEditor, StoredValuesOutsideTheDeclarationAreKeptAndFlagged) {
 
     // the module loses Bat: a refresh keeps every stored value
     scriptingWriteFile(lua("enums/EnemyKind.lua"), "---@enum\nreturn { 'Slime', 'Ghost' }\n");
-    scriptingProject()->updateScriptProperties(object.scene, object.entity, object.scene->scene->getComponent<ScriptComponent>(object.entity).scripts);
+    scriptingProject()->scripts().updateScriptProperties(object.scene, object.entity, object.scene->scene->getComponent<ScriptComponent>(object.entity).scripts);
     EXPECT_EQ(std::get<float>(value("speed")), 12.0f);
     EXPECT_EQ(std::get<std::string>(value("kind")), "Wizard");
     EXPECT_EQ(std::get<std::string>(value("family")), "Bat");

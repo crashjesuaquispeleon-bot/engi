@@ -5,6 +5,7 @@
 // own sample lattice, read on the spline's job from tiles not in memory, exactly as it floods one
 // Terrain map holding the same samples at the same places.
 
+#include "TerrainTestJobs.h"
 #include "TerrainWorldTestSupport.h"
 
 #include "Scene.h"
@@ -24,9 +25,7 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <cmath>
-#include <thread>
 
 namespace TerrainWorldSplinesTest_cpp {
 
@@ -110,10 +109,10 @@ TEST(TerrainWorldSplines, WaterFillAcrossBorderMatchesOneMap) {
     std::string error;
     TerrainWorldRuntime* runtime = worldScene.getSystem<TerrainWorldSystem>()->ensureRuntime(world, &error);
     ASSERT_NE(runtime, nullptr) << error;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!runtime->isReady() && std::chrono::steady_clock::now() < until) {
-        worldScene.getSystem<TerrainWorldSystem>()->pump(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // The decoder can release its background slot before the task publishes the overview.
+    for (int frame = 0; frame < 20 * 60 && !runtime->isReady(); frame++) {
+        drainTerrainJobs();
+        worldScene.getSystem<TerrainWorldSystem>()->pump(frame / 60.0);
     }
     ASSERT_TRUE(runtime->isReady());
     // no focus: every tile is on disk, so a main-thread game query would answer from the overview
@@ -139,6 +138,8 @@ TEST(TerrainWorldSplines, WaterFillAcrossBorderMatchesOneMap) {
     map.heightMap.setData("terrain-world-splines-height", TextureData(129, 129, static_cast<unsigned int>(pixels.size()), ColorFormat::RED16, 1, pixels.data()));
     map.heightMap.setReleaseDataAfterLoad(false);
     const RiverFlood onMap = floodOf(mapScene, riverSpline(mapScene, terrain.getEntity()));
+    // The texture pool borrows the height map pixels from this test.
+    map.heightMap.destroy();
 
     ASSERT_FALSE(onMap.noTerrain);
     ASSERT_GT(onMap.stats.vertices, 0u);

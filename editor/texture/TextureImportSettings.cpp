@@ -5,6 +5,7 @@
 
 #include "command/type/SetAssetMetaCmd.h"
 #include "render/Render.h"
+#include "texture/TexturePrepare.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,7 @@ namespace {
         {TextureChannel::R, "r"}, {TextureChannel::G, "g"}, {TextureChannel::B, "b"}, {TextureChannel::A, "a"},
         {TextureChannel::Luma, "luma"}};
     const EnumName<TextureShape> shapeNames[] = {{TextureShape::Tex2D, "2d"}, {TextureShape::Cube, "cube"}};
+    const EnumName<TextureConvolution> convolutionNames[] = {{TextureConvolution::None, "none"}, {TextureConvolution::Specular, "specular"}};
     const EnumName<TextureImportMode> importModeNames[] = {{TextureImportMode::Flattened, "flattened"}, {TextureImportMode::Layers, "layers"}};
     const EnumName<TextureFilterMode> filterModeNames[] = {
         {TextureFilterMode::Point, "point"}, {TextureFilterMode::Bilinear, "bilinear"}, {TextureFilterMode::Trilinear, "trilinear"}};
@@ -90,7 +92,7 @@ namespace {
         "version", "type", "inferredFrom", "shape", "srgb", "alphaSource", "alphaIsTransparency", "readable", "maxSize",
         "resizeFilter", "mipmaps", "mipFilter", "mipLimit", "preserveCoverage", "alphaCutoff", "flipGreen", "channel",
         "quality", "effort", "streamable", "shipSource", "platforms", "pixelArt", "alphaClip", "filterMode", "pixelsPerUnit",
-        "importMode", "characterRig", "removeSunDisc"};
+        "importMode", "characterRig", "removeSunDisc", "convolution"};
 
     bool isKnownKey(const std::string& key){
         return std::find_if(std::begin(sectionKeys), std::end(sectionKeys), [&](const char* k){ return key == k; }) != std::end(sectionKeys);
@@ -176,6 +178,7 @@ const char* editor::mipFilterName(MipFilter filter){ return nameOf(filterNames, 
 const char* editor::alphaSourceName(TextureAlphaSource source){ return nameOf(alphaSourceNames, source); }
 const char* editor::textureChannelName(TextureChannel channel){ return nameOf(channelNames, channel); }
 const char* editor::textureShapeName(TextureShape shape){ return nameOf(shapeNames, shape); }
+const char* editor::textureConvolutionName(TextureConvolution convolution){ return nameOf(convolutionNames, convolution); }
 const char* editor::textureImportModeName(TextureImportMode mode){ return nameOf(importModeNames, mode); }
 const char* editor::textureFilterModeName(TextureFilterMode mode){ return nameOf(filterModeNames, mode); }
 bool editor::textureFilterModeFromName(const std::string& name, TextureFilterMode& mode){ return valueOf(filterModeNames, name, mode); }
@@ -207,7 +210,7 @@ const std::vector<std::string>& editor::textureEnumValues(const std::string& fie
         {"type", namesOf(typeNames)}, {"shape", namesOf(shapeNames)}, {"alphaSource", namesOf(alphaSourceNames)},
         {"resizeFilter", namesOf(filterNames)}, {"mipFilter", namesOf(filterNames)}, {"channel", namesOf(channelNames)},
         {"quality", namesOf(qualityNames)}, {"effort", namesOf(effortNames)}, {"platform", namesOf(familyNames)},
-        {"filterMode", namesOf(filterModeNames)}, {"importMode", namesOf(importModeNames)}};
+        {"filterMode", namesOf(filterModeNames)}, {"importMode", namesOf(importModeNames)}, {"convolution", namesOf(convolutionNames)}};
     static const std::vector<std::string> none;
     auto it = values.find(field);
     return it == values.end() ? none : it->second;
@@ -276,6 +279,7 @@ bool TextureImportSettings::parse(const YAML::Node& node, TextureImportSettings&
     r.enumeration("importMode", importModeNames, out.importMode);
     r.boolean("characterRig", out.characterRig);
     r.boolean("removeSunDisc", out.removeSunDisc);
+    r.enumeration("convolution", convolutionNames, out.convolution);
     if (const YAML::Node platforms = node["platforms"]){
         if (!platforms.IsMap()){
             r.fail("platforms", "expected a map of desktop, mobile, android_etc2, web");
@@ -351,6 +355,7 @@ YAML::Node TextureImportSettings::serialize() const{
     if (importMode) node["importMode"] = nameOf(importModeNames, *importMode);
     if (characterRig) node["characterRig"] = *characterRig;
     if (removeSunDisc) node["removeSunDisc"] = *removeSunDisc;
+    if (convolution) node["convolution"] = nameOf(convolutionNames, *convolution);
     YAML::Node platformsNode(YAML::NodeType::Map);
     for (size_t f = 0; f < kTextureFamilyCount; f++){
         const TexturePlatformSettings& p = platforms[f];
@@ -421,6 +426,7 @@ ResolvedTextureSettings TextureImportSettings::resolve(TextureFamily family, con
     r.rdo = (overrides && p.rdo) ? *p.rdo : -1.0f;
     r.strategy = project.strategy;
     r.removeSunDisc = removeSunDisc.value_or(false);
+    r.convolution = r.shape == TextureShape::Cube ? convolution.value_or(TextureConvolution::None) : TextureConvolution::None;
     return r;
 }
 
@@ -443,6 +449,7 @@ TextureProcessing ResolvedTextureSettings::processing() const{
     p.keepSourceChannels = cpuReadable;
     p.strategy = strategy;
     p.cube = shape == TextureShape::Cube;
+    p.fileValues = fileValues;
     return p;
 }
 
@@ -479,6 +486,12 @@ std::string ResolvedTextureSettings::canonical() const{
         out << ",\"alphaClip\":1";
     if (removeSunDisc)
         out << ",\"removeSunDisc\":1";
+    if (convolution != TextureConvolution::None)
+        out << ",\"convolution\":\"" << textureConvolutionName(convolution) << "\"";
+    if (cpuCopy)
+        out << ",\"cpuCopy\":1";
+    if (fileValues)
+        out << ",\"fileValues\":1";
     out << "}";
     return out.str();
 }

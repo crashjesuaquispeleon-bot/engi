@@ -26,6 +26,9 @@ as a job. `mode: desktop` is this computer's platform and `mode: web` the web (t
   Signing: Project Settings > Android keystore with
   `JASPER_ANDROID_KS_PASS` / `JASPER_ANDROID_KEY_PASS` in the editor's environment; without a
   keystore the debug key signs it (warning `W-ANDROID-DEBUG-KEY`).
+- **Windows code signing** (off by default): set_project_settings `windows.signing.*` (enabled, certificate: a .pfx
+  outside the project, password_env: the variable's name). Never pass a password as a value: the editor
+  reads it from that variable in its own environment. The result's `signed` lists the signed files.
 - iOS needs a Mac with Xcode; elsewhere the result is the Xcode project and a note.
 - **Native plugins**: a prebuilt build carries what it can and lists it in `carried` (also
   `get_build_info` `platforms[*].carried`); the rest is a `compile_reasons` entry naming the files.
@@ -52,12 +55,12 @@ the build's bytes; 0 is off). A build over it still succeeds, with `W-BUILD-OVER
 that inspect the largest category: follow it before shrinking anything.
 
 A prebuilt build needs the player runtime `<platform>-<arch>-<backend>-<flavour>` (a release one
-also comes in variants of fewer modules, `-ui`, `-core`, `-lite3d`, `-lite2d`: the build takes the
+also comes in variants of fewer modules, `-ui`, `-core`, `-lite3d-bundles`, `-lite2d-bundles`, `-lite3d`, `-lite2d`: the build takes the
 smallest installed one that has its modules, `W-PLAYER-VARIANT` names a smaller one to install):
 `get_build_info players[]` lists them with `installed`; `install_player_runtime {id}` downloads
 one (a release editor), `{archive}` installs a local `.zip`. A development editor uses local
-runtimes (`tools/build.sh players`, then `JASPER_PLAYERS_DIR`). Without the runtime, `auto`
-compiles when this computer can.
+runtimes (`tools/build.sh players`, then `JASPER_PLAYERS_DIR`, which holds `<id>/`; `W-PLAYERS-DIR`: the
+build took the runtime from elsewhere). Without the runtime, `auto` compiles when this computer can.
 
 `get_build_info platforms.<name>.tools_missing[]` names what a platform's build lacks (Android:
 build-tools, platform, JDK; the bundletool jar is downloaded by the first `aab` build, its SHA-256
@@ -78,15 +81,30 @@ name, and `player.always_include` (project-relative globs, `*`, `**`). `player.e
 leaves its globs out under either mode. Lua scripts always ship. The result's `stripped_count`,
 `stripped_bytes` and `build_report` (its `stripped[]`: path, bytes, reason) say what was left out;
 a Development Build's player logs "<path> was stripped from the build" when a script loads one.
-A path a script builds at runtime (`"level" .. n`) needs its files in `player.always_include`.
+A path a Lua script builds at runtime keeps what it may name: one that starts with a literal from
+the assets root (`"/ui/icons/" .. n`), or an assets-relative one handed to a loader (`Texture`,
+`loadSound`, `loadModel`, `DataAsset.load`...) or ending in an asset's extension; the report's
+`runtime_paths_kept[]` lists each (script, line, pattern, count, bytes). One too broad to tell
+(`"/" .. n`, `"/ui/" .. n`) keeps all under it and warns `W-RUNTIME-PATH-BROAD`: name the folder
+in the script. `W-LEFT-OUT-REFERENCE` names a scene or document that ships and names a file left out:
+add the file to `player.always_include` or clear the field. A scene name, `require`, C++, or a path put together in another file still needs
+its files in `player.always_include`.
+**Check Build Content in Play**: while the project strips anything (`referenced_only`, an exclude glob, or the
+active Build Profile's exclusions), editor Play compares every file the game loads with what a build would ship. The
+`play` stop result's `content_loads` (and `get_build_report {play_loads: true}` for all of them) lists each left-out
+file once: `{path, reason, scene, traceback}`; `next` names the `player.always_include` value to set. Play the paths a
+script builds (an input script reaches them), stop, add what it lists, play again until it lists none.
 Folders the editor must not scan at all (notes, screenshots, tools beside the game) go in
 `editor.excluded_folders`: never listed, watched, identified (no `.meta`) or shipped.
 
 Every mode's result carries `warnings[{code, message}]` and `notes[]`: `W-EXPORT-FOLDER-SKIPPED`
 (an earlier export inside the project, left out: move it out), `W-SCENE-UNSAVED` (a scene or
 prefab with unsaved changes, or an untitled scene, shipped as the editor shows it; its file is not
-written: save_scene to keep it), `W-SHADER-FORK-MISSING` (variants of a deleted
-fork left out), `W-UNREADABLE-FOLDER`; a note when D3D11 shaders ship as HLSL source (built off
+written: save_scene to keep it), `W-MODEL-PARTS-RESET` (a reimport took parts or values the scene set off a
+placed model, which ships so; the scene's file still has them: tell the user before a save_scene writes the loss),
+`W-SHADER-FORK-MISSING` (variants of a deleted
+fork left out), `W-UNREADABLE-FOLDER`, `W-SCRIPT-SHADER-VARIANTS` (`graphics.runtime_shaders` off and
+a script can make objects whose shader variants the build may lack: `next` names the three fixes); a note when D3D11 shaders ship as HLSL source (built off
 Windows). A failed build's message names what failed: the file a copy or write could not make, or
 the first compiler error (`errors[]` lists them with file and line). `output_dir` inside the
 project (or its assets or Lua folder) is refused, except below a hidden folder or `build/`. A web
@@ -111,7 +129,8 @@ Undoable (scope project). Read the result: `native_plugins {action: "privacy_man
 `run_build` starts a desktop build. With `quit_after` (frames), `fixed_fps`, `after_ready`
 (count from "Engine ready:"), `headless` (no window) or `screenshot_frame`, the player runs
 itself: it quits after the frames, writes its own frame as the screenshot (no window capture;
-it works headless) and its exit code is the verdict:
+it works headless) and its exit code is the verdict. `screenshots_at` and the timed screenshot are
+the player's own frames too (`--screenshot-at`, `from: "player"`), never a grab of the screen:
 
 | code | meaning |
 |---|---|
@@ -141,6 +160,10 @@ The loop on an Android device or emulator, an iOS Simulator (a Mac with Xcode) o
    `fixed_fps`, `quit_after`, `after_ready`, and returns `log`, `errors`, `crashed`, `fatal_lines`
    and the device's screenshot; `keep_running` leaves it running. `input` is desktop-only: drive a
    device's game from Lua or its arguments.
+5. A game left running (`keep_running: true`, or Build And Run) takes console lines:
+   `eval_lua {command: "differences", device: "<id>"}` returns the device's result (a development
+   build; Console Commands gates it). `device: "host"` runs this computer's last desktop build the
+   same way, so its console is reachable too.
 
 A web run gives `device.url` (a headless editor opens no browser).
 
@@ -189,6 +212,46 @@ and App Store titles 30 characters, home-screen labels warn above 12. A publishi
 name `"profile"`: `publish_prepare` refuses a build of another profile, another platform, backend
 or flavour, or a store title over its limit. A Build Profile is not a Device Profile
 (`deviceProfile`, S56).
+
+## Content bundles (group `shipping`)
+
+A bundle is one or more scenes of Scenes In Build and everything they use, exported as one signed
+`.jbundle` file per platform that an installed game downloads and mounts (a minigame, DLC, an
+update of the menu). `base` is implicit: the start and loading scenes and every scene no bundle
+names. Never take a scene out of the build to make it a download: put it in a bundle.
+
+1. `edit_bundle {action: create, name, values: {scenes, extra_paths?, include_in_build?, data?:
+   [{key, value}], key?}}` defines one (each change one undo step; a refused edit names its fix).
+2. `get_build_info` lists every bundle once the project has one: `scenes`, `file_count`,
+   `bytes_estimate` (source sizes, not the cooked download), `also_in_bytes`, `top_files`,
+   `warnings` (`W-BUNDLE-PATH-UNRESOLVED`: a path a script builds at run time, with `file` and
+   `line`; add the files to `extra_paths` or write a fixed folder into the path) and `errors`
+   (what stops its export). `get_build_info {bundle}` lists one bundle's files with the reason
+   each is there, 100 at a time from `files_from`. `bundle_signing.key` false: nothing can be
+   exported, and a game built now never mounts a bundle, until the user creates a key (Build
+   Settings > Bundles > Signing > Create Key); no tool creates one.
+3. `build_project {bundle: "<name>" | "all", platform}` exports into a folder beside the game's
+   (`<output>-bundles`) and returns `bundles[]`: `file`, `download_bytes`, `unpacked_bytes`,
+   `also_in_bytes`, `warnings`, `catalog`.
+4. `run_build {path, bundles: [".jbundle paths"]}` runs a desktop build, prebuilt or compiled, with
+   exactly those files in the `data://bundles/` that player reads (`bundles_folder` in the result;
+   the earlier run's are removed); read the log for the mount.
+
+Checking a bundle end to end on this computer: build the game (`build_project platform:"linux"`)
+after the key exists, then export the bundle (its stamp is later, so it wins), then
+`run_build {path, bundles: [file], headless: true, quit_after: 600, log_lines: 400}`. The log's
+`Bundles: <n> embedded, <m> files in <folder>; active: ...` line names each active bundle with its
+stamp and `(file)` or `(embedded)`; a file not used has a `Bundles: <status> ...` line with the
+reason and the fix; a mount from the game's Lua logs `Bundles: mounted '<name>' (build <stamp>)`.
+
+A Lua module that keeps state for the whole game (coins, inventory, audio, ads, purchases) and is
+required from scenes of more than one bundle: add a line `---@single_copy` to it, so an old bundle
+is refused (`needs_update`) instead of running a second copy. Lua side: `jasper://docs/lua-api`
+section 2.18.1 (`Bundles`); the developer's guide is `docs/content-bundles.md`.
+
+A game build's result names `protection` (`none`, `basic` for a prebuilt player, `stronger` for
+Compile) from `player.protect_content`. Protection makes taking the content need reverse
+engineering instead of an unzip; it does not make it impossible: never tell the user otherwise.
 
 ## Releases (group `shipping`)
 

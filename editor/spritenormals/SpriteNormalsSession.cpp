@@ -33,7 +33,6 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -43,6 +42,7 @@
 #include <thread>
 #include <utility>
 #include "util/FileUtils.h"
+#include "project/ProjectModels.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -56,7 +56,7 @@ namespace jasperengine::editor::spritenormals {
             return text;
         }
 
-        std::string extensionOf(const std::string& path) { return lower(jasperengine::editor::FileUtils::pathToUtf8(fs::u8path(path).extension())); }
+        std::string extensionOf(const std::string& path) { return lower(jasperengine::editor::FileUtils::pathToUtf8(jasperengine::editor::FileUtils::pathFromUtf8(path).extension())); }
 
         void add(std::vector<Problem>& problems, const char* kind, const std::string& field, const std::string& message, const std::string& fix = "") {
             problems.push_back({kind, field, message, fix});
@@ -77,7 +77,7 @@ namespace jasperengine::editor::spritenormals {
         }
 
         std::string fileName(const std::string& path) {
-            const std::string name = jasperengine::editor::FileUtils::pathToUtf8(fs::u8path(path).filename());
+            const std::string name = jasperengine::editor::FileUtils::pathToUtf8(jasperengine::editor::FileUtils::pathFromUtf8(path).filename());
             return name.empty() ? path : name;
         }
 
@@ -111,9 +111,9 @@ namespace jasperengine::editor::spritenormals {
         // it) made absolute: the engine resolves it through the Platform's asset path
         fs::path textureFile(const std::string& stored) {
             if (stored.empty()) return fs::path();
-            const fs::path path = fs::u8path(stored);
+            const fs::path path = jasperengine::editor::FileUtils::pathFromUtf8(stored);
             if (path.is_absolute() || !System::hasInstance()) return path.lexically_normal();
-            return (fs::u8path(System::instance().getAssetPath()) / path).lexically_normal();
+            return (jasperengine::editor::FileUtils::pathFromUtf8(System::instance().getAssetPath()) / path).lexically_normal();
         }
 
         // Where project-relative paths of the scene's textures are relative to, without a
@@ -121,7 +121,7 @@ namespace jasperengine::editor::spritenormals {
         // directory with the default assets directory ".")
         fs::path sceneProjectDir() {
             if (Project* project = editorProject()) return project->getProjectPath();
-            return System::hasInstance() ? fs::u8path(System::instance().getAssetPath()) : fs::path();
+            return System::hasInstance() ? jasperengine::editor::FileUtils::pathFromUtf8(System::instance().getAssetPath()) : fs::path();
         }
 
         // The assets directory outputs must be in: `assets` when it lies at or below projectDir,
@@ -144,7 +144,7 @@ namespace jasperengine::editor::spritenormals {
         // ... the Platform's asset path (the project's assets directory); without the engine: the
         // assets directory projectDir's project.yaml names
         fs::path assetsRoot(const fs::path& projectDir) {
-            return assetsRootOf(projectDir, System::hasInstance() ? fs::u8path(System::instance().getAssetPath())
+            return assetsRootOf(projectDir, System::hasInstance() ? jasperengine::editor::FileUtils::pathFromUtf8(System::instance().getAssetPath())
                                                                   : ProjectChecks::assetsRootFromProjectFile(projectDir));
         }
 
@@ -289,22 +289,6 @@ namespace jasperengine::editor::spritenormals {
             return projectDir.empty() ? jasperengine::editor::FileUtils::pathToGenericUtf8(info.texture) : projectRelative(projectDir, info.texture);
         }
 
-        // ---- running workers (SpriteNormalsRun::cancelAll): the texsynth SynthesisRun pattern,
-        // a registry every worker thread holds a copy of, so a thread outliving the editor's
-        // statics (exit) still locks and notifies a live object
-        struct RunRegistry {
-            std::mutex mutex;
-            std::condition_variable done;
-            std::vector<std::weak_ptr<SpriteNormalsRun>> runs;
-            int active = 0;
-            std::atomic<bool> shuttingDown{false};
-        };
-
-        std::shared_ptr<RunRegistry> registry() {
-            static const std::shared_ptr<RunRegistry> instance = std::make_shared<RunRegistry>();
-            return instance;
-        }
-
         Result failedResult(const std::string& message) {
             Result result;
             result.status = Status::Failed;
@@ -350,7 +334,7 @@ namespace jasperengine::editor::spritenormals {
             error = notUtf8(rel);
             return false;
         }
-        const fs::path given = fs::u8path(rel);
+        const fs::path given = jasperengine::editor::FileUtils::pathFromUtf8(rel);
         if (projectDir.empty()) {
             // outside a project (the CLI without --project): as given, from the working directory
             std::error_code ec;
@@ -389,9 +373,9 @@ namespace jasperengine::editor::spritenormals {
     }
 
     std::vector<PlannedOutput> defaultOutputs(const std::string& sourcePath, SourceKind kind, bool height, bool framesJson) {
-        const fs::path source = fs::u8path(sourcePath);
+        const fs::path source = jasperengine::editor::FileUtils::pathFromUtf8(sourcePath);
         const std::string stem = jasperengine::editor::FileUtils::pathToUtf8(source.stem());
-        auto sibling = [&](const std::string& name) { return jasperengine::editor::FileUtils::pathToGenericUtf8((source.parent_path() / fs::u8path(name))); };
+        auto sibling = [&](const std::string& name) { return jasperengine::editor::FileUtils::pathToGenericUtf8((source.parent_path() / jasperengine::editor::FileUtils::pathFromUtf8(name))); };
         std::vector<PlannedOutput> out;
         if (kind == SourceKind::Gif || kind == SourceKind::Apng) {
             out.push_back({"normal", sibling(stem + "_sheet_normal.png")});
@@ -447,8 +431,8 @@ namespace jasperengine::editor::spritenormals {
             std::string path = spec.output.framesJsonPath;
             if (path.empty() && texsynth::isValidUtf8(animated ? atlas : normal)) {
                 // <atlas stem>.frames.json, else <normal stem>.frames.json
-                const fs::path base = fs::u8path(animated ? atlas : normal);
-                if (!base.empty()) path = jasperengine::editor::FileUtils::pathToGenericUtf8((base.parent_path() / fs::u8path(jasperengine::editor::FileUtils::pathToUtf8(base.stem()) + ".frames.json")));
+                const fs::path base = jasperengine::editor::FileUtils::pathFromUtf8(animated ? atlas : normal);
+                if (!base.empty()) path = jasperengine::editor::FileUtils::pathToGenericUtf8((base.parent_path() / jasperengine::editor::FileUtils::pathFromUtf8(jasperengine::editor::FileUtils::pathToUtf8(base.stem()) + ".frames.json")));
             }
             out.push_back({"frames_json", path, std::nullopt});
         }
@@ -1099,7 +1083,7 @@ namespace jasperengine::editor::spritenormals {
         // A path a recipe recorded, back to a file: project-relative, or outside a project
         // relative to the directory of the PNG carrying the recipe
         fs::path recordedFile(const fs::path& projectDir, const fs::path& png, const std::string& recorded) {
-            const fs::path path = fs::u8path(recorded);
+            const fs::path path = jasperengine::editor::FileUtils::pathFromUtf8(recorded);
             if (path.is_absolute()) return path.lexically_normal();
             if (projectDir.empty()) {
                 std::error_code ec;
@@ -1336,7 +1320,7 @@ namespace jasperengine::editor::spritenormals {
             if (Project* project = editorProject()) {
                 for (SceneProject& sp : project->getScenes()) {
                     if (sp.scene != scene) continue;
-                    const std::string linked = project->getMaterialFilePath(sp.id, entity, submesh);
+                    const std::string linked = project->models().getMaterialFilePath(sp.id, entity, submesh);
                     if (!linked.empty()) {
                         add(warnings, "material_linked", "", "The sprite's material comes from " + linked + "; the scene's copy changed, the file did not.",
                             "Save the material from the Inspector to keep the map in " + linked + ".");
@@ -1376,6 +1360,11 @@ namespace jasperengine::editor::spritenormals {
     }
 
     // ------------------------------------------------------------------ SpriteNormalsRun
+
+    std::shared_ptr<SpriteNormalsRun::RunRegistry> SpriteNormalsRun::registry() {
+        static const std::shared_ptr<RunRegistry> instance = std::make_shared<RunRegistry>();
+        return instance;
+    }
 
     std::shared_ptr<SpriteNormalsRun> SpriteNormalsRun::start(Prepared prepared, int threads, Finished onFinished) {
         std::shared_ptr<SpriteNormalsRun> run(new SpriteNormalsRun());

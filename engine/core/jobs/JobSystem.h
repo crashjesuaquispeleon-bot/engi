@@ -180,6 +180,8 @@ namespace jasperengine { namespace jobs {
     JASPERENGINE_API void postToMain(std::function<void()> fn);
     // Runs what postToMain queued (main thread). Returns the number run.
     JASPERENGINE_API size_t drainMainQueue();
+    // What postToMain queued and no drain ran yet (the test suites' leftover check).
+    JASPERENGINE_API size_t mainQueueSize();
 
     // Inside a running job: whether its CancelToken was cancelled. False outside a job.
     JASPERENGINE_API bool cancelRequested();
@@ -193,6 +195,13 @@ namespace jasperengine { namespace jobs {
     // Running a JobChannel job: blocking work may run inline here instead of being submitted
     // to a channel and waited on (a channel job must not wait on its own channel).
     JASPERENGINE_API bool isInChannelJob();
+    // A mark of the calling thread that every job it submits runs its body with, and the jobs
+    // those submit in turn (an AssetIOService read too): the editor's Play marks the game's own
+    // work, so the files the game opens are told from the editor's (content bundles R41). Carried
+    // into jobs in an editor build only (JASPERENGINE_EDITOR): a player pays nothing for it.
+    // setThreadMark returns the mark it replaced.
+    JASPERENGINE_API bool threadMark();
+    JASPERENGINE_API bool setThreadMark(bool mark);
 
     // ---- templates
 

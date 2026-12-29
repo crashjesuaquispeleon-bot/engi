@@ -29,6 +29,7 @@
 #include "Out.h"
 #include "io/AtomicFile.h"
 #include "PlayViewCommon.h"
+#include "CaptureDeadline.h"
 
 #include "mcp/McpCall.h"
 #include "mcp/McpContext.h"
@@ -50,12 +51,15 @@
 #include "component/CameraComponent.h"
 #include "component/SkyboxComponent.h"
 #include "manager/SceneManager.h"
+#include "render/SceneDrawModes.h"
 #include "render/SceneRender.h"
 #include "render/SceneRender2D.h"
 #include "pool/ShaderPool.h"
 #include "pool/TextureDataPool.h"
 #include "render/SystemRender.h"
 #include "subsystem/CullingSystem.h"
+#include "debug/DebugDraw.h"
+#include "debug/EventTrace.h"
 #include "subsystem/MeshSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "subsystem/RenderSystem.h"
@@ -92,6 +96,8 @@
 #include "stb_image.h"
 #include "stb_image_resize2.h"
 #include "stb_image_write.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectSettings.h"
 
 #if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
     #if defined(_WIN32)
@@ -199,8 +205,9 @@ bool sceneContentLoaded(SceneProject* sp) {
     if (UIDocument::getPendingEffectReplays() > 0) return false;
     auto ms = sp->scene->getSystem<MeshSystem>();
     if (ms && ms->hasPendingAsyncModelLoads()) return false;
-    // a frame drawn while a texture loads shows a stand-in for it (the texture before, or none)
-    if (TextureDataPool::getLoadingCount() > 0) return false;
+    // a frame drawn while a texture loads shows a stand-in for it (the texture before, or none),
+    // and one the editor still cooks shows raw until its cook swaps in (#1001)
+    if (TextureDataPool::getLoadingCount() > 0 || TextureDataPool::getPendingReplacementCount() > 0) return false;
     // and while a queued upload waits for the upload budget (spec S56 R8), its object is not drawn
     if (SystemRender::getDeferredUploadCount() > 0) return false;
     return true;
@@ -209,7 +216,7 @@ bool sceneContentLoaded(SceneProject* sp) {
 // The asset loads a screenshot always waits for (a texture, a model): it never shows a stand-in
 // for one, and past the call's timeout it fails naming them
 bool assetsLoading(SceneProject* sp) {
-    if (TextureDataPool::getLoadingCount() > 0) return true;
+    if (TextureDataPool::getLoadingCount() > 0 || TextureDataPool::getPendingReplacementCount() > 0) return true;
     if (SystemRender::getDeferredUploadCount() > 0) return true;
     auto ms = sp && sp->scene ? sp->scene->getSystem<MeshSystem>() : nullptr;
     return ms && ms->hasPendingAsyncModelLoads();
@@ -222,11 +229,9 @@ std::string describeLoading(SceneProject* sp) {
     if (!ShaderPool::isCreationIdle()) add("shaders or pipelines being made");
     if (const size_t uploads = SystemRender::getDeferredUploadCount())
         add(std::to_string(uploads) + " queued upload(s) waiting for the upload budget");
-    if (const size_t textures = TextureDataPool::getLoadingCount()) {
-        std::string list;
-        for (const std::string& id : TextureDataPool::getLoadingIds(8)) list += (list.empty() ? "" : ", ") + id;
-        add(std::to_string(textures) + " texture load(s): " + list);
-    }
+    // (only built when a wait gives up: each load's state goes to the log too)
+    if (const std::string textures = TextureDataPool::describeLoading(8, true); !textures.empty()) add(textures);
+    if (std::string cooks; TextureDataPool::getPendingReplacementCount(&cooks) > 0) add(cooks);
     if (sp && sp->scene) {
         if (auto rs = sp->scene->getSystem<RenderSystem>()) {
             const std::vector<std::string> waiting = rs->describeNotLoaded();
@@ -243,12 +248,31 @@ std::string describeLoading(SceneProject* sp) {
     return out.empty() ? std::string("nothing (it settled as the wait ended)") : out;
 }
 
+// What a drawn frame of a stopped view still lacked, cheap enough for every frame of a wait
+std::string unmetByFrame(SceneProject* sp) {
+    std::string out;
+    auto add = [&out](const char* part) { out += (out.empty() ? "" : ", ") + std::string(part); };
+    if (!ShaderPool::isCreationIdle()) add("shaders or pipelines");
+    if (TextureDataPool::getLoadingCount() > 0) add("texture loads");
+    if (TextureDataPool::getPendingReplacementCount() > 0) add("texture cooks");
+    if (SystemRender::getDeferredUploadCount() > 0) add("queued uploads");
+    if (out.empty() && !Engine::isSettledForCapture()) add("a frame after a texture's new image");
+    if (sp && sp->scene) {
+        if (auto rs = sp->scene->getSystem<RenderSystem>(); rs && !rs->isAllLoaded()) add("objects");
+        if (auto us = sp->scene->getSystem<UISystem>(); us && us->hasPendingImages()) add("UI images");
+        if (auto ds = sp->scene->getSystem<UIDocumentSystem>(); ds && !ds->isAllLoaded()) add("HTML UI documents");
+        if (UIDocument::getPendingEffectReplays() > 0) add("UI effect replays");
+        if (auto ms = sp->scene->getSystem<MeshSystem>(); ms && ms->hasPendingAsyncModelLoads()) add("models");
+    }
+    return out.empty() ? std::string("content") : out;
+}
+
 bool isTransitional(ScenePlayState state) {
     return state == ScenePlayState::LOADING || state == ScenePlayState::SAVING || state == ScenePlayState::CANCELLING;
 }
 
 std::string sceneTabName(Project* project, uint32_t sceneId) {
-    if (project->isPrefabStage(sceneId)) return SceneWindow::PREFAB_STAGE_WINDOW_ID;
+    if (project->prefabs().isPrefabStage(sceneId)) return SceneWindow::PREFAB_STAGE_WINDOW_ID;
     return "###Scene" + std::to_string(sceneId);
 }
 
@@ -273,7 +297,7 @@ SceneProject* resolveViewScene(Project* project, const Json& ref, std::string& e
     }
     SceneProject* sp = McpRefs::resolveScene(project, ref, error);
     if (!sp) return nullptr;
-    if (!sp->opened && !project->isPrefabStage(sp->id)) {
+    if (!sp->opened && !project->prefabs().isPrefabStage(sp->id)) {
         error = "Scene " + std::to_string(sp->id) + " \"" + sp->name + "\" is not open in a Scene view tab; open it first.";
         return nullptr;
     }
@@ -286,7 +310,7 @@ SceneProject* resolveViewScene(Project* project, const Json& ref, std::string& e
 
 // Brings sceneId's Scene view to the front if needed and runs then() once it is laid out
 void whenSceneViewReady(const CallPtr& call, uint32_t sceneId, bool focus, int timeoutMs,
-                        std::function<void(bool ready, const std::string& error)> then) {
+                        std::function<void(bool ready, const std::string& error)> then, std::function<bool()> giveUp = nullptr) {
     McpContext& ctx = call->ctx();
     Project* project = ctx.project();
     SceneProject* sp = project->getScene(sceneId);
@@ -301,13 +325,16 @@ void whenSceneViewReady(const CallPtr& call, uint32_t sceneId, bool focus, int t
     }
     focusSceneTab(project, sceneId);
     auto frames = std::make_shared<int>(0);
-    call->waitUntil([call, sceneId, frames]() {
+    auto gaveUp = std::make_shared<bool>(false);
+    call->waitUntil([call, sceneId, frames, giveUp, gaveUp]() {
         McpContext& c = call->ctx();
         // ImGui docks a newly focused tab a frame later; ask again while it isn't shown
         if (++*frames % 10 == 5) focusSceneTab(c.project(), sceneId);
-        return sceneViewShown(c, c.project()->getScene(sceneId));
-    }, timeoutMs, [then](bool timedOut) {
-        if (timedOut) then(false, "The Scene view did not become visible (is the editor window minimized or the tab closed?).");
+        if (sceneViewShown(c, c.project()->getScene(sceneId))) return true;
+        *gaveUp = giveUp && giveUp();
+        return *gaveUp;
+    }, timeoutMs, [then, gaveUp](bool timedOut) {
+        if (timedOut || *gaveUp) then(false, "The Scene view did not become visible (is the editor window minimized or the tab closed?).");
         else then(true, {});
     });
 }
@@ -322,7 +349,6 @@ struct CaptureJob {
     CallPtr call;
     w3::CaptureRequest req;
     std::function<void(w3::CaptureResult)> done;
-    Clock::time_point deadline;
     bool finished = false;
     // the frame checks' input (req.findings): the scene shot, through which view, and the image's
     // luminance (the game canvas only, without its letterbox bars)
@@ -351,9 +377,29 @@ struct CaptureJob {
         return waited >= SETTLE_WAIT_MS;
     }
 
+    // the waits' give-up rule (CaptureDeadline): checked each editor frame (the deferred calls are
+    // polled once a frame), a wait armed no longer than it
+    mcp::CaptureDeadline waits;
+    // what moves while a view's content comes in: the shader work (SceneManager's load stamp), the
+    // texture loads and replacements, the uploads the frame budget left for later, and for a stopped
+    // Game view whether its preview is current. Not "anything pending": a creation that never ends
+    // must not hold the wait
+    uint64_t progressStamp() const {
+        McpContext& c = call->ctx();
+        const bool previewCurrent = req.view == "game" && c.gameWindow() && !c.gameWindow()->isEditPassDirty();
+        const uint64_t values[] = {SceneManager::getShaderWorkStamp(), (uint64_t)TextureDataPool::getLoadingCount(),
+                                   (uint64_t)TextureDataPool::getPendingReplacementCount(),
+                                   (uint64_t)SystemRender::getDeferredUploadCount(), (uint64_t)previewCurrent};
+        uint64_t stamp = 1469598103934665603ull;
+        for (uint64_t value : values) stamp = (stamp ^ value) * 1099511628211ull;
+        return stamp;
+    }
+    bool givesUp() { return waits.expired(nowMs(), progressStamp()); }
+    static long long nowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    }
     int remainingMs() const {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        return static_cast<int>(std::max<long long>(left, 50));
+        return static_cast<int>(waits.armMs(nowMs()));
     }
     void finish(w3::CaptureResult result) {
         if (finished) return;
@@ -368,6 +414,16 @@ struct CaptureJob {
     }
 };
 using CaptureJobPtr = std::shared_ptr<CaptureJob>;
+
+// A wait of the capture path: ready, or given up by the job's rule (then(true), as a timeout)
+void waitForCapture(const CaptureJobPtr& job, std::function<bool()> ready, std::function<void(bool timedOut)> then) {
+    auto gaveUp = std::make_shared<bool>(false);
+    job->call->waitUntil([job, ready = std::move(ready), gaveUp]() {
+        if (ready()) return true;
+        *gaveUp = job->givesUp();
+        return *gaveUp;
+    }, job->remainingMs(), [then = std::move(then), gaveUp](bool timedOut) { then(timedOut || *gaveUp); });
+}
 
 void captureGame(const CaptureJobPtr& job);
 void captureScene(const CaptureJobPtr& job);
@@ -420,6 +476,8 @@ void addFindings(const CaptureJobPtr& job, Json& info, std::string& note) {
         request.camera = camera->getEntity();
         request.layerMask = sp->viewState.layerFilter.visible;
     } else {
+        // no camera renders (the next says so): nothing to frame
+        if (project->isNoCameraRendering(sp->id)) return;
         request.cameraScene = sp->scene;
         request.camera = project->getGameCamera(sp->id);
     }
@@ -567,8 +625,8 @@ void readGameView(const CaptureJobPtr& job, uint32_t sceneId, bool running) {
                           job->req.maxWidth);
         } else {
             int canvasWidth = 0, canvasHeight = 0;
-            Engine::computeViewLayout(fbWidth, fbHeight, (int)project->getCanvasWidth(), (int)project->getCanvasHeight(),
-                                      project->getScalingMode(), canvasWidth, canvasHeight, canvasRect);
+            Engine::computeViewLayout(fbWidth, fbHeight, (int)project->settings().getCanvasWidth(), (int)project->settings().getCanvasHeight(),
+                                      project->settings().getScalingMode(), canvasWidth, canvasHeight, canvasRect);
             addCanvasInfo(info, canvasWidth, canvasHeight, canvasRect, fbWidth, job->req.maxWidth);
         }
         hasCanvasRect = canvasRect.getWidth() > 0.0f && canvasRect.getHeight() > 0.0f;
@@ -667,7 +725,7 @@ void captureMatte(const CaptureJobPtr& job, uint32_t sceneId, bool paused) {
     scene->setBackgroundColor(0.0f, 0.0f, 0.0f, 1.0f);
     sp->needUpdateRender = true;
     // drawn again over each background, then read: three frames, as the preview's own settle
-    job->call->waitUntil([job, matte, sceneId]() {
+    waitForCapture(job, [job, matte, sceneId]() {
         McpContext& c = job->call->ctx();
         if (!matte->alive()) return true;
         c.project()->getScene(sceneId)->needUpdateRender = true;
@@ -681,7 +739,7 @@ void captureMatte(const CaptureJobPtr& job, uint32_t sceneId, bool paused) {
             return false;
         }
         return true;
-    }, job->remainingMs(), [job, matte, sceneId](bool timedOut) mutable {
+    }, [job, matte, sceneId](bool timedOut) mutable {
         McpContext& c = job->call->ctx();
         if (!matte->alive()) {
             job->fail("The scene closed (or Play stopped) during the transparent screenshot.");
@@ -734,11 +792,11 @@ void captureGame(const CaptureJobPtr& job) {
         }
         if (isTransitional(sp->playState)) {
             // Starting (maybe compiling C++) or stopping: shoot once it settles
-            call->waitUntil([call, playId]() {
+            waitForCapture(job, [call, playId]() {
                 Project* p = call->ctx().project();
                 SceneProject* s = p->getScene(playId);
                 return p->getPlaySessionSceneId() != playId || !s || !isTransitional(s->playState);
-            }, job->remainingMs(), [job](bool timedOut) {
+            }, [job](bool timedOut) {
                 if (timedOut) job->fail("Play mode is still starting or stopping; call play with wait (or get_play_state) first.");
                 else captureGame(job);
             });
@@ -752,16 +810,16 @@ void captureGame(const CaptureJobPtr& job) {
         // PLAYING redraws every frame; PAUSED only on demand
         if (sp->playState == ScenePlayState::PAUSED) sp->needUpdateRender = true;
         auto frames = std::make_shared<int>(0);
-        call->waitUntil([call, frames, playId]() {
+        waitForCapture(job, [call, frames, playId]() {
             McpContext& c = call->ctx();
             SceneProject* s = c.project()->getScene(playId);
             if (!s || c.project()->getPlaySessionSceneId() != playId) return true;
             if (s->playState == ScenePlayState::PAUSED) s->needUpdateRender = true;
             // (two frames after its textures and shaders are in: drawn with them)
-            const bool loading = TextureDataPool::getLoadingCount() > 0 || !ShaderPool::isCreationIdle();
+            const bool loading = !Engine::isSettledForCapture();
             *frames = loading ? 0 : *frames + 1;
             return *frames >= 2 && c.gameWindow()->getFramebuffer()->isCreated();
-        }, job->remainingMs(), [job, playId](bool timedOut) {
+        }, [job, playId](bool timedOut) {
             McpContext& c = job->call->ctx();
             if (c.project()->getPlaySessionSceneId() != playId) {
                 // play ended meanwhile (a crash?): shoot the stopped view
@@ -769,7 +827,7 @@ void captureGame(const CaptureJobPtr& job) {
                 return;
             }
             if (timedOut) {
-                if (TextureDataPool::getLoadingCount() > 0 || !ShaderPool::isCreationIdle())
+                if (!Engine::isSettledForCapture())
                     job->fail("The running game was not shot: still loading after the call's timeout_seconds (a screenshot "
                               "never shows a stand-in for it): " + describeLoading(nullptr) + ". Retry, or raise timeout_seconds.");
                 else
@@ -806,11 +864,6 @@ void captureGame(const CaptureJobPtr& job) {
         job->fail("No scene is open: the Game view has nothing to show.");
         return;
     }
-    if (project->getGameCamera(sp->id) == NULL_ENTITY) {
-        job->fail("Scene \"" + sp->name + "\" has no camera rendering (the Game view shows 'No cameras rendering'). "
-                  "Add a Camera GameObject or set the scene's main camera.");
-        return;
-    }
     if (!gw->isVisible()) {
         if (!job->req.focus) {
             job->fail("The Game view is hidden (closed or behind another tab) and only renders while shown; "
@@ -822,8 +875,8 @@ void captureGame(const CaptureJobPtr& job) {
     const uint32_t sceneId = sp->id;
     sp->needUpdateRender = true;
     auto frames = std::make_shared<int>(0);
-    auto stable = std::make_shared<int>(0);
-    call->waitUntil([call, job, sceneId, frames, stable]() {
+    job->waits.startView();
+    waitForCapture(job, [call, job, sceneId, frames]() {
         McpContext& c = call->ctx();
         GameWindow* g = c.gameWindow();
         SceneProject* s = c.project()->getScene(sceneId);
@@ -833,11 +886,14 @@ void captureGame(const CaptureJobPtr& job) {
         s->needUpdateRender = true;
         if (++*frames < 2) return false;
         if (*frames % 15 == 0 && !g->isVisible()) g->requestFocus();
-        const bool ready = g->isVisible() && g->getWidth() > 0 && g->getHeight() > 0 && !g->isEditPassDirty() &&
-                           job->contentReady(s);
-        *stable = ready ? *stable + 1 : 0;
-        return *stable >= 3;
-    }, job->remainingMs(), [job, sceneId](bool timedOut) {
+        // each counted frame drawn with nothing still being created: what these frames ask for
+        // (the scene this shot selects, its post-processing pass) draws a stand-in until it is in
+        std::string unmet;
+        if (!g->isVisible() || g->getWidth() <= 0 || g->getHeight() <= 0) unmet = "the view shown";
+        else if (g->isEditPassDirty()) unmet = "a current preview";
+        else if (!Engine::isSettledForCapture() || !job->contentReady(s)) unmet = unmetByFrame(s);
+        return job->waits.viewReady(std::move(unmet));
+    }, [job, sceneId](bool timedOut) {
         McpContext& c = job->call->ctx();
         if (c.project()->getPlaySessionSceneId() != NULL_PROJECT_SCENE) {
             captureGame(job);  // play started meanwhile
@@ -849,13 +905,14 @@ void captureGame(const CaptureJobPtr& job) {
             else if (g->getWidth() <= 0 || g->getHeight() <= 0) job->fail("The Game view has no size (too small or collapsed).");
             else {
                 SceneProject* s = c.project()->getScene(sceneId);
-                if (assetsLoading(s))
+                if (assetsLoading(s) || !Engine::isSettledForCapture())
                     job->fail("The Game view was not shot: still loading after the call's timeout_seconds (a screenshot never "
                               "shows a stand-in for it): " + describeLoading(s) + ". Retry, or raise timeout_seconds.");
                 else
                     job->fail("The Game view preview did not finish rendering in time (preview current " +
                               std::to_string(!g->isEditPassDirty()) + ", content loaded " + std::to_string(sceneContentLoaded(s)) +
-                              ", UI effect replays pending " + std::to_string(UIDocument::getPendingEffectReplays()) + ")");
+                              ", UI effect replays pending " + std::to_string(UIDocument::getPendingEffectReplays()) + "; " +
+                              job->waits.describeView(CaptureJob::nowMs()) + ")");
             }
             return;
         }
@@ -876,10 +933,10 @@ void captureScene(const CaptureJobPtr& job) {
     }
     const uint32_t sceneId = sp->id;
     if (isTransitional(sp->playState)) {
-        call->waitUntil([call, sceneId]() {
+        waitForCapture(job, [call, sceneId]() {
             SceneProject* s = call->ctx().project()->getScene(sceneId);
             return !s || !isTransitional(s->playState);
-        }, job->remainingMs(), [job](bool timedOut) {
+        }, [job](bool timedOut) {
             if (timedOut) job->fail("The scene is still starting or stopping Play mode.");
             else captureScene(job);
         });
@@ -899,23 +956,28 @@ void captureScene(const CaptureJobPtr& job) {
         }
         s->needUpdateRender = true;
         auto frames = std::make_shared<int>(0);
-        auto stable = std::make_shared<int>(0);
-        c->waitUntil([c, job, sceneId, frames, stable]() {
+        job->waits.startView();
+        waitForCapture(job, [c, job, sceneId, frames]() {
             McpContext& cx = c->ctx();
             SceneProject* sc = cx.project()->getScene(sceneId);
             if (!sc) return true;
             // drawn again each frame of the wait: a texture that finished loading shows from the
             // frame that draws it next (an idle editor would not)
             sc->needUpdateRender = true;
+            // the camera gauge fades by the clock after a move: the same view shot twice would differ
+            if (sc->sceneRender) sc->sceneRender->getUILayer()->settleCameraGauge();
             if (++*frames < 2) return false;
             // The view redraws on the frame after it is flagged (needUpdateRender) and keeps
             // redrawing for a few settle frames, so a few shown frames in a row mean the
             // framebuffer holds a fresh image. (The flag itself is not a signal: editor
-            // windows raise it again every frame in places.)
-            const bool ready = sceneViewShown(cx, sc) && job->contentReady(sc);
-            *stable = ready ? *stable + 1 : 0;
-            return *stable >= 3;
-        }, job->remainingMs(), [job, sceneId](bool timedOut) {
+            // windows raise it again every frame in places.) Each of them drawn with nothing
+            // still being created: what these frames ask for (a draw mode's variants, a batch's)
+            // draws a stand-in until it is in, as what was pending before the shot would.
+            std::string unmet;
+            if (!sceneViewShown(cx, sc)) unmet = "the view shown";
+            else if (!Engine::isSettledForCapture() || !job->contentReady(sc)) unmet = unmetByFrame(sc);
+            return job->waits.viewReady(std::move(unmet));
+        }, [job, sceneId](bool timedOut) {
             McpContext& cx = job->call->ctx();
             Project* p = cx.project();
             SceneProject* sc = p->getScene(sceneId);
@@ -925,7 +987,7 @@ void captureScene(const CaptureJobPtr& job) {
             }
             if (timedOut) {
                 SceneWindow* sw = cx.sceneWindow();
-                if (sceneViewShown(cx, sc) && assetsLoading(sc)) {
+                if (sceneViewShown(cx, sc) && (assetsLoading(sc) || !Engine::isSettledForCapture())) {
                     job->fail("The Scene view was not shot: still loading after the call's timeout_seconds (a screenshot never "
                               "shows a stand-in for it): " + describeLoading(sc) + ". Retry, or raise timeout_seconds.");
                     return;
@@ -933,7 +995,8 @@ void captureScene(const CaptureJobPtr& job) {
                 job->fail(std::string(sceneViewShown(cx, sc) ? "The Scene view did not finish rendering in time."
                                                              : "The Scene view is not shown.") +
                           " (visible " + std::to_string(sc->isVisible) + ", size " + std::to_string(sw->getWidth(sceneId)) + "x" +
-                          std::to_string(sw->getHeight(sceneId)) + ", content loaded " + std::to_string(sceneContentLoaded(sc)) + ")");
+                          std::to_string(sw->getHeight(sceneId)) + ", content loaded " + std::to_string(sceneContentLoaded(sc)) + "; " +
+                          job->waits.describeView(CaptureJob::nowMs()) + ")");
                 return;
             }
             Json info = {{"scene", McpRefs::sceneJson(p, *sc)}};
@@ -954,7 +1017,7 @@ void captureScene(const CaptureJobPtr& job) {
             job->checkSceneView = true;
             readFramebuffer(job, sc->sceneRender->getFramebuffer(), std::move(info));
         });
-    });
+    }, [job]() { return job->givesUp(); });
 }
 
 #if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
@@ -1002,13 +1065,13 @@ void captureEditor(const CaptureJobPtr& job) {
         ImGui::GetForegroundDrawList()->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
     };
     request();
-    job->call->waitUntil([readback, attempts, request]() {
+    waitForCapture(job, [readback, attempts, request]() {
         if (readback->done) return true;
         // a frame that was not rendered (idle, minimized) drops the callback: ask again
         if (++*attempts % 2 == 0) request();
         return false;
     // up to the call's own timeout (timeout_seconds): a loaded host can take seconds per frame
-    }, job->remainingMs(), [job, readback](bool timedOut) {
+    }, [job, readback](bool timedOut) {
         if (timedOut || !readback->done) {
             job->fail("The editor window did not render a frame to read within the call's timeout_seconds (minimized?).");
             return;
@@ -1060,7 +1123,9 @@ void captureView(const CallPtr& call, const CaptureRequest& request, std::functi
     job->call = call;
     job->req = request;
     job->done = std::move(done);
-    job->deadline = Clock::now() + std::chrono::milliseconds(std::max(1000, request.timeoutMs));
+    job->waits.limitMs = std::max(1000, request.timeoutMs);
+    job->waits.explicitLimit = request.timeoutExplicit;
+    job->waits.start(CaptureJob::nowMs(), job->progressStamp());
     if (!call->ctx().project()) {
         job->fail("No project is open.");
         return;
@@ -1147,12 +1212,12 @@ void captureView(const CallPtr& call, const CaptureRequest& request, std::functi
     // shaders still building, shaders and pipelines still being created off the render thread
     // (spec S32) and textures still loading are not drawn yet (stand-ins are): the image waits
     // for them, up to the call's timeout_seconds, then fails naming them
-    auto idle = []() { return ShaderPool::isCreationIdle() && TextureDataPool::getLoadingCount() == 0; };
+    auto idle = []() { return Engine::isSettledForCapture(); };
     if (idle()) {
         capture();
         return;
     }
-    call->waitUntil(idle, job->remainingMs(), [job, capture](bool timedOut) {
+    waitForCapture(job, idle, [job, capture](bool timedOut) {
         if (timedOut) {
             job->fail("The " + job->req.view + " view was not shot: still loading after the call's timeout_seconds (a "
                       "screenshot never shows a stand-in for it): " + describeLoading(nullptr) + ". Retry, or raise timeout_seconds.");
@@ -1195,6 +1260,7 @@ void screenshotTool(const CallPtr& call) {
     request.savePath = args.value("save_path", "");
     request.focus = args.value("focus", true);
     request.timeoutMs = static_cast<int>(std::clamp(args.value("timeout_seconds", 30.0), 1.0, 600.0) * 1000.0);
+    request.timeoutExplicit = args.contains("timeout_seconds") && !args["timeout_seconds"].is_null();
     request.deviceOverlay = args.value("device_overlay", true);
     request.findings = true;
     request.transparent = args.value("transparent", false);
@@ -1244,6 +1310,22 @@ void screenshotTool(const CallPtr& call) {
         float fixedDpi = 0.0f;
         const int asked = call->args().value("max_width", 1024);
         GameWindow* gw = call->ctx().gameWindow();
+        // an image of the Background Color and the UI alone: say why
+        if (result.info.value("view", std::string()) == "game" && !result.info.contains("next")) {
+            Project* project = call->ctx().project();
+            const uint32_t shown = project->getPlaySessionSceneId() != NULL_PROJECT_SCENE ? project->getPlaySessionSceneId()
+                                                                                           : project->getSelectedSceneId();
+            if (project->isNoCameraRendering(shown)) result.info["next"] = McpValues::noCameraNext(project->getScene(shown));
+        }
+        // #1007: the first image of the playing game after a send_input says what ran in between
+        // (the agent saw it as the moment of the input), said once, after a frame check's fix
+        if (result.info.value("view", std::string()) == "game" && result.info.value("playing", false)) {
+            const std::string drift = w3::takeInputDriftNext(call->ctx());
+            if (!drift.empty()) {
+                const std::string before = result.info.value("next", std::string());
+                result.info["next"] = before.empty() ? drift : before + "\n" + drift;
+            }
+        }
         if (result.info.value("view", std::string()) == "game" && !result.info.contains("next") && gw &&
             !gw->getFixedResolution(fixedWidth, fixedHeight, fixedDpi) && (asked == 0 || result.info.value("source_width", 0) < asked)) {
             result.info["next"] = "The image is the Game view's size (" + std::to_string(result.info.value("source_width", 0)) + "x" +
@@ -1339,6 +1421,7 @@ const std::map<std::string, bool SceneDisplaySettings::*>& displayFlags() {
         {"show_root_motion", &SceneDisplaySettings::showRootMotion},
         {"show_foot_trails", &SceneDisplaySettings::showFootTrails},
         {"show_torso_direction", &SceneDisplaySettings::showTorsoDirection},
+        {"show_spring_bones", &SceneDisplaySettings::showSpringBones},
         {"frame_checks", &SceneDisplaySettings::frameChecks},
         // S106 R113: every GameObject's script-field gizmos
         {"field_gizmos", &SceneDisplaySettings::fieldGizmos},
@@ -1369,6 +1452,7 @@ void finishSceneCamera(const CallPtr& call, uint32_t sceneId, std::vector<std::s
             else if (it.key() == "grid_spacing_3d" && it.value().is_number()) s->displaySettings.gridSpacing3D = it.value().get<float>();
             else if (it.key() == "draw_mode") drawModeFromKey(it.value().get<std::string>(), s->displaySettings.drawMode);
             else if (it.key() == "vertex_color_channel") vertexColorChannelFromKey(it.value().get<std::string>(), s->displaySettings.vertexColorChannel);
+            else if (it.key() == "render_cost_metric") renderCostMetricFromKey(it.value().get<std::string>().c_str(), s->displaySettings.renderCostMetric);
             else if (displayFlags().count(it.key())) s->displaySettings.*(displayFlags().at(it.key())) = it.value().get<bool>();
         }
         changed.push_back("display");
@@ -1382,7 +1466,24 @@ void finishSceneCamera(const CallPtr& call, uint32_t sceneId, std::vector<std::s
     displayJson["draw_mode"] = drawModeKey(s->displaySettings.drawMode);
     if (s->displaySettings.drawMode == ViewDrawMode::VERTEX_COLOR)
         displayJson["vertex_color_channel"] = vertexColorChannelKey(s->displaySettings.vertexColorChannel);
+    if (s->displaySettings.drawMode == ViewDrawMode::RENDER_COST)
+        displayJson["render_cost_metric"] = renderCostMetricKey(s->displaySettings.renderCostMetric);
     data["display"] = displayJson;
+    // R31: a material channel mode names the shaders it draws in the stand-in slate; else, while
+    // its variants are still being built, says the meshes draw shaded until then
+    if (isMaterialChannelDrawMode(s->displaySettings.drawMode) && s->scene) {
+        if (RenderSystem* render = s->scene->getSystem<RenderSystem>().get()) {
+            std::string next;
+            for (const std::string& shader : render->getMaterialChannelStandIns())
+                next += (next.empty() ? "" : "; ") + shader + ": no material channel hook, drawn slate";
+            for (const std::string& shaded : render->getViewVariantsDrawnShaded())
+                next += (next.empty() ? "" : "; ") + shaded + ", drawn shaded";
+            if (next.empty() && render->isViewVariantPending())
+                next = "The draw mode's shader variants are still compiling: meshes draw shaded until they are ready; screenshot again.";
+            if (!next.empty())
+                data["next"] = next;
+        }
+    }
     std::string text = (changed.empty() ? "Scene view camera of \"" : "Moved the Scene view camera of \"") + s->name +
                        "\": " + data["camera"].dump() + ".";
     if (std::find(changed.begin(), changed.end(), "left_preview") != changed.end()) {
@@ -1560,8 +1661,7 @@ void setSceneCameraTool(const CallPtr& call) {
             if (it.key() == "draw_mode") {
                 ViewDrawMode mode;
                 if (!it.value().is_string() || !drawModeFromKey(it.value().get<std::string>(), mode)) {
-                    call->fail("display.draw_mode must be shaded, wireframe, shaded_wireframe, lod_level, overdraw, vertex_color, baked_shadow_mask, "
-                               "lightmap_texel_density or baked_bounce.");
+                    call->fail("display.draw_mode must be " + drawModeKeyList() + ".");
                     return;
                 }
                 if (!is3D && mode != ViewDrawMode::SHADED) {
@@ -1578,11 +1678,19 @@ void setSceneCameraTool(const CallPtr& call) {
                 }
                 continue;
             }
+            if (it.key() == "render_cost_metric") {
+                RenderCostMetric metric;
+                if (!it.value().is_string() || !renderCostMetricFromKey(it.value().get<std::string>().c_str(), metric)) {
+                    call->fail("display.render_cost_metric must be draws, triangles or shadow_draws (what draw_mode render_cost tints by).");
+                    return;
+                }
+                continue;
+            }
             if (!displayFlags().count(it.key()) || !it.value().is_boolean()) {
                 std::string valid;
                 for (const auto& [name, member] : displayFlags()) valid += " " + name;
                 call->fail("display." + it.key() + " is not a boolean display flag. Valid:" + valid +
-                           ", grid_spacing_2d, grid_spacing_3d (numbers), draw_mode, vertex_color_channel.");
+                           ", grid_spacing_2d, grid_spacing_3d (numbers), draw_mode, vertex_color_channel, render_cost_metric.");
                 return;
             }
         }
@@ -2445,7 +2553,7 @@ void focusWindowTool(const CallPtr& call) {
     // A window opened just now exists after its next draw.
     call->afterFrames(1, [call, imguiName, frontName, window]() {
         if (window != "game") ImGui::SetWindowFocus(frontName.c_str());
-        call->afterFrames(2, [call, imguiName, window]() {
+        call->afterFrames(2, [call, imguiName, frontName, window]() {
             ImGuiWindow* w = ImGui::FindWindowByName(imguiName.c_str());
             const bool shown = w && w->WasActive && !w->Hidden;
             Json data = {{"window", window}, {"shown", shown}};
@@ -2489,6 +2597,19 @@ void focusWindowTool(const CallPtr& call) {
             }
             if (!w) {
                 call->fail("The " + window + " window does not exist (closed panel?).", data);
+                return;
+            }
+            // the keys may be elsewhere: a modal, or a window that took them back after the focus
+            // (the Game view takes none: its keys go to the game)
+            const ImGuiWindow* front = ImGui::FindWindowByName(frontName.c_str());
+            const ImGuiWindow* nav = GImGui->NavWindow;
+            if (window != "game" && front && (!nav || nav->RootWindow != front->RootWindow)) {
+                const std::string holder = call->ctx().app().focusedWindowName();
+                const std::string keys = holder.empty() ? std::string("no window") : "'" + holder + "'";
+                data["focused"] = false;
+                data["next"] = "The keyboard focus is on " + keys + ", not this window: keys sent now go there. Close it, or wait "
+                               "until editor_status windows.focused names this window.";
+                call->ok("The " + window + " window is shown; the keyboard focus is on " + keys + ".", data);
                 return;
             }
             call->ok("Focused the " + window + " window" + (shown ? "." : " (it is not shown: minimized editor?)."), data);
@@ -2550,12 +2671,12 @@ void configureGameViewTool(const CallPtr& call) {
     }
     if (args.contains("simulate_touch")) {
         const bool touch = args.value("simulate_touch", false);
-        if (touch != project->isSimulateTouch()) {
+        if (touch != project->settings().isSimulateTouch()) {
             if (project->isAnyScenePlaying()) {
                 call->fail("simulate_touch can't change while playing; stop play first.");
                 return;
             }
-            project->setSimulateTouch(touch);
+            project->settings().setSimulateTouch(touch);
             project->saveWorkspaceFile();
         }
         changed.push_back("simulate_touch");
@@ -2629,9 +2750,30 @@ void configureGameViewTool(const CallPtr& call) {
         Physics::setDebugDrawContacts(args.value("physics_debug_contacts", false));
         changed.push_back("physics_debug_contacts");
     }
+    // docs/specs/physics-gameplay-volumes.md R26
+    if (args.contains("physics_debug_color")) {
+        const std::string color = args["physics_debug_color"].is_string() ? args["physics_debug_color"].get<std::string>() : std::string();
+        if (color != "body_type" && color != "physics_material") {
+            call->fail("physics_debug_color must be body_type or physics_material.");
+            return;
+        }
+        Physics::setDebugDrawColor(color == "physics_material" ? PhysicsDebugColor::PHYSICS_MATERIAL : PhysicsDebugColor::BODY_TYPE);
+        changed.push_back("physics_debug_color");
+    }
     if (args.contains("physics_debug_queries")) {
         Physics::setDebugDrawQueries(args.value("physics_debug_queries", false));
         changed.push_back("physics_debug_queries");
+    }
+    // the Game view's Gizmos (script-debugging R8, R15, R39): Debug.draw* shapes and event lines
+    if (args.contains("debug_draw")) {
+        settings.debugDraw = args.value("debug_draw", true);
+        DebugDraw::setVisible(settings.debugDraw);
+        changed.push_back("debug_draw");
+    }
+    if (args.contains("event_lines")) {
+        settings.eventLines = args.value("event_lines", false);
+        EventTrace::setDrawLines(settings.eventLines);
+        changed.push_back("event_lines");
     }
     // the Game view's Culling toggle: Simulation Culling and Culling Group spheres, every playing scene
     if (args.contains("culling_debug")) {
@@ -2769,7 +2911,7 @@ void replyGameViewSettings(const CallPtr& call, const std::vector<std::string>& 
     Json resolutions = Json::array();
     for (const GameResolution& r : builtInGameResolutions()) resolutions.push_back(r.name);
     Json customResolutions = Json::array();
-    for (const GameResolution& r : project->getCustomResolutions())
+    for (const GameResolution& r : project->settings().getCustomResolutions())
         customResolutions.push_back({{"name", r.name}, {"width", r.width}, {"height", r.height}, {"dpi", r.dpi}});
     int fixedWidth = 0, fixedHeight = 0;
     float fixedDpi = 0.0f;
@@ -2781,9 +2923,11 @@ void replyGameViewSettings(const CallPtr& call, const std::vector<std::string>& 
 
     // the lines the playing scenes drew last frame (0 until a frame is drawn after turning it on)
     size_t physicsDebugLines = 0;
+    size_t debugDrawShapes = 0;
     for (const SceneProject& sceneProject : project->getScenes()) {
         if (sceneProject.playState == ScenePlayState::STOPPED || !sceneProject.scene) continue;
         if (auto physics = sceneProject.scene->getSystem<PhysicsSystem>()) physicsDebugLines += physics->getDebugLineCount();
+        debugDrawShapes += DebugDraw::shapeCount(sceneProject.scene);
     }
 
     Json data = {
@@ -2793,21 +2937,25 @@ void replyGameViewSettings(const CallPtr& call, const std::vector<std::string>& 
         {"maximize_on_play", settings.maximizeOnPlay},
         {"maximized", gw->isMaximizedNow()},
         {"show_stats", settings.showStats},
-        {"simulate_touch", project->isSimulateTouch()},
-        {"input_scheme", project->getInputSchemeOverride()},
+        {"simulate_touch", project->settings().isSimulateTouch()},
+        {"input_scheme", project->settings().getInputSchemeOverride()},
         {"simulate_textures", textureFamilyName(TextureCookQueue::get().getViewFamily())},
         {"atmosphere_quality", std::vector<std::string>{"project", "off", "low", "medium", "high"}[(size_t)std::clamp(settings.atmosphereQuality + 1, 0, 4)]},
         {"physics_debug", Physics::isDebugDraw()},
         {"physics_debug_contacts", Physics::isDebugDrawContacts()},
         {"physics_debug_queries", Physics::isDebugDrawQueries()},
+        {"physics_debug_color", Physics::getDebugDrawColor() == PhysicsDebugColor::PHYSICS_MATERIAL ? "physics_material" : "body_type"},
         {"physics_debug_lines", physicsDebugLines},
         {"culling_debug", CullingSystem::isDebugDraw()},
+        {"debug_draw", DebugDraw::isVisible()},
+        {"event_lines", EventTrace::isDrawLines()},
+        {"debug_draw_shapes", debugDrawShapes},
         {"network", Http::isOfflineSimulated() ? "offline" : "online"},
         {"open", gw->isOpen()},
         {"visible", gw->isVisible()},
         {"view_size", {gw->getWidth(), gw->getHeight()}},
         {"render_size", {gw->getRenderWidth(), gw->getRenderHeight()}},
-        {"canvas", {project->getCanvasWidth(), project->getCanvasHeight()}},
+        {"canvas", {project->settings().getCanvasWidth(), project->settings().getCanvasHeight()}},
         {"device", simulation.device ? Json(simulation.device->id) : Json("none")},
         {"orientation", PlatformRules::orientationName(simulation.orientation)},
         {"language", settings.language.empty() ? std::string("system") : settings.language},
@@ -2873,8 +3021,7 @@ void registerViewTools(McpRegistry& registry) {
         tool.description =
             "Capture a view as PNG. game: the running game, or (stopped) the selected scene through its "
             "camera. scene: the Scene view with gizmos (aim: set_scene_camera / frame_entity). editor: the "
-            "whole window. canvas_rect_in_image maps image -> send_input coords; a device: overlay, "
-            "safe_area_in_image.";
+            "whole window. canvas_rect_in_image maps image -> send_input coords.";
         tool.inputSchema = object({
             {"view", withDefault(stringEnum("", {"game", "scene", "editor", "title_designer", "vfx_designer"}), "game")},
             {"scene", sceneRef("scene view: its tab; stopped game: preview it (selects it).")},
@@ -3022,7 +3169,10 @@ void registerViewTools(McpRegistry& registry) {
             {"physics_debug", boolean("")},
             {"physics_debug_contacts", boolean("")},
             {"physics_debug_queries", boolean("")},
+            {"physics_debug_color", stringEnum("", {"body_type", "physics_material"})},
             {"culling_debug", boolean("")},
+            {"debug_draw", boolean("")},
+            {"event_lines", boolean("")},
             {"network", stringEnum("", {"online", "offline"})},
             {"device", string("Id, custom, none.")},
             {"orientation", stringEnum("", {"portrait", "portrait_upside_down", "landscape_left", "landscape_right"})},

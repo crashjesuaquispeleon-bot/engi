@@ -10,6 +10,8 @@
 
 #include "sokol_gfx.h"
 
+#include <cstdint>
+
 namespace jasperengine{
     struct FramebufferDesc;
 
@@ -51,6 +53,14 @@ namespace jasperengine{
         ResolveView resolveViews[RESOLVE_VIEWS];
         int nextResolveView;
 
+        // the render context its views and images were made in (SystemRender::getContextId): those
+        // of a lost context are neither created nor destroyed here, as sokol may have handed their
+        // ids to other objects
+        uint64_t context = 0;
+        bool isCurrent() const;
+        // an engine pass (SokolCamera) into its colour ended since its images were made
+        bool drawn = false;
+
         void initializeAttachments(size_t faces);
 
     public:
@@ -62,11 +72,11 @@ namespace jasperengine{
         // none (a target only fullscreen effects draw into)
         bool createFramebuffer(TextureType textureType, int width, int height, TextureFilter minFilter, TextureFilter magFilter, TextureWrap wrapU, TextureWrap wrapV, bool shadowMap, FramebufferDepth depth,
                                ColorFormat colorFormat = ColorFormat::RGBA);
-        // A multisampled colour (RGBA8) and depth-stencil target that is drawn into and
+        // A multisampled colour (RGBA8, or RGBA16F with halfFloat: RenderFeatures::msaaRGBA16F) and depth-stencil target that is drawn into and
         // resolved, at the end of each pass, into the colour of a single-sampled target of the
         // same size (getResolved); its images are never sampled. False when the backend cannot
         // make it (samples: 2 or 4, see getMaxMsaaSamples)
-        bool createMultisampleFramebuffer(int width, int height, int samples);
+        bool createMultisampleFramebuffer(int width, int height, int samples, bool halfFloat = false);
         int getMsaaSamples() const;
         // the attachments of a pass drawing into this multisampled target and resolving into
         // target's colour (a single-sampled 2D framebuffer of the same size)
@@ -97,6 +107,11 @@ namespace jasperengine{
         const void* getD3D11HandlerDSV() const;
 
         sg_attachments get(size_t face);
+
+        // a pass of SokolCamera drawing or resolving into it ended since its images were made:
+        // its texels are a pass's, not what creation left there (uninitialised on GL)
+        void markDrawn() { drawn = true; }
+        bool isDrawn() const { return drawn; }
     };
 }
 

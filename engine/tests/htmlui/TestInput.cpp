@@ -633,11 +633,11 @@ TEST_F(InputTest, MultiTouchLiftingOneFingerKeepsTheOther){
     EXPECT_TRUE(b->IsPseudoClassSet("hover"));
     Engine::systemTouchEnd(7, touchBX, touchBY);
     EXPECT_FALSE(b->IsPseudoClassSet("active"));
+    a->RemoveEventListener(Rml::EventId::Click, &clicks);
+    b->RemoveEventListener(Rml::EventId::Click, &clicks);
     ASSERT_EQ(clicks.events.size(), 2u) << "each finger clicks its element";
     EXPECT_EQ(clicks.events[0], "click:2:touch") << "D1: a finger is pointer fingerId + 2";
     EXPECT_EQ(clicks.events[1], "click:9:touch");
-    a->RemoveEventListener(Rml::EventId::Click, &clicks);
-    b->RemoveEventListener(Rml::EventId::Click, &clicks);
 }
 
 TEST_F(InputTest, PointerEventsOfTheMouseAndFingers){
@@ -868,6 +868,9 @@ TEST_F(InputTest, PointersOutsideTheCanvasFocusLossAndPauseReleaseControls){
     EXPECT_EQ(stick.getAttribute("data-pressed"), "false");
     EXPECT_FALSE(documentSystem(scene()).getContext()->hasTouch(2));
     Engine::systemResume();
+    // the pause took the focus and a resume does not give it back: the platform does, as here, so
+    // the next test starts from a focused app (its focus loss would otherwise be no change)
+    Engine::systemFocus(true);
     InputActions::resetRuntimeState();
 }
 
@@ -940,6 +943,8 @@ TEST_F(InputTest, ComponentUIPointersOutsideTheCanvasFocusLossAndPauseAreCancell
     Engine::systemPause();
     EXPECT_FALSE(control.pressed);
     Engine::systemResume();
+    // the platform gives the focus back after a resume: the next test starts from a focused app
+    Engine::systemFocus(true);
     Engine::systemTouchEnd(2, 560, 240);
     button.getComponent<ButtonComponent>().onRelease.remove(callbackTag);
     InputActions::resetRuntimeState();
@@ -1073,6 +1078,36 @@ TEST_F(InputTest, CopyAndPasteBetweenFields){
     key(D_KEY_V, D_MODIFIER_CONTROL);
     EXPECT_EQ(value("other"), "hello");
     EXPECT_EQ(keyDowns, 0);
+}
+
+// #1626: keys are positions, a text field's shortcuts and the DOM's `key` the printed letters
+TEST_F(InputTest, ShortcutsAndKeysOnAFrenchKeyboard){
+    const TestSystem::FrenchKeyboard azerty;
+    click(nameX, nameY);
+    Engine::systemTextInput("azerty");   // text is what the platform sends, never made from keys
+    EXPECT_EQ(value("name"), "azerty");
+
+    System::instance().setClipboardText("before");
+    key(D_KEY_A, D_MODIFIER_CONTROL);    // prints Q: no Select All, so nothing to copy
+    key(D_KEY_C, D_MODIFIER_CONTROL);
+    EXPECT_EQ(System::instance().getClipboardText(), "before");
+    key(D_KEY_Q, D_MODIFIER_CONTROL);    // prints A
+    key(D_KEY_C, D_MODIFIER_CONTROL);
+    EXPECT_EQ(System::instance().getClipboardText(), "azerty");
+
+    std::vector<std::string> seen;
+    UIElement body = uiDocument->getBody();
+    const uint64_t listener = body.addEventListener("keydown", [&](UIEvent& event){
+        seen.push_back(event.getKey() + " " + event.getCode() + " " + std::to_string(event.getKeyCode()));
+    }, true);   // capturing: a text field stops the keys it takes
+    key(D_KEY_W);
+    key(D_KEY_M, D_MODIFIER_SHIFT);
+    key(D_KEY_ENTER);
+    body.removeEventListener(listener);
+    ASSERT_EQ(seen.size(), 3u);
+    EXPECT_EQ(seen[0], "z KeyW " + std::to_string(D_KEY_W));
+    EXPECT_EQ(seen[1], "< KeyM " + std::to_string(D_KEY_M));
+    EXPECT_EQ(seen[2], "Enter Enter " + std::to_string(D_KEY_ENTER));
 }
 
 // ---- cursor ----

@@ -12,7 +12,6 @@ from harness import Editor
 
 CI = True
 EDITOR = {"create": True, "name": "Post Processing Presets"}
-TIMEOUT = 600
 
 SCENE = "scenes/Presets.scene"
 # S43 added handheld_4 and pico_8 (Palette Quantize with a built-in palette)
@@ -154,7 +153,8 @@ async def test_lut_texture_path(ed: Editor):
 
 async def test_scene_view_toggle_persists(ed: Editor):
     ed.require_tools("set_scene_camera", "close_scene", "open_scene")
-    sid = (await ed.call("create_scene", name="Toggle", type="3d"))["scene"]["id"]
+    # a project scene: closed, it stays in the editor with its Scene view state (one out of the build leaves)
+    sid = (await ed.call("create_scene", name="Toggle", type="3d", in_build=True))["scene"]["id"]
     await ed.call("save_scene", scene=sid, path="scenes/Toggle.scene")
 
     view = await ed.call("set_scene_camera", scene=sid)
@@ -173,7 +173,7 @@ async def test_scene_view_toggle_persists(ed: Editor):
 
     view = await ed.call("set_scene_camera", scene=opened["scene"]["id"], display={"show_post_processing": False})
     workspace = (ed.project / ".jasperengine" / "user" / "workspace.yaml").read_text()
-    ed.check("showPostProcessing: true" not in workspace, "off again: not written (the default)")
+    ed.check("showPostProcessing:" not in workspace, "off again: not written (the default)")
 
 
 async def test_looks_apply_settings_and_passes_as_one_step(ed: Editor):

@@ -1,6 +1,6 @@
-formatVersion: 11
-guid: 1ea057d808155377dc83e6b664bb85d6
-id: 1007629996
+formatVersion: 13
+guid: d97115ebd52271dec15eb6565cf87a20
+id: 3702693515
 name: Main
 scene:
   backgroundColor: [0.25, 0.45, 0.65, 1]
@@ -28,13 +28,15 @@ scene:
   ssrBlur: 0
   gravity2D: [0, -9.81]
   gravity3D: [0, -9.81, 0]
+  physics2DContinuousChains: true
+  physics2DContinuousPairs: true
   fixedResolutionEnabled: false
   fixedResolutionWidth: 640
   fixedResolutionHeight: 360
   fixedResolutionFilter: nearest
   enableUIEvents: not_set
 sceneType: scene_3d
-mainCamera: 0
+mainCamera: 1003
 shaderKeys:
   - type: mesh
     properties: 1112
@@ -109,10 +111,10 @@ entities:
     components:
       transform:
         position: [0, 10, 0]
-        rotation: [1, 0, 0, 0]
+        rotation: {x: 0, y: 0, z: 0, w: 1}
         scale: [1, 1, 1]
         visible: true
-        billboardRotation: [1, 0, 0, 0]
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
         billboard: false
         fakeBillboard: false
         cylindricalBillboard: false
@@ -155,14 +157,44 @@ entities:
         visible: true
   - type: Entity
     entity: 1003
+    name: Main Camera
+    components:
+      transform:
+        position: [0, 1, -10]
+        rotation: {x: 0, y: 1, z: 0, w: -4.371139e-08}
+        scale: [1, 1, 1]
+        visible: true
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
+        billboard: false
+        fakeBillboard: false
+        cylindricalBillboard: false
+      camera:
+        enabled: true
+        type: camera_perspective
+        cullingMask: 4294967295
+        target: [0, 0, 0]
+        up: [0, 1, 0]
+        yfov: 1.0472
+        nearClip: 0.3
+        farClip: 1000
+        renderToTexture: false
+        transparentSort: true
+        depthTest: true
+        useTarget: false
+        autoResize: true
+        framebufferWidth: 512
+        framebufferHeight: 512
+        framebufferFilter: linear
+  - type: Entity
+    entity: 1004
     name: Ground
     components:
       transform:
         position: [0, 0, 0]
-        rotation: [1, 0, 0, 0]
+        rotation: {x: 0, y: 0, z: 0, w: 1}
         scale: [2, 1, 2]
         visible: true
-        billboardRotation: [1, 0, 0, 0]
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
         billboard: false
         fakeBillboard: false
         cylindricalBillboard: false
@@ -245,13 +277,13 @@ entities:
               emissiveTexCoord: 0
               normalTexCoord: 0
               name: assets/materials/Ground.material
-              nameGuid: 2e78d3ffd44939fa8598823e3e6c5ad3
+              nameGuid: 40da35ee70e21642cc17f7eb2ff45d36
             textureRect: [0, 0, 1, 1]
             primitiveType: triangles
             vertexCount: 6
             faceCulling: true
             textureShadow: false
-            overrideFields: 34359709695
+            overrideFields: 171798663167
             hasTexCoord1: true
             hasTexCoord2: false
             hasNormalMap: false
@@ -286,15 +318,15 @@ entities:
         cullingMode: back
         windingOrder: ccw
   - type: Entity
-    entity: 1004
+    entity: 1005
     name: Cube
     components:
       transform:
         position: [0, 0.5, 0]
-        rotation: [1, 0, 0, 0]
+        rotation: {x: 0, y: 0, z: 0, w: 1}
         scale: [1, 1, 1]
         visible: true
-        billboardRotation: [1, 0, 0, 0]
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
         billboard: false
         fakeBillboard: false
         cylindricalBillboard: false

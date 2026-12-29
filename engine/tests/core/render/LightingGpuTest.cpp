@@ -24,14 +24,18 @@
 #include "ImageCompare.h"
 #include "LogCapture.h"
 #include "Readback.h"
+#include "render/FrameReadback.h"
+#include "texture/TexturePrepare.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace LightingGpuTest_cpp {
@@ -453,6 +457,40 @@ TEST_F(LightingGpu, OrderIndependentThreePlanesInBothOrders){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+// The Recorder's linear capture (S27): a transparent surface brighter than white stays so through
+// the accumulation and its resolve
+TEST_F(LightingGpu, OrderIndependentKeepsHighlightsInTheFloatCapture){
+    JASPER_REQUIRE_GPU();
+    camera.setPosition(0.0f, 1.0f, 5.0f);
+    camera.setTarget(0.0f, 1.0f, 0.0f);
+    scene.setBackgroundColor(0.0f, 0.0f, 0.0f, 1.0f);
+    scene.getComponent<CameraComponent>(camera.getEntity()).transparencyMode = TransparencyMode::ORDER_INDEPENDENT;
+    Primitive wall(&scene);
+    wall.createWall(4.0f, 4.0f);
+    wall.setPosition(0.0f, 1.0f, 0.0f);
+    Material material = wall.getMaterial();
+    material.baseColorFactor = Vector4(8.0f, 8.0f, 8.0f, 0.5f);
+    material.blendMode = MaterialBlendMode::ALPHA;
+    material.lighting = MaterialLighting::NONE;
+    wall.setMaterial(material);
+    wall.setTransparent(true);
+    RenderSystem::setFloatSceneCapture(true);
+    struct Off{ ~Off(){ RenderSystem::setFloatSceneCapture(false); } } off;
+    ASSERT_TRUE(render());
+    EXPECT_TRUE(hasPass(passLabels(), "oit accumulation"));
+    TextureRender* captured = renderSystem().getFloatScene();
+    ASSERT_NE(captured, nullptr);
+    const int width = captured->getWidth(), height = captured->getHeight();
+    std::vector<uint8_t> bytes;
+    ASSERT_TRUE(FrameReadback::readTexture(*captured, width, height, 8, bytes));
+    uint16_t red = 0;
+    std::memcpy(&red, &bytes[((size_t)(height / 2) * width + width / 2) * 8], sizeof(red));
+    // (blended as the engine blends: half of the encoded colour over black)
+    const float encoded = 0.5f * std::pow(8.0f, 1.0f / 2.2f);
+    EXPECT_NEAR(halfToFloat(red), encoded, 0.01f * encoded);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
 // S32 x S57: while the Order Independent programs (the resolve and the walls' OIT variant) are
 // still building, the camera draws Sorted and the scene's load waits for them; once they are
 // built Order Independent turns on. The builder holds them "building" for as long as the test
@@ -483,8 +521,8 @@ TEST_F(LightingGpu, OrderIndependentWaitsForItsPrograms){
     struct BuilderReset{ ~BuilderReset(){ ShaderPool::setShaderBuilder(nullptr); } } reset;
 
     scene.getComponent<CameraComponent>(camera.getEntity()).transparencyMode = TransparencyMode::ORDER_INDEPENDENT;
-    GpuEnvironment::drawFrames(30);
-    EXPECT_GT(heldAsks.load(), 0) << "the Order Independent programs were never asked for";
+    ASSERT_TRUE(GpuEnvironment::runFrames([&heldAsks](){ return heldAsks.load() > 0; }))
+        << "the Order Independent programs were never asked for";
     EXPECT_TRUE(renderSystem().getLightingStats().oit);
     EXPECT_FALSE(renderSystem().isAllLoaded()) << "the scene counted as loaded with its OIT programs building";
     EXPECT_FALSE(hasPass(passLabels(), "oit accumulation"));
@@ -599,6 +637,180 @@ TEST_F(LightingGpu, GradientAmbientSphere){
     scene.setAmbientMode(AmbientMode::COLOR);
     ASSERT_TRUE(render());
     EXPECT_LE(lightingDifferenceOf(flat, readLightingTarget()).maxDiff, 2);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+namespace {
+    const ShadowQuality SHADOW_TIERS[] = {ShadowQuality::LOW, ShadowQuality::MEDIUM, ShadowQuality::HIGH, ShadowQuality::ULTRA};
+
+    // a closed room, 6 x 3 x 10 m inside with 0.3 m walls, no light of its own: nothing lights it but a leak
+    struct SealedRoom{
+        std::vector<std::unique_ptr<Primitive>> walls;
+
+        explicit SealedRoom(Scene& scene){
+            const float parts[][6] = {{0.0f, -0.15f, -1.0f, 6.6f, 0.3f, 10.6f}, {0.0f, 3.15f, -1.0f, 6.6f, 0.3f, 10.6f},
+                                      {0.0f, 1.5f, -6.15f, 6.6f, 3.6f, 0.3f},   {0.0f, 1.5f, 4.15f, 6.6f, 3.6f, 0.3f},
+                                      {-3.15f, 1.5f, -1.0f, 0.3f, 3.6f, 10.6f}, {3.15f, 1.5f, -1.0f, 0.3f, 3.6f, 10.6f}};
+            for (const float (&part)[6] : parts){
+                auto wall = std::make_unique<Primitive>(&scene);
+                wall->createBox(part[3], part[4], part[5]);
+                wall->setPosition(part[0], part[1], part[2]);
+                walls.push_back(std::move(wall));
+            }
+            scene.setBackgroundColor(0.0f, 0.0f, 0.0f, 1.0f);
+            scene.setGlobalIllumination(0.0f);
+        }
+    };
+
+    // the brightest channel of the frame and how many pixels are over 2
+    std::pair<int, int> brightestOf(const std::vector<uint8_t>& rgba){
+        int brightest = 0, lit = 0;
+        for (size_t i = 0; i + 3 < rgba.size(); i += 4){
+            const int value = std::max({(int)rgba[i], (int)rgba[i + 1], (int)rgba[i + 2]});
+            brightest = std::max(brightest, value);
+            lit += value > 2 ? 1 : 0;
+        }
+        return {brightest, lit};
+    }
+
+    // how much of a frame's light the same frame with shadows still has
+    double lightKept(const std::vector<uint8_t>& unshadowed, const std::vector<uint8_t>& shadowed){
+        double kept = 0.0, all = 0.0;
+        for (size_t i = 0; i + 3 < unshadowed.size() && i + 3 < shadowed.size(); i += 4){
+            kept += shadowed[i];
+            all += unshadowed[i];
+        }
+        return all > 0.0 ? kept / all : 0.0;
+    }
+}
+
+// #1463: a wall almost parallel to the light stays in the shadow of the wall beside it, in every tier
+// and for every kind of light (a tap's receiver plane rose past the caster, and read lit through it),
+// and an opening the light does come through, as nearly parallel to it, stays lit
+class LightLeakGpu : public LightingGpu, public ::testing::WithParamInterface<LightType> {};
+
+TEST_P(LightLeakGpu, ASealedRoomIsDarkAndADoorwayLit){
+    JASPER_REQUIRE_GPU();
+    const LightType type = GetParam();
+    auto room = std::make_unique<SealedRoom>(scene);
+    camera.setPosition(0.0f, 1.5f, 2.5f);
+    camera.setTarget(0.0f, 1.4f, -3.0f);
+    Light light(&scene);
+    light.setType(type);
+    light.setShadows(true);
+    light.setNumCascades(1);
+    light.setShadowDistance(30.0f);
+    light.setDirection(-0.75f, -0.45f, -0.1f);
+    light.setIntensity(type == LightType::DIRECTIONAL ? 3.0f : 200.0f);
+    light.setRange(30.0f);
+    // outside, up the same direction from the back wall's corner with the right wall
+    light.setPosition(3.0f + 0.75f * 6.0f, 1.0f + 0.45f * 6.0f, -5.9f + 0.1f * 6.0f);
+    for (ShadowQuality tier : SHADOW_TIERS){
+        scene.setShadowQuality(tier);
+        ASSERT_TRUE(render());
+        const auto [brightest, lit] = brightestOf(readLightingTarget());
+        EXPECT_LE(brightest, 2) << "sealed room, tier " << (int)tier << ": " << lit << " lit pixels";
+    }
+
+    // a doorway 0.9 m wide in a wall 0.2 m thick, seen from inside: the light, 5 degrees from the
+    // jamb, reaches all of it
+    room.reset();
+    std::vector<std::unique_ptr<Primitive>> wall;
+    for (float x : {-2.95f, 2.95f}){
+        wall.push_back(std::make_unique<Primitive>(&scene));
+        wall.back()->createBox(5.0f, 12.0f, 0.2f);
+        wall.back()->setPosition(x, 1.5f, 0.1f);
+    }
+    camera.setPosition(0.1f, 1.5f, -0.8f);
+    camera.setTarget(-0.45f, 1.5f, 0.1f);
+    light.setDirection(-0.08f, -0.35f, -0.93f);
+    light.setPosition(-0.45f + 0.08f * 6.0f, 1.5f + 0.35f * 6.0f, 0.1f + 0.93f * 6.0f);
+    light.setShadows(false);
+    ASSERT_TRUE(render());
+    const std::vector<uint8_t> unshadowed = readLightingTarget();
+    ASSERT_GT(brightestOf(unshadowed).second, 1000) << "the light reaches the jamb";
+    light.setShadows(true);
+    // the depth shaders load once a light casts: the frames before them have no shadow, and all the light
+    ASSERT_TRUE(render());
+    GpuEnvironment::drawFrames(3);
+    for (ShadowQuality tier : SHADOW_TIERS){
+        scene.setShadowQuality(tier);
+        ASSERT_TRUE(render());
+        const double kept = lightKept(unshadowed, readLightingTarget());
+        EXPECT_GT(kept, 0.97) << "doorway, tier " << (int)tier << ": the jamb lost light";
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+INSTANTIATE_TEST_SUITE_P(Lights, LightLeakGpu, ::testing::Values(LightType::DIRECTIONAL, LightType::SPOT, LightType::POINT),
+    [](const ::testing::TestParamInfo<LightType>& info) -> std::string {
+        return info.param == LightType::DIRECTIONAL ? "Directional" : info.param == LightType::SPOT ? "Spot" : "Point";
+    });
+
+// ... and so does a slit 40 mm wide through a wall 0.2 m thick, a texel or two of Low's shadow map: there
+// the limited lookup alone (shadow_sampling.glsl, SHADOW_MAX_LIFT_TEXELS) took a third of its light
+TEST_F(LightingGpu, ASlitAlmostAlongTheSunKeepsItsLight){
+    JASPER_REQUIRE_GPU();
+    scene.setBackgroundColor(0.0f, 0.0f, 0.0f, 1.0f);
+    scene.setGlobalIllumination(0.0f);
+    // the wall's boards lean by 8 degrees, so the slit crosses the shadow map's rows
+    const float lean = 8.0f, c = std::cos(lean * 3.14159265f / 180.0f), s = std::sin(lean * 3.14159265f / 180.0f);
+    std::vector<std::unique_ptr<Primitive>> boards;
+    for (float x : {-1.02f, 1.02f}){
+        boards.push_back(std::make_unique<Primitive>(&scene));
+        boards.back()->createBox(2.0f, 6.0f, 0.2f);
+        boards.back()->setPosition(x * c, 1.5f + x * s, 0.1f);
+        boards.back()->setRotation(0.0f, 0.0f, lean);
+    }
+    camera.setPosition(0.12f, 1.5f, -0.8f);
+    camera.setTarget(-0.02f, 1.5f, 0.1f);
+    camera.setYFov(0.35f);
+    Light sun(&scene);
+    sun.setType(LightType::DIRECTIONAL);
+    sun.setDirection(-0.08f * c + 0.10f * s, -0.08f * s - 0.10f * c, -0.99f);
+    sun.setIntensity(3.0f);
+    sun.setShadowDistance(60.0f);
+    sun.setShadows(false);
+    ASSERT_TRUE(render());
+    const std::vector<uint8_t> unshadowed = readLightingTarget();
+    ASSERT_GT(brightestOf(unshadowed).second, 1000) << "the sun reaches the side of the slit";
+    sun.setShadows(true);
+    // the depth shaders load once a light casts: the frames before them have no shadow, and all the light
+    ASSERT_TRUE(render());
+    GpuEnvironment::drawFrames(3);
+    for (ShadowQuality tier : SHADOW_TIERS){
+        scene.setShadowQuality(tier);
+        ASSERT_TRUE(render());
+        const double kept = lightKept(unshadowed, readLightingTarget());
+        EXPECT_GT(kept, 0.95) << "tier " << (int)tier;
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// ... and a lit surface almost parallel to the light still does not shadow itself: the ground under a
+// sun 3 to 12 degrees up draws as it does without shadows
+TEST_F(LightingGpu, GroundUnderALowSunDoesNotShadowItself){
+    JASPER_REQUIRE_GPU();
+    Primitive ground(&scene);
+    ground.createBox(40.0f, 0.5f, 40.0f);
+    Light sun(&scene);
+    sun.setType(LightType::DIRECTIONAL);
+    sun.setIntensity(6.0f);
+    for (float degrees : {3.0f, 6.0f, 12.0f}){
+        const float elevation = degrees * 3.14159265f / 180.0f;
+        sun.setDirection(-0.8f * std::cos(elevation), -std::sin(elevation), -0.6f * std::cos(elevation));
+        sun.setShadows(false);
+        ASSERT_TRUE(render());
+        const std::vector<uint8_t> unshadowed = readLightingTarget();
+        ASSERT_GT(brightestOf(unshadowed).first, 60) << degrees << " degrees: the sun lights the ground";
+        sun.setShadows(true);
+        for (ShadowQuality tier : SHADOW_TIERS){
+            scene.setShadowQuality(tier);
+            ASSERT_TRUE(render());
+            const LightingDifference acne = lightingDifferenceOf(unshadowed, readLightingTarget());
+            EXPECT_LE(acne.maxDiff, 2) << degrees << " degrees, tier " << (int)tier << ": mean " << acne.meanDiff;
+        }
+    }
     EXPECT_NO_ENGINE_ERRORS();
 }
 

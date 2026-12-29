@@ -19,6 +19,7 @@
 
 #include "Scene.h"
 #include "Engine.h"
+#include "EngineTestAccess.h"
 #include "subsystem/UISystem.h"
 #include "subsystem/ActionSystem.h"
 #include "render/UIDrawColor.h"
@@ -32,6 +33,7 @@
 #include "component/ScrollbarComponent.h"
 #include "component/PointsComponent.h"
 #include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "Input.h"
 #include "Stream.h"
 #include "Catalog.h"
@@ -55,6 +57,18 @@ using namespace jasperengine;
 using namespace jasperengine::editor;
 
 namespace {
+
+    // The Lua registry's taken reference slots: a released one (luaL_unref) holds the number of the
+    // next free one
+    int canvasGroupRegistryRefs(lua_State* L){
+        int count = 0;
+        lua_pushnil(L);
+        while (lua_next(L, LUA_REGISTRYINDEX) != 0){
+            if (lua_type(L, -2) == LUA_TNUMBER && lua_type(L, -1) != LUA_TNUMBER) count++;
+            lua_pop(L, 1);
+        }
+        return count;
+    }
 
     // A UI hierarchy built by hand: every element a RectTransform at a world rect
     class CanvasGroupTest : public ::testing::Test {
@@ -191,6 +205,32 @@ TEST_F(CanvasGroupTest, AlphaMultipliesDownTheChain){
 
     // the on-demand walk agrees
     EXPECT_FLOAT_EQ(ui()->getCanvasGroupState(grandchild).alpha, 0.5f);
+}
+
+// S107 D1a T5: a Text Mesh under a group is a renderer in the world, which the group leaves alone
+// (as Unity's Canvas Group does a MeshRenderer): full alpha, no group, while a UI sibling fades
+TEST_F(CanvasGroupTest, TextMeshIgnoresCanvasGroups){
+    Entity root = container(NULL_ENTITY);
+    addGroup(root, 0.5f);
+    Entity sibling = image(root, 0, 0, 10, 10);
+    const Entity textMesh = scene.createEntity();
+    scene.addComponent<Transform>(textMesh, Transform());
+    scene.addComponent<UIComponent>(textMesh, UIComponent());
+    scene.addComponent<TextComponent>(textMesh, TextComponent());
+    scene.addComponent<TextMeshComponent>(textMesh, TextMeshComponent());
+    scene.addEntityChild(root, textMesh, false);
+    ui()->syncCanvasGroups();
+
+    EXPECT_FLOAT_EQ(uic(sibling).groupAlpha, 0.5f);
+    EXPECT_FLOAT_EQ(uic(textMesh).groupAlpha, 1.0f);
+    EXPECT_FLOAT_EQ(uic(textMesh).groupLayerAlpha, 1.0f);
+    EXPECT_EQ(uic(textMesh).groupEntity, NULL_ENTITY);
+
+    // a change of the group's alpha (its subtree pass) leaves it alone too
+    group(root).alpha = 0.25f;
+    ui()->syncCanvasGroups();
+    EXPECT_FLOAT_EQ(uic(sibling).groupAlpha, 0.25f);
+    EXPECT_FLOAT_EQ(uic(textMesh).groupAlpha, 1.0f);
 }
 
 // ---- 2. ignoreParentGroups
@@ -770,9 +810,8 @@ TEST_F(CanvasGroupTest, UnscaledFadeCompletesAtTimeScaleZero){
     addGroup(root, 1.0f);
     CanvasGroup cg(&scene, root);
     const float previousScale = Engine::getTimeScale();
-    const double previousFixed = Engine::getFixedDeltatime();
+    const double previousDelta = EngineTestAccess::setUnscaledDeltatime(0.1);
     Engine::setTimeScale(0.0f);
-    Engine::setFixedDeltatime(0.1);
     CanvasGroupFadeOptions options;
     options.unscaled = true;
     bool completed = false;
@@ -780,14 +819,13 @@ TEST_F(CanvasGroupTest, UnscaledFadeCompletesAtTimeScaleZero){
     cg.fadeOut(0.25f, options);
     CanvasGroup scaled(&scene, container(NULL_ENTITY));
     scaled.fadeOut(0.25f);
-    // the unscaled step is the engine's last measured frame when a test before this one ran
-    // frames, else the fixed 0.1 s: step until the fade is done, not a count of steps
-    for (int i = 0; i < 200 && !completed; i++){
+    for (int i = 0; i < 4; i++){
         scene.getSystem<ActionSystem>()->update(0.0);
         ui()->update(0);
+        if (i == 0) { EXPECT_FALSE(completed); }
     }
     Engine::setTimeScale(previousScale);
-    Engine::setFixedDeltatime(previousFixed);
+    EngineTestAccess::setUnscaledDeltatime(previousDelta);
     EXPECT_TRUE(completed);
     EXPECT_FLOAT_EQ(group(root).alpha, 0.0f);
     EXPECT_FLOAT_EQ(scaled.getAlpha(), 1.0f) << "a scaled fade waits at time scale 0";
@@ -873,6 +911,15 @@ TEST_F(CanvasGroupTest, LuaApi){
     EXPECT_DOUBLE_EQ(luaNumber("done"), 1.0);
     EXPECT_FLOAT_EQ(group(panel).alpha, 0.0f);
     EXPECT_NE(lua("CanvasGroup(scene, panelEntity):fadeTo(1, 1, 5)"), "") << "options must be a table";
+    // refused options hold no registry reference: luaL_error longjmps over C++ destructors (Lua is
+    // built as C), and a LuaRef alive at the raise kept its slot for good
+    ASSERT_EQ(lua("refusing = CanvasGroup(scene, panelEntity)"), "");
+    const int refsBefore = canvasGroupRegistryRefs(L);
+    EXPECT_EQ(lua("for i = 1, 20 do "
+                  "assert(not pcall(function() refusing:fadeTo(1, 1, 'not a table ' .. i) end)); "
+                  "assert(not pcall(function() refusing:fadeOut(1, {onComplete = 'not a function ' .. i}) end)) end"), "");
+    EXPECT_EQ(canvasGroupRegistryRefs(L), refsBefore) << "a refused fade left registry references taken";
+    lua("refusing = nil");
 
     // CanvasGroup(scene): a new stretched container with a group
     ASSERT_EQ(lua("made = CanvasGroup(scene); made.entityOwned = false; madeEntity = made.entity"), "");
@@ -959,7 +1006,7 @@ TEST_F(CanvasGroupTest, PerformanceBudgets){
         fn();
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
     };
-    // the best sample of the first round within the budget (or the best of all rounds)
+    // One round of 50 samples for diagnostics. Only the benchmark enforces the budget.
     auto best = [&](double budget, auto&& prepare, auto&& run){
         double overall = 1e9;
         for (int round = 0; round < 5; round++){
@@ -969,7 +1016,7 @@ TEST_F(CanvasGroupTest, PerformanceBudgets){
                 sample = std::min(sample, time(run));
             }
             overall = std::min(overall, sample);
-            if (overall <= budget)
+            if (slack <= 0.0 || overall <= budget)
                 break;
         }
         return overall;

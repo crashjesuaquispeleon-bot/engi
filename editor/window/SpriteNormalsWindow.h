@@ -376,7 +376,6 @@ namespace jasperengine::editor {
         size_t assignPosition = 0;               // the scene history's position right after the assign
         unsigned long long assignSerial = 0;     // ... and its step (Command::serial, not only the position)
         bool assignRecorded = false;
-        size_t writePosition = 0;                // the project history's position right after the write
         unsigned long long writeSerial = 0;
         bool writeRecorded = false;
 
@@ -401,6 +400,9 @@ namespace jasperengine::editor {
         int pickingRegion = -1;                  // the eyedropper's region, -1 = off
         int lastEditedRegion = -1;
         float footerHeight = 0.0f;
+        float fittedZoom = -1.0f;              // the zoom and the canvas of the last fit
+        ImVec2 fittedArea = ImVec2(0, 0);
+        bool showPreviewPane = false;          // Generate was pressed: its result, when one pane shows at a time
         float lastFitZoom = 1.0f;
         ImVec2 canvasSize = ImVec2(0, 0);
         int visibleX0 = 0, visibleY0 = 0, visibleX1 = 0, visibleY1 = 0;   // All view of a large image

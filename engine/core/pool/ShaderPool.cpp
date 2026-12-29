@@ -3,9 +3,11 @@
 
 #include "ShaderPool.h"
 #include "render/SystemRender.h"
+#include "render/ShaderCreationProgress.h"
 
 #include "Log.h"
 #include "Engine.h"
+#include "io/ContentFiles.h"
 #include "io/FileData.h"
 #include "shader/RuntimeShaderCompiler.h"
 #include "shader/ShaderDataSerializer.h"
@@ -18,14 +20,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <algorithm>
-#include <filesystem>
 #include <vector>
 #include <string>
 #include <mutex>
 #include <cctype>
 #include <cerrno>
 #include <set>
-#include <system_error>
 
 #ifdef SOKOL_GLCORE
 #include "glsl410.h"
@@ -287,6 +287,21 @@ static std::set<ShaderKey>& buildStandInShaders(){
     return *set;
 };
 
+// What the build ships changed (a pack mounted, ResourcePack::contentGeneration): the variants it
+// lacked are looked for again, and what was reported missing may be there now
+static void forgetLookupsOfOtherContent(){
+    static std::atomic<uint64_t> seenGeneration{0};
+    const uint64_t generation = ContentFiles::generation();
+    if (seenGeneration.load(std::memory_order_acquire) == generation)
+        return;
+    std::lock_guard<std::mutex> lock(shaderEntriesMutex());
+    if (seenGeneration.exchange(generation, std::memory_order_acq_rel) == generation)
+        return;
+    notPrecompiledShaders().clear();
+    failedShaders().clear();
+    missingShaderNames().clear();
+}
+
 static bool isFailedShader(ShaderKey key){
     std::lock_guard<std::mutex> lock(shaderEntriesMutex());
     return failedShaders().count(key) > 0;
@@ -320,7 +335,8 @@ static std::shared_ptr<ShaderRender> findEntry(shaders_t& map, ShaderKey key){
 }
 
 // Custom shader registry: index = customId-1, value = project-relative base path.
-// Bumped whenever the registry is reset (clear/clearUnused): ids held elsewhere are stale.
+// Bumped when the shaders are reset (clear, clearUnused) or the registry too (clearCustomShaders):
+// what holds a shader or an id by it resolves it again.
 // read without the lock (UI effects ask for it every draw); changed under customShaderMutex()
 static std::atomic<uint32_t> customShaderGeneration{1};
 static std::function<std::string(const std::string&)>& customShaderNameResolver(){
@@ -742,6 +758,23 @@ uint64_t ShaderPool::getVertexColorViewMask(){
     return shaderPropertyBit(56) | shaderPropertyBit(57) | shaderPropertyBit(58) | shaderPropertyBit(59);
 }
 
+// MESH 63, the last bit: 'Mcv' the material channel view, its channel in V1's 56-59 (the Vertex
+// Color view is never on with it). Only the editor's Scene view asks for it (RenderSystem::drawMesh)
+uint64_t ShaderPool::getMaterialChannelViewProperties(int channel){
+    const uint64_t index = (uint64_t)std::clamp(channel, 0, 15);
+    return shaderPropertyBit(63) | (index << 56);
+}
+
+uint64_t ShaderPool::getMaterialChannelViewMask(){
+    return shaderPropertyBit(63) | getVertexColorViewMask();
+}
+
+int ShaderPool::getMaterialChannel(uint64_t properties){
+    if (!(properties & shaderPropertyBit(63)))
+        return -1;
+    return (int)((properties >> 56) & 15);
+}
+
 // MESH 60-62, after V1's 59 (S105 R57): 'Bk1' and 'Bk2' a field (ShaderPool::BakedLighting), 'Lpt'
 uint64_t ShaderPool::getBakedLightingProperty(BakedLighting field){
     return (uint64_t)((int)field & 3) << 60;
@@ -806,6 +839,10 @@ uint64_t ShaderPool::getGBufferTextureRectProperty(){
     return shaderPropertyBit(28);
 }
 
+uint64_t ShaderPool::getGBufferVertexOcclusionProperty(){
+    return shaderPropertyBit(29);
+}
+
 uint64_t ShaderPool::getTerrainWorldProperty(ShaderType shaderType){
     switch (shaderType) {
         case ShaderType::MESH:    return shaderPropertyBit(53);
@@ -856,7 +893,21 @@ uint64_t ShaderPool::getPostColorProperty(ShaderType shaderType){
         case ShaderType::LINES:  return shaderPropertyBit(2);
         case ShaderType::SKYBOX: return shaderPropertyBit(0);
         case ShaderType::PARTICLES: return shaderPropertyBit(10);
+        // a Text Mesh's only (S107 R14): RenderSystem::getTextMeshShaderProperties sets it
+        case ShaderType::UI:     return shaderPropertyBit(7);
         default:                 return 0;
+    }
+}
+
+uint64_t ShaderPool::getUIWorldFogProperty(){
+    return shaderPropertyBit(6);
+}
+
+uint64_t ShaderPool::getFogSlicesProperty(ShaderType shaderType){
+    switch (shaderType) {
+        case ShaderType::UI:        return shaderPropertyBit(8);
+        case ShaderType::PARTICLES: return shaderPropertyBit(16);
+        default:                    return 0;
     }
 }
 
@@ -865,17 +916,19 @@ uint64_t ShaderPool::getPostColorProperty(ShaderType shaderType){
 int ShaderPool::getShaderPropertyCount(ShaderType shaderType){
     switch (shaderType) {
         // (through S105's 'Bk1', 'Bk2' and 'Lpt', 60-62: a build ships its baked variants, by
-        // names of their own)
-        case ShaderType::MESH:   return 63;
+        // names of their own; and the editor's 'Mcv', 63)
+        case ShaderType::MESH:   return 64;
         case ShaderType::DEPTH:  return 27;
-        case ShaderType::GBUFFER: return 29;
-        case ShaderType::UI:     return 6;
+        case ShaderType::GBUFFER: return 30;
+        // Tex Ftx Vc3 Vc4 Sdf Pxs, and a Text Mesh's Wld Pcl (S107) Fsl
+        case ShaderType::UI:     return 9;
         case ShaderType::POINTS: return 5;
         // Vc3 Vc4 Pcl, and the ribbon of thick lines and trails: Rib, Tex (its base texture), Pxw
         case ShaderType::LINES:  return 6;
         case ShaderType::SKYBOX: return 1;
-        case ShaderType::SSAO:   return 0;
-        case ShaderType::SSAO_BLUR: return 0;
+        // render/SSAOVariants.h, zero keeps the two Classic programs
+        case ShaderType::SSAO:   return 5;
+        case ShaderType::SSAO_BLUR: return 5;
         case ShaderType::SSR:    return 0;
         case ShaderType::SSR_BLUR: return 0;
         case ShaderType::COMPOSITE: return 0;
@@ -897,7 +950,7 @@ int ShaderPool::getShaderPropertyCount(ShaderType shaderType){
         // the source's texture type: 2D (none), array, cube or 3D
         case ShaderType::PASS_PREVIEW: return 3;
         // ShaderPool::getParticlesProperties
-        case ShaderType::PARTICLES: return 16;
+        case ShaderType::PARTICLES: return 17;
         case ShaderType::HTMLUI_PRIM: return 0;
         // 'Oir': the OIT resolve, else the contact shadows' mask
         case ShaderType::LIGHTING_PASS: return 1;
@@ -1022,6 +1075,9 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
             case 60: return shortName ? "Bk1" : "Baked Lighting Bit 1";
             case 61: return shortName ? "Bk2" : "Baked Lighting Bit 2";
             case 62: return shortName ? "Lpt" : "Light Patterns";
+            // the editor's material channel Draw Modes (getMaterialChannelViewProperties): with it,
+            // 56-59 hold the channel
+            case 63: return shortName ? "Mcv" : "Material Channel View";
         }
     } else if (shaderType == ShaderType::DEPTH) {
         switch (bit) {
@@ -1077,7 +1133,7 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
             case 10: return shortName ? "Sto" : "Stochastic Tiling";
             // the lattice deformer (HAS_LATTICE, includes/lattice.glsl)
             case 11: return shortName ? "Ltc" : "Lattice";
-            // the vertex colour a lattice's mask reads, never set without 'Ltc'
+            // the colour for vertex occlusion, a lattice mask or foliage wind
             case 12: return shortName ? "Vc3" : "Vertex Color 3";
             case 13: return shortName ? "Vc4" : "Vertex Color 4";
             // a Vertex Animator's baked animation (includes/vat.glsl), as MESH 33/34
@@ -1101,6 +1157,7 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
             case 27: return shortName ? "Twd" : "Terrain World"; // T4 R58
             // its UVs through the submesh's texture rect (#592: the material's Tiling and Offset)
             case 28: return shortName ? "Trt" : "Texture Rect";
+            case 29: return shortName ? "Vao" : "Vertex Occlusion";
         }
     } else if (shaderType == ShaderType::UI) {
         switch (bit) {
@@ -1112,6 +1169,10 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
             case 4: return shortName ? "Sdf" : "Font SDF";
             // images, nine-slices and text of a pixel-perfect camera (S41)
             case 5: return shortName ? "Pxs" : "Pixel Snap";
+            // a Text Mesh's scene fog and post-processing colour (S107 R14; never a canvas element's)
+            case 6: return shortName ? "Wld" : "World Fog";
+            case 7: return shortName ? "Pcl" : "Post Color";
+            case 8: return shortName ? "Fsl" : "Fog Slices";
         }
     } else if (shaderType == ShaderType::HTMLUI) {
         switch (bit) {
@@ -1136,6 +1197,22 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
     } else if (shaderType == ShaderType::LIGHTING_PASS) {
         switch (bit) {
             case 0: return shortName ? "Oir" : "OIT Resolve";
+        }
+    } else if (shaderType == ShaderType::SSAO) {
+        switch (bit) {
+            case 0: return shortName ? "C08" : "CORTAO 8 Samples";
+            case 1: return shortName ? "C12" : "CORTAO 12 Samples";
+            case 2: return shortName ? "C16" : "CORTAO 16 Samples";
+            case 3: return shortName ? "Pyr" : "Depth Pyramid";
+            case 4: return shortName ? "Bnt" : "Bent Normals";
+        }
+    } else if (shaderType == ShaderType::SSAO_BLUR) {
+        switch (bit) {
+            case 0: return shortName ? "Flt" : "CORTAO Filter";
+            case 1: return shortName ? "Rdc" : "CORTAO Depth Reduction";
+            case 2: return shortName ? "Tmp" : "CORTAO Temporal Accumulation";
+            case 3: return shortName ? "Pub" : "CORTAO Publish Visibility";
+            case 4: return shortName ? "His" : "CORTAO Depth History";
         }
     } else if (shaderType == ShaderType::CAVITY) {
         switch (bit) {
@@ -1197,6 +1274,7 @@ std::string ShaderPool::getShaderPropertyName(ShaderType shaderType, int bit, bo
             case 14: return shortName ? "Clp" : "Alpha Clip";
             // an Analytic effect on the bound path (VFX R11): its second block
             case 15: return shortName ? "Pth" : "Path";
+            case 16: return shortName ? "Fsl" : "Fog Slices";
         }
     } else if (shaderType == ShaderType::LINES) {
         switch (bit) {
@@ -1391,6 +1469,23 @@ std::shared_ptr<ShaderRender> ShaderPool::get(ShaderType shaderType, uint64_t pr
         std::shared_ptr<ShaderRender>& entry = getMap()[shaderKey];
         if (!entry) {
             entry = std::make_shared<ShaderRender>();
+            // what the program is by content, set before anyone else holds the entry (a custom
+            // shader's id is the order it was first asked for in this process, its name the same
+            // in every run; the names' lock is never held while this one is taken)
+            uint64_t identity = 1469598103934665603ull;
+            auto mixIn = [&identity](uint64_t value){
+                for (int b = 0; b < 8; b++){
+                    identity ^= (value >> (b * 8)) & 0xFFu;
+                    identity *= 1099511628211ull;
+                }
+            };
+            mixIn((uint64_t)shaderType);
+            mixIn(properties);
+            for (char c : getCustomShaderName(customId)){
+                identity ^= (unsigned char)c;
+                identity *= 1099511628211ull;
+            }
+            entry->identity = identity != 0 ? identity : 1;
         }
         shared = entry;
     }
@@ -1414,6 +1509,7 @@ std::shared_ptr<ShaderRender> ShaderPool::get(ShaderType shaderType, uint64_t pr
     }
 
     if (!shared->isCreated()) {
+        forgetLookupsOfOtherContent();
         // A previous attempt failed: don't retry every frame (it recompiles and spams
         // errors). Retried once remove()/destroyCustomShaders() clears the failure.
         if (isFailedShader(shaderKey)) {
@@ -1447,7 +1543,7 @@ std::shared_ptr<ShaderRender> ShaderPool::get(ShaderType shaderType, uint64_t pr
             if (!isNotPrecompiledShader(shaderKey) && loadPrecompiledShader(shaderKey, shaderStr, precompiled)){
                 shared->createShader(precompiled);
             } else {
-                // looked for once: what the build ships does not change
+                // looked for once while what the build ships stays (forgetLookupsOfOtherContent)
                 markNotPrecompiledShader(shaderKey);
 
                 if (RuntimeShaderCompiler::isEnabled()){
@@ -1466,14 +1562,29 @@ std::shared_ptr<ShaderRender> ShaderPool::get(ShaderType shaderType, uint64_t pr
                     // A build whose variant set came from stale scene keys can lack this
                     // one: the nearest variant it ships draws instead, with the optional
                     // features it lacks left out (getFallbackProperties)
+                    // The one without the volumetric fog's slices comes first and is no gap of the
+                    // build: a shader that never reads the fog ships that one alone
+                    std::vector<ShaderKey> candidates;
+                    const ShaderKey withoutSlices = getKeyWithoutFogSlices(shaderKey);
+                    const bool slices = !(withoutSlices == shaderKey);
+                    if (slices)
+                        candidates.push_back(withoutSlices);
+                    for (uint64_t candidate : getFallbackProperties(shaderType, withoutSlices.properties)){
+                        candidates.push_back(getShaderKey(shaderType, candidate | (properties ^ withoutSlices.properties), customId));
+                        if (slices)
+                            candidates.push_back(getShaderKey(shaderType, candidate, withoutSlices.customId));
+                    }
                     bool fallback = false;
-                    for (uint64_t candidate : getFallbackProperties(shaderType, properties)){
-                        const ShaderKey candidateKey = getShaderKey(shaderType, candidate, customId);
-                        const std::string candidateStr = getShaderStr(shaderType, candidate, customId);
+                    for (const ShaderKey& candidateKey : candidates){
+                        const std::string candidateStr = getShaderStr(shaderType, candidateKey.properties, candidateKey.customId);
                         ShaderData candidateData;
                         if (loadPrecompiledShader(candidateKey, candidateStr, candidateData)){
-                            Log::warn("Shader %s (%s) is not in this build, using %s",
-                                      shaderStr.c_str(), getShaderLangStr().c_str(), candidateStr.c_str());
+                            if (slices && candidateKey == withoutSlices)
+                                Log::debug("Shader %s (%s) is not in this build, using %s",
+                                           shaderStr.c_str(), getShaderLangStr().c_str(), candidateStr.c_str());
+                            else
+                                Log::warn("Shader %s (%s) is not in this build, using %s",
+                                          shaderStr.c_str(), getShaderLangStr().c_str(), candidateStr.c_str());
                             {
                                 std::lock_guard<std::mutex> lock(shaderEntriesMutex());
                                 buildStandInShaders().insert(shaderKey);
@@ -1512,6 +1623,22 @@ bool ShaderPool::loadPrecompiledShader(ShaderKey shaderKey, const std::string& s
         return true;
     }
     return ShaderDataSerializer::readFromFile("shader://"+getShaderName(shaderStr)+".sdat", storageKey, shaderData);
+}
+
+ShaderKey ShaderPool::getKeyWithoutFogSlices(ShaderKey key){
+    key.properties &= ~getFogSlicesProperty(getShaderTypeFromKey(key));
+    if (getShaderTypeFromKey(key) != ShaderType::MESH || getCustomIdFromKey(key) == 0)
+        return key;
+    const std::string reference = getCustomShaderName(getCustomIdFromKey(key));
+    std::vector<std::string> defines = ShaderReference::getFeatures(reference);
+    const auto slices = std::find(defines.begin(), defines.end(), MaterialPbr::FOG_SLICES_DEFINE);
+    if (slices == defines.end())
+        return key;
+    defines.erase(slices);
+    const std::string base = ShaderReference::getBase(reference);
+    // (the built-in Lit without a define is the plain variant)
+    key.customId = defines.empty() && base == ShaderReference::BUILTIN_LIT ? 0 : registerCustomShader(ShaderReference::withFeatures(base, defines));
+    return key;
 }
 
 std::vector<uint64_t> ShaderPool::getFallbackProperties(ShaderType shaderType, uint64_t properties){
@@ -1618,13 +1745,14 @@ std::vector<ShaderKey> ShaderPool::getPrecompiledShaderKeys(){
         addName(name);
     }
 
-    // a binary export's shader directory (no listing where it is not a directory)
-    std::error_code ec;
-    const std::filesystem::path shaderDir(FileData::getSystemPath("shader://"));
-    for (std::filesystem::directory_iterator it(shaderDir, ec), end; !ec && it != end; it.increment(ec)){
-        const std::filesystem::path path = it->path();
-        if (path.extension() == ".sdat")
-            addName(path.stem().string());
+    // a binary export's shader directory, packed or loose (nothing where there is none)
+    static const std::string extension = ".sdat";
+    std::vector<ContentFiles::Entry> files;
+    ContentFiles::list("shader://", files);
+    for (const ContentFiles::Entry& file : files){
+        if (!file.folder && file.name.size() > extension.size() &&
+                file.name.compare(file.name.size() - extension.size(), extension.size(), extension) == 0)
+            addName(file.name.substr(0, file.name.size() - extension.size()));
     }
 
     return std::vector<ShaderKey>(keys.begin(), keys.end());
@@ -1681,8 +1809,54 @@ bool ShaderPool::isGpuCreationIdle(){
     return SystemRender::isGpuCreationIdle();
 }
 
+namespace {
+    // main thread (Engine::updateGpuCreation, Lua)
+    ShaderCreationProgress& shaderCreationProgress(){
+        static ShaderCreationProgress progress;
+        return progress;
+    }
+}
+
+void ShaderPool::updateCreationProgress(double nowSeconds){
+    const GpuCreationStats stats = SystemRender::getGpuCreationStats();
+    ShaderCreationProgress& progress = shaderCreationProgress();
+    const std::string line = progress.update(nowSeconds, RuntimeShaderCompiler::getPendingCount() + stats.pendingShaders,
+                                             stats.pendingPipelines, stats.createdShaders, stats.cachedShaders);
+    if (!line.empty())
+        Log::print("%s", line.c_str());
+    if (progress.takeCacheReport(stats.cachedShaders, stats.cacheMisses)){
+        Log::print("[gpu] compiled-shader cache: %llu of %llu programs loaded from the cache, %llu compiled",
+                   (unsigned long long)stats.cachedShaders, (unsigned long long)(stats.cachedShaders + stats.cacheMisses),
+                   (unsigned long long)stats.cacheMisses);
+    }
+}
+
+size_t ShaderPool::getCreatedShaderCount(){
+    return static_cast<size_t>(shaderCreationProgress().getCreated());
+}
+
+size_t ShaderPool::getShaderCreationTotal(){
+    return static_cast<size_t>(shaderCreationProgress().getTotal());
+}
+
+size_t ShaderPool::getCachedShaderCount(){
+    return static_cast<size_t>(SystemRender::getGpuCreationStats().cachedShaders);
+}
+
+void ShaderPool::clearShaderCache(){
+    SystemRender::clearShaderCache();
+}
+
+bool ShaderPool::isShaderCreationRunning(){
+    return shaderCreationProgress().isRunning();
+}
+
 bool ShaderPool::isCreationIdle(){
-    return getPendingShaderCount() == 0 && (!shaderBuildsPendingFn || shaderBuildsPendingFn() == 0) && SystemRender::isGpuCreationIdle();
+    return getPendingShaderCount() == 0 && getBuilderPendingCount() == 0 && SystemRender::isGpuCreationIdle();
+}
+
+size_t ShaderPool::getBuilderPendingCount(){
+    return shaderBuildsPendingFn ? shaderBuildsPendingFn() : 0;
 }
 
 bool ShaderPool::isRuntimeCompilationSupported(){
@@ -2225,8 +2399,8 @@ uint64_t ShaderPool::getGBufferMeshProperties(bool baseColorTexture, bool normal
     prop |= terrainPBR              ? shaderPropertyBit(9) : 0;
     prop |= stochasticTiling        ? shaderPropertyBit(10) : 0;
     prop |= lattice                 ? shaderPropertyBit(11) : 0;
-    prop |= (lattice && vertexColorVec3) ? shaderPropertyBit(12) : 0;
-    prop |= (lattice && vertexColorVec4) ? shaderPropertyBit(13) : 0;
+    prop |= vertexColorVec3         ? shaderPropertyBit(12) : 0;
+    prop |= vertexColorVec4         ? shaderPropertyBit(13) : 0;
     prop |= (vat && !vatBones)      ? shaderPropertyBit(14) : 0;
     prop |= vatBones                ? shaderPropertyBit(15) : 0;
     prop |= occlusionTexture        ? shaderPropertyBit(16) : 0;
@@ -2305,6 +2479,7 @@ uint64_t ShaderPool::getParticlesProperties(const ParticlesShaderFlags& flags){
     prop |= flags.analytic       ? (1 << 13) : 0;
     prop |= flags.alphaClip      ? (1 << 14) : 0;
     prop |= flags.path           ? (1 << 15) : 0;
+    prop |= flags.fog && flags.fogSlices ? getFogSlicesProperty(ShaderType::PARTICLES) : 0;
 
     return prop;
 }
@@ -2338,7 +2513,12 @@ void ShaderPool::clear(){
     }
     // stops a compile in flight; what it compiled is in the disk cache for next time
     RuntimeShaderCompiler::shutdown();
+    // the registry stays (a key made before still names its shader), but what holds a shader by
+    // it is told the shaders were reset (the HTML UI effects drop their cached ones)
+    customShaderGeneration++;
+}
 
+void ShaderPool::clearCustomShaders(){
     std::lock_guard<std::mutex> lock(customShaderMutex());
     customShaderNames().clear();
     customShaderGeneration++;
@@ -2357,7 +2537,7 @@ void ShaderPool::clearUnused(){
         remove(getShaderTypeFromKey(key), getPropertiesFromKey(key), getCustomIdFromKey(key));
     }
     // Per-project bookkeeping: always reset so the next project does not inherit
-    // missing/failed entries or custom-shader name registrations.
+    // missing/failed entries.
     {
         std::lock_guard<std::mutex> lock(shaderEntriesMutex());
         missingShaderNames().clear();
@@ -2365,9 +2545,10 @@ void ShaderPool::clearUnused(){
         notPrecompiledShaders().clear();
         buildStandInShaders().clear();
     }
-    // its variants are keyed by the custom shader ids reset below
+    // (what it compiled is in the disk cache for next time)
     RuntimeShaderCompiler::shutdown();
-    std::lock_guard<std::mutex> lock(customShaderMutex());
-    customShaderNames().clear();
+    // The custom shader registry stays: this runs on a low-memory warning too (Device), where the
+    // keys made before (the warm-up's, a component's) must still name their shaders. A project
+    // change resets it (clearCustomShaders). What holds a shader by it re-resolves
     customShaderGeneration++;
 }

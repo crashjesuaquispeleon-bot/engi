@@ -10,6 +10,7 @@
 #ifndef ASSETIOSERVICE_H
 #define ASSETIOSERVICE_H
 
+#include "StrippedAssets.h"
 #include "Export.h"
 #include "jobs/JobSystem.h"
 
@@ -99,6 +100,8 @@ namespace jasperengine {
             std::string path;
             IOPriority priority = IOPriority::Normal;
             bool claimed = false;   // being read
+            // its load's CancelToken (identity): which load the read is for
+            const jobs::detail::CancelState* cancel = nullptr;
         };
 
         struct IOStats {
@@ -146,18 +149,16 @@ namespace jasperengine {
         static bool isCancellation(const std::string& error);
 
         // The read itself, with the hot-reload retry window for whole files. Non-throwing;
-        // false with `error` set on failure.
+        // false with `error` set on failure. Inside a job whose CancelToken is cancelled the
+        // window ends at the next retry (false with cancelledError()).
         static bool readFile(const std::string& path, uint64_t offset, uint32_t size,
                              std::vector<uint8_t>& out, std::string& error);
 
-        // Tests: `hook` runs on the reading thread after each failed attempt of a whole-file
-        // read that will be retried (null: none); `windowMs` > 0 replaces the 200 ms retry
-        // window (0: the default), so a test waits for the retry, not for time.
-        static void setRetryHookForTesting(std::function<void(const std::string& path)> hook);
-        static void setRetryWindowForTesting(int windowMs);
-
     private:
         friend struct detail::IoRequest;
+        // readFile for a queued request: its retry window ends when the request is cancelled
+        static bool readFile(const std::string& path, uint64_t offset, uint32_t size,
+                             std::vector<uint8_t>& out, std::string& error, const detail::IoRequest* io);
         friend void detail::ioPublish(AssetIOService* service, detail::IoRequest* request, jobs::detail::TaskState* task);
 
         void readerMain(int index);
@@ -192,6 +193,10 @@ namespace jasperengine {
         JASPERENGINE_API void ioTakeBytes(IoRequest* request, std::vector<uint8_t>& bytes);
         // Gives back the gate slot the reader took for the request, if any (once).
         JASPERENGINE_API void ioReleaseSlot(IoRequest* request);
+        // The reads a decode makes (a model's textures) are part of what asked for its read: its load
+        // context (profiler/LoadTiming.h) is the decode's thread's while it runs. false: none kept
+        JASPERENGINE_API bool ioContinuationBegin(IoRequest* request);
+        JASPERENGINE_API void ioContinuationEnd();
 
         // The continuation's closure: a reference to the request and the decode. The gate
         // slot of the read is released when the closure is destroyed, whether it ran or not.
@@ -215,6 +220,10 @@ namespace jasperengine {
             }
 
             auto operator()(){
+                struct Context {
+                    bool begun;
+                    ~Context(){ if (begun) ioContinuationEnd(); }
+                } context{ioContinuationBegin(request)};
                 std::vector<uint8_t> bytes;
                 ioTakeBytes(request, bytes);
                 // the slot goes as soon as the decode ends
@@ -229,6 +238,8 @@ namespace jasperengine {
         using G = std::decay_t<F>;
         using R = std::invoke_result_t<G&, std::vector<uint8_t>&&>;
         jobs::CancelToken token = request.cancel;
+        // editor Play: a read the game asks for that a build would leave out (StrippedAssets, R14)
+        StrippedAssets::noteLoad(request.path);
         jobs::SubmitOptions options;
         options.lane = jobs::Lane::Background;
         options.gate = request.gateClass;

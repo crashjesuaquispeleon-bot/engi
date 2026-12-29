@@ -11,6 +11,9 @@ applies CI's stricter rules:
 
 - every changed path on check-changed's CI_NOTHING_READS list (or no change): no lane runs (D3);
 - anything else builds: every platform lane and lint run;
+- the website (WEBSITE_PATHS): the website lane alone, which nothing else plans but its job in ci.yml and its
+  rule here; the site's deploy workflow (WEBSITE_WORKFLOW) plans lint alone. Not on a push, in the advisory run
+  or the nightly;
 - smoke runs for what a game's export reads (SMOKE_PATHS);
 - asan, on a pull request: the unit lane's selection when a path the sanitizers see changed
   (SANITIZER_INPUTS, a .github/ change included), every test of both binaries when its own settings
@@ -60,6 +63,10 @@ applies CI's stricter rules:
   tools/ci/shadow.py judges the run's failures against;
 - rollback: --full-selection (ci.yml passes it when the repository variable CI_FULL_SELECTION is
   true) runs a PR's, the queue's or the advisory run's every lane whole for any change that builds.
+- merge-only update (pull_request, --pr-head): when the new head only merges main into a head whose Check
+  passed, plus regenerated files (tools/ci/merge_only.py says how it tells), only changes, lint and Check run,
+  and lanes.json's merge_only says why; the merge queue runs the full plan. Anything it cannot tell, and
+  --merge-only off (MERGE_ONLY_VARIABLE), is the full plan.
 
 MCP shards: `tools/mcp/shard.py plan` over `run_tests.py --list` of the files, by the committed
 timings of CI's PR and merge-queue shards (tools/mcp/ci-timings.json, refitted daily), then for the
@@ -83,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import importlib.util
 import json
 import math
@@ -101,25 +109,48 @@ sys.path.insert(0, str(TOOLS))
 import check_changed as cc  # noqa: E402
 
 EVENTS = ("pull_request", "merge_group", "push", "workflow_dispatch", "full", "nightly", "advisory")
-LANES = ("changes", "lint", "linux", "unit", "asan", "htmlui", "mcp", "smoke", "web", "android", "windows", "macos", "ios",
-         "linux-clang", "prebuilt-enginelib-linux")
-PLATFORM_LANES = ("linux", "web", "android", "windows", "macos", "ios")
+LANES = ("changes", "lint", "linux", "linux-project", "unit", "asan", "htmlui", "mcp", "smoke", "web", "android", "windows", "macos", "ios",
+         "linux-clang", "prebuilt-enginelib-linux", "website")
+PLATFORM_LANES = ("linux", "linux-project", "web", "android", "windows", "macos", "ios")
 # what one more MCP shard costs a runner besides its tests: job start to the shard's step and after it
 # (checkout, disk, the image, the editor install), median 236 + 6 s over 46 shards of runs 44666496445,
 # 44735818671, 44745111854, 44753600317, 44764139781, 44799402546
 SHARD_SETUP_SECONDS = 240.0
-SHARD_WORKERS = 2           # tools/ci/mcp_shard.sh runs -j 2 on a 4-vCPU runner
-CHUNK_SECONDS = 600.0       # an independent file's chunks (shard.py plan --chunk-seconds)
+# a CI shard's price in the lane's length. On Namespace all it adds, from the job's creation to its tests' first
+# second and from their last to the job's end: 33 s (median of 1,375 shards of 2026-12-19..26, 24 of them the
+# runner's own setup), where 240 s, the nightly's above, left a pull request's few files on one or two shards. On
+# free ubuntu-latest (49 s, beside the others) what it must cut: replayed with the measured waits, five more shards
+# cost the lane about 4 s each
+NAMESPACE_SHARD_SETUP_SECONDS = 35.0
+HOSTED_SHARD_MIN_SAVE_SECONDS = 15.0
+SHARD_WORKERS = 2           # tools/ci/mcp_shard.sh runs -j 2 on a 4-vCPU ubuntu-latest runner
+# Namespace 8x16 MCP shards run -j 2: at -j 4 each test took ~1.5x as long (4 editors on 8 vCPU; queue runs
+# 50047852296 at -j 2 and 50146986895 at -j 4, the hosted shards' 1.06x as the control), and the lane waits on
+# its longest chunk, which only a Namespace shard runs at speed 1 (simulated: 14.4 min at -j 2, 17.4 at -j 4)
+SHARD_WORKERS_MQ = 2
+MCP_NAMESPACE_SHARDS = 4    # shards 1..4 run on Namespace 8x16 (-j 2); shards 5..24 overflow to free ubuntu-latest (-j 2)
+MCP_HOSTED_SHARDS = 20      # up to 20 free GitHub-hosted ubuntu-latest shards alongside Namespace (or standalone in advisory)
+# a hosted shard's time in the hybrid plan, x its files' timings: its machine is 0.80 to 1.27 times the usual one
+# (p10, p90 of 136 shards of 2026-12-24..26; a Namespace one 0.97 to 1.07), and the lane waits for the slowest of a
+# dozen. Simulated with those machines the longest shard is 675 s without a margin, 592 at 1.15, 572 at 1.3, 610 at 1.45
+HOSTED_MACHINE_MARGIN = 1.3
+CHUNK_SECONDS = 300.0       # an independent file's chunks (shard.py plan --chunk-seconds)
 COMMITTED_TIMINGS = "tools/mcp/ci-timings.json"
-MAX_PLANNED_SHARDS = 8      # a pull request's or the merge queue's MCP lane (CI design §16.2)
+MAX_PLANNED_SHARDS = MCP_NAMESPACE_SHARDS + MCP_HOSTED_SHARDS  # 4 Namespace 8x16 + up to 20 free ubuntu-latest = 24
 MAX_SHARDS = 256            # a workflow's matrix limit: full and nightly take as many as they need
 FILTER_LIMIT = 60000        # a longer --gtest_filter runs everything instead (an argument's size)
-# the unit lane's jobs per test binary: the editor tests' build is most of their lane (110 of 123 min,
-# run 43737549764), so two jobs each compile half its objects, take the other's through the cache and
-# run half its suites (tools/ci/unit_split.py). Not on a push to main, which runs no test: the first part
-# alone keeps the cache, and the second compiled its half (up to 2,083 objects, 10 min of an 8x16) into a
-# volume it never commits, while the first went on without it (push runs 46205691910, 46210728723)
-UNIT_PARTS = {"core": 1, "editor": 2}
+# Intra-runner parallel GTest execution (tools/ci/unit_split.py run, UNIT_PARALLEL=4 / HTMLUI_PARALLEL=4)
+# runs 4 balanced shards inside one 8x16 VM instead of splitting across 2 VMs (which doubled Namespace Linux
+# vCPU demand and queue wait). Keep UNIT_PARTS at 1; unit_split.py objects/pack/wait stay
+# available if a multi-runner split is ever needed again.
+UNIT_PARTS = {"core": 1, "editor": 1}
+# The HTML UI performance tests each need a machine to themselves, so on the other tests' machine they ran after
+# them: 13 to 17 of the job's 25 min (8 runs of 2026-12-24/26). When both of these suites are planned (nearly all
+# of that time) the performance tests get two jobs of their own beside the others'
+HTMLUI_PERF_SUITES = ("EffectPerfTest", "HtmlUIRenderPerf")
+# Minimum seconds between consecutive advisory dispatches from push runs (3 hours); ci.yml's 4-hour cron
+# catches up any commits that landed during a throttled window so no commit is ever missed.
+ADVISORY_MIN_INTERVAL = 10800
 # the test lanes the merge queue leaves to the advisory run while ADVISORY_LANES names them (and the
 # test runs reported apart from their job, report.TEST_REPORTS)
 QUEUE_DEFERRABLE = ("unit", "asan", "htmlui", "mcp", "smoke")
@@ -154,7 +185,7 @@ NIGHTLY_LEFT_OUT = {
 # vendored libraries, the test runner and gate). CI's own scripts, docs, MCP tests, assets and test
 # data change no instrumented code: the advisory run on main runs ASan over them after the merge
 SANITIZER_INPUTS = (*(f"*{ext}" for ext in (*cc.CXX, ".inc", ".cmake")), "*CMakeLists.txt", "CMakePresets.json",
-                    "engine/cmake/*", "docker/*", "tools/build.sh", "tools/with-xvfb.sh", "tools/ci/gtest-gate.py",
+                    "engine/cmake/*", "docker/*", "tools/build.sh", "tools/with-xvfb.sh", "tools/llvmpipe-guard.sh", "tools/ci/gtest-gate.py",
                     "libs/*", "engine/libs/*", "editor/libs/*")
 # the lane's own settings and definition (ci.yml's asan job and the workflow's env, definition_change):
 # no selection sees what they change, so every test of both binaries runs under them
@@ -170,7 +201,7 @@ ASAN_JOB = "asan"
 # for a ci.yml change alone. The merge queue builds ios by the same rule: it is a compile check with the
 # Apple compiler the queue's macos lane runs on every C/C++ change, and nightly.yml's ios job builds it every night
 APPLE_INPUTS = ("engine/platform/apple/*", "engine/platform/mac/*", "engine/workspaces/xcode/*", "tools/xcode_sync_*",
-                "tools/test_xcode_sync_sources.py", "engine/shaders/msl21*", "tools/ci/macos.sh",
+                "tools/*/xcode_sync_*", "tools/test_xcode_sync_sources.py", "engine/shaders/msl21*", "tools/ci/macos.sh",
                 "tools/ci/platform-common.sh", "tools/ci/retry.sh", ".github/actions/report/*")
 APPLE_LANES = ("macos", "ios")
 # the macos lane in the merge queue, the last gate before main: what an Apple build alone reads
@@ -212,11 +243,61 @@ ENGINELIB_PATHS = ("tools/players/package_player.py", "tools/players/package_eng
 ENGINELIB_CMAKE = re.compile(r"PREBUILT_ENGINE|PER_GAME|per.game|ENGINELIB|FINGERPRINT", re.I)
 ENGINELIB_CMAKE_FILES = ("engine/CMakeLists.txt",)
 PATH_LANES = ("linux-clang", "prebuilt-enginelib-linux")
+# The website lane: website/ (the project's site, GitHub Pages) is checked by its own lane only, and only it plans
+# that lane (the owner, 2026-12-06: a site change runs no engine lane, an engine change no site check), but for
+# the lane's own definition: its job in ci.yml (definition_change of the job alone: the workflow's env is the
+# engine builds') and its rule here (a changed line of this file naming the website: website_inputs). Not on a
+# push to main (.github/workflows/website.yml builds and deploys the site when it changes there, and the lane
+# keeps no cache), in the advisory run or the nightly (the engine's tests); in a full run, as every lane
+# Precise path-gating for platform lanes that only build a subset of the tree:
+# web builds `cmake -S engine` (Emscripten) and runs tools/web/browser_gate.py; editor-only or Python-only
+# changes never affect it. android builds `engine/workspaces/androidstudio`; same.
+WEB_LANE_INPUTS = ("engine/*", "libs/*", "CMakeLists.txt", "CMakePresets.json", "docker/web.Dockerfile",
+                   "tools/build.sh", "tools/web/*", "tools/textures/runtime_size.py", "tools/ci/check-presets.sh")
+ANDROID_LANE_INPUTS = ("engine/*", "libs/*", "CMakeLists.txt", "CMakePresets.json", "docker/android.Dockerfile",
+                       "tools/build.sh", "tools/android*", "tools/ci/android_*", "tools/ci/check_android_image.sh",
+                       "tools/ci/check_gradle_warnings.py")
+# windows builds the editor + engine + compile-smoke + unit tests; pure Python/MCP-test/Linux-tool PRs skip it.
+WINDOWS_LANE_INPUTS = ("engine/*", "editor/*", "libs/*", "CMakeLists.txt", "CMakePresets.json",
+                       "CopyEditorEngine.cmake", "docs/mcp/guide/*", "docs/unity-glossary.md", "docs/editor/*",
+                       "NOTICE.md", "LICENSE", "tools/lua_api/*", "tools/ci/windows.sh", "tools/ci/platform-common.sh",
+                       "tools/ci/check-notices.py", "tools/ci/check-windows-imports.py", "tools/ci/check-call-cli.py",
+                       "tools/ci/compile-smoke.sh", "tools/fixtures/post-processing/*", "tools/ci/gtest-gate.py",
+                       "tools/ci/unit_split.py", ".github/actions/report/*", ".github/actions/ccache-*")
+# windows engine-glcore builds `cmake -S engine` + core tests (which also compiles editor/procmat/*): an
+# editor-only change outside editor/procmat/* cannot affect engine-glcore.
+WINDOWS_GLCORE_INPUTS = ("engine/*", "editor/procmat/*", "libs/*", "CMakeLists.txt", "CMakePresets.json",
+                         "tools/ci/windows.sh", "tools/ci/platform-common.sh", "tools/ci/gtest-gate.py",
+                         "tools/ci/unit_split.py")
+# linux builds the editor + engine + checks; pure Python/CI-tooling PRs where neither linux build nor
+# mcp/smoke/prebuilt-enginelib-linux is needed skip linux (lint already runs every Python self-test).
+LINUX_LANE_INPUTS = ("engine/*", "editor/*", "libs/*", "CMakeLists.txt", "CMakePresets.json",
+                     "CopyEditorEngine.cmake", "docker/linux.Dockerfile", "tools/build.sh",
+                     "tools/lua_api/*", "docs/mcp/guide/*", "docs/unity-glossary.md", "NOTICE.md", "LICENSE",
+                     "tools/ci/editor_install.sh", "tools/ci/check-notices.py", "tools/check_fanout.py",
+                     "tools/mcp/tool_budget.py", "tools/mcp/budget.json", "tools/textures/runtime_size.py")
+WEBSITE_PATHS = ("website/*",)
+WEBSITE_JOB = "website"
+# Workflows that ci.yml's engine lanes do not execute: actionlint (the lint lane) checks them, so editing
+# them alone runs lint only instead of triggering the every-lane fallback of a .github/ change.
+WEBSITE_WORKFLOW = ".github/workflows/website.yml"
+LINT_ONLY_WORKFLOWS = (
+    WEBSITE_WORKFLOW,
+    ".github/workflows/nightly.yml",
+    ".github/workflows/build-release.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/images.yml",
+    ".github/workflows/mcp-timings-refit.yml",
+    ".github/workflows/ci-report.yml",
+)
+PLANNER = "tools/ci/plan_lanes.py"
 # the repository variable that runs a pull request's blocking lanes only (off), as the merge queue does, while
 # GitHub's 60 concurrent jobs are the bottleneck: its advisory test lanes run on main after the merge anyway
 PR_ADVISORY_VARIABLE = "PR_ADVISORY_LANES"
 # the repository variable that turns the selection off (ci.yml passes --full-selection when it is "true")
 FULL_SELECTION_VARIABLE = "CI_FULL_SELECTION"
+# off: a pull request's merge-only update (tools/ci/merge_only.py) runs its full plan too
+MERGE_ONLY_VARIABLE = "PR_MERGE_ONLY"
 TEST_NAME = re.compile(r"^test_\w+\.py::\w+$")
 # run_tests.py --list through uv and the harness's pinned packages (tools/ci/test_plan_lanes.py's
 # scratch test files import nothing, and list without them)
@@ -236,6 +317,7 @@ def load_module(path: Path, name: str):
 # (TEST_REPORTS: the test runs reported apart from their job)
 report = load_module(HERE / "report.py", "plan_lanes_report")
 plan_inputs = load_module(HERE / "plan_inputs.py", "plan_lanes_plan_inputs")
+merge_only = load_module(HERE / "merge_only.py", "plan_lanes_merge_only")
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
@@ -300,24 +382,60 @@ def list_tests(root: Path, files: list[str]) -> tuple[list[str] | None, str]:
     return names, ""
 
 
-def shard_count(shard, tests: list[str], times: dict[str, float], tests_dir: Path, cap: int) -> int:
-    """The fewest shards of SHARD_WORKERS that no more shards (up to cap) beat by more than the
-    setup the added ones cost (SHARD_SETUP_SECONDS each): past that a shard costs a runner more than
-    it saves the lane, and once the longest chunk sets the length it saves nothing."""
+def mcp_shard_spec(k: int, *, hybrid: bool = False,
+                   workers: int = SHARD_WORKERS, ns_workers: int = SHARD_WORKERS_MQ,
+                   ns_speed: float = 1.0) -> str:
+    """shard.py --shard spec for 1-based shard k: hybrid mixes fast Namespace 8x16 (-j 2, ns_speed:
+    shard.py NAMESPACE_SPEED) shards 1..4 with free GitHub-hosted ubuntu-latest (-j 2) overflow shards
+    5..24 so all shards finish at about the same wall-clock time. The timings are ubuntu-latest seconds; a hosted
+    shard beside Namespace ones counts HOSTED_MACHINE_MARGIN times as long, as its machine may be a slow one."""
+    if hybrid and k <= MCP_NAMESPACE_SHARDS:
+        return f"{k}:{ns_workers}" + (f":speed={ns_speed}" if ns_speed != 1.0 else "")
+    return f"{k}:{workers}" + (f":speed={HOSTED_MACHINE_MARGIN}" if hybrid else "")
+
+
+def hybrid_shard_cost(k: int) -> float:
+    """What 1-based shard k of the hybrid pool must save the lane to be worth adding (shard_count setup_for)."""
+    return NAMESPACE_SHARD_SETUP_SECONDS if k <= MCP_NAMESPACE_SHARDS else HOSTED_SHARD_MIN_SAVE_SECONDS
+
+
+def shard_count(shard, tests: list[str], times: dict[str, float], tests_dir: Path, cap: int,
+                workers: int = SHARD_WORKERS, *, shard_spec=None, setup_for=None) -> int:
+    """The fewest shards that no more shards (up to cap) beat by more than the setup the added ones
+    cost (setup_for; without it, SHARD_SETUP_SECONDS each): past that a
+    shard costs a runner more than it saves the lane, and once the longest chunk sets the length it
+    saves nothing."""
     chunks = shard.make_chunks(tests, times, CHUNK_SECONDS, tests_dir)
     total = sum(c.seconds for c in chunks)
     longest = max((c.seconds for c in chunks), default=0.0)
-    # (past this many the longest chunk alone is the length)
-    upper = max(1, min(cap, math.ceil(total / (SHARD_WORKERS * max(longest, 1.0))) + 1))
+    spec_fn = shard_spec or (lambda k: f"{k}:{workers}")
+    cost_fn = setup_for or (lambda _k: SHARD_SETUP_SECONDS)
+    if shard_spec is None:
+        # (past this many the longest chunk alone is the length)
+        upper = max(1, min(cap, math.ceil(total / (workers * max(longest, 1.0))) + 1))
+    else:
+        # heterogeneous capacities: stop once cumulative effective workers can run total within longest, which
+        # takes its time on the fastest shard (shard.assign gives it that one)
+        cap_sum = 0.0
+        upper = 1
+        fastest = min(shard.parse_shard(spec_fn(k)).speed for k in range(1, max(1, cap) + 1))
+        for k in range(1, max(1, cap) + 1):
+            s = shard.parse_shard(spec_fn(k))
+            cap_sum += s.workers / max(s.speed, 0.01)
+            upper = k
+            if cap_sum * max(longest * fastest, 1.0) >= total:
+                upper = min(cap, k + 1)
+                break
 
     def estimate(n: int) -> float:
-        shards = [shard.parse_shard(f"{k}:{SHARD_WORKERS}") for k in range(1, n + 1)]
+        shards = [shard.parse_shard(spec_fn(k)) for k in range(1, n + 1)]
         shard.assign([dataclasses.replace(c) for c in chunks], shards)
         return max(max(s.finish) for s in shards)
 
     estimates = {n: estimate(n) for n in range(1, upper + 1)}
     for n in range(1, upper + 1):
-        if all(estimates[n] - estimates[m] <= (m - n) * SHARD_SETUP_SECONDS for m in range(n + 1, upper + 1)):
+        if all(estimates[n] - estimates[m] <= sum(cost_fn(k) for k in range(n + 1, m + 1))
+               for m in range(n + 1, upper + 1)):
             return n
     return upper
 
@@ -336,13 +454,24 @@ def readable(root: Path, paths: list[Path]) -> tuple[list[Path], list[str]]:
 
 
 def plan_shards(root: Path, tests: list[str], test_seconds: Path | None, cap: int, out: Path,
-                committed: bool = True) -> tuple[list[str], str, list[str]]:
+                committed: bool = True, workers: int = SHARD_WORKERS, *,
+                hybrid: bool = False, hosted_only: bool = False) -> tuple[list[str], str, list[str]]:
     """The shards, a note on them, and the fallbacks taken (a timings file left out)."""
     shard = load_module(root / "tools" / "mcp" / "shard.py", "plan_lanes_shard")
     paths, fallbacks = readable(root, [p for p in (test_seconds, root / COMMITTED_TIMINGS if committed else None)
                                        if p and p.is_file()])
     times = shard.load_timings(paths)
-    n = shard_count(shard, tests, times, root / "tools" / "mcp" / "tests", cap)
+    if hybrid:
+        spec_fn = lambda k: mcp_shard_spec(k, hybrid=True, workers=workers, ns_speed=shard.NAMESPACE_SPEED)
+        cost_fn = hybrid_shard_cost
+    elif hosted_only:
+        spec_fn = lambda k: mcp_shard_spec(k, workers=workers)
+        cost_fn = lambda _k: HOSTED_SHARD_MIN_SAVE_SECONDS
+    else:
+        spec_fn = None
+        cost_fn = None
+    n = shard_count(shard, tests, times, root / "tools" / "mcp" / "tests", cap,
+                    workers=workers, shard_spec=spec_fn, setup_for=cost_fn)
     out.mkdir(parents=True, exist_ok=True)
     (out / "tests.txt").write_text("\n".join(tests) + "\n")
     command = [sys.executable, "-I", str(root / "tools/mcp/shard.py"), "plan", "--tests", str(out / "tests.txt"),
@@ -350,14 +479,21 @@ def plan_shards(root: Path, tests: list[str], test_seconds: Path | None, cap: in
     if paths:
         command += ["--timings", *map(str, paths)]
     for k in range(1, n + 1):
-        command += ["--shard", f"{k}:{SHARD_WORKERS}"]
+        command += ["--shard", spec_fn(k) if spec_fn else f"{k}:{workers}"]
     r = subprocess.run(command, cwd=str(root), capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         return [], f"tools/mcp/shard.py plan exited {r.returncode}: {r.stderr.strip()[-300:]}", fallbacks
     estimate = json.loads((out / "plan.json").read_text())["estimate_seconds"]
     sources = " and ".join(([COMMITTED_TIMINGS] if root / COMMITTED_TIMINGS in paths else []) +
                            (["the recorded test seconds"] if test_seconds in paths else []))
-    return [str(k) for k in range(1, n + 1)], (f"{len(tests)} MCP test(s) in {n} shard(s) of {SHARD_WORKERS} editors, "
+    if hybrid:
+        ns_n = min(n, MCP_NAMESPACE_SHARDS)
+        ho_n = max(0, n - ns_n)
+        pool_desc = (f"{ns_n} Namespace 8x16 ({SHARD_WORKERS_MQ}w) + {ho_n} hosted ({workers}w)"
+                     if ho_n else f"{ns_n} Namespace 8x16 ({SHARD_WORKERS_MQ}w)")
+    else:
+        pool_desc = f"{n} shard(s) of {workers} editors"
+    return [str(k) for k in range(1, n + 1)], (f"{len(tests)} MCP test(s) in {pool_desc}, "
                                                f"the longest estimated at {estimate / 60:.0f} min, by "
                                                f"{sources or f'no timings ({shard.DEFAULT_SECONDS:.0f} s a test)'}"), fallbacks
 
@@ -376,7 +512,9 @@ def suite_choice(value) -> tuple[bool, str]:
 def decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_out: dict[str, str],
            nightly_out: dict[str, str], advisory=(), superseded_by: tuple[str, str] | None = None,
            full_selection: bool = False, asan_definition: str = "", pr_advisory: bool = True,
-           macos_inputs: str | None = None, enginelib_inputs: str | None = None, affected: bool = True) -> dict:
+           macos_inputs: str | None = None, enginelib_inputs: str | None = None, affected: bool = True,
+           website_inputs: str | None = None, namespace_on: set[str] | None = None,
+           advisory_throttled: str = "", lane_definitions: dict[str, str] | None = None) -> dict:
     """The lanes of an event, from check-changed's plan (None: there is none, plan_error says why),
     in LANES order; advisory: ADVISORY_LANES; superseded_by: a newer push to main, and a path it
     changed that builds (newer_push). full_selection (the rollback switch, FULL_SELECTION_VARIABLE):
@@ -388,11 +526,20 @@ def decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_o
     not read, so the paths alone, ENGINELIB_PATHS). pr_advisory
     (PR_ADVISORY_VARIABLE): False runs a pull request's blocking lanes only, as the merge queue does.
     affected (AFFECTED_VARIABLE): a pull request and the merge queue run the AFFECTED_LANES' selection and
-    count it in Check (`blocking`), whatever ADVISORY_LANES and pr_advisory say."""
+    count it in Check (`blocking`), whatever ADVISORY_LANES and pr_advisory say. website_inputs: the first input of
+    the website lane (website_inputs; "": none; None: not read, so the paths alone, WEBSITE_PATHS).
+    namespace_on: OSes currently routed to Namespace (when non-empty, push skips lanes whose volumes
+    merge_group already committed). advisory_throttled: reason push did not dispatch a new advisory run."""
+    ns_oses = set(namespace_on or ())
     gated = affected and event in ("pull_request", "merge_group")
     result = _decide("merge_group" if event == "advisory" else event, plan, plan_error, ci, left_out, nightly_out,
                      full_selection, asan_definition, macos_inputs, enginelib_inputs,
-                     select=gated and event == "merge_group")
+                     select=gated and event == "merge_group", namespace_on=ns_oses,
+                     lane_definitions=lane_definitions or {})
+    result["lanes"][WEBSITE_JOB] = website_lane(event, plan, website_inputs)
+    result["queue_off"] = [n for n in result["queue_off"] if n != WEBSITE_JOB]
+    if event == "merge_group" and not result["lanes"][WEBSITE_JOB]["run"]:
+        result["queue_off"].append(WEBSITE_JOB)
     result["advisory_off"] = []
     result["build_only"] = []
     result["unbuilt"] = []
@@ -416,10 +563,59 @@ def decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_o
         lanes = result["lanes"]
         result["build_only"] = [n for n in ("unit", "asan", "htmlui") if lanes[n]["run"]]
         result["build_only"] += [t for t, job in report.TEST_REPORTS.items() if lanes[job]["run"]]
-        result["dispatch_advisory"] = (any(e["run"] for n, e in lanes.items() if n != "changes")
-                                       and bool(set(advisory) & {*QUEUE_DEFERRABLE, *report.TEST_REPORTS}))
+        has_building = (plan is None) or any(
+            not cc.ci_reads_nothing(f) and not website_path(f) and f not in LINT_ONLY_WORKFLOWS
+            for f in (plan.get("files") or [])
+        )
+        result["dispatch_advisory"] = (
+            has_building
+            and not advisory_throttled
+            and bool(set(advisory) & {*QUEUE_DEFERRABLE, *report.TEST_REPORTS})
+        )
+    if event != "advisory":
+        # the engine sample project: linux's other half, beside it, so the jobs that take the editor install do
+        # not wait for its link (the advisory run only needs the install)
+        result["lanes"]["linux-project"] = dict(result["lanes"]["linux"])
+        result["queue_off"] = [n for n in result["queue_off"] if n != "linux-project"]
+        if "linux" in result["queue_off"]:
+            result["queue_off"].append("linux-project")
     result["lanes"] = {name: result["lanes"][name] for name in LANES}
+    result["unit_ctest"] = unit_ctest(plan, result)
     return result
+
+
+def unit_ctest(plan: dict | None, result: dict) -> str:
+    """The unit (core) job's CTest label (tools/build.sh UNIT_CTEST): the crash ctests whenever the job runs
+    every core test, or the plan selected them (check-changed's CRASH_CTEST_PATHS and what
+    jasperengine-crash-test includes), else none."""
+    if not result["unit_run"]["core"]:
+        return ""
+    if not result["unit_filter"]["core"] or (plan or {}).get("unit_ctest"):
+        return cc.CRASH_CTEST_LABEL
+    return ""
+
+
+def website_path(path: str) -> bool:
+    """A path of the site or its deploy workflow, which no engine lane reads (WEBSITE_PATHS, WEBSITE_WORKFLOW)."""
+    return cc.match(path, WEBSITE_PATHS) or path == WEBSITE_WORKFLOW
+
+
+def website_lane(event: str, plan: dict | None, inputs: str | None) -> dict:
+    """The website lane of an event: for its own inputs (inputs, else the site's paths) on a pull request, a
+    dispatch and in the merge queue, in every full run, never on a push, in the advisory run or the nightly."""
+    if event == "push":
+        return {"run": False, "why": f"push to main: {WEBSITE_WORKFLOW} builds and deploys the site when it changes, "
+                                     "and the lane keeps no cache"}
+    if event in ("advisory", "nightly"):
+        return {"run": False, "why": "the engine's tests only: the site was checked on its pull request and in the merge queue"}
+    if event == "full":
+        return {"run": True, "why": "workflow_dispatch with full: true: every lane"}
+    if plan is None:
+        return {"run": True, "why": "no plan: the lane runs (fail open)"}
+    found = inputs if inputs is not None else next((f for f in plan["files"] if cc.match(f, WEBSITE_PATHS)), "")
+    if found:
+        return {"run": True, "why": f"{found} changed: the site's lint, type check, tests and build"}
+    return {"run": False, "why": f"nothing of the website changed (WEBSITE_PATHS, its job in ci.yml, its rule in {PLANNER})"}
 
 
 def leave_advisory_out(result: dict, advisory: set[str], who: str = "the merge queue", unbuilt: bool = False) -> None:
@@ -436,6 +632,12 @@ def leave_advisory_out(result: dict, advisory: set[str], who: str = "the merge q
             result["advisory_off"].append(name)
     if "mcp" in result["advisory_off"]:
         result["mcp"] = {"mode": "none", "files": [], "not_in_ci": []}
+    if (lanes["linux"]["run"]
+            and lanes["linux"]["why"] == "needed for editor-install (mcp/smoke/prebuilt-enginelib-linux)"
+            and not (lanes["mcp"]["run"] or lanes["smoke"]["run"] or lanes["prebuilt-enginelib-linux"]["run"])):
+        lanes["linux"] = {"run": False, "why": "no Linux build input changed and no downstream lane (mcp/smoke/prebuilt-enginelib-linux) runs"}
+        if who == "the merge queue" and "linux" not in result["queue_off"]:
+            result["queue_off"].append("linux")
     for test_run, job in report.TEST_REPORTS.items():
         if test_run in advisory and lanes[job]["run"]:
             result["advisory_off"].append(test_run)
@@ -444,6 +646,20 @@ def leave_advisory_out(result: dict, advisory: set[str], who: str = "the merge q
             # shows on main after the merge, in the advisory run, which builds and runs it)
             if unbuilt:
                 result["unbuilt"].append(test_run)
+
+
+def merge_only_plan(result: dict, why: str) -> None:
+    """A pull request whose new head only merges main into a head that passed Check (merge_only.detect): lint as
+    planned (the lints and the generators' checks), every other lane off with why. The merge queue runs the full
+    plan before the change lands."""
+    lanes = result["lanes"]
+    for name in LANES[1:]:
+        if name != "lint":
+            lanes[name] = {"run": False, "why": why}
+    result.update(unit_run={"core": False, "editor": False}, unit_filter={"core": "", "editor": ""}, unit_ctest="",
+                  asan_run={"core": False, "editor": False}, asan_filter={"core": "", "editor": ""}, htmlui_filter="",
+                  mcp={"mode": "none", "files": [], "not_in_ci": []}, blocking=[], advisory_off=[], build_only=[],
+                  unbuilt=[], queue_off=[])
 
 
 def keep_advisory_only(result: dict, advisory: set[str]) -> None:
@@ -472,9 +688,12 @@ def keep_advisory_only(result: dict, advisory: set[str]) -> None:
 
 def _decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_out: dict[str, str],
             nightly_out: dict[str, str], full_selection: bool = False, asan_definition: str = "",
-            macos_inputs: str | None = None, enginelib_inputs: str | None = None, select: bool = False) -> dict:
+            macos_inputs: str | None = None, enginelib_inputs: str | None = None, select: bool = False,
+            namespace_on: set[str] | None = None, lane_definitions: dict[str, str] | None = None) -> dict:
     """select: the merge queue runs the unit and HTML UI selection, as a pull request (AFFECTED_LANES),
     not every test."""
+    ns_oses = set(namespace_on or ())
+    defs = lane_definitions or {}
     lanes: dict[str, dict] = {}
     fallbacks: list[str] = []
     result = {"lanes": lanes, "unit_filter": {"core": "", "editor": ""}, "unit_run": {"core": False, "editor": False},
@@ -575,41 +794,92 @@ def _decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_
                    f"{' and the CI_EXCLUDED files CI can run' if event == 'nightly' else ''}", event == "nightly")
         return result
     files = plan["files"] if plan else None
+    source_only_cmake = set((plan or {}).get("source_only_cmake") or ())
     if plan:
         fallbacks.extend(plan.get("fallbacks", []))
     else:
         fallbacks.append(f"no plan ({plan_error}): every lane")
-    building = [f for f in files if not cc.ci_reads_nothing(f)] if files is not None else ["(no plan)"]
+    building = [f for f in files if not cc.ci_reads_nothing(f) and not website_path(f)
+                and f not in LINT_ONLY_WORKFLOWS] if files is not None else ["(no plan)"]
     if not building:
+        site = [f for f in files if website_path(f)]
+        lint_wf = [f for f in files if f in LINT_ONLY_WORKFLOWS]
         why = ("no file changed" if not files else
+               f"only the website changed ({site[0]}): the website lane checks it, no other lane reads it" if site else
+               f"only non-CI workflow(s) changed ({lint_wf[0]}): lint checks them with actionlint" if lint_wf else
                f"every changed path ({len(files)}) is one nothing reads (CI_NOTHING_READS): no lane runs")
         for name in LANES[1:]:
             lane(name, False, why)
+        if lint_wf and event != "push":
+            lane("lint", True, f"{lint_wf[0]} changed: actionlint checks the workflow")
+        if (site or lint_wf) and event == "merge_group":
+            # (a planned skip, which Check accepts while the website or lint lane runs)
+            result["queue_off"] += [n for n in LANES[1:] if not lanes[n]["run"]]
         return result
     first = building[0]
+
+    def match_lane_inputs(patterns, def_key: str) -> str:
+        if defs.get(def_key):
+            return defs[def_key]
+        if files is None:
+            return "(no diff)"
+        for f in files:
+            if f == "CMakeLists.txt" and f in source_only_cmake and def_key in ("web", "android"):
+                continue
+            if cc.match(f, patterns):
+                return f
+        return ""
+
     if event == "push":
-        for name in PLATFORM_LANES:
-            lane(name, True, f"push to main: the build keeps the caches warm ({first} changed)")
-        for name in ("unit", "htmlui"):
-            lane(name, True, "push to main: build only (the caches and the deps dumps); its tests ran in the merge queue")
-        lane("asan", True, "push to main: build only (each binary's ccache entry); its tests ran in the merge queue")
-        for name in ("lint", "mcp"):
-            lane(name, False, "push to main: its tests ran in the merge queue")
-        # only main saves caches: the games' Compile builds would otherwise never find a warm ccache
-        smoke = [f for f in files if cc.match(f, SMOKE_PATHS)] if files is not None else ["(no diff)"]
-        lane("smoke", bool(smoke), f"push to main: the games' builds keep the smoke cache warm ({smoke[0]} changed)"
-             if smoke else "push to main: no path a game's export reads changed")
-        lane("ios", False, "push to main: keeps no cache entry, so a build would warm nothing; the merge queue ran it")
-        # (their volumes, and R16's record of the lane on main)
-        path_lanes("push to main: ")
-        # the queue left macos out without a macOS build input (queue_macos): the push runs its tests too
         apple = macos_inputs if macos_inputs is not None else "(the inputs were not read)"
         apple = apple or macos_path(files) if files is not None else "(no diff)"
         result["macos_full"] = not apple
-        result["unit_run"] = {"core": True, "editor": True}
-        result["asan_run"] = {"core": True, "editor": True}
+        if "linux" in ns_oses:
+            for name in ("linux", "web", "android", "asan", "smoke", *PATH_LANES):
+                lane(name, False, "push to main: Namespace cache volumes are already committed by merge_group/advisory")
+            cxx_changed = files is None or any(
+                f.startswith(("engine/", "editor/", "libs/")) or f in ("CMakeLists.txt", "CMakePresets.json")
+                for f in files
+            )
+            for name in ("unit", "htmlui"):
+                if cxx_changed:
+                    lane(name, True, "push to main: build only (publishes Ninja deps dumps to ci-plan-inputs)")
+                else:
+                    lane(name, False, "push to main: no C++/CMake file changed, Ninja deps dumps are unchanged")
+            result["unit_run"] = {"core": cxx_changed, "editor": cxx_changed}
+            result["asan_run"] = {"core": False, "editor": False}
+        else:
+            for name in ("linux", "macos"):
+                lane(name, True, f"push to main: the build keeps the caches warm ({first} changed)")
+            for name, patterns in (("web", WEB_LANE_INPUTS), ("android", ANDROID_LANE_INPUTS)):
+                hit = match_lane_inputs(patterns, name)
+                lane(name, bool(hit), f"push to main: the build keeps the caches warm ({hit} changed)" if hit else
+                     f"push to main: no {name} input changed")
+            for name in ("unit", "htmlui"):
+                lane(name, True, "push to main: build only (the caches and the deps dumps); its tests ran in the merge queue")
+            lane("asan", True, "push to main: build only (each binary's ccache entry); its tests ran in the merge queue")
+            smoke = [f for f in files if cc.match(f, SMOKE_PATHS)] if files is not None else ["(no diff)"]
+            lane("smoke", bool(smoke), f"push to main: the games' builds keep the smoke cache warm ({smoke[0]} changed)"
+                 if smoke else "push to main: no path a game's export reads changed")
+            path_lanes("push to main: ")
+            result["unit_run"] = {"core": True, "editor": True}
+            result["asan_run"] = {"core": True, "editor": True}
+        if "windows" in ns_oses:
+            lane("windows", False, "push to main: Namespace windows cache volumes are already committed by merge_group")
+        else:
+            win_hit = match_lane_inputs(WINDOWS_LANE_INPUTS, "windows")
+            lane("windows", bool(win_hit), f"push to main: the build keeps the caches warm ({win_hit} changed)" if win_hit else
+                 "push to main: no Windows input changed")
+        if "macos" in ns_oses:
+            if result["macos_full"]:
+                lane("macos", True, "push to main: merge_group left macos out (non-C++ change), so push runs its tests")
+            else:
+                lane("macos", False, "push to main: Namespace macos cache volume was already committed by merge_group")
+        for name in ("lint", "mcp"):
+            lane(name, False, "push to main: its tests ran in the merge queue")
+        lane("ios", False, "push to main: keeps no cache entry, so a build would warm nothing; the merge queue ran it")
         return result
-    github = [f for f in files if f.startswith(".github/")] if files is not None else []
+    github = [f for f in files if f.startswith(".github/") and f not in LINT_ONLY_WORKFLOWS] if files is not None else []
     if files is None:
         everything("no plan: every lane (fail open)")
         return result
@@ -628,9 +898,20 @@ def _decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_
         fallbacks.append(f"the repository variable {FULL_SELECTION_VARIABLE} is true: every lane, every test (the selection's rollback)")
         everything(f"{FULL_SELECTION_VARIABLE} is true: every lane, unfiltered")
         return result
-    for name in PLATFORM_LANES + ("lint",):
-        lane(name, True, f"{first} changed (anything outside CI_NOTHING_READS builds)")
+    lane("lint", True, f"{first} changed (anything outside CI_NOTHING_READS lints)")
     queue = event == "merge_group"
+    for name, patterns, label in (
+        ("web", WEB_LANE_INPUTS, "WEB_LANE_INPUTS"),
+        ("android", ANDROID_LANE_INPUTS, "ANDROID_LANE_INPUTS"),
+        ("windows", WINDOWS_LANE_INPUTS, "WINDOWS_LANE_INPUTS"),
+    ):
+        hit = match_lane_inputs(patterns, name)
+        if hit:
+            lane(name, True, f"{hit} changed")
+        else:
+            lane(name, False, f"no {name} input changed ({label})")
+            if queue:
+                result["queue_off"].append(name)
     if pr_like:
         apple_scope()
     elif queue:
@@ -666,7 +947,7 @@ def _decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_
     else:
         asan_scope()
     # HTML UI
-    everything_trigger = [f for f in files if cc.match(f, cc.ALL_TRIGGERS)]
+    everything_trigger = [f for f in files if cc.match(f, cc.ALL_TRIGGERS) and f not in source_only_cmake]
     if (queue and not select) or everything_trigger:
         lane("htmlui", True, "the merge queue: every HTML UI test" if queue and not select else
              f"{where}{everything_trigger[0]} changed: every HTML UI test")
@@ -704,6 +985,26 @@ def _decide(event: str, plan: dict | None, plan_error: str, ci: list[str], left_
         lane("mcp", bool(chosen), f"{where}{len(chosen)} planned MCP file(s) of the CI suite" if chosen else
              f"{where}the planned MCP files are not in the CI suite (not_in_ci)" if mcp else
              f"{where}no MCP test sees the change (tools/check-changed selects none)")
+    # linux: runs when the editor/engine builds, or when mcp/smoke/prebuilt-enginelib-linux needs editor-install,
+    # or when a Linux lane input changed; pure Python/tooling/doc PRs that need none skip linux.
+    linux_hit = match_lane_inputs(LINUX_LANE_INPUTS, "linux")
+    linux_needed = (
+        bool(linux_hit)
+        or "linux" in (plan.get("builds") or ())
+        or lanes["mcp"]["run"]
+        or lanes["smoke"]["run"]
+        or lanes["prebuilt-enginelib-linux"]["run"]
+    )
+    if linux_needed:
+        why_linux = (
+            f"{linux_hit} changed" if linux_hit else
+            "needed for editor-install (mcp/smoke/prebuilt-enginelib-linux)"
+        )
+        lane("linux", True, why_linux)
+    else:
+        lane("linux", False, "no Linux build input changed and no downstream lane (mcp/smoke/prebuilt-enginelib-linux) runs")
+        if queue:
+            result["queue_off"].append("linux")
     return result
 
 
@@ -749,6 +1050,8 @@ def selection(event: str, plan: dict | None, result: dict, ci: list[str]) -> dic
             unit[binary] = {"mode": "suites", "kind": "", "why": lane_why, "suites": [
                 {"suite": n, "kind": known.get(n, ["dependency", ""])[0], "why": known.get(n, ["", "sees the change"])[1]}
                 for n in names]}
+    if result.get("unit_ctest"):
+        unit["core"]["ctest"] = result["unit_ctest"]
     mcp = result["mcp"]
     picked = {f.rsplit("/", 1)[-1] for f in mcp["files"]}
     if mcp["mode"] in ("ci", "nightly"):
@@ -781,6 +1084,8 @@ def selection_markdown(sel: dict, fallbacks: list[str], manifest: dict) -> str:
             picked, why = f"{len(entry['suites'])} suites", _kinds(entry["suites"])
         else:
             picked, why = entry["mode"], (f"{entry['kind']}: {entry['why']}" if entry["kind"] else entry["why"])
+        if entry.get("ctest"):
+            picked += f", ctest -L {entry['ctest']}"
         lines.append(f"| {titles[binary]} | {picked} | {why.replace('|', '/')} |")
     m = sel["mcp"]
     if m["mode"] in ("ci", "nightly"):
@@ -857,14 +1162,14 @@ def plan_shadow(event: str, plan: dict | None, error: str, shadow_base: str | No
     return (plan, "") if plan else (None, f"no PR-style plan ({error})")
 
 
-def job_blocks(text: str, job: str = ASAN_JOB) -> list[tuple[int, int]]:
-    """The 1-based line ranges of ci.yml that define a lane: its job and the workflow's env (the
+def job_blocks(text: str, job: str = ASAN_JOB, env: bool = True) -> list[tuple[int, int]]:
+    """The 1-based line ranges of ci.yml that define a lane: its job and, with env, the workflow's env (the
     builds' settings), without the comments and blank lines that close a block (the next one's). Empty
     when the job is not found."""
     lines = text.splitlines()
     blocks = []
     for start_re, end_re in ((rf"^  {job}:\s*(#.*)?$", r"^(  [A-Za-z0-9_-]+:\s*(#.*)?|\S.*)$"),
-                             (r"^env:\s*(#.*)?$", r"^\S.*$")):
+                             *([(r"^env:\s*(#.*)?$", r"^\S.*$")] if env else [])):
         start = next((i for i, line in enumerate(lines) if re.match(start_re, line)), None)
         if start is None:
             if "env" not in start_re:
@@ -877,12 +1182,12 @@ def job_blocks(text: str, job: str = ASAN_JOB) -> list[tuple[int, int]]:
     return blocks
 
 
-def definition_change(root: Path, base: str, files: list[str], job: str = ASAN_JOB) -> str:
+def definition_change(root: Path, base: str, files: list[str], job: str = ASAN_JOB, env: bool = True) -> str:
     """Where the diff since base changes a lane's definition in ci.yml (job_blocks), or "" when it
     does not. A workflow it cannot read counts as changed (fail open)."""
     if WORKFLOW not in files:
         return ""
-    changed = f"{WORKFLOW} (the {job} job or the workflow's env)"
+    changed = f"{WORKFLOW} (the {job} job or the workflow's env)" if env else f"{WORKFLOW} (the {job} job)"
     old = git(root, "show", f"{base}:{WORKFLOW}")
     diff = git(root, "diff", "-U0", "--no-renames", base, "HEAD", "--", WORKFLOW)
     try:
@@ -891,8 +1196,8 @@ def definition_change(root: Path, base: str, files: list[str], job: str = ASAN_J
         return changed if diff.returncode == 0 else f"{WORKFLOW} (unreadable)"
     if diff.returncode != 0:
         return f"{WORKFLOW} (no diff: {diff.stderr.strip()[-120:]})"
-    old_blocks = job_blocks(old.stdout, job) if old.returncode == 0 else []
-    new_blocks = job_blocks(new, job)
+    old_blocks = job_blocks(old.stdout, job, env) if old.returncode == 0 else []
+    new_blocks = job_blocks(new, job, env)
     if not new_blocks or (old.returncode == 0 and not old_blocks):
         return f"{WORKFLOW} (no {job} job found)"
 
@@ -919,6 +1224,23 @@ def macos_inputs(root: Path, base: str, files: list[str]) -> str:
     """The first input of the macOS lane in the diff since base, said, or "": a path its build reads
     (macos_path), or ci.yml's macos job or env (definition_change)."""
     return macos_path(files) or definition_change(root, base, files, MACOS_JOB)
+
+
+def website_inputs(root: Path, base: str, files: list[str]) -> str:
+    """The first input of the website lane in the diff since base, said, or "": a path of the site
+    (WEBSITE_PATHS), its job in ci.yml (definition_change, without the workflow's env), or a changed line of
+    PLANNER naming the website (its rule). A diff it cannot read counts as one (fail open)."""
+    site = next((f for f in files if cc.match(f, WEBSITE_PATHS)), "")
+    if site:
+        return site
+    job = definition_change(root, base, files, WEBSITE_JOB, env=False)
+    if job or PLANNER not in files:
+        return job
+    diff = git(root, "diff", "-U0", "--no-renames", base, "HEAD", "--", PLANNER)
+    if diff.returncode != 0:
+        return f"{PLANNER} (no diff: {diff.stderr.strip()[-120:]})"
+    changed = [line for line in diff.stdout.splitlines() if line[:1] in "+-" and not line.startswith(("+++", "---"))]
+    return f"{PLANNER} (the website lane's rule)" if any(re.search("website", line, re.I) for line in changed) else ""
 
 
 def cmake_statements(text: str) -> list[str]:
@@ -977,7 +1299,7 @@ def newer_push(root: Path, head: str, newest: str | None) -> tuple[str, str] | N
     r = git(root, "diff", "--name-only", head_sha, newest_sha)
     if r.returncode != 0:
         return None
-    building = [f for f in r.stdout.splitlines() if f and not cc.ci_reads_nothing(f)]
+    building = [f for f in r.stdout.splitlines() if f and not cc.ci_reads_nothing(f) and not website_path(f)]
     return (newest_sha, building[0]) if building else None
 
 
@@ -1000,6 +1322,36 @@ def load_runs(path: Path):
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return None
+
+
+def advisory_recent(runs, now: float, min_interval: float = ADVISORY_MIN_INTERVAL) -> str:
+    """Reason to throttle a new advisory dispatch from push (active run or one started within
+    min_interval seconds), or "" when a new advisory run should be dispatched."""
+    if not isinstance(runs, list):
+        return ""
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("displayTitle", ""))
+        if not title.startswith(ADVISORY_TITLE):
+            continue
+        status = str(r.get("status", ""))
+        conclusion = str(r.get("conclusion", ""))
+        if status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            return f"advisory run {r.get('databaseId', '?')} is already {status}"
+        if conclusion == "cancelled":
+            continue
+        created = str(r.get("createdAt", ""))
+        if created:
+            try:
+                ts = datetime.datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+                age = now - ts
+                if 0 <= age < min_interval:
+                    return (f"advisory run {r.get('databaseId', '?')} started {int(age // 60)} min ago "
+                            f"(throttle {int(min_interval // 60)} min; 4h cron catches up)")
+            except ValueError:
+                pass
+    return ""
 
 
 # ---------------------------------------------------------------------------------------- the windows legs
@@ -1115,23 +1467,61 @@ def windows_inputs(root: Path, files: list[str], definition: str = "", base: str
 
 
 def windows_legs(event: str, plan: dict | None, result: dict, inputs: dict[str, str], full_selection: bool = False,
-                 forced=()) -> list[str]:
+                 forced=(), definition: str = "") -> list[str]:
     """The windows lane's matrix (WINDOWS_PARTS): without the backend legs whose inputs did not change
-    (inputs: windows_inputs) on a WINDOWS_SCOPED event, unless there is no plan (fail open), the rollback
-    switch is on or a dispatch forces the leg onto a runner (forced: its jobs); each backend leg's reason
-    joins the lane's why. Empty when the lane does not run."""
+    (inputs: windows_inputs) and without engine-glcore when no engine/procmat input changed on a
+    WINDOWS_SCOPED event, unless there is no plan (fail open), the rollback switch is on or a dispatch
+    forces the leg onto a runner (forced: its jobs); each skipped leg's reason joins the lane's why.
+    Empty when the lane does not run."""
     lane = result["lanes"]["windows"]
     if not lane["run"]:
         return []
     if event not in WINDOWS_SCOPED or plan is None or full_selection:
         return list(WINDOWS_PARTS)
+    files = plan.get("files") or []
+    source_only = set(plan.get("source_only_cmake") or ())
+    github_change = any(f.startswith(".github/") and f not in LINT_ONLY_WORKFLOWS for f in files)
+    glcore_hit = bool(definition) or github_change or any(
+        cc.match(f, WINDOWS_GLCORE_INPUTS) and not (f == "CMakeLists.txt" and f in source_only)
+        for f in files
+    )
     off = [leg for leg in WINDOWS_BACKEND_LEGS if not inputs.get(leg) and f"windows-{leg}" not in forced]
+    if not glcore_hit and "windows-engine-glcore" not in forced:
+        off.insert(0, "engine-glcore")
     notes = [f"{leg}: {inputs[leg]}" for leg in WINDOWS_BACKEND_LEGS if inputs.get(leg)]
     if off:
-        notes.append(f"not {' or '.join(off)}: no input of theirs changed (WINDOWS_BACKEND_INPUTS), the nightly builds them")
+        notes.append(f"not {' or '.join(off)}: no input of theirs changed, the nightly builds them")
     if notes:
         lane["why"] += "; " + "; ".join(notes)
     return [p for p in WINDOWS_PARTS if p not in off]
+
+
+# a pull request that reaches this many of the editor tree's 4,700 objects compiles for about 30 min on Windows,
+# up to 56 (in 63 of 74 runs of 2026-12-19 to 26, against 20 of the 124 others): a second machine then
+# compiles from the other end (tools/ci/windows.sh editor-ahead). Not in the merge queue, which mostly finds the
+# pull request's objects in the shared cache (28 of 51)
+WINDOWS_AHEAD_OBJECTS = 700
+WINDOWS_AHEAD_JOB = "windows-editor-ahead"
+
+
+def windows_ahead(event: str, files: list[str], parts: list[str], runs_on, deps: str) -> dict:
+    """Whether the windows-editor-ahead job runs, and why: runs_on is windows-editor's (the two share
+    objects on Namespace only, by its remote cache), deps main's `ninja -t deps` of the editor's tests tree."""
+    if event != "pull_request" or "editor" not in parts:
+        return {"run": False, "why": "only for a pull request that builds the Windows editor"}
+    if not namespace_os(runs_on):
+        return {"run": False, "why": "windows-editor is not on Namespace: no shared cache"}
+    if not deps.strip():
+        return {"run": False, "why": "no deps dump of the editor's tests tree"}
+    # (not parse_ninja_deps, 5 s for its 100 MB: only whether an object names a changed file)
+    changed, reached, seen = {f"/src/{f}" for f in files}, 0, True
+    for line in deps.splitlines():
+        if not line.startswith(" "):
+            seen = False
+        elif not seen and line.strip() in changed:
+            seen, reached = True, reached + 1
+    return {"run": reached >= WINDOWS_AHEAD_OBJECTS,
+            "why": f"the change reaches {reached} of the editor tree's objects (from {WINDOWS_AHEAD_OBJECTS} on)"}
 
 
 # ---------------------------------------------------------------------------------------- runners
@@ -1146,7 +1536,7 @@ STATE_MAX_AGE = 300         # a runner state older than this (s) means no overfl
 OVERFLOW = {
     "je-mac": ("macos", ("macos", "ios")),
     "je-linux": ("linux", ("linux", "asan-editor", "unit-editor-1", "unit-editor-2", "asan-core", "smoke", "htmlui",
-                           "android", "web", "unit-core", "lint")),
+                           "htmlui-1", "htmlui-2", "android", "web", "unit-core", "unit-core-1", "unit-core-2", "lint")),
     "je-win": ("windows", ("windows-engine-d3d11", "windows-engine-glcore")),
 }
 # the jobs of one plan a runner takes (it runs them one after the other): the Mac builds ios in 12 min
@@ -1174,19 +1564,19 @@ NAMESPACE_PREFIXES = ("nscloud-", "namespace-profile-")
 NAMESPACE_OS_OF = {"nscloud-ubuntu-": "linux", "nscloud-windows-": "windows", "nscloud-macos-": "macos"}
 # the forced dispatch's label (parse_force) for a job's Namespace machine
 NAMESPACE_FORCE = "namespace"
+# Jobs that have no ccache benefit and run with ~6s queue wait on GitHub's 60 idle ubuntu-latest runners,
+# freeing Namespace Linux vCPU quota for C++ builds, GPU tests, and merge-queue MCP shards.
+HOSTED_PREFERRED_JOBS = ("lint", "website")
 # vCPU x GB by job (a matrix job by its lane's prefix), else its OS's default. Memory is what the plan's
-# concurrency runs out of (Linux 320 GB, Windows 160, macOS 112; one advisory run asked 408 GB on Linux), so
-# no Linux or Windows job gets more than the 16 GB of GitHub's hosted runner, where every lane passed, nor a
-# macOS one more than 14: each gets the most cores a listed shape has at that (8x16, 8x14), the MCP shards
-# and the light lanes 4x8 (two editors -j 2, as on 16 GB before). The disk comes with the shape (32 GB and 8
-# per max(vCPU, GB / 2), so 96 at 8x16) and free-disk does nothing there; the largest measured use, asan's
-# 55 and android's 44 (docs/testing.md "Job setup"), fits it; the nightly's parity (87) is the one near it.
-# Namespace queues a job past the concurrency limit, so a smaller shape only costs a job its speed
-NAMESPACE_SHAPES = {"lint": "4x8", "linux": "8x16", "unit-": "8x16", "asan-core": "8x16", "asan-editor": "8x16",
-                    "htmlui": "8x16", "smoke": "8x16", "web": "8x16", "android": "8x16", "mcp-": "4x8",
+# concurrency runs out of (Linux 320 GB, Windows 160, macOS 112), so no Linux or Windows CI job gets more
+# than 16 GB (8x16), nor macOS more than 14 (8x14). merge_group MCP shards run on 8x16 with -j 2 (2 editors
+# per shard); PR and advisory MCP shards stay on GitHub-hosted ubuntu-latest (-j 2). Nightly TSan runs on
+# 16x32 with UNIT_PARALLEL=2 (safe at 03:17 UTC when CI is idle).
+NAMESPACE_SHAPES = {"lint": "4x8", "website": "2x4", "linux": "8x16", "linux-project": "8x16", "unit-": "8x16", "asan-core": "8x16", "asan-editor": "8x16",
+                    "htmlui": "8x16", "htmlui-": "8x16", "smoke": "8x16", "web": "8x16", "android": "8x16", "mcp-": "8x16",
                     "linux-clang": "8x16", "prebuilt-enginelib-linux": "8x16",
                     "windows-editor": "8x16", "windows-engine-glcore": "8x16", "macos": "8x14", "ios": "8x14",
-                    # the nightly's and the release build's (WORKFLOW_JOBS): the same caps
+                    # the nightly's and the release build's (WORKFLOW_JOBS)
                     "nightly-": "8x16", "nightly-ios": "8x14", "nightly-prebuilt-enginelib-macos": "8x14",
                     "nightly-prebuilt-enginelib-ios": "8x14", "nightly-enginelib-floors-macos": "8x14",
                     "release-players-linux": "8x16", "release-players-web": "8x16", "release-players-android-": "8x16",
@@ -1196,18 +1586,19 @@ NAMESPACE_SHAPES = {"lint": "4x8", "linux": "8x16", "unit-": "8x16", "asan-core"
 NAMESPACE_DEFAULT_SHAPE = {"linux": "4x8", "windows": "8x16", "macos": "8x14"}
 # the jobs with a cache volume, by tag (its ccache lane; mcp's holds the images only). Windows has them too
 # (K:\cache; Namespace's docs show only Ubuntu, PR 621 probed it), one per leg as its ccache entry was;
-# not windows-compile (875 compiles, a 0.38 GB entry), nor ios (its Xcode cache is the nightly's Actions
-# cache entry), nor lint
-NAMESPACE_CACHE = {"linux": "linux", "unit-core": "unit-core", "unit-editor": "unit-editor", "unit-editor-": "unit-editor",
+# not ios (its Xcode cache is the nightly's Actions cache entry), nor lint
+NAMESPACE_CACHE = {"linux": "linux", "linux-project": "project-linux", "unit-core": "unit-core", "unit-core-": "unit-core", "unit-editor": "unit-editor",
+                   "unit-editor-": "unit-editor",
                    "asan-core": "asan-core",
-                   "asan-editor": "asan-editor", "htmlui": "htmlui", "smoke": "smoke", "web": "web", "android": "android",
+                   "asan-editor": "asan-editor", "htmlui": "htmlui", "htmlui-": "htmlui", "smoke": "smoke", "web": "web", "android": "android",
                    "mcp-": "mcp", "macos": "macos", "windows-editor": "windows-editor",
                    "windows-engine-glcore": "windows-engine-glcore", "windows-engine-d3d11": "windows-engine-d3d11",
                    "windows-engine-vulkan": "windows-engine-vulkan",
                    # the path-filtered lanes' Clang builds share nothing with a GCC lane (the compiler is in every key)
                    "linux-clang": "linux-clang", "prebuilt-enginelib-linux": "prebuilt-enginelib-linux"}
-# the smallest volume Namespace makes; the largest lane holds an image (2.3-4.1 GB) and a 2.2 GB ccache
+# default volume size; per-tag overrides for volumes that hold large NDK + multi-ABI caches
 NAMESPACE_CACHE_GB = 20
+NAMESPACE_CACHE_SIZE_OVERRIDES = {"nightly-prebuilt-enginelib-android": 30}
 # The jobs of the nightly and the release build (.github/workflows/nightly.yml, build-release.yml) that
 # `plan_lanes.py runners` routes as ci.yml's, by workflow: one key per job (a matrix's entries each their
 # own where their caches differ) and its OS. Keys of their own: no overflow runner takes one (OVERFLOW names
@@ -1220,12 +1611,15 @@ NAMESPACE_CACHE_GB = 20
 # The Android release players' jobs (build-release.yml players-android), one per release variant of
 # engine/player/variants.json (test_plan_lanes.py keeps the lists equal): one after another on one runner
 # they took 2 h 40 min (nightly 46192772195)
-ANDROID_RELEASE_VARIANTS = ("full", "ui", "core", "lite3d", "lite2d")
+ANDROID_RELEASE_VARIANTS = ("full", "ui", "core", "lite3d-bundles", "lite2d-bundles", "lite3d", "lite2d")
 WORKFLOW_JOBS = {
     "nightly": {"nightly-htmlui-vulkan": "linux", "nightly-htmlui-asan": "linux", "nightly-asan-gpu-slow": "linux",
-                "nightly-tsan": "linux", "nightly-texture-formats-vulkan": "linux", "nightly-unity": "linux",
+                "nightly-tsan": "linux", "nightly-texture-formats-vulkan": "linux", "nightly-draw-range-check": "linux",
+                "nightly-core-gpu-vulkan": "linux",
+                "nightly-unity": "linux",
                 "nightly-unity-core-tests": "linux", "nightly-unity-editor-tests": "linux", "nightly-smoke": "linux",
-                "nightly-web-threads": "linux", "nightly-parity": "linux", "nightly-windows-engine-d3d11": "windows",
+                "nightly-web-threads": "linux", "nightly-parity-1": "linux", "nightly-parity-2": "linux",
+                "nightly-windows-engine-d3d11": "windows",
                 "nightly-windows-engine-vulkan": "windows", "nightly-mcp-editor": "linux", "nightly-ios": "macos",
                 "nightly-export-checks": "linux", "nightly-coverage-editor": "linux",
                 # the engine library archives' jobs (S102 AC3-AC6, S103 AC1, AC2, AC4, AC7), after the release
@@ -1245,15 +1639,16 @@ WORKFLOW_JOBS = {
 # command): that lane's volume, by its NAMESPACE_CACHE tag, which they read and never commit
 # (nscloud-cache-exp-do-not-commit; ccache-restore's read-only), so a nightly never writes into a CI lane's
 # cache. Of parity's build only the editor is (the linux lane's); its player runtimes stay cold (docs/testing.md)
-NIGHTLY_CI_CACHE = {"nightly-asan-gpu-slow": "asan-core", "nightly-mcp-editor": "linux", "nightly-parity": "linux",
+NIGHTLY_CI_CACHE = {"nightly-asan-gpu-slow": "asan-core", "nightly-mcp-editor": "linux",
+                    "nightly-parity-1": "linux", "nightly-parity-2": "linux",
                     "nightly-windows-engine-d3d11": "windows-engine-d3d11",
                     "nightly-windows-engine-vulkan": "windows-engine-vulkan"}
 # The nightly's builds no CI lane makes: each a volume of its own, tagged with its key (jasperengine-<key>),
 # which the nightly on main commits as CI's jobs on main commit theirs, for the next night (as Actions-cache
 # entries, about 11 GB together, they would crowd CI's, about 10 GB, out of the repository's 20 GB)
 NIGHTLY_OWN_CACHE = ("nightly-htmlui-vulkan", "nightly-htmlui-asan", "nightly-tsan", "nightly-texture-formats-vulkan",
-                     "nightly-unity", "nightly-unity-core-tests", "nightly-unity-editor-tests", "nightly-web-threads",
-                     "nightly-export-checks", "nightly-coverage-editor",
+                     "nightly-core-gpu-vulkan", "nightly-draw-range-check", "nightly-unity", "nightly-unity-core-tests", "nightly-unity-editor-tests",
+                     "nightly-web-threads", "nightly-export-checks", "nightly-coverage-editor",
                      # AC6's shared-tree builds of a C++ game, per platform (the engine compiled once a night)
                      "nightly-prebuilt-enginelib-linux", "nightly-prebuilt-enginelib-windows", "nightly-prebuilt-enginelib-macos",
                      "nightly-prebuilt-enginelib-web", "nightly-prebuilt-enginelib-android")
@@ -1285,19 +1680,21 @@ def namespace_labels(job: str, os_: str, commit: str = "main"):
     nightly's own: from main only) or "queue" (the merge queue's: each group's branch is its own
     gh-readonly-queue/main/pr-<N>-<sha>, which no allow-commit-from label can name, so none; a job without
     one commits, PR 621's probe), and never when commit is "" (route), for a nightly job that reads a CI
-    lane's (NIGHTLY_CI_CACHE), nor for the second editor unit part (UNIT_PARTS), which compiles half the
-    objects and runs no ccache-save: the first part's trim holds both halves."""
+    lane's (NIGHTLY_CI_CACHE), nor for a unit part but the first (UNIT_PARTS), which compiles half the
+    objects and runs no ccache-save: the first part's trim holds both halves; nor for an htmlui job
+    but the first (htmlui_jobs), which builds what the first does."""
     machine = f"{NAMESPACE_MACHINE[os_]}-{by_job(NAMESPACE_SHAPES, job) or NAMESPACE_DEFAULT_SHAPE[os_]}"
     tag = NIGHTLY_CI_CACHE.get(job) or (job if job in NIGHTLY_OWN_CACHE + RELEASE_OWN_CACHE else by_job(NAMESPACE_CACHE, job))
     if not tag:
         return machine
-    labels = [f"{machine}-with-cache", f"nscloud-cache-tag-jasperengine-{tag}", f"nscloud-cache-size-{NAMESPACE_CACHE_GB}gb"]
+    size_gb = NAMESPACE_CACHE_SIZE_OVERRIDES.get(tag, NAMESPACE_CACHE_GB)
+    labels = [f"{machine}-with-cache", f"nscloud-cache-tag-jasperengine-{tag}", f"nscloud-cache-size-{size_gb}gb"]
     if commit != "queue":
         labels.append("nscloud-cache-allow-commit-from-main")
     if os_ == "linux":
         labels.append("nscloud-container-image-cache")
     part = job.rsplit("-", 1)[-1]
-    if not commit or job in NIGHTLY_CI_CACHE or (job.startswith("unit-") and part.isdigit() and part != "1"):
+    if not commit or job in NIGHTLY_CI_CACHE or (job.startswith(("unit-", "htmlui-")) and part.isdigit() and part != "1"):
         labels.append("nscloud-cache-exp-do-not-commit")
     return labels
 
@@ -1315,17 +1712,20 @@ def planned_jobs(doc: dict) -> dict[str, str]:
     """Every job the plan runs, with its OS, by its runs_on name."""
     lanes = doc["lanes"]
     jobs: dict[str, str] = {}
-    for name in ("lint", "linux", "htmlui", "smoke", "web", "android", *PATH_LANES):
+    for name in ("lint", "linux", "linux-project", "smoke", "web", "android", *PATH_LANES, WEBSITE_JOB):
         if lanes[name]["run"]:
             jobs[name] = "linux"
+    if lanes["htmlui"]["run"]:
+        # (a plan without htmlui_jobs: one job)
+        jobs.update({j: "linux" for j in doc.get("htmlui_jobs") or ["htmlui"]})
     if lanes["unit"]["run"]:
         jobs.update({f"unit-{j}": "linux" for j in doc["unit_jobs"]})
     jobs.update({f"asan-{j}": "linux" for j in doc["asan_jobs"]})
     if lanes["mcp"]["run"]:
         jobs.update({f"mcp-{k}": "linux" for k in doc["mcp"]["shards"]})
     if lanes["windows"]["run"]:
-        # (a plan without windows_parts: every leg)
-        jobs.update({f"windows-{p}": "windows" for p in (*doc.get("windows_parts", WINDOWS_PARTS), "compile")})
+        # (a plan without windows_parts: every leg; compile-smoke now runs at the end of windows-editor)
+        jobs.update({f"windows-{p}": "windows" for p in doc.get("windows_parts", WINDOWS_PARTS)})
     for name in ("macos", "ios"):
         if lanes[name]["run"]:
             jobs[name] = "macos"
@@ -1380,9 +1780,24 @@ def restrict_to_forced(result: dict, force: dict[str, str]) -> None:
         result["asan_run"] = {"core": False, "editor": False}
 
 
+def namespace_eligible(job: str, trigger: str, event: str = "") -> bool:
+    """Jobs routed to Namespace when NAMESPACE_RUNNERS is on: lint and website stay on free
+    ubuntu-latest (no ccache benefit); advisory/schedule MCP shards stay on free ubuntu-latest;
+    PR/merge_group/full MCP shards use a hybrid pool: shards 1..MCP_NAMESPACE_SHARDS on Namespace
+    8x16 (-j 2) and overflow shards 5..24 on free GitHub-hosted ubuntu-latest (-j 2)."""
+    if job in HOSTED_PREFERRED_JOBS:
+        return False
+    if job.startswith("mcp-"):
+        if event == "advisory" or trigger == "schedule":
+            return False
+        suffix = job.split("-", 1)[1]
+        return suffix.isdigit() and int(suffix) <= MCP_NAMESPACE_SHARDS
+    return True
+
+
 def route(jobs: dict[str, str], state, now: float, trigger: str, head_repo: str, repo: str, attempt: int,
           disabled: str = "", force: dict[str, str] | None = None, run_id: str = "",
-          namespace: str = "") -> tuple[dict[str, str], list[str]]:
+          namespace: str = "", event: str = "") -> tuple[dict[str, str], list[str]]:
     """runs_on of each planned job and why. A job goes to an overflow runner only when the run may use one
     (trusted), on its first attempt (a rerun, which the watchdog makes when a runner went away, stays
     hosted), when state (STATE_BRANCH's state.json: tools/ci/runner_dispatch.py, at most STATE_MAX_AGE old) says
@@ -1414,13 +1829,15 @@ def route(jobs: dict[str, str], state, now: float, trigger: str, head_repo: str,
     for os_ in sorted(oses & set(down)):
         notes.append(f"namespace {os_}: GitHub's runners ({down[os_].get('why') or 'down'}, tools/ci/runner_dispatch.py)")
     on = oses - set(down)
+    # advisory on main commits asan-* and smoke volumes since push skips them when Namespace is active
+    advisory_commit_jobs = {"asan-core", "asan-editor", "smoke"} if (event == "advisory" or trigger == "schedule") else set()
     for job, os_ in jobs.items():
-        if os_ in on:
-            # (a ci.yml job's volume: a push's and the merge queue's; the nightly's own: the nightly's, on main)
-            commit = "main" if trigger == "push" or job in NIGHTLY_OWN_CACHE else "queue" if trigger == "merge_group" else ""
+        if os_ in on and namespace_eligible(job, trigger, event):
+            commit = ("main" if trigger == "push" or job in NIGHTLY_OWN_CACHE or job in advisory_commit_jobs
+                      else "queue" if trigger == "merge_group" else "")
             runs_on[job] = namespace_labels(job, os_, commit=commit)
     if on:
-        notes.append(f"namespace: the {', '.join(o for o in NAMESPACE_OSES if o in on)} jobs on Namespace ({NAMESPACE_VARIABLE})")
+        notes.append(f"namespace: the {', '.join(o for o in NAMESPACE_OSES if o in on)} build/test jobs on Namespace ({NAMESPACE_VARIABLE}; lint, website, advisory MCP, and MCP overflow shards >{MCP_NAMESPACE_SHARDS} stay on ubuntu-latest)")
     if force:
         for job, label in sorted(force.items()):
             os_ = jobs.get(job)
@@ -1527,6 +1944,23 @@ def unit_job_names(unit_run: dict, split: bool = True) -> list[str]:
     return [j["job"] for j in unit_jobs(unit_run, split)]
 
 
+def htmlui_jobs(flt: str, split: bool = True) -> list[dict]:
+    """The htmlui lane's matrix (shard: tools/build.sh HTMLUI_SHARD): the tests but the performance ones, and
+    those in two halves, side by side when the filter ("": every test) holds both HTMLUI_PERF_SUITES (only the
+    halves when it holds nothing else); else, and on a push, one job."""
+    planned = flt.split(":")
+    if not split or (flt and not all(f"{s}.*" in planned for s in HTMLUI_PERF_SUITES)):
+        return [{"job": "htmlui", "shard": ""}]
+    shards = ["perf-1/2", "perf-2/2"]
+    if any("Perf" not in p for p in planned):  # the script's *Perf*.*: else the tests' job would have no test
+        shards.insert(0, "tests")
+    return [{"job": f"htmlui-{k}", "shard": shard} for k, shard in enumerate(shards, 1)]
+
+
+def htmlui_job_names(run: bool, flt: str, split: bool = True) -> list[str]:
+    return [j["job"] for j in htmlui_jobs(flt, split)] if run else []
+
+
 def asan_jobs(asan_run: dict) -> list[dict]:
     """The asan lane's matrix: a job per planned test binary (in one job the cold core build, its tests
     and the editor's build left the editor's tests no time: merge-queue runs 44582666848, 44487933891)."""
@@ -1549,6 +1983,8 @@ def github_output(doc: dict, unit_run: dict) -> str:
     lines += [f"unit_filter_core={doc['unit_filter']['core']}", f"unit_filter_editor={doc['unit_filter']['editor']}",
               f"unit_run_core={'true' if unit_run['core'] else 'false'}",
               f"unit_run_editor={'true' if unit_run['editor'] else 'false'}",
+              # the unit (core) job's CTest label (tools/build.sh UNIT_CTEST): "" runs none
+              f"unit_ctest={doc.get('unit_ctest', '')}",
               # the unit lane's matrix: one job per planned test binary, the editor's in parts, side by side
               f"unit_jobs={json.dumps(unit_jobs(unit_run, doc.get('event') != 'push'), separators=(',', ':'))}",
               # the asan lane's matrix: one job per test binary it runs
@@ -1556,9 +1992,14 @@ def github_output(doc: dict, unit_run: dict) -> str:
               # its filters: the unit lane's, or every test for the lane's own settings and definition
               f"asan_filter_core={doc['asan_filter']['core']}",
               f"asan_filter_editor={doc['asan_filter']['editor']}",
-              f"htmlui_filter={doc['htmlui_filter']}", f"mcp_shards={json.dumps(doc['mcp']['shards'], separators=(',', ':'))}",
+              f"htmlui_filter={doc['htmlui_filter']}",
+              # the htmlui lane's matrix: the performance tests beside the others (one job on a push)
+              f"htmlui_jobs={json.dumps(htmlui_jobs(doc['htmlui_filter'], doc.get('event') != 'push'), separators=(',', ':'))}",
+              f"mcp_shards={json.dumps(doc['mcp']['shards'], separators=(',', ':'))}",
               # the windows lane's matrix: its legs (windows_legs)
               f"windows_parts={json.dumps(doc.get('windows_parts', []), separators=(',', ':'))}",
+              # a second machine compiles the Windows editor from the other end (windows_ahead)
+              f"windows_ahead={'true' if (doc.get('windows_ahead') or {}).get('run') else 'false'}",
               # the jobs that run but skip a test run of theirs (lanes or report.TEST_REPORTS)
               f"build_only={json.dumps(doc.get('build_only', []), separators=(',', ':'))}",
               # the test runs whose binary is not built either (the merge queue's windows-editor-tests)
@@ -1634,11 +2075,15 @@ def main(argv: list[str]) -> int:
                     "engine library archive path in a row, which R17's override waits for (none: 0)")
     ap.add_argument("--newest", help="push: main's head after the admission delay (a newer push supersedes this one)")
     ap.add_argument("--previous-runs", type=Path, help="push, advisory: `gh run list` JSON of the event's earlier runs on the branch")
+    ap.add_argument("--previous-advisory", type=Path, help="push: `gh run list` JSON of recent advisory runs (for 3h throttling)")
     ap.add_argument("--run-id", type=int, help="this run's id, left out of --previous-runs")
     ap.add_argument("--runner-state", type=Path, help=f"state.json of the branch {STATE_BRANCH} (tools/ci/runner_dispatch.py)")
     ap.add_argument("--pr-advisory", default="on", help=f"{PR_ADVISORY_VARIABLE}: off runs a pull request's blocking lanes only")
     ap.add_argument("--affected-tests", default="on", help=f"{AFFECTED_VARIABLE}: off leaves {', '.join(AFFECTED_LANES)} advisory "
                     "on a pull request and in the merge queue (the rollback of their selection blocking there)")
+    ap.add_argument("--pr-head", help="pull_request: the pull request's head (the merge commit's second parent), whose "
+                    "merge-only update of a head that passed Check runs light (tools/ci/merge_only.py)")
+    ap.add_argument("--merge-only", default="on", help=f"{MERGE_ONLY_VARIABLE}: off runs a merge-only update's full plan")
     ap.add_argument("--runner-disabled", default="", help=f"{DISABLED_VARIABLE}: overflow runner labels to leave alone, or all")
     ap.add_argument("--namespace", default="", help=f"{NAMESPACE_VARIABLE}: on, or the OSes ({' '.join(NAMESPACE_OSES)}) whose jobs "
                     "run on Namespace's runners; unset or off, none")
@@ -1682,24 +2127,55 @@ def main(argv: list[str]) -> int:
 
         mac = macos_inputs(root, plan.get("base") or base, plan.get("files") or []) if plan else None
         lib = enginelib_inputs(root, plan.get("base") or base, plan.get("files") or []) if plan else None
+        site = website_inputs(root, plan.get("base") or base, plan.get("files") or []) if plan else None
+        lane_defs = {j: definition(plan, j) for j in ("linux", "web", "android", "windows")} if plan else {}
+        ns_oses = namespace_oses(args.namespace)
+        advisory_throttled = ""
+        if args.event == "push" and args.previous_advisory:
+            advisory_throttled = advisory_recent(load_runs(args.previous_advisory), time.time())
+            if advisory_throttled:
+                notes.append(f"advisory dispatch throttled: {advisory_throttled}")
         result = decide(args.event, plan, error, ci, left_out, nightly_out, args.advisory.split(),
                         superseded_by=superseded, full_selection=args.full_selection, asan_definition=definition(plan),
                         pr_advisory=args.pr_advisory.strip().lower() != "off", macos_inputs=mac, enginelib_inputs=lib,
-                        affected=args.affected_tests.strip().lower() != "off")
+                        affected=args.affected_tests.strip().lower() != "off", website_inputs=site,
+                        namespace_on=ns_oses, advisory_throttled=advisory_throttled, lane_definitions=lane_defs)
+        light = None
+        if args.event == "pull_request" and args.pr_head and not head_error:
+            light = {"light": False, "why": f"{MERGE_ONLY_VARIABLE} is off: the full plan", "previous": None, "run": None} \
+                if args.merge_only.strip().lower() == "off" else \
+                merge_only.detect(root, args.pr_head, base, merge_only.github_lookup(args.repo))
+            notes.append(f"merge-only: {light['why']}")
+            if light["light"]:
+                merge_only_plan(result, light["why"])
         force, bad_force = parse_force(args.self_hosted)
         notes += [f"self_hosted {b}" for b in bad_force]
         # (a rerun keeps the lanes, on GitHub's runners: route)
         if force and args.trigger == "workflow_dispatch":
             restrict_to_forced(result, force)
+        runner_state = load_state(args.runner_state)
+        now_ts = time.time()
+        held_runs = {str(r) for r in runner_state.get("hosted_only") or []} if isinstance(runner_state, dict) else set()
+        rerun_hosted = args.run_attempt > 1 and (not args.run_id or str(args.run_id) in held_runs or force)
+        state_t = runner_state.get("t") if isinstance(runner_state, dict) else None
+        state_fresh = isinstance(state_t, (int, float)) and -60 <= now_ts - state_t <= STATE_MAX_AGE
+        ns_linux_down = bool(state_fresh and isinstance(runner_state, dict)
+                             and ((runner_state.get("namespace") or {}).get("linux") or {}).get("down"))
+        ns_linux_active = ("linux" in ns_oses and not trusted(args.trigger, args.head_repo, args.repo)
+                           and not rerun_hosted and not ns_linux_down)
         shards: list[str] = []
         tests: list[str] | None = None
         if result["mcp"]["mode"] != "none":
             names = [f.rsplit("/", 1)[-1] for f in result["mcp"]["files"]]
             tests, why = list_tests(root, names)
-            cap = MAX_SHARDS if args.event in ("full", "nightly") else MAX_PLANNED_SHARDS
+            hybrid_mcp = ns_linux_active and args.event not in ("advisory", "nightly") and args.trigger != "schedule"
+            hosted_only_mcp = (not hybrid_mcp) and args.event != "nightly"
+            cap = (MAX_SHARDS if args.event in ("full", "nightly")
+                   else (MAX_PLANNED_SHARDS if hybrid_mcp else MCP_HOSTED_SHARDS))
             if tests:
                 shards, why, timing_fallbacks = plan_shards(root, tests, args.test_seconds.resolve() if args.test_seconds
-                                                            else None, cap, out / "mcp-plan", args.event != "nightly")
+                                                            else None, cap, out / "mcp-plan", args.event != "nightly",
+                                                            hybrid=hybrid_mcp, hosted_only=hosted_only_mcp)
                 result["fallbacks"] += timing_fallbacks
             if shards:
                 notes.append(why)
@@ -1712,26 +2188,36 @@ def main(argv: list[str]) -> int:
                "base": None if args.event == "advisory" and not found else resolve(root, base) or base,
                "head": resolve(root, "HEAD") or args.head, "lanes": result["lanes"], "unit_filter": result["unit_filter"],
                "unit_run": result["unit_run"], "unit_jobs": unit_job_names(result["unit_run"], args.event != "push"),
+               "unit_ctest": result["unit_ctest"],
                "asan_run": result["asan_run"], "asan_filter": result["asan_filter"],
                "asan_jobs": asan_job_names(planned_asan_run(result["lanes"], result["asan_run"])),
                "htmlui_filter": result["htmlui_filter"],
+               "htmlui_jobs": htmlui_job_names(result["lanes"]["htmlui"]["run"], result["htmlui_filter"], args.event != "push"),
                "windows_parts": windows_legs(args.event, plan, result, windows_inputs(
                    root, plan["files"] if plan else [], definition(plan, WINDOWS_JOB), (plan or {}).get("base") or base),
-                   args.full_selection, force if args.trigger == "workflow_dispatch" else ()),
+                   args.full_selection, force if args.trigger == "workflow_dispatch" else (),
+                   definition=definition(plan, WINDOWS_JOB)),
                "mcp": dict(result["mcp"], shards=shards), "fallbacks": result["fallbacks"], "notes": notes,
                "macos_full": result.get("macos_full", False),
                "advisory_off": result["advisory_off"], "build_only": result["build_only"], "unbuilt": result["unbuilt"], "queue_off": result["queue_off"],
                # the ADVISORY_LANES lanes that count in this run's Check (AFFECTED_LANES)
                "blocking": result["blocking"],
                "superseded_by": superseded[0] if superseded else None,
+               # a pull request's merge-only update (merge_only.detect): light, why, the previous green head and its run
+               "merge_only": light,
                "engine_libs_override": engine_libs_override(args.event, plan, result, args.engine_libs_gate),
                "dispatch_advisory": result["dispatch_advisory"],
                "files": plan["files"] if plan else None,
                "self_tests": plan["self_tests"] if plan else [],
                "checks": {"modules_off": plan["modules_off"] if plan else "", "navigation_off": bool(plan and plan["navigation_off"])}}
-        doc["runs_on"], doc["routing"] = route(planned_jobs(doc), load_state(args.runner_state), time.time(), args.trigger,
+        doc["runs_on"], doc["routing"] = route(planned_jobs(doc), runner_state, now_ts, args.trigger,
                                                args.head_repo, args.repo, args.run_attempt, args.runner_disabled, force,
-                                               run_id=str(args.run_id or ""), namespace=args.namespace)
+                                               run_id=str(args.run_id or ""), namespace=args.namespace, event=args.event)
+        editor_deps = deps_from / "editor-tests.deps" if deps_from else None
+        doc["windows_ahead"] = windows_ahead(args.event, doc["files"] or [], doc["windows_parts"], doc["runs_on"].get("windows-editor", ""),
+                                             editor_deps.read_text(errors="replace") if editor_deps and editor_deps.is_file() else "")
+        if doc["windows_ahead"]["run"]:
+            doc["runs_on"][WINDOWS_AHEAD_JOB] = doc["runs_on"]["windows-editor"]
         write_selection(doc, args.event, plan, result, ci, tests, args.inputs_manifest, out)
         doc["shadow"] = shadow_selection(shadow_plan, ci, left_out, nightly_out, definition(shadow_plan)) if shadow_plan else None
         doc["shadow_why"] = "" if shadow_plan else shadow_why
@@ -1748,6 +2234,7 @@ def main(argv: list[str]) -> int:
               f"{len(doc['mcp']['not_in_ci'])} not in CI")
         print(f"engine library override (R17): {'on' if doc['engine_libs_override']['on'] else 'off'}: "
               f"{doc['engine_libs_override']['why']}")
+        print(f"windows (editor, ahead): {'run' if doc['windows_ahead']['run'] else 'skip'}: {doc['windows_ahead']['why']}")
         for line in doc["fallbacks"]:
             print(f"fallback: {line}")
         for line in notes:

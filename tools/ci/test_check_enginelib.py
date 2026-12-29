@@ -79,7 +79,7 @@ def archive(directory: Path, archive_id: str, libs: dict[str, bytes], per_game=P
     platform = archive_id.split("-")[0]
     default = {"linux": {"kind": "linux-clang", "toolchainRevision": "linux-x64-clang-23.1.6-r1", "glibcFloor": "2.35"},
                "windows": {"kind": "msvc", "version": "19.44.35207", "linkerMin": "14.44"},
-               "macos": {"kind": "appleclang", "xcode": "26.1.1"}, "ios": {"kind": "appleclang", "xcode": "26.1.1"},
+               "macos": {"kind": "appleclang", "xcode": "26.1.1"}, "ios": {"kind": "appleclang", "xcode": "27.0"},
                "android": {"kind": "ndk", "ndk": "28.2.13676358"}, "web": {"kind": "emsdk", "emsdk": "6.0.10"}}[platform]
     info = {"schemaVersion": 1, "id": archive_id, "engineVersion": VERSION, "toolchain": toolchain or default,
             "perGameUnits": per_game, "files": listed}
@@ -214,7 +214,8 @@ class Formats(unittest.TestCase):
         for name, archive_id, version in (
                 ("jasperengine-enginelib-linux-x64-glcore-release-nightly-20261129.zip", "linux-x64-glcore-release", "nightly-20261129"),
                 ("jasperengine-enginelib-linux-x64-glcore-release-lite3d-v0.7.1-3-gabc-dirty.zip", "linux-x64-glcore-release-lite3d", "v0.7.1-3-gabc-dirty"),
-                ("jasperengine-enginelib-android-armv7-gles3-release-ui-v1.0.0.zip", "android-armv7-gles3-release-ui", "v1.0.0")):
+                ("jasperengine-enginelib-android-armv7-gles3-release-ui-v1.0.0.zip", "android-armv7-gles3-release-ui", "v1.0.0"),
+                ("jasperengine-enginelib-linux-x64-glcore-release-lite2d-bundles-v1.0.0.zip", "linux-x64-glcore-release-lite2d-bundles", "v1.0.0")):
             m = ce.NAME.match(name)
             self.assertEqual((m.group("id"), m.group("version")), (archive_id, version), name)
         self.assertEqual(ce.expected_ids(["android-universal-gles3-release-core", "web-wasm32-gles3-release"], ["arm64-v8a", "x86_64"]),

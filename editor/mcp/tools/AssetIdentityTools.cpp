@@ -11,9 +11,12 @@
 #include "mcp/McpRegistry.h"
 #include "mcp/McpSchema.h"
 #include "Project.h"
+#include "asset/AssetIndex.h"
 #include "command/CommandHistory.h"
 #include "command/type/AssetRefCmds.h"
 #include "window/ProjectWindow.h"
+#include "asset/MissingAssetTracker.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 
@@ -172,7 +175,25 @@ void findReferencesTool(const CallPtr& call) {
         for (const Json& item : list) {
             text += "\n" + item["referrer"]["path"].get<std::string>() + " " + item["locator"].get<std::string>();
         }
-        call->ok(text, Json{{"asset", identityAssetJson(project, guid, path)}, {"references", list}, {"truncated", list.size() >= limit}});
+        Json result{{"asset", identityAssetJson(project, guid, path)}, {"references", list}, {"truncated", list.size() >= limit}};
+        // a script may name a texture by a path it builds at runtime ("/ui/icons/" .. name): no
+        // reference, but no proof that nothing reads it either
+        if (found.found() && found.type == AssetType::Texture) {
+            constexpr size_t SHOWN = 20;
+            size_t total = 0;
+            Json runtime = Json::array();
+            for (const AssetIndex::RuntimePathMatch& match : project->getAssetIndex().runtimePathsTo(path, SHOWN, total)) {
+                runtime.push_back({{"script", match.referrerPath}, {"line", match.pattern.line}, {"pattern", match.pattern.prefix + "*" + match.pattern.suffix}});
+                text += "\nmaybe " + match.referrerPath + " text:" + std::to_string(match.pattern.line) + " builds " + match.pattern.prefix + "*" + match.pattern.suffix;
+            }
+            if (!runtime.empty()) {
+                result["runtime_paths"] = runtime;
+                if (total > SHOWN) result["runtime_paths_more"] = total - SHOWN;
+                result["next"] = "Not references: scripts build a path at runtime that may name this texture (runtime_paths, first " +
+                                 std::to_string(SHOWN) + "); read them before deleting, moving or renaming it.";
+            }
+        }
+        call->ok(text, result);
     });
 }
 
@@ -348,7 +369,7 @@ void retargetAssetReferencesTool(const CallPtr& call) {
             call->fail("Couldn't retarget: " + report->error);
             return;
         }
-        project->relinkMissingPrefabs();
+        project->prefabs().relinkMissingPrefabs();
         call->ok("Retargeted " + std::to_string(targets.size()) + " reference(s) to " + target.path + ". Undo with scope project.",
                  Json{{"mode", "rewrite"}, {"retargeted", targets.size()}, {"files_written", report->filesWritten}});
     });

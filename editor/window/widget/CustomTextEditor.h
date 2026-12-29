@@ -114,6 +114,7 @@ namespace jasperengine::editor {
         std::vector<Cursor> afterCursors;
         std::chrono::steady_clock::time_point timestamp;
         bool isMerged;
+        uint64_t textVersion = 0;   // of the text after it
 
         UndoRecord() : isMerged(false) {}
     };
@@ -172,6 +173,10 @@ namespace jasperengine::editor {
         bool CanUndo() const { return undoIndex > 0; }
         bool CanRedo() const { return undoIndex < static_cast<int>(undoBuffer.size()); }
         int GetUndoIndex() const { return undoIndex; }
+        // Which text the undo position stands for. An edit makes a new version, and undo and redo go
+        // back to one that was. The index says less: other steps can take the place of undone, merged
+        // or dropped ones
+        uint64_t GetTextVersion() const { return undoIndex > 0 ? undoBuffer[undoIndex - 1].textVersion : firstTextVersion; }
 
         // Clipboard
         void Copy();
@@ -185,7 +190,17 @@ namespace jasperengine::editor {
         bool ReplaceNext();
         void OpenFind();
         void CloseFind();
-        int ReplaceAll(const std::string& find, const std::string& replace, bool caseSensitive = true);
+        int ReplaceAll(const std::string& find, const std::string& replace, bool caseSensitive = true, bool wholeWord = false);
+        // the match at or after the caret (the first past the end), as the text to find is typed
+        bool FindFromCaret();
+        // F3 and Shift+F3: with the find bar closed too, the last text searched for or the selection
+        bool FindAgain(bool backward);
+        void SetFindWholeWord(bool enable);
+        // {the match selected, from 1 (0: none), how many}: the find bar's "3/72"
+        std::pair<int, int> GetFindCount() const { return {currentSearchResult + 1, static_cast<int>(searchResults.size())}; }
+        // Go To Line's bar; GoToLine takes its text, "120" or "120:8" (from 1), false when it is no line
+        void OpenGoToLine();
+        bool GoToLine(const std::string& text);
 
         // Editor settings
         void SetTabSize(int size) { tabSize = size; }
@@ -245,6 +260,24 @@ namespace jasperengine::editor {
         // The same for a line of the baseline, as the diff popup draws its removed lines
         TokenType GetDiffBaseTokenTypeAt(int line, int column) const;
 
+        // Breakpoints (docs/specs/script-debugging.md R37): a column left of the line numbers
+        // with a dot per breakpoint; a click there calls back with the 0-based line (right: true
+        // for the right button), instead of moving the caret
+        struct BreakpointMarker {
+            int line = 0;           // 0-based
+            bool enabled = true;
+            bool logpoint = false;
+            bool conditional = false;
+            bool verified = true;
+        };
+        using BreakpointCallback = std::function<void(int line, bool right)>;
+        void SetBreakpointGutter(bool shown) { breakpointGutter = shown; }
+        bool HasBreakpointGutter() const { return breakpointGutter; }
+        void SetBreakpointMarkers(std::vector<BreakpointMarker> markers) { breakpointMarkers = std::move(markers); }
+        void SetBreakpointCallback(BreakpointCallback callback) { onBreakpoint = std::move(callback); }
+        // the gutter's x range and the line under a screen point there (-1 outside it); tests
+        int BreakpointGutterLineAt(const ImVec2& point) const;
+
         // Rendering
         void Render(const char* title, const ImVec2& size = ImVec2(0, 0), bool border = false);
 
@@ -266,6 +299,8 @@ namespace jasperengine::editor {
         // Undo/Redo
         std::vector<UndoRecord> undoBuffer;
         int undoIndex;
+        uint64_t firstTextVersion = 0;  // before the oldest step kept
+        uint64_t newestTextVersion = 0;
         static const int maxUndoSteps = 1000;
 
         // Language support
@@ -319,8 +354,12 @@ namespace jasperengine::editor {
         bool findRefocusInput = false;
         bool pendingFocus = false;
         bool findLastCaseSensitive = false;
+        bool findWholeWord = false;
+        bool showGoToLine = false;
+        char goToLineBuffer[32] = {};
         bool showContextMenu = false;
         ImVec2 contextMenuPos;
+        ImVec2 contextMenuSize = ImVec2(0.0f, 0.0f);    // its last frame's: it is kept inside the screen by it
 
         // Visual settings
         ImVec4 palette[static_cast<int>(TokenType::Count)];
@@ -351,6 +390,17 @@ namespace jasperengine::editor {
         bool maxLineWidthDirty;
 
         FontZoomCallback onFontZoom;
+
+        bool breakpointGutter = false;
+        std::vector<BreakpointMarker> breakpointMarkers;
+        BreakpointCallback onBreakpoint;
+        // its width in the last frame, and the content origin it was drawn at
+        float breakpointGutterWidth = 0.0f;
+        ImVec2 lastOrigin = ImVec2(0.0f, 0.0f);
+        bool breakpointClicked = false;
+        int breakpointHoverLine = -1;
+        void renderBreakpointGutter(ImDrawList* drawList, const ImVec2& origin, int startLine, int endLine);
+        void handleBreakpointGutter(const ImVec2& origin);
 
         // Changes against the baseline, recomputed after edits
         std::shared_ptr<const std::vector<std::string>> diffBase;
@@ -485,6 +535,7 @@ namespace jasperengine::editor {
         void renderMatchingBrackets(ImDrawList* drawList, const ImVec2& origin);
         void renderSearchHighlights(ImDrawList* drawList, const ImVec2& origin, int startLine, int endLine);
         void renderFindDialog(const ImVec2& editorPos, const ImVec2& editorSize);
+        void renderGoToLine(const ImVec2& editorPos, const ImVec2& editorSize);
         void renderContextMenu();
 
         void placeCursorAtClick(const TextPosition& clickPos);
@@ -511,6 +562,8 @@ namespace jasperengine::editor {
         TextPosition findDeleteWordEnd(const TextPosition& pos) const;
 
         void updateSearchResults();
+        void selectSearchResult(int index, bool caretAtStart);
+        bool isWholeWord(const std::string& line, size_t pos, size_t length) const;
     };
 
 } // namespace jasperengine::editor

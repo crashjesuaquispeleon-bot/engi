@@ -25,7 +25,8 @@ list(APPEND EDITOR_TEST_SOURCES ${CMAKE_CURRENT_LIST_DIR}/pixelart/SpriteDrawBen
 # crash handler (editor/tests/util/LogCrashHelper.cpp)
 add_executable(je_log_crash_helper
     ${CMAKE_CURRENT_LIST_DIR}/util/LogCrashHelper.cpp
-    ${CMAKE_SOURCE_DIR}/${EDITOR_DIR}/util/CrashHandler.cpp)
+    ${CMAKE_SOURCE_DIR}/${EDITOR_DIR}/util/CrashHandler.cpp
+    ${CMAKE_SOURCE_DIR}/${EDITOR_DIR}/EditorVersion.cpp)
 target_include_directories(je_log_crash_helper PRIVATE ${CMAKE_SOURCE_DIR}/${EDITOR_DIR} ${GENERATED_DIR})
 target_link_libraries(je_log_crash_helper PRIVATE jasperengine)
 if(WIN32)
@@ -57,9 +58,13 @@ set_target_properties(je_vcs_process_helper PROPERTIES
     CXX_STANDARD_REQUIRED ON
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     FOLDER "tests")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(je_vcs_process_helper PRIVATE Threads::Threads)
-endif()
+
+set_property(SOURCE ${EDITOR_DIR}/noise/TerrainGeneration.cpp ${EDITOR_DIR}/procmat/ProceduralCpuEvaluator.cpp
+                    ${EDITOR_DIR}/texsynth/TextureSynthesis.cpp
+                    ${EDITOR_DIR}/titleart/library/TitleLibraryApply.cpp ${EDITOR_DIR}/util/AssetDatabase.cpp
+                    ${EDITOR_DIR}/util/ScriptPropertyCache.cpp ${EDITOR_DIR}/vcs/VcsService.cpp
+                    ${EDITOR_DIR}/vcs/VcsStatusPoller.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,jasperengine-editor-objects>:JASPERENGINE_TEST_RECEIPTS>")
 
 jasperengine_add_test_target(jasperengine-editor-tests
     EDITOR
@@ -151,6 +156,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(jasperengine-texsynth-oom
         ${CMAKE_CURRENT_LIST_DIR}/texsynth/standalone/SynthesisOutOfMemory.cpp
         ${JASPERENGINE_TEXSYNTH_SOURCES}
+        ${CMAKE_SOURCE_DIR}/${EDITOR_DIR}/EditorVersion.cpp
         ${CMAKE_SOURCE_DIR}/${EDITOR_DIR}/util/PngWriter.cpp)
     target_include_directories(jasperengine-texsynth-oom PRIVATE ${CMAKE_SOURCE_DIR}/${EDITOR_DIR} ${GENERATED_DIR})
     target_link_libraries(jasperengine-texsynth-oom PRIVATE jasperengine)

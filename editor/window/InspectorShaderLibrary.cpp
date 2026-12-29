@@ -9,6 +9,8 @@
 #include "InspectorWindow.h"
 #include "util/TextFit.h"
 #include "component/MeshComponent.h"
+#include "InspectorNotes.h"
+#include "InspectorRows.h"
 #include "PaletteAssetField.h"
 #include "widget/ColorPickerWindow.h"
 
@@ -23,6 +25,7 @@
 #include "command/type/PropertyCmd.h"
 #include "command/type/SetAssetMetaCmd.h"
 #include "component/PointsComponent.h"
+#include "component/TextMeshComponent.h"
 #include "external/IconsFontAwesome6.h"
 #include "jobs/JobSystem.h"
 #include "material/MaterialChange.h"
@@ -44,6 +47,8 @@
 #include "util/FileDialogs.h"
 #include "util/FileUtils.h"
 #include "util/Util.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <cctype>
@@ -226,8 +231,7 @@ namespace {
     void sceneInputsInfoRow(uint32_t inputs) {
         if (!inputs)
             return;
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
+        editor::inspectorrow::noteRow();
         ImGui::PushStyleColor(ImGuiCol_Text, editor::Theme::Colors::WarningText);
         ImGui::TextWrapped(ICON_FA_GAUGE_HIGH " Reads scene %s: %s", editor::Catalog::getSceneInputsLabel(inputs).c_str(),
                            editor::Catalog::getSceneInputsCost(inputs, true).c_str());
@@ -248,8 +252,7 @@ namespace {
         // a water draws its planar reflection inside its Reflection
         const bool withoutReflection = manifest->role == ShaderRole::WATER &&
             std::find(enabled.begin(), enabled.end(), "REFLECTION") == enabled.end();
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
+        editor::inspectorrow::noteRow();
         ImGui::PushStyleColor(ImGuiCol_Text, editor::Theme::Colors::WarningText);
         if (withoutReflection)
             ImGui::TextWrapped(ICON_FA_GAUGE_HIGH " Planar reflection: turn Reflection on too (it draws inside it)");
@@ -342,6 +345,10 @@ namespace {
                     state.depthWrite = !points->isTransparent();
             }
         }
+        // a Text Mesh's Auto writes no depth, whatever its shader says (RenderSystem::loadUI, S107 R6)
+        if (cpType == editor::ComponentType::UIComponent && scene->isComponentRegistered<TextMeshComponent>() &&
+                scene->findComponent<TextMeshComponent>(entity))
+            state.depthWrite = false;
         return state;
     }
 
@@ -440,8 +447,7 @@ namespace {
 
     // a warning line of the value column, wrapped; its tooltip says more
     void paletteWarningRow(const ImVec4& color, const std::string& text, const std::string& tooltip) {
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
+        editor::inspectorrow::noteRow();
         ImGui::PushStyleColor(ImGuiCol_Text, color);
         ImGui::TextWrapped(ICON_FA_TRIANGLE_EXCLAMATION " %s", text.c_str());
         ImGui::PopStyleColor();
@@ -496,7 +502,7 @@ void editor::InspectorWindow::drawLibraryShaderCombo(const std::string& currentS
     bool openFiles = false;
     bool forkLibrary = false;
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo(("##shader_picker_" + popupName).c_str(), preview.c_str())) {
+    if (inspectorrow::beginCombo(("##shader_picker_" + popupName).c_str(), preview)) {
         if (ImGui::Selectable(builtIn, currentShader.empty()) && !currentShader.empty())
             setShader("");
         if (ImGui::IsItemHovered())
@@ -711,7 +717,7 @@ bool editor::InspectorWindow::drawShaderPropertyValue(const ShaderManifestProper
             // a pick from its names (S48 D3), stored as the index: one undo step a pick
             const int index = std::clamp((int)value.x, 0, std::max(0, (int)property.choices.size() - 1));
             const char* preview = property.choices.empty() ? "" : property.choices[(size_t)index].c_str();
-            if (ImGui::BeginCombo(id.c_str(), preview)) {
+            if (inspectorrow::beginCombo(id.c_str(), preview)) {
                 for (size_t i = 0; i < property.choices.size(); i++) {
                     if (ImGui::Selectable(property.choices[i].c_str(), (int)i == index) && (int)i != index) {
                         edited = Vector4((float)i, 0.0f, 0.0f, 0.0f);
@@ -812,7 +818,7 @@ bool editor::InspectorWindow::drawShaderManifestRows(ComponentType cpType, Scene
             ShaderLibraryValues::setFeature(changed, shader, feature.define, enabled);
             // a Pixel Art Mode project's outline is the pixel one (S48 R38), in the same undo step
             if (enabled && feature.define == "OUTLINE")
-                pixelart::PixelArtMode::pickPixelOutline(changed, shader, project->getPixelArtSettings().enabled);
+                pixelart::PixelArtMode::pickPixelOutline(changed, shader, project->settings().getPixelArtSettings().enabled);
             setFeatures(changed);
             // ticking Palette Swap on fills an empty Source when one project palette covers the
             // sprite (R18): the rows start Detect once the slot shows
@@ -850,10 +856,9 @@ bool editor::InspectorWindow::drawShaderManifestRows(ComponentType cpType, Scene
             continue;
         ImGui::PushID(("keywords_" + group.group).c_str());
         prefabRowProperty = featuresProperty;
-        propertyHeader(rowLabel(group.label, group.group));
+        propertyHeader(rowLabel(group.label, group.group), -1, false, false, false, inspectorrow::need(inspectorrow::Field::Text));
         std::string current = chosen.substr(group.group.size() + 1);
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo(("##keywords_" + group.group).c_str(), current.c_str())) {
+        if (inspectorrow::beginCombo(("##keywords_" + group.group).c_str(), current)) {
             for (const std::string& value : group.values) {
                 if (ImGui::Selectable(value.c_str(), value == current) && value != current) {
                     std::vector<std::string> changed = features;
@@ -930,19 +935,23 @@ bool editor::InspectorWindow::drawShaderManifestRows(ComponentType cpType, Scene
                              : property.kind == ShaderPropertyKind::VECTOR3 ? 3
                              : (property.kind == ShaderPropertyKind::VECTOR4 || color) ? 4 : 1;
         const std::string bound = bindingsRef ? ShaderGlobals::getBinding(bindings, property.member) : std::string();
+        using inspectorrow::Field;
+        const float valueNeed = inspectorrow::need(color ? Field::Color : components == 2 ? Field::Vector2 : components == 3 ? Field::Vector3
+                                                   : components == 4 ? Field::Vector4 : property.kind == ShaderPropertyKind::TOGGLE ? Field::Toggle : Field::Slider) +
+                                (bindingsRef ? getGlobalLinkButtonWidth() + ImGui::GetStyle().ItemSpacing.x : 0.0f);
 
         ImGui::PushID(("param_" + property.member).c_str());
         if (!bound.empty()) {
             // a bound parameter shows the global's live value; its own stays stored, unused
             prefabRowProperty = bindingsProperty;
-            propertyHeader(rowLabel(property.label, property.member), -1, false);
+            propertyHeader(rowLabel(property.label, property.member), -1, false, false, false, valueNeed);
             drawBoundGlobalValue(bound, components, color, ImGui::GetContentRegionAvail().x - getGlobalLinkButtonWidth() - ImGui::GetStyle().ItemSpacing.x);
             drawGlobalLinkButton(property.member, components, bindings, setBindings);
             ImGui::PopID();
             continue;
         }
         prefabRowProperty = paramsProperty;
-        const bool revert = propertyHeader(rowLabel(property.label, property.member), -1, hasValue);
+        const bool revert = propertyHeader(rowLabel(property.label, property.member), -1, hasValue, false, false, valueNeed);
         if (hasValue && ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", overScene ? "Revert to Scene Default" : "Reset to the shader's default");
         if (revert) {
@@ -986,7 +995,7 @@ bool editor::InspectorWindow::drawShaderManifestRows(ComponentType cpType, Scene
 
         ImGui::PushID(("texture_" + declared.uniform).c_str());
         prefabRowProperty = texturesProperty;
-        if (propertyHeader(rowLabel(declared.label, declared.uniform), -1, !current.empty())) {
+        if (propertyHeader(rowLabel(declared.label, declared.uniform), -1, !current.empty(), false, false, inspectorrow::need(inspectorrow::Field::Object))) {
             ShaderTextures changed = textures;
             ShaderLibraryValues::setTexture(changed, declared.uniform, "");
             setTextures(changed);
@@ -1014,8 +1023,8 @@ bool editor::InspectorWindow::drawShaderManifestRows(ComponentType cpType, Scene
         const std::string shown = current.empty() ? textureDefaultLabel(unsetDefault)
                                                   : std::filesystem::path(current).filename().string();
         ImGui::PushStyleColor(ImGuiCol_Text, current.empty() ? ImGui::GetStyle().Colors[ImGuiCol_TextDisabled] : ImGui::GetStyle().Colors[ImGuiCol_Text]);
-        ImGui::Button((shown + "##texture_slot_" + declared.uniform).c_str(),
-                      ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x - buttonWidth - ImGui::GetStyle().ItemSpacing.x), 0));
+        textfit::button((shown + "##texture_slot_" + declared.uniform).c_str(),
+                        ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x - buttonWidth - ImGui::GetStyle().ItemSpacing.x), 0));
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s%s%s\nDrop an image here", declared.uniform.c_str(), current.empty() ? "" : ": ", current.c_str());
@@ -1181,12 +1190,13 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
 
         // ---- Source Palette
         prefabRowProperty = palettesProperty;
-        if (propertyHeader("Source Palette" + suffix, -1, !binding.source.empty())) {
+        const float detectWidth = ImGui::CalcTextSize("Detect").x + style.FramePadding.x * 2.0f;
+        if (propertyHeader("Source Palette" + suffix, -1, !binding.source.empty(), false, false,
+                           inspectorrow::need(inspectorrow::Field::Object) + detectWidth + style.ItemSpacing.x)) {
             pxc::PaletteBinding changed = binding;
             changed.source.clear();
             setBinding(changed, false);
         }
-        const float detectWidth = ImGui::CalcTextSize("Detect").x + style.FramePadding.x * 2.0f;
         std::string picked;
         if (paletteAssetField(("##palette_source_" + id).c_str(), *project, binding.source.path, picked, true,
                               -(detectWidth + style.ItemSpacing.x))) {
@@ -1238,7 +1248,7 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
         // ---- Extra Targets: a reorderable list (drag the grip; its context menu moves and removes)
         const int variantRows = (binding.useVariants && source) ? sourceVariants : 0;
         const int maxRows = pxc::kSwapTargetRows - 1;
-        if (propertyHeader("Extra Targets" + suffix, -1, !binding.targets.empty())) {
+        if (propertyHeader("Extra Targets" + suffix, -1, !binding.targets.empty(), false, false, textfit::buttonWidth(ICON_FA_PLUS " Add Target"))) {
             pxc::PaletteBinding changed = binding;
             changed.targets.clear();
             setBinding(changed, false);
@@ -1259,7 +1269,7 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
         for (size_t i = 0; i < binding.targets.size(); i++) {
             const pxc::PaletteTarget& target = binding.targets[i];
             ImGui::PushID((int)i);
-            propertyHeader("Row " + std::to_string(1 + variantRows + (int)i), -1, false, false, true);
+            propertyHeader("Row " + std::to_string(1 + variantRows + (int)i), -1, false, false, true, ImGui::GetFontSize() * 16.0f);
             ImGui::Button(ICON_FA_GRIP_VERTICAL "##palette_target_grip");
             if (ImGui::BeginDragDropSource()) {
                 const int from = (int)i;
@@ -1306,7 +1316,7 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
             ImGui::SameLine();
             std::shared_ptr<const pxc::Palette> targetPalette = target.palette.empty() ? nullptr : pxc::PaletteLibrary::get(target.palette.path);
             ImGui::SetNextItemWidth(variantWidth);
-            if (ImGui::BeginCombo("##palette_target_variant", target.variant.empty() ? "By index" : target.variant.c_str())) {
+            if (inspectorrow::beginCombo("##palette_target_variant", target.variant.empty() ? "By index" : target.variant)) {
                 auto pickVariant = [&](const std::string& variant) {
                     pxc::PaletteBinding changed = binding;
                     changed.targets[i].variant = variant;
@@ -1368,13 +1378,12 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
                     return "Row " + std::to_string(index) + " (not defined: shows the last row)";
                 };
                 prefabRowProperty = paramsProperty;
-                if (propertyHeader("Active Palette", -1, hasRow)) {
+                if (propertyHeader("Active Palette", -1, hasRow, false, false, inspectorrow::need(inspectorrow::Field::Text))) {
                     ShaderUniformValues changed = params;
                     ShaderUniforms::remove(changed, pxc::kPaletteRowParam);
                     setParams(changed, false);
                 }
-                ImGui::SetNextItemWidth(-1);
-                if (ImGui::BeginCombo(("##palette_row_" + id).c_str(), rowName(row).c_str())) {
+                if (inspectorrow::beginCombo(("##palette_row_" + id).c_str(), rowName(row))) {
                     for (int index = 0; index < (int)state.rowNames.size(); index++) {
                         const std::string label = rowName(index) + "##palette_row_item_" + std::to_string(index);
                         if (ImGui::Selectable(label.c_str(), index == row) && index != row) {
@@ -1393,7 +1402,7 @@ void editor::InspectorWindow::drawShaderPaletteRows(ComponentType cpType, SceneP
                 const bool hasSpeed = ShaderUniforms::has(params, pxc::kPaletteCycleSpeedParam);
                 float speed = hasSpeed ? ShaderUniforms::get(params, pxc::kPaletteCycleSpeedParam).x : speedProperty->defaultValue.x;
                 prefabRowProperty = paramsProperty;
-                if (propertyHeader("Cycling Speed", -1, hasSpeed)) {
+                if (propertyHeader("Cycling Speed", -1, hasSpeed, false, false, inspectorrow::need(inspectorrow::Field::Number))) {
                     ShaderUniformValues changed = params;
                     ShaderUniforms::remove(changed, pxc::kPaletteCycleSpeedParam);
                     setParams(changed, false);
@@ -1559,9 +1568,9 @@ bool editor::InspectorWindow::drawMaterialShaderRows(ComponentType cpType, Scene
 
     const std::string popupName = "Edit Shader Files##material_shader_" + std::to_string(submesh);
     prefabRowProperty = shaderProperty;
-    propertyHeader("Shader", -1, false, true);
+    propertyHeader("Shader", -1, false, true, false, inspectorrow::need(inspectorrow::Field::Object));
     if (mixed)
-        ImGui::TextDisabled("(different shaders)");
+        inspectornotes::dim("(different shaders)");
     // a fork of the library shader in one step: the files, and every selected submesh on it
     auto onForkLibrary = [this, sceneId, entities, cpType, shaderProperty, onValueChanged = settingsMaterial.onValueChanged](const std::string& library){
         std::shared_ptr<const ShaderManifest> manifest = ShaderManifests::get(library);
@@ -1580,7 +1589,7 @@ bool editor::InspectorWindow::drawMaterialShaderRows(ComponentType cpType, Scene
     };
     drawLibraryShaderCombo(mixed ? std::string() : currentShader, ShaderType::MESH, setShader, popupName, nullptr, onForkLibrary);
     const Util::CustomShaderPaths paths = (!currentShader.empty() && !ShaderReference::isLibrary(currentShader))
-        ? project->resolveCustomShaderFiles(currentShader) : Util::CustomShaderPaths();
+        ? project->shaders().resolveCustomShaderFiles(currentShader) : Util::CustomShaderPaths();
     drawShaderFilesPopup(popupName, setShader, paths.vert, paths.frag);
     prefabRowProperty.clear();
 
@@ -1596,15 +1605,13 @@ bool editor::InspectorWindow::drawMaterialShaderRows(ComponentType cpType, Scene
             drawShaderManifestRows(cpType, sceneProject, entities[0], drawnShader, prefix + "shaderParams", prefix + "shaderTextures",
                                    prefix + "shaderFeatures", settingsMaterial.onValueChanged);
         } else {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(1);
+            editor::inspectorrow::noteRow();
             textfit::wrappedDisabled("Select one GameObject to edit the shader's values");
         }
     } else if (ShaderReference::isLibrary(drawnShader) && !manifest) {
         // a reference the engine does not have (renamed, mistyped): it draws with the built-in one
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextDisabled("%s is not a library shader of this engine", drawnShader.c_str());
+        editor::inspectorrow::noteRow();
+        inspectornotes::dim("%s is not a library shader of this engine", drawnShader.c_str());
     }
     // a library shader has its own parameters; the built-in Lit and forks of it read the PBR ones
     return !ShaderReference::isLibrary(drawnShader);
@@ -1711,8 +1718,7 @@ void editor::InspectorWindow::drawMaterialSurfaceRows(ComponentType cpType, Scen
     const uint32_t sceneInputs = RenderSystem::getSubmeshSceneInputs(*mesh, sub, scene->getDefaultCustomShader(ShaderType::MESH), opaqueQueue);
     if (sceneInputs && opaqueQueue){
         const Catalog::SceneInputQueueFix fix = Catalog::getSceneInputQueueFix(scene, entities[0], submesh);
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
+        editor::inspectorrow::noteRow();
         ImGui::PushStyleColor(ImGuiCol_Text, Theme::Colors::ErrorText);
         ImGui::TextWrapped("Error: reads the scene %s but draws in the opaque queue", Catalog::getSceneInputsLabel(sceneInputs).c_str());
         ImGui::PopStyleColor();
@@ -1724,7 +1730,7 @@ void editor::InspectorWindow::drawMaterialSurfaceRows(ComponentType cpType, Scen
         if (fix != Catalog::SceneInputQueueFix::NONE) {
             const bool alpha = fix == Catalog::SceneInputQueueFix::ALPHA_BLEND;
             const char* label = alpha ? ICON_FA_WRENCH " Use Alpha blending##scene_input_fix_" : ICON_FA_WRENCH " Make the mesh transparent##scene_input_fix_";
-            if (ImGui::Button((std::string(label) + std::to_string(submesh)).c_str())) {
+            if (textfit::button((std::string(label) + std::to_string(submesh)).c_str(), ImVec2(std::min(textfit::buttonWidth(label), ImGui::GetContentRegionAvail().x), 0))) {
                 const uint32_t sceneId = sceneProject->id;
                 auto* multi = new MultiPropertyCmd();
                 bool changed = false;
@@ -1755,9 +1761,8 @@ void editor::InspectorWindow::drawMaterialSurfaceRows(ComponentType cpType, Scen
     // @state shadows=off (or a @state[...] rule of its features): the mesh's Cast Shadows does
     // not bring this submesh into the shadow maps
     if (stateManifest && stateManifest->resolveState(stateManifest->resolveFeatures(sub.material.shaderFeatures)).shadows == ShaderShadowCasting::OFF){
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextDisabled("Casts no shadows (the shader's @state)");
+        editor::inspectorrow::noteRow();
+        inspectornotes::dim("Casts no shadows (the shader's @state)");
     }
     endTable();
 }
@@ -1790,6 +1795,8 @@ void editor::InspectorWindow::drawComponentStateRows(ComponentType cpType, Scene
     settings.enumEntries = &depthWriteEntries.entries;
     settings.help = cpType == ComponentType::PointsComponent ?
         "Whether it writes depth. Auto: the shader's @state, else on when opaque and off when Transparent (or when Auto Transparency finds alpha in the texture)." :
+        (cpType == ComponentType::UIComponent && scene->isComponentRegistered<TextMeshComponent>() && scene->findComponent<TextMeshComponent>(entities[0])) ?
+        "Whether it writes depth. Auto: off, so the objects behind its glyph boxes show (a Text Mesh)." :
         "Whether it writes depth. Auto: the shader's @state, else on.";
     propertyRow(RowPropertyType::Enum, cpType, "depthWrite", "Depth Write", sceneProject, entities, settings);
 
@@ -1907,10 +1914,9 @@ void editor::InspectorWindow::drawStencilColorWriteRows(ComponentType cpType, Sc
     }
     ImGui::PushID(stencilProperty.c_str());
     prefabRowProperty = stencilProperty;
-    if (propertyHeader("Stencil", -1, stencil != MaterialStencil(), settings.child))
+    if (propertyHeader("Stencil", -1, stencil != MaterialStencil(), settings.child, false, inspectorrow::need(inspectorrow::Field::Text)))
         editStencil([](MaterialStencil& value, Entity) { value = MaterialStencil(); });
-    ImGui::SetNextItemWidth(-1);
-    const bool compareOpen = ImGui::BeginCombo("##stencil_compare", current.c_str());
+    const bool compareOpen = inspectorrow::beginCombo("##stencil_compare", current);
     if (!compareOpen && ImGui::IsItemHovered())
         ImGui::SetTooltip("Stencil test and write of this draw. The stencil is cleared at the start of each camera "
                           "pass: masks and their readers draw in the same camera, masks first (opaque queue before "
@@ -1970,7 +1976,10 @@ void editor::InspectorWindow::drawStencilColorWriteRows(ComponentType cpType, Sc
     // ---- colour write: Auto (the shader's colorwrite=, else all), or the channels
     ImGui::PushID(colorWriteProperty.c_str());
     prefabRowProperty = colorWriteProperty;
-    if (propertyHeader("Color Write", -1, colorWrite != -1, settings.child))
+    // Auto and its four channels, all on one line
+    const float channelGap = Theme::dpi(2.0f);
+    const float colorWriteNeed = ImGui::GetFrameHeight() * 5.0f + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Auto").x + channelGap * 4.0f;
+    if (propertyHeader("Color Write", -1, colorWrite != -1, settings.child, false, colorWriteNeed))
         editColorWrite([](int, Entity) { return -1; });
     bool automatic = colorWrite < 0;
     const int shown = automatic ? (int)resolvedAuto.colorWriteMask : colorWrite;
@@ -1983,9 +1992,9 @@ void editor::InspectorWindow::drawStencilColorWriteRows(ComponentType cpType, Sc
     ImGui::BeginDisabled(colorWrite < 0);
     static const std::pair<int, const char*> channels[] = {
         {MATERIAL_COLOR_WRITE_R, "R"}, {MATERIAL_COLOR_WRITE_G, "G"}, {MATERIAL_COLOR_WRITE_B, "B"}, {MATERIAL_COLOR_WRITE_A, "A"}};
-    // one toggle per channel, highlighted while it is written (narrow enough for the column)
+    // one toggle per channel, highlighted while it is written
     for (const auto& [bit, label] : channels) {
-        ImGui::SameLine(0.0f, 2.0f);
+        ImGui::SameLine(0.0f, channelGap);
         const bool on = (shown & bit) != 0;
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[on ? ImGuiCol_ButtonActive : ImGuiCol_FrameBg]);
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[on ? ImGuiCol_Text : ImGuiCol_TextDisabled]);
@@ -2003,8 +2012,7 @@ void editor::InspectorWindow::drawStencilColorWriteRows(ComponentType cpType, Sc
     }
     ImGui::EndDisabled();
     if (colorWrite == 0) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("(depth/stencil only)");
+        inspectornotes::dim("Depth and stencil only");
     }
     ImGui::PopID();
     prefabRowProperty.clear();
@@ -2013,7 +2021,7 @@ void editor::InspectorWindow::drawStencilColorWriteRows(ComponentType cpType, Sc
 void editor::InspectorWindow::drawMaterialPresetRow(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities,
                                                     unsigned int submesh, const RowSettings& settingsMaterial){
     const std::vector<MaterialPreset>& presets = getMaterialPresets();
-    propertyHeader("Preset", -1, false, settingsMaterial.child);
+    propertyHeader("Preset", -1, false, settingsMaterial.child, false, textfit::buttonWidth(ICON_FA_WAND_MAGIC_SPARKLES "  Presets..."));
     const std::string popupId = "material_presets_" + std::to_string(submesh);
     ImGui::BeginDisabled(presets.empty());
     if (ImGui::Button((std::string(ICON_FA_WAND_MAGIC_SPARKLES "  Presets...##presets_") + std::to_string(submesh)).c_str(), ImVec2(-1, 0)))
@@ -2088,14 +2096,14 @@ void editor::InspectorWindow::drawMaterialExtraPassRows(ComponentType cpType, Sc
     beginTable(cpType, getLabelSize("Depth Offset Units"), "submeshes_material_extra_pass");
     const std::string popupName = "Edit Shader Files##extra_pass_shader_" + std::to_string(submesh);
     prefabRowProperty = shaderProperty;
-    propertyHeader("Shader", -1, false, true);
+    propertyHeader("Shader", -1, false, true, false, inspectorrow::need(inspectorrow::Field::Object));
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("A second draw of this submesh with its own shader (outlines, silhouettes, masks)");
     if (mixed)
-        ImGui::TextDisabled("(different shaders)");
+        inspectornotes::dim("(different shaders)");
     drawLibraryShaderCombo(mixed ? std::string() : currentShader, ShaderType::MESH, setShader, popupName, "None");
     const Util::CustomShaderPaths paths = (!currentShader.empty() && !ShaderReference::isLibrary(currentShader))
-        ? project->resolveCustomShaderFiles(currentShader) : Util::CustomShaderPaths();
+        ? project->shaders().resolveCustomShaderFiles(currentShader) : Util::CustomShaderPaths();
     drawShaderFilesPopup(popupName, setShader, paths.vert, paths.frag);
     prefabRowProperty.clear();
 
@@ -2111,14 +2119,12 @@ void editor::InspectorWindow::drawMaterialExtraPassRows(ComponentType cpType, Sc
             drawShaderManifestRows(cpType, sceneProject, entities[0], currentShader, prefix + "shaderParams", prefix + "shaderTextures",
                                    prefix + "shaderFeatures", settingsMaterial.onValueChanged);
         } else {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(1);
+            editor::inspectorrow::noteRow();
             textfit::wrappedDisabled("Select one GameObject to edit the pass shader's values");
         }
     } else if (ShaderReference::isLibrary(currentShader) && !manifest) {
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextDisabled("%s is not a library shader of this engine", currentShader.c_str());
+        editor::inspectorrow::noteRow();
+        inspectornotes::dim("%s is not a library shader of this engine", currentShader.c_str());
     }
 
     // what Auto resolves to now (resolveExtraPassAuto)

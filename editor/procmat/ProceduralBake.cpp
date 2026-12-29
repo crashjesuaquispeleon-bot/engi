@@ -22,6 +22,8 @@
 #include "util/Sha256.h"
 
 #include "yaml-cpp/yaml.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -164,18 +166,46 @@ bool jasperengine::editor::procmat::readGraphForBake(const fs::path& file, const
         error = rel + " is a '" + out.kind + "' graph, not a Procedural Material.";
         return false;
     }
+    error = graphErrorsText(rel, graph::validateFile(out));
+    return error.empty();
+}
+
+std::string jasperengine::editor::procmat::graphErrorsText(const std::string& rel, const std::vector<graph::Issue>& issues) {
     std::vector<std::string> errors;
-    for (const graph::Issue& issue : graph::validate(out)) {
+    for (const graph::Issue& issue : issues) {
         if (issue.severity != graph::Severity::Error) continue;
-        errors.push_back(issue.code + (issue.nodeId.empty() ? "" : " node '" + issue.nodeId + "'") + ": " + issue.message +
-                         (issue.suggestion.empty() ? "" : " (" + issue.suggestion + ")"));
+        errors.push_back(issue.code + (issue.nodeId.empty() ? "" : " node '" + issue.nodeId + "'") + (issue.edgeId.empty() ? "" : " edge '" + issue.edgeId + "'") +
+                         ": " + issue.message + (issue.suggestion.empty() ? "" : " (" + issue.suggestion + ")"));
     }
-    if (!errors.empty()) {
-        error = rel + " has " + std::to_string(errors.size()) + " error(s); nothing was evaluated. Fix them with edit_graph:";
-        for (size_t i = 0; i < errors.size() && i < 8; i++) error += "\n- " + errors[i];
-        return false;
+    if (errors.empty()) return {};
+    std::string text = rel + " has " + std::to_string(errors.size()) + " error(s); nothing was evaluated. Fix them with edit_graph:";
+    for (size_t i = 0; i < errors.size() && i < 8; i++) text += "\n- " + errors[i];
+    return text;
+}
+
+std::string jasperengine::editor::procmat::invalidGraphsBuildError(const fs::path& projectDir) {
+    // the kind's checks are what validateFile runs (a CLI build registers nothing else)
+    registerProceduralMaterialKind();
+    std::vector<std::string> invalid;
+    for (const fs::path& file : ProjectChecks::findProjectFiles(projectDir, {PROCEDURAL_MATERIAL_EXTENSION})) {
+        const std::string rel = ProjectChecks::projectRelative(projectDir, file);
+        std::string text;
+        graph::LoadReport report;
+        graph::Graph loaded;
+        if (ProjectChecks::readFile(file, text)) loaded = graph::load(text, report);
+        if (text.empty() || !report.ok) {
+            invalid.push_back(rel + " is not a graph file: " + (report.error.empty() ? std::string("it cannot be read") : report.error));
+            continue;
+        }
+        const std::string why = graphErrorsText(rel, graph::validateFile(loaded));
+        if (!why.empty()) invalid.push_back(why);
     }
-    return true;
+    if (invalid.empty()) return {};
+    std::string error = std::to_string(invalid.size()) + " Procedural Material graph(s) do not validate, so the build stops before it starts "
+                        "(check reports the same; a bake refuses them too):";
+    for (const std::string& why : invalid) error += "\n" + why;
+    error += "\nFix each graph (edit_graph, or the Procedural Material window) or remove the file. Their last bakes stay on disk as they are.";
+    return error;
 }
 
 bool jasperengine::editor::procmat::planBake(const graph::Graph& file, const std::shared_ptr<const NodeLibrary>& library, const BakeOptions& options,
@@ -518,7 +548,7 @@ bool jasperengine::editor::procmat::encodeBake(Project* project, const BakeWrite
     file.role = "material";
     file.absolute = materialFile;
     file.path = out.material;
-    file.bytes = project->materialFileText(materialFile, material);
+    file.bytes = project->models().materialFileText(materialFile, material);
     out.files.push_back(std::move(file));
     return true;
 }
@@ -659,7 +689,7 @@ std::optional<BakeStatus> jasperengine::editor::procmat::cachedBakeStatus(const 
     return entry.status;
 }
 
-MaterialsCheck jasperengine::editor::procmat::checkMaterials(const fs::path& projectDir, const std::vector<fs::path>& files) {
+MaterialsCheck jasperengine::editor::procmat::checkMaterials(const fs::path& projectDir, const std::vector<fs::path>& files, bool bakes) {
     MaterialsCheck check;
     // the kind's own checks (strict parameters, its types) are what validate() reports
     registerProceduralMaterialKind();
@@ -671,7 +701,9 @@ MaterialsCheck jasperengine::editor::procmat::checkMaterials(const fs::path& pro
     }
     const bool whole = files.empty();
     if (whole) graphs = ProjectChecks::findProjectFiles(projectDir, {PROCEDURAL_MATERIAL_EXTENSION});
-    const std::vector<fs::path> pngs = (whole || !graphs.empty()) ? ProjectChecks::findProjectFiles(projectDir, {".png"}) : std::vector<fs::path>();
+    if (!bakes) images.clear();
+    std::vector<fs::path> pngs = bakes && (whole || !graphs.empty()) ? ProjectChecks::findProjectFiles(projectDir, {".png"}) : std::vector<fs::path>();
+    std::erase_if(pngs, [&](const fs::path& png) { return ProjectChecks::isInNonAssetFolder(projectDir, png); });
     std::set<std::string> graphGuids;
     for (const fs::path& file : graphs) {
         check.graphs++;
@@ -687,8 +719,7 @@ MaterialsCheck jasperengine::editor::procmat::checkMaterials(const fs::path& pro
             check.findings.push_back({"materials", rel, 0, 0, "error", "not a graph file: " + (report.error.empty() ? std::string("it cannot be read") : report.error)});
             continue;
         }
-        bool errors = false;
-        for (const graph::Issue& issue : graph::validate(loaded)) {
+        for (const graph::Issue& issue : graph::validateFile(loaded)) {
             ProjectChecks::Finding finding;
             finding.tool = "materials";
             finding.path = rel;
@@ -696,17 +727,10 @@ MaterialsCheck jasperengine::editor::procmat::checkMaterials(const fs::path& pro
             finding.code = issue.code;
             finding.message = (issue.nodeId.empty() ? std::string() : "node '" + issue.nodeId + "': ") + issue.message;
             finding.suggestion = issue.suggestion;
-            errors = errors || issue.severity == graph::Severity::Error;
             check.findings.push_back(finding);
         }
-        if (errors) continue;
-        PassPlan plan;
-        std::vector<std::string> outputs;
-        std::string error;
-        if (!planBake(loaded, NodeLibrary::shipped(), BakeOptions(), plan, outputs, error)) {
-            check.findings.push_back({"materials", rel, 0, 0, "error", "does not bake: " + error});
-        }
     }
+    if (!bakes) return check;
     // the bakes: the PNGs given, or those of the graphs checked (every one for the whole project)
     if (!whole) {
         for (const fs::path& png : pngs) {
@@ -876,7 +900,7 @@ qa::Json jasperengine::editor::procmat::graphCheckReport(Project* project, const
     // the graph's own height output is what a shader of its bake would sample
     if (!materialOutputRoots(graph).empty()) material.heightReader = bakedHeightReader(project, path);
     CheckRequest request;
-    request.qa = project->getProcMatQaSettings();
+    request.qa = project->settings().getProcMatQaSettings();
     request.only = only;
     request.rounds = checkRounds().previous(path);
     qa::Json report = ProceduralChecks::report(material, request);

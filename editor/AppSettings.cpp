@@ -138,6 +138,7 @@ YAML::Node AppSettings::settingsData;
 YAML::Node AppSettings::loadedSettings;
 bool AppSettings::autosaveEnabled = true;
 bool AppSettings::networkOffline = false;
+bool AppSettings::checkForUpdates = true;
 bool AppSettings::uncompressedTexturePreviews = false;
 int AppSettings::autosaveIntervalSeconds = AppSettings::defaultAutosaveInterval;
 std::vector<hub::RecentProject> AppSettings::recentProjects;
@@ -198,6 +199,7 @@ bool AppSettings::undoReviewPlayChanges = true;
 bool AppSettings::htmlUiVerboseDiagnostics = false;
 bool AppSettings::htmlUiPatchReload = true;
 LoggingSettings AppSettings::loggingSettings;
+ConsoleSettings AppSettings::consoleSettings;
 DiagnosticsSettings AppSettings::diagnosticsSettings;
 PixelArtPreferences AppSettings::pixelArtPreferences;
 VersionControlSettings AppSettings::versionControlSettings;
@@ -452,6 +454,9 @@ bool AppSettings::applySettings(const YAML::Node& node) {
         if (settingsData["network"] && settingsData["network"]["offline"]) {
             networkOffline = settingsData["network"]["offline"].as<bool>();
         }
+        if (settingsData["network"] && settingsData["network"]["check_for_updates"] && settingsData["network"]["check_for_updates"].IsScalar()) {
+            checkForUpdates = settingsData["network"]["check_for_updates"].as<bool>(true);
+        }
         if (settingsData["textures"] && settingsData["textures"]["uncompressed_previews"] && settingsData["textures"]["uncompressed_previews"].IsScalar()) {
             setUncompressedTexturePreviews(settingsData["textures"]["uncompressed_previews"].as<bool>(false));
         }
@@ -528,6 +533,8 @@ bool AppSettings::applySettings(const YAML::Node& node) {
                 if (gameNode["stats"]) gameViewSettings.showStats = gameNode["stats"].as<bool>();
                 if (gameNode["culling_debug"]) gameViewSettings.cullingDebug = gameNode["culling_debug"].as<bool>();
                 if (gameNode["physics_queries"]) gameViewSettings.physicsQueries = gameNode["physics_queries"].as<bool>();
+                if (gameNode["debug_draw"]) gameViewSettings.debugDraw = gameNode["debug_draw"].as<bool>();
+                if (gameNode["event_lines"]) gameViewSettings.eventLines = gameNode["event_lines"].as<bool>();
                 if (gameNode["atmosphere_quality"]) gameViewSettings.atmosphereQuality = std::clamp(gameNode["atmosphere_quality"].as<int>(), -1, 3);
                 if (gameNode["device_tier"]) gameViewSettings.deviceTier = std::clamp(gameNode["device_tier"].as<int>(), -1, 3);
                 if (gameNode["device_platform"]) gameViewSettings.devicePlatform = std::clamp(gameNode["device_platform"].as<int>(), -1, 2);
@@ -574,8 +581,9 @@ bool AppSettings::applySettings(const YAML::Node& node) {
                 if (profilerNode["rendering"]) p.showRendering = profilerNode["rendering"].as<bool>();
                 if (profilerNode["memory"]) p.showMemory = profilerNode["memory"].as<bool>();
                 if (profilerNode["monitors_module"]) p.showMonitors = profilerNode["monitors_module"].as<bool>();
-                if (profilerNode["cpu_view"]) p.cpuView = std::clamp(profilerNode["cpu_view"].as<int>(), 0, 1);
-                if (profilerNode["sort_column"]) p.sortColumn = std::clamp(profilerNode["sort_column"].as<int>(), 0, 4);
+                if (profilerNode["asset_loading_module"]) p.showAssetLoading = profilerNode["asset_loading_module"].as<bool>();
+                if (profilerNode["cpu_view"]) p.cpuView = std::clamp(profilerNode["cpu_view"].as<int>(), 0, 2);
+                if (profilerNode["sort_column"]) p.sortColumn = std::clamp(profilerNode["sort_column"].as<int>(), 0, 5);
                 if (profilerNode["sort_ascending"]) p.sortAscending = profilerNode["sort_ascending"].as<bool>();
                 if (profilerNode["pause_on_spike"]) p.pauseOnSpike = profilerNode["pause_on_spike"].as<bool>();
                 if (profilerNode["pause_over_ms"]) p.pauseOverMs = std::clamp(profilerNode["pause_over_ms"].as<float>(), 1.0f, 10000.0f);
@@ -679,6 +687,18 @@ bool AppSettings::applySettings(const YAML::Node& node) {
             if (loggingNode["show_source"]) loggingSettings.showSource = loggingNode["show_source"].as<bool>();
         }
         applyLoggingSettings();
+        consoleSettings = ConsoleSettings();
+        if (settingsData["console"]) {
+            auto consoleNode = settingsData["console"];
+            if (consoleNode["collapse"]) consoleSettings.collapse = consoleNode["collapse"].as<bool>();
+            if (consoleNode["clear_on_play"]) consoleSettings.clearOnPlay = consoleNode["clear_on_play"].as<bool>();
+            if (consoleNode["error_pause"]) consoleSettings.errorPause = consoleNode["error_pause"].as<bool>();
+            if (consoleNode["show_logs"]) consoleSettings.showLogs = consoleNode["show_logs"].as<bool>();
+            if (consoleNode["show_warnings"]) consoleSettings.showWarnings = consoleNode["show_warnings"].as<bool>();
+            if (consoleNode["show_errors"]) consoleSettings.showErrors = consoleNode["show_errors"].as<bool>();
+            if (consoleNode["details_height"]) consoleSettings.detailsHeight = consoleNode["details_height"].as<float>();
+            if (consoleNode["details_share"]) consoleSettings.detailsShare = consoleNode["details_share"].as<float>();
+        }
         DiagnosticsSettings loaded;
         if (settingsData["diagnostics"]) {
             auto diagnosticsNode = settingsData["diagnostics"];
@@ -817,6 +837,7 @@ bool AppSettings::saveSettings() {
 
         YAML::Node networkNode;
         networkNode["offline"] = networkOffline;
+        if (!checkForUpdates) networkNode["check_for_updates"] = false;
         settingsData["network"] = networkNode;
         if (uncompressedTexturePreviews) {
             settingsData["textures"]["uncompressed_previews"] = true;
@@ -872,6 +893,8 @@ bool AppSettings::saveSettings() {
         gameNode["stats"] = gameViewSettings.showStats;
         if (gameViewSettings.cullingDebug) gameNode["culling_debug"] = true;
         if (gameViewSettings.physicsQueries) gameNode["physics_queries"] = true;
+        if (!gameViewSettings.debugDraw) gameNode["debug_draw"] = false;
+        if (gameViewSettings.eventLines) gameNode["event_lines"] = true;
         gameNode["atmosphere_quality"] = gameViewSettings.atmosphereQuality;
         if (gameViewSettings.deviceTier >= 0) gameNode["device_tier"] = gameViewSettings.deviceTier;
         if (gameViewSettings.devicePlatform >= 0) gameNode["device_platform"] = gameViewSettings.devicePlatform;
@@ -918,6 +941,7 @@ bool AppSettings::saveSettings() {
         profilerNode["rendering"] = profilerSettings.showRendering;
         profilerNode["memory"] = profilerSettings.showMemory;
         profilerNode["monitors_module"] = profilerSettings.showMonitors;
+        profilerNode["asset_loading_module"] = profilerSettings.showAssetLoading;
         profilerNode["cpu_view"] = profilerSettings.cpuView;
         profilerNode["sort_column"] = profilerSettings.sortColumn;
         profilerNode["sort_ascending"] = profilerSettings.sortAscending;
@@ -990,6 +1014,20 @@ bool AppSettings::saveSettings() {
             loggingNode["backtrace_on_error"] = loggingSettings.backtraceOnError;
             loggingNode["show_source"] = loggingSettings.showSource;
             settingsData["logging"] = loggingNode;
+        }
+        if (consoleSettings == ConsoleSettings()) {
+            if (settingsData["console"]) settingsData.remove("console");
+        } else {
+            YAML::Node consoleNode;
+            consoleNode["collapse"] = consoleSettings.collapse;
+            consoleNode["clear_on_play"] = consoleSettings.clearOnPlay;
+            consoleNode["error_pause"] = consoleSettings.errorPause;
+            consoleNode["show_logs"] = consoleSettings.showLogs;
+            consoleNode["show_warnings"] = consoleSettings.showWarnings;
+            consoleNode["show_errors"] = consoleSettings.showErrors;
+            consoleNode["details_height"] = consoleSettings.detailsHeight;
+            consoleNode["details_share"] = consoleSettings.detailsShare;
+            settingsData["console"] = consoleNode;
         }
         if (pixelArtPreferences == PixelArtPreferences()) {
             if (settingsData["pixel_art"]) settingsData.remove("pixel_art");
@@ -1442,10 +1480,22 @@ void AppSettings::setLoggingSettings(const LoggingSettings& settings) {
     applyLoggingSettings();
 }
 
+ConsoleSettings AppSettings::getConsoleSettings() {
+    return consoleSettings;
+}
+
+void AppSettings::setConsoleSettings(const ConsoleSettings& settings) {
+    consoleSettings = settings;
+}
+
 void AppSettings::applyLoggingSettings() {
-    // every category back to Info, then the ones the preferences change
+    // every category back to Info, then the ones the preferences change. An opt-in category (the
+    // events trace) is left as it is unless the preferences name it: these apply at every start and
+    // settings reload, and must neither turn the trace on nor undo a set_log_level or the Console's
+    // Events button
     for (size_t i = 0; i < Logger::categoryCount(); i++) {
-        Logger::setCategoryLevel(Logger::categoryAt(i), LogLevel::Info);
+        LogCategory& category = Logger::categoryAt(i);
+        if (!Logger::isOptIn(category)) Logger::setCategoryLevel(category, LogLevel::Info);
     }
     for (const auto& [category, levelName] : loggingSettings.categoryLevels) {
         LogLevel level;
@@ -1882,6 +1932,20 @@ bool AppSettings::setCrashReportsLocations(const std::filesystem::path& projectF
     return storeLocalSettings(projectFile, local);
 }
 
+std::filesystem::path AppSettings::getBundleSigningKeyPath(const std::filesystem::path& projectFile) {
+    const YAML::Node entry = loadLocalSettings(projectFile)["bundle_signing_key"];
+    if (!entry || !entry.IsScalar()) return {};
+    return FileUtils::pathFromUtf8(entry.Scalar());
+}
+
+bool AppSettings::setBundleSigningKeyPath(const std::filesystem::path& projectFile, const std::filesystem::path& secretFile) {
+    if (getBundleSigningKeyPath(projectFile) == secretFile) return true;
+    YAML::Node local = loadLocalSettings(projectFile);
+    if (secretFile.empty()) local.remove("bundle_signing_key");
+    else local["bundle_signing_key"] = FileUtils::pathToGenericUtf8(secretFile);
+    return storeLocalSettings(projectFile, local);
+}
+
 bool AppSettings::isAutosaveEnabled() {
     return autosaveEnabled;
 }
@@ -1904,6 +1968,14 @@ bool AppSettings::isNetworkOffline() {
 
 void AppSettings::setNetworkOffline(bool offline) {
     networkOffline = offline;
+}
+
+bool AppSettings::getCheckForUpdates() {
+    return checkForUpdates;
+}
+
+void AppSettings::setCheckForUpdates(bool check) {
+    checkForUpdates = check;
 }
 
 bool AppSettings::getUncompressedTexturePreviews() {

@@ -1,8 +1,11 @@
 // (c) Eduardo Doria and contributors
 // SPDX-License-Identifier: MIT
 
+#include "preset/Preset.h"
 #include "Stream.h"
+#include "audio/AudioCookSettings.h"
 #include "util/BuildGlob.h"
+#include "export/AndroidNativeBuild.h"
 #include "export/SizeBudget.h"
 #include "pixelart/PixelColor.h"
 #include "pixelart/ScreenTransition.h"
@@ -11,8 +14,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "component/MeshComponent.h"
+#include "lighting/BakedLightingData.h"
 #include "component/ParticleSystemComponent.h"
 #include "component/PointsComponent.h"
+#include "component/RectTransformComponent.h"
 #include "component/LineRendererComponent.h"
 #include "component/TrailRendererComponent.h"
 #include "component/SortingGroupComponent.h"
@@ -35,9 +40,11 @@
 #include "component/DecalProjectorComponent.h"
 #include "object/sound/AudioSourceSlots.h"
 #include "util/WorldTransforms.h"
+#include "reflect/Components.h"
 #include "reflect/Reflect.h"
 #include "log/Logger.h"
 #include "StreamSchema.h"
+#include "asset/PathOnlyGuids.h"
 #include "StreamPreserved.h"
 #include "StreamMigrations.h"
 #include "stream/CurveCodec.h"
@@ -81,6 +88,26 @@
 #include "input/InputActions.h"
 #include "DebugSettings.h"
 #include "json.hpp"
+#include "window/SpriteNormalsWindowSettings.h"
+#include "device/DeviceSettings.h"
+#include "model/ModelImportSettings.h"
+#include "procmat/ProcMatQaSettings.h"
+#include "vfx/VfxQaSettings.h"
+#include "voxel/VoxelProjectSettings.h"
+#include "texture/TextureImportSettings.h"
+#include "SaveGameSettings.h"
+#include "util/Prefab.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
+#include "titleart/TitleArtSettings.h"
+#include "particles/ParticleQaSettings.h"
+#include "navigation/NavigationProjectSettings.h"
+#include "organisation/Organisation.h"
+#include "organisation/AssetLabels.h"
+#include "subsystem/GamepadCursor.h"
+#include "pixelart/PixelArtSettings.h"
 
 #include <algorithm>
 #include <cctype>
@@ -103,8 +130,8 @@ namespace {
 
     // #610: what is written of a scene, a GameObject or a component is its layout at the stored
     // reference (the project canvas), not at the Game view's canvas the editor shows it at. The
-    // outermost encode on the main thread lays the scene out there for its length (an encode on
-    // a worker is covered by its caller: Project::saveSceneToPathAsync)
+    // outermost encode on the main thread lays the scene out there for its length (a save encodes
+    // there too: Project::prepareSceneSave)
     class StoredLayoutScope {
     public:
         explicit StoredLayoutScope(const EntityRegistry* registry): stored(systemOf(registry)) {}
@@ -117,6 +144,71 @@ namespace {
         }
         UISystem::StoredLayout stored;
     };
+
+    // While a whole scene is encoded: which prefab holds each GameObject, and which GameObjects are
+    // the scene's, looked up once. Asked per GameObject, each one walks every instance's members
+    // and the scene's list. An encode changes neither
+    class SceneEncodeIndex {
+    public:
+        SceneEncodeIndex(const editor::Project* project, const editor::SceneProject* sceneProject, editor::Stream::PlainObjects* later = nullptr):
+                project(project), sceneProject(sceneProject), outer(current), later(later),
+                entities(sceneProject->entities.begin(), sceneProject->entities.end()) {
+            if (project) prefabPaths = project->prefabs().getPrefabPathsForScene(sceneProject->id);
+            const std::span<const editor::reflect::ComponentDesc* const> order = editor::reflect::serializationOrder();
+            componentIds.reserve(order.size());
+            for (const editor::reflect::ComponentDesc* desc : order) componentIds.push_back(desc->componentId(sceneProject->scene));
+            current = this;
+        }
+        ~SceneEncodeIndex() { current = outer; }
+        SceneEncodeIndex(const SceneEncodeIndex&) = delete;
+        SceneEncodeIndex& operator=(const SceneEncodeIndex&) = delete;
+
+        static std::filesystem::path prefabPathFor(const editor::Project* project, const editor::SceneProject* sceneProject, Entity entity) {
+            if (!current || current->project != project || current->sceneProject != sceneProject) {
+                return project->prefabs().findPrefabPathFor(sceneProject->id, entity);
+            }
+            const auto found = current->prefabPaths.find(entity);
+            return found != current->prefabPaths.end() ? found->second : std::filesystem::path();
+        }
+
+        static bool inScene(const editor::SceneProject* sceneProject, Entity entity) {
+            if (current && current->sceneProject == sceneProject) return current->entities.count(entity) != 0;
+            return std::find(sceneProject->entities.begin(), sceneProject->entities.end(), entity) != sceneProject->entities.end();
+        }
+
+        // The ids of serializationOrder()'s components in this registry, null when it is not the scene's
+        static const std::vector<ComponentId>* componentIdsOf(const EntityRegistry* registry) {
+            return current && current->sceneProject->scene == registry ? &current->componentIds : nullptr;
+        }
+
+        // Who takes this registry's plain GameObjects, null when nobody does
+        static editor::Stream::PlainObjects* laterOf(const EntityRegistry* registry) {
+            return current && current->sceneProject->scene == registry ? current->later : nullptr;
+        }
+
+        // While one lives every GameObject is encoded at once: its node is read again here
+        class EncodeNow {
+        public:
+            EncodeNow(): index(current), later(index ? index->later : nullptr) { if (index) index->later = nullptr; }
+            ~EncodeNow() { if (index) index->later = later; }
+            EncodeNow(const EncodeNow&) = delete;
+            EncodeNow& operator=(const EncodeNow&) = delete;
+        private:
+            SceneEncodeIndex* index;
+            editor::Stream::PlainObjects* later;
+        };
+
+    private:
+        static thread_local SceneEncodeIndex* current;
+        const editor::Project* project;
+        const editor::SceneProject* sceneProject;
+        SceneEncodeIndex* outer;
+        editor::Stream::PlainObjects* later;
+        std::vector<ComponentId> componentIds;
+        std::unordered_map<Entity, std::filesystem::path> prefabPaths;
+        std::unordered_set<Entity> entities;
+    };
+    thread_local SceneEncodeIndex* SceneEncodeIndex::current = nullptr;
 
 }
 
@@ -340,11 +432,27 @@ bool editor::Stream::hasTexturePath(const Texture& texture) {
     return false;
 }
 
+namespace {
+
+    // On the worker that encodes the copies, a texture's pixels are not there to read: take() leaves
+    // a mesh that embeds one to the main thread
+    thread_local bool encodingCopies = false;
+
+    struct EncodingCopies {
+        EncodingCopies() { encodingCopies = true; }
+        ~EncodingCopies() { encodingCopies = false; }
+    };
+
+}
+
 bool editor::Stream::getEmbeddedTextureData(const Texture& texture, TextureData*& data){
     if (texture.empty() || texture.isFramebuffer()){
         return false;
     }
 
+    if (encodingCopies) {
+        throw std::logic_error("the texture \"" + texture.getId() + "\" has its pixels in the scene");
+    }
     Texture& mutableTexture = const_cast<Texture&>(texture);
     TextureLoadResult result = mutableTexture.load();
     if (result.state != ResourceLoadState::Finished || !result.data){
@@ -675,14 +783,6 @@ TextureAlphaBorder editor::Stream::stringToTextureAlphaBorder(const std::string&
     return StreamSchema::textureAlphaBorder().fromString(str);
 }
 
-std::string editor::Stream::anchorPresetToString(AnchorPreset preset) {
-    return StreamSchema::anchorPreset().toString(preset);
-}
-
-AnchorPreset editor::Stream::stringToAnchorPreset(const std::string& str) {
-    return StreamSchema::anchorPreset().fromString(str);
-}
-
 std::string editor::Stream::materialAlphaModeToString(MaterialAlphaMode mode) {
     return StreamSchema::materialAlphaMode().toString(mode);
 }
@@ -729,14 +829,6 @@ std::string editor::Stream::materialLightingToString(MaterialLighting mode) {
 
 MaterialLighting editor::Stream::stringToMaterialLighting(const std::string& str) {
     return StreamSchema::materialLighting().fromString(str);
-}
-
-std::string editor::Stream::lightShadingToString(LightShading shading) {
-    return StreamSchema::lightShading().toString(shading);
-}
-
-LightShading editor::Stream::stringToLightShading(const std::string& str) {
-    return StreamSchema::lightShading().fromString(str);
 }
 
 void editor::Stream::encodeComponentShaderLibrary(YAML::Node& node, const std::vector<std::pair<std::string, Texture>>& textures,
@@ -953,14 +1045,6 @@ ScriptPropertyType editor::Stream::stringToScriptPropertyType(const std::string&
     return StreamSchema::scriptPropertyType().fromString(str);
 }
 
-std::string editor::Stream::particleEmitterShapeToString(ParticleEmitterShape shape) {
-    return StreamSchema::particleEmitterShape().toString(shape);
-}
-
-ParticleEmitterShape editor::Stream::stringToParticleEmitterShape(const std::string& str) {
-    return StreamSchema::particleEmitterShape().fromString(str);
-}
-
 namespace {
 
 std::string terrainBrushModeToString(editor::TerrainBrushMode mode) {
@@ -977,10 +1061,6 @@ std::string terrainBrushFalloffToString(editor::TerrainBrushFalloff falloff) {
 
 } // namespace
 
-std::string editor::Stream::layoutGroupTypeToString(LayoutGroupType type) {
-    return StreamSchema::layoutGroupType().toString(type);
-}
-
 std::string editor::Stream::canvasGroupRenderModeToString(CanvasGroupRenderMode mode) {
     return mode == CanvasGroupRenderMode::FLATTEN ? "FLATTEN" : "PER_ELEMENT";
 }
@@ -989,26 +1069,6 @@ CanvasGroupRenderMode editor::Stream::stringToCanvasGroupRenderMode(const std::s
     std::string upper = str;
     std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c){ return (char)std::toupper(c); });
     return upper == "FLATTEN" ? CanvasGroupRenderMode::FLATTEN : CanvasGroupRenderMode::PER_ELEMENT;
-}
-
-LayoutGroupType editor::Stream::stringToLayoutGroupType(const std::string& str) {
-    return StreamSchema::layoutGroupType().fromString(str);
-}
-
-std::string editor::Stream::scrollbarTypeToString(ScrollbarType type) {
-    return StreamSchema::scrollbarType().toString(type);
-}
-
-ScrollbarType editor::Stream::stringToScrollbarType(const std::string& str) {
-    return StreamSchema::scrollbarType().fromString(str);
-}
-
-std::string editor::Stream::progressbarTypeToString(ProgressbarType type) {
-    return StreamSchema::progressbarType().toString(type);
-}
-
-ProgressbarType editor::Stream::stringToProgressbarType(const std::string& str) {
-    return StreamSchema::progressbarType().fromString(str);
 }
 
 std::string editor::Stream::scalingModeToString(Scaling mode) {
@@ -1035,22 +1095,6 @@ editor::WindowMode editor::Stream::stringToWindowMode(const std::string& str) {
     return StreamSchema::windowMode().fromString(str);
 }
 
-std::string editor::Stream::lightTypeToString(LightType type) {
-    return StreamSchema::lightType().toString(type);
-}
-
-LightType editor::Stream::stringToLightType(const std::string& str) {
-    return StreamSchema::lightType().fromString(str);
-}
-
-std::string editor::Stream::fogTypeToString(FogType type) {
-    return StreamSchema::fogType().toString(type);
-}
-
-FogType editor::Stream::stringToFogType(const std::string& str) {
-    return StreamSchema::fogType().fromString(str);
-}
-
 static std::string shadowQualityToString(ShadowQuality quality) {
     return editor::StreamSchema::shadowQuality().toString(quality);
 }
@@ -1073,22 +1117,6 @@ std::string editor::Stream::lightStateToString(LightState state) {
 
 LightState editor::Stream::stringToLightState(const std::string& str) {
     return StreamSchema::lightState().fromString(str);
-}
-
-std::string editor::Stream::audioSourceStateToString(AudioSourceState state) {
-    return StreamSchema::audioSourceState().toString(state);
-}
-
-AudioSourceState editor::Stream::stringToAudioSourceState(const std::string& str) {
-    return StreamSchema::audioSourceState().fromString(str);
-}
-
-std::string editor::Stream::uiDocumentRenderModeToString(UIDocumentRenderMode mode) {
-    return StreamSchema::uiDocumentRenderMode().toString(mode);
-}
-
-UIDocumentRenderMode editor::Stream::stringToUIDocumentRenderMode(const std::string& str) {
-    return StreamSchema::uiDocumentRenderMode().fromString(str);
 }
 
 FluidOutput editor::Stream::stringToFluidOutput(const std::string& str) {
@@ -1133,14 +1161,6 @@ std::string editor::Stream::latticeMaskChannelToString(LatticeMaskChannel mask) 
 
 LatticeMaskChannel editor::Stream::stringToLatticeMaskChannel(const std::string& str) {
     return StreamSchema::latticeMaskChannel().fromString(str);
-}
-
-std::string editor::Stream::audioSourceAttenuationToString(AudioSourceAttenuation attenuation) {
-    return StreamSchema::audioSourceAttenuation().toString(attenuation);
-}
-
-AudioSourceAttenuation editor::Stream::stringToAudioSourceAttenuation(const std::string& str) {
-    return StreamSchema::audioSourceAttenuation().fromString(str);
 }
 
 std::string editor::Stream::uiEventStateToString(UIEventState state) {
@@ -1387,22 +1407,43 @@ jasperengine::pixelart::ShaderPalettes editor::Stream::decodeShaderPalettes(cons
     return palettes;
 }
 
+const char* const editor::Stream::QUATERNION_EXPECTED =
+        "a rotation {x: , y: , z: , w: } (four numbers alone were [w, x, y, z] before scene format 13 and prefab version 12)";
+
 YAML::Node editor::Stream::encodeQuaternion(const Quaternion& quat) {
-    YAML::Node node;
+    YAML::Node node(YAML::NodeType::Map);
     node.SetStyle(YAML::EmitterStyle::Flow);
-    node[0] = YamlNumbers::text(finiteOr(quat.w, 1.0f));
-    node[1] = YamlNumbers::text(finiteOr(quat.x));
-    node[2] = YamlNumbers::text(finiteOr(quat.y));
-    node[3] = YamlNumbers::text(finiteOr(quat.z));
+    node["x"] = YamlNumbers::text(finiteOr(quat.x));
+    node["y"] = YamlNumbers::text(finiteOr(quat.y));
+    node["z"] = YamlNumbers::text(finiteOr(quat.z));
+    node["w"] = YamlNumbers::text(finiteOr(quat.w, 1.0f));
     return node;
 }
 
-Quaternion editor::Stream::decodeQuaternion(const YAML::Node& node) {
-    if (!numberSequence(node, 4)) {
-        return Quaternion::IDENTITY;
+Quaternion editor::Stream::decodeQuaternion(const YAML::Node& node, const Quaternion& fallback) {
+    if (!node || node.IsNull()) {
+        return fallback;
     }
+    bool named = node.IsMap() && node.size() == 4;
+    for (const char* key : {"x", "y", "z", "w"}) {
+        named = named && isNumber(node[key]);
+    }
+    if (!named) {
+        StreamLoad::invalidValue(node, QUATERNION_EXPECTED);
+        return fallback;
+    }
+    return Quaternion(decodeFinite(node["w"], 1.0f), decodeFinite(node["x"], 0.0f), decodeFinite(node["y"], 0.0f), decodeFinite(node["z"], 0.0f));
+}
 
-    return Quaternion(decodeFinite(node[0], 1.0f), decodeFinite(node[1], 0.0f), decodeFinite(node[2], 0.0f), decodeFinite(node[3], 0.0f));
+bool editor::Stream::decodeQuaternionWXYZ(const YAML::Node& node, Quaternion& out) {
+    if (!node || !node.IsSequence() || node.size() != 4) {
+        return false;
+    }
+    for (size_t i = 0; i < 4; i++) {
+        if (!isNumber(node[i])) return false;
+    }
+    out = Quaternion(decodeFinite(node[0], 1.0f), decodeFinite(node[1], 0.0f), decodeFinite(node[2], 0.0f), decodeFinite(node[3], 0.0f));
+    return true;
 }
 
 YAML::Node editor::Stream::encodeRect(const Rect& rect) {
@@ -1550,7 +1591,10 @@ YAML::Node editor::Stream::encodeTexture(const Texture& texture, bool embedData)
     if ((texture.empty() && !hasTexturePath(texture)) || texture.isFramebuffer())
         return node;
 
-    const bool isCube = texture.isCubeMap() || (texture.getNumFaces() == 6);
+    // a cube with an empty face is not a cube map yet (Texture::setCubePath): its faces are kept as one
+    bool hasOtherFace = false;
+    for (size_t f = 1; f < 6; f++) hasOtherFace = hasOtherFace || !texture.getPath(f).empty();
+    const bool isCube = texture.isCubeMap() || (texture.getNumFaces() == 6) || hasOtherFace;
     node["textureType"] = isCube ? "CUBE" : "2D";
 
     // Source selection: prefer filesystem paths; fall back to id only when there is no path.
@@ -1578,10 +1622,8 @@ YAML::Node editor::Stream::encodeTexture(const Texture& texture, bool embedData)
         }
     } else {
         bool hasAnyNonZeroFace = false;
-        bool hasAnyEmptyFace = false;
         for (int f = 1; f < 6; f++) {
             if (!texture.getPath((size_t)f).empty()) hasAnyNonZeroFace = true;
-            if (texture.getPath((size_t)f).empty()) hasAnyEmptyFace = true;
         }
 
         const bool singleFileCube = !texture.getPath(0).empty() && !hasAnyNonZeroFace;
@@ -1607,7 +1649,6 @@ YAML::Node editor::Stream::encodeTexture(const Texture& texture, bool embedData)
                 for (int f = 0; f < 6; f++) guidsNode.push_back(texture.getPathGuid((size_t)f).str());
                 node["guids"] = guidsNode;
             }
-            node["hasEmptyFaces"] = hasAnyEmptyFace;
         }
     }
 
@@ -2442,10 +2483,14 @@ YAML::Node editor::Stream::encodeSceneDisplaySettings(const SceneDisplaySettings
         sceneNode["showFootTrails"] = ds.showFootTrails;
     if (ds.showTorsoDirection)
         sceneNode["showTorsoDirection"] = ds.showTorsoDirection;
+    if (ds.showSpringBones)
+        sceneNode["showSpringBones"] = ds.showSpringBones;
     if (ds.drawMode != ViewDrawMode::SHADED)
         sceneNode["drawMode"] = drawModeKey(ds.drawMode);
     if (ds.vertexColorChannel != ViewVertexColorChannel::RGB)
         sceneNode["vertexColorChannel"] = vertexColorChannelKey(ds.vertexColorChannel);
+    if (ds.renderCostMetric != RenderCostMetric::Draws)
+        sceneNode["renderCostMetric"] = renderCostMetricKey(ds.renderCostMetric);
     if (ds.showStats)
         sceneNode["showStats"] = ds.showStats;
     if (ds.frameChecks)
@@ -2502,12 +2547,16 @@ void editor::Stream::decodeSceneDisplaySettings(const YAML::Node& node, SceneDis
     ds.showRootMotion = node["showRootMotion"] ? YamlNumbers::as<bool>(node["showRootMotion"]) : false;
     ds.showFootTrails = node["showFootTrails"] ? YamlNumbers::as<bool>(node["showFootTrails"]) : false;
     ds.showTorsoDirection = node["showTorsoDirection"] ? YamlNumbers::as<bool>(node["showTorsoDirection"]) : false;
+    ds.showSpringBones = node["showSpringBones"] ? YamlNumbers::as<bool>(node["showSpringBones"]) : false;
     ds.drawMode = ViewDrawMode::SHADED;
     if (node["drawMode"] && node["drawMode"].IsScalar())
         drawModeFromKey(node["drawMode"].as<std::string>(), ds.drawMode);
     ds.vertexColorChannel = ViewVertexColorChannel::RGB;
     if (node["vertexColorChannel"] && node["vertexColorChannel"].IsScalar())
         vertexColorChannelFromKey(node["vertexColorChannel"].as<std::string>(), ds.vertexColorChannel);
+    ds.renderCostMetric = RenderCostMetric::Draws;
+    if (node["renderCostMetric"] && node["renderCostMetric"].IsScalar())
+        renderCostMetricFromKey(node["renderCostMetric"].as<std::string>().c_str(), ds.renderCostMetric);
     ds.showStats = node["showStats"] ? YamlNumbers::as<bool>(node["showStats"]) : false;
     ds.frameChecks = node["frameChecks"] ? YamlNumbers::as<bool>(node["frameChecks"]) : false;
     ds.fieldGizmos = node["fieldGizmos"] ? YamlNumbers::as<bool>(node["fieldGizmos"]) : false;
@@ -2834,71 +2883,77 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     root[StreamMigrations::versionKey(DocumentKind::Project)] = StreamMigrations::currentVersion(DocumentKind::Project);
     root["name"] = project->getName();
 
-    root["canvasWidth"] = project->getCanvasWidth();
-    root["canvasHeight"] = project->getCanvasHeight();
+    root["canvasWidth"] = project->settings().getCanvasWidth();
+    root["canvasHeight"] = project->settings().getCanvasHeight();
 
-    root["scalingMode"] = scalingModeToString(project->getScalingMode());
+    root["scalingMode"] = scalingModeToString(project->settings().getScalingMode());
     // absent = Follow Game Canvas (projects from before the Canvas Scaler stay unchanged)
-    if (project->getUIScale() != CanvasScalerSettings())
-        root["uiScale"] = encodeCanvasScaler(project->getUIScale());
-    root["textureStrategy"] = textureStrategyToString(project->getTextureStrategy());
-    root["vsync"] = project->isVSyncEnabled();
+    if (project->settings().getUIScale() != CanvasScalerSettings())
+        root["uiScale"] = encodeCanvasScaler(project->settings().getUIScale());
+    // absent = the engine font (#984)
+    if (!project->settings().getUIDefaultFont().empty())
+        root["uiDefaultFont"] = project->settings().getUIDefaultFont();
+    root["textureStrategy"] = textureStrategyToString(project->settings().getTextureStrategy());
+    root["vsync"] = project->settings().isVSyncEnabled();
     // absent = on (projects from before Dynamic Batching)
-    if (!project->isDynamicBatching())
+    if (!project->settings().isDynamicBatching())
         root["dynamicBatching"] = false;
-    if (project->getAtmosphereQuality() != Project::defaultAtmosphereQuality) {
+    if (project->settings().getAtmosphereQuality() != ProjectSettings::defaultAtmosphereQuality) {
         YAML::Node quality;
-        quality["desktop"] = StreamSchema::atmosphereQuality().toString(project->getAtmosphereQuality()[0]);
-        quality["mobile"] = StreamSchema::atmosphereQuality().toString(project->getAtmosphereQuality()[1]);
-        quality["web"] = StreamSchema::atmosphereQuality().toString(project->getAtmosphereQuality()[2]);
+        quality["desktop"] = StreamSchema::atmosphereQuality().toString(project->settings().getAtmosphereQuality()[0]);
+        quality["mobile"] = StreamSchema::atmosphereQuality().toString(project->settings().getAtmosphereQuality()[1]);
+        quality["web"] = StreamSchema::atmosphereQuality().toString(project->settings().getAtmosphereQuality()[2]);
         root["atmosphereQuality"] = quality;
     }
     // T5 R21: the key is what tells a project from one made before it (F12)
-    if (project->isFoliageQualityDeclared()) {
+    if (project->settings().isFoliageQualityDeclared()) {
         YAML::Node quality;
-        quality["desktop"] = StreamSchema::foliageQuality().toString(project->getFoliageQuality()[0]);
-        quality["mobile"] = StreamSchema::foliageQuality().toString(project->getFoliageQuality()[1]);
-        quality["web"] = StreamSchema::foliageQuality().toString(project->getFoliageQuality()[2]);
+        quality["desktop"] = StreamSchema::foliageQuality().toString(project->settings().getFoliageQuality()[0]);
+        quality["mobile"] = StreamSchema::foliageQuality().toString(project->settings().getFoliageQuality()[1]);
+        quality["web"] = StreamSchema::foliageQuality().toString(project->settings().getFoliageQuality()[2]);
         root["foliageQuality"] = quality;
     }
     // Project Settings > Quality > Foliage Distance, omitted at its defaults
-    if (project->getFoliageDistanceScale() != Project::defaultFoliageDistanceScale) {
+    if (project->settings().getFoliageDistanceScale() != ProjectSettings::defaultFoliageDistanceScale) {
         YAML::Node scale;
-        scale["desktop"] = project->getFoliageDistanceScale()[0];
-        scale["mobile"] = project->getFoliageDistanceScale()[1];
-        scale["web"] = project->getFoliageDistanceScale()[2];
+        scale["desktop"] = project->settings().getFoliageDistanceScale()[0];
+        scale["mobile"] = project->settings().getFoliageDistanceScale()[1];
+        scale["web"] = project->settings().getFoliageDistanceScale()[2];
         root["foliageDistanceScale"] = scale;
     }
     // Project Settings > Default Palette (S43), omitted when there is none
-    if (!project->getDefaultPalette().empty()) {
+    if (!project->settings().getDefaultPalette().empty()) {
         YAML::Node palettes;
-        palettes["default"] = project->getDefaultPalette().generic_string();
+        palettes["default"] = project->settings().getDefaultPalette().generic_string();
         root["palettes"] = palettes;
     }
     // Project Settings > Pixel Art (S42), omitted at its defaults
-    if (const YAML::Node pixelArt = pixelart::encodePixelArtSettings(project->getPixelArtSettings()); pixelArt.size() > 0)
+    if (const YAML::Node pixelArt = pixelart::encodePixelArtSettings(project->settings().getPixelArtSettings()); pixelArt.size() > 0)
         root["pixelArt"] = pixelArt;
     // Project Settings > Input > Simulate Touch From Mouse and Project Settings > Time, omitted at
     // their defaults
-    if (project->isSimulateTouchFromMouse())
+    if (project->settings().isSimulateTouchFromMouse())
         root["simulateTouchFromMouse"] = true;
-    if (project->getFixedTimestep() != Project::defaultFixedTimestep || project->getMaximumDeltaTime() != Project::defaultMaximumDeltaTime) {
+    if (project->settings().getFixedTimestep() != ProjectSettings::defaultFixedTimestep || project->settings().getMaximumDeltaTime() != ProjectSettings::defaultMaximumDeltaTime ||
+        project->settings().getSmoothStartFrames() != 0) {
         YAML::Node time;
-        if (project->getFixedTimestep() != Project::defaultFixedTimestep)
-            time["fixedTimestep"] = project->getFixedTimestep();
-        if (project->getMaximumDeltaTime() != Project::defaultMaximumDeltaTime)
-            time["maximumDeltaTime"] = project->getMaximumDeltaTime();
+        if (project->settings().getFixedTimestep() != ProjectSettings::defaultFixedTimestep)
+            time["fixedTimestep"] = project->settings().getFixedTimestep();
+        if (project->settings().getMaximumDeltaTime() != ProjectSettings::defaultMaximumDeltaTime)
+            time["maximumDeltaTime"] = project->settings().getMaximumDeltaTime();
+        if (project->settings().getSmoothStartFrames() != 0)
+            time["smoothStartFrames"] = project->settings().getSmoothStartFrames();
         root["time"] = time;
     }
     // Project Settings > Input, omitted at its defaults
-    const GamepadCursorSettings& cursor = project->getGamepadCursorSettings();
+    const GamepadCursorSettings& cursor = project->settings().getGamepadCursorSettings();
     const GamepadCursorSettings cursorDefaults;
-    if (!project->getInputActionsAsset().empty() || project->getInputDeadzone() != Project::defaultInputDeadzone || cursor != cursorDefaults) {
+    if (!project->settings().getInputActionsAsset().empty() || project->settings().getInputDeadzone() != ProjectSettings::defaultInputDeadzone || cursor != cursorDefaults) {
         YAML::Node input;
-        if (!project->getInputActionsAsset().empty())
-            input["actions"] = project->getInputActionsAsset().generic_string();
-        if (project->getInputDeadzone() != Project::defaultInputDeadzone)
-            input["deadzone"] = project->getInputDeadzone();
+        if (!project->settings().getInputActionsAsset().empty())
+            input["actions"] = project->settings().getInputActionsAsset().generic_string();
+        if (project->settings().getInputDeadzone() != ProjectSettings::defaultInputDeadzone)
+            input["deadzone"] = project->settings().getInputDeadzone();
         // Input > Gamepad Cursor: what differs from the defaults
         if (cursor != cursorDefaults) {
             YAML::Node cursorNode;
@@ -2927,16 +2982,16 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         } catch (const YAML::Exception&) {
         }
     }
-    if (!(project->getPlayerLogging() == PlayerLoggingSettings())) {
-        const PlayerLoggingSettings& logging = project->getPlayerLogging();
+    if (!(project->settings().getPlayerLogging() == PlayerLoggingSettings())) {
+        const PlayerLoggingSettings& logging = project->settings().getPlayerLogging();
         YAML::Node loggingNode;
         loggingNode["level"] = logging.level;
         loggingNode["fileLog"] = logging.fileLog;
         loggingNode["backtrace"] = logging.backtrace;
         root["playerLogging"] = loggingNode;
     }
-    if (!(project->getPlayerCrash() == PlayerCrashSettings())) {
-        const PlayerCrashSettings& crash = project->getPlayerCrash();
+    if (!(project->settings().getPlayerCrash() == PlayerCrashSettings())) {
+        const PlayerCrashSettings& crash = project->settings().getPlayerCrash();
         YAML::Node crashNode;
         crashNode["enabled"] = crash.enabled;
         crashNode["logTail"] = crash.includeLogTail;
@@ -2948,15 +3003,15 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         crashNode["journalEngineEvents"] = crash.journalEngineEvents;
         root["playerCrash"] = crashNode;
     }
-    root["htmlUiMsaaSamples"] = project->getHtmlUiMsaaSamples();
+    root["htmlUiMsaaSamples"] = project->settings().getHtmlUiMsaaSamples();
     // device: what differs from the defaults of the Device Tier table and the rest (S56)
     {
-        const nlohmann::json device = nlohmann::json::parse(project->getDeviceSettings().toJson());
+        const nlohmann::json device = nlohmann::json::parse(project->settings().getDeviceSettings().toJson());
         if (!device.empty())
             root["device"] = mcp::McpValues::jsonToYaml(device);
     }
     {
-        const HtmlUiRenderSettings& htmlUiRender = project->getHtmlUiRenderSettings();
+        const HtmlUiRenderSettings& htmlUiRender = project->settings().getHtmlUiRenderSettings();
         root["htmlUiGlyphAtlasMiB"] = htmlUiRender.glyphAtlasMiB;
         root["htmlUiSdfPrimitives"] = htmlUiRender.sdfPrimitives;
         root["htmlUiTransformAwareText"] = htmlUiRender.transformAwareText;
@@ -2970,39 +3025,39 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         YAML::Node graphics;
         YAML::Node tiers;
         for (int platform = 0; platform < ShadowTiers::PLATFORM_COUNT; platform++){
-            const ShadowTier tier = project->getShadowTier(platform);
+            const ShadowTier tier = project->settings().getShadowTier(platform);
             if (tier != ShadowTiers::defaultTier(platform))
-                tiers[Project::getShadowTierPlatformName(platform)] = StreamSchema::shadowTier().toString(tier);
+                tiers[ProjectSettings::getShadowTierPlatformName(platform)] = StreamSchema::shadowTier().toString(tier);
         }
         if (tiers.size() > 0)
             graphics["shadowTier"] = tiers;
-        const DrawSubmissionSettings& drawSubmission = project->getDrawSubmissionSettings();
+        const DrawSubmissionSettings& drawSubmission = project->settings().getDrawSubmissionSettings();
         if (drawSubmission.gpuInstancing != DrawSubmissionSettings().gpuInstancing)
             graphics["gpuInstancing"] = drawSubmission.gpuInstancing;
-        if (project->getLightMode() != Project::defaultLightMode)
-            graphics["lightMode"] = LightingTiers::getModeName(project->getLightMode());
+        if (project->settings().getLightMode() != ProjectSettings::defaultLightMode)
+            graphics["lightMode"] = LightingTiers::getModeName(project->settings().getLightMode());
         // T3 R51: only a project that says; an old one writes no key and stays High everywhere
-        if (project->isTerrainQualityWritten()){
+        if (project->settings().isTerrainQualityWritten()){
             YAML::Node terrainTiers;
             for (int platform = 0; platform < terraincore::TerrainQualitySettings::PLATFORM_COUNT; platform++){
-                terrainTiers[Project::getShadowTierPlatformName(platform)] = terraincore::terrainQualityName(project->getTerrainQualityTier(platform));
+                terrainTiers[ProjectSettings::getShadowTierPlatformName(platform)] = terraincore::terrainQualityName(project->settings().getTerrainQualityTier(platform));
             }
             graphics["terrainQuality"] = terrainTiers;
         }
-        if (project->isShipAllTerrainTiers()) graphics["shipAllTerrainTiers"] = true;
-        if (project->isCompressTerrainLayers()) graphics["compressTerrainLayers"] = true;
+        if (project->settings().isShipAllTerrainTiers()) graphics["shipAllTerrainTiers"] = true;
+        if (project->settings().isCompressTerrainLayers()) graphics["compressTerrainLayers"] = true;
         // graphics.pixelsPerUnit (S41), only away from 1
-        if (project->getPixelsPerUnit() != Project::defaultPixelsPerUnit)
-            graphics["pixelsPerUnit"] = project->getPixelsPerUnit();
+        if (project->settings().getPixelsPerUnit() != ProjectSettings::defaultPixelsPerUnit)
+            graphics["pixelsPerUnit"] = project->settings().getPixelsPerUnit();
         // graphics.defaultFilterMode (S42), only when Point
-        if (project->getDefaultFilterMode() != TextureFilterMode::Bilinear)
-            graphics["defaultFilterMode"] = textureFilterModeName(project->getDefaultFilterMode());
+        if (project->settings().getDefaultFilterMode() != TextureFilterMode::Bilinear)
+            graphics["defaultFilterMode"] = textureFilterModeName(project->settings().getDefaultFilterMode());
         // graphics.bitmapTextCacheMiB (S51), only away from 0 (the platform's default)
-        if (project->getBitmapTextCacheMiB() != 0)
-            graphics["bitmapTextCacheMiB"] = project->getBitmapTextCacheMiB();
+        if (project->settings().getBitmapTextCacheMiB() != 0)
+            graphics["bitmapTextCacheMiB"] = project->settings().getBitmapTextCacheMiB();
         // graphics.screenTransitions (S48): the keys away from their defaults
         {
-            const jasperengine::pixelart::TransitionDefaults& transitions = project->getTransitionDefaults();
+            const jasperengine::pixelart::TransitionDefaults& transitions = project->settings().getTransitionDefaults();
             const jasperengine::pixelart::TransitionDefaults defaults;
             YAML::Node node;
             if (transitions.kind != defaults.kind) node["kind"] = jasperengine::pixelart::transitionKindName(transitions.kind);
@@ -3024,61 +3079,69 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             root["graphics"] = graphics;
     }
 
-    root["windowMode"] = windowModeToString(project->getWindowMode());
-    root["windowWidth"] = project->getWindowWidth();
-    root["windowHeight"] = project->getWindowHeight();
-    root["windowResizable"] = project->isWindowResizable();
-    if (!project->getWindowTitle().empty()) {
-        root["windowTitle"] = project->getWindowTitle();
+    root["windowMode"] = windowModeToString(project->settings().getWindowMode());
+    root["windowWidth"] = project->settings().getWindowWidth();
+    root["windowHeight"] = project->settings().getWindowHeight();
+    root["windowResizable"] = project->settings().isWindowResizable();
+    if (!project->settings().getWindowTitle().empty()) {
+        root["windowTitle"] = project->settings().getWindowTitle();
     }
-    if (!project->getWindowIcon().empty()) {
-        root["windowIcon"] = portablePath(project->getWindowIcon());
+    if (!project->settings().getWindowIcon().empty()) {
+        root["windowIcon"] = portablePath(project->settings().getWindowIcon());
     }
 
-    if (!project->getAssetsDir().empty() && project->getAssetsDir() != ".") {
-        root["assetsDir"] = portablePath(project->getAssetsDir());
+    if (!project->settings().getAssetsDir().empty() && project->settings().getAssetsDir() != ".") {
+        root["assetsDir"] = portablePath(project->settings().getAssetsDir());
     }
-    if (!project->getLuaDir().empty()) {
-        root["luaDir"] = portablePath(project->getLuaDir());
+    if (!project->settings().getLuaDir().empty()) {
+        root["luaDir"] = portablePath(project->settings().getLuaDir());
     }
     // Project Settings > Editor > Excluded Folders: written only when set (old projects have none)
-    if (!project->getExcludedFolders().empty()) {
-        root["excludedFolders"] = project->getExcludedFolders();
+    if (!project->settings().getExcludedFolders().empty()) {
+        root["excludedFolders"] = project->settings().getExcludedFolders();
     }
-    if (!project->getScriptDirs().empty()) {
+    // Project Settings > Preset Manager: written only when it has rows
+    if (!project->settings().getPresetManager().empty()) {
+        root["presetManager"] = presets::encodeManager(project->settings().getPresetManager());
+    }
+    if (!project->settings().getScriptDirs().empty()) {
         YAML::Node scriptDirsNode;
-        for (const fs::path& scriptDir : project->getScriptDirs()) {
+        for (const fs::path& scriptDir : project->settings().getScriptDirs()) {
             scriptDirsNode.push_back(portablePath(scriptDir));
         }
         root["scriptDirs"] = scriptDirsNode;
     }
-    if (project->getCxxStandard() != Project::defaultCxxStandard) {
-        root["cxxStandard"] = project->getCxxStandard();
+    if (project->settings().getCxxStandard() != ProjectSettings::defaultCxxStandard) {
+        root["cxxStandard"] = project->settings().getCxxStandard();
     }
     // absent = follow (projects from before the setting); projects made since write keep
-    if (project->getChangedPropertyDefaults() == ChangedPropertyDefaults::Keep) {
+    if (project->settings().getChangedPropertyDefaults() == ChangedPropertyDefaults::Keep) {
         root["changedPropertyDefaults"] = "keep";
     }
-    if (project->isPhysics2DEnabled() != Project::defaultPhysics2DEnabled) {
-        root["physics2D"] = project->isPhysics2DEnabled();
+    // absent = off: written only when a project turns it on
+    if (project->settings().isSharedScriptModules()) {
+        root["sharedScriptModules"] = true;
     }
-    if (project->isPhysics3DEnabled() != Project::defaultPhysics3DEnabled) {
-        root["physics3D"] = project->isPhysics3DEnabled();
+    if (project->settings().isPhysics2DEnabled() != ProjectSettings::defaultPhysics2DEnabled) {
+        root["physics2D"] = project->settings().isPhysics2DEnabled();
     }
-    if (project->isRuntimeShadersEnabled() != Project::defaultRuntimeShadersEnabled) {
-        root["runtimeShaders"] = project->isRuntimeShadersEnabled();
+    if (project->settings().isPhysics3DEnabled() != ProjectSettings::defaultPhysics3DEnabled) {
+        root["physics3D"] = project->settings().isPhysics3DEnabled();
     }
-    if (project->getMobilePbrTier() != Project::defaultMobilePbrTier) {
-        root["mobilePbrTier"] = pbrTierToString(project->getMobilePbrTier());
+    if (project->shaders().isRuntimeShadersEnabled() != ProjectShaders::defaultRuntimeShadersEnabled) {
+        root["runtimeShaders"] = project->shaders().isRuntimeShadersEnabled();
     }
-    if (project->shouldPackNativeResources() != Project::defaultPackNativeResources) {
-        root["packNativeResources"] = project->shouldPackNativeResources();
+    if (project->settings().getMobilePbrTier() != ProjectSettings::defaultMobilePbrTier) {
+        root["mobilePbrTier"] = pbrTierToString(project->settings().getMobilePbrTier());
     }
-    if (project->hasVersionControlMetadata() != Project::defaultVersionControlMetadata) {
-        root["versionControlMetadata"] = project->hasVersionControlMetadata();
+    if (project->settings().shouldPackNativeResources() != ProjectSettings::defaultPackNativeResources) {
+        root["packNativeResources"] = project->settings().shouldPackNativeResources();
+    }
+    if (project->settings().hasVersionControlMetadata() != ProjectSettings::defaultVersionControlMetadata) {
+        root["versionControlMetadata"] = project->settings().hasVersionControlMetadata();
     }
     // S29: only what differs from a project saved before it (auto, no LFS, no lockable scenes)
-    if (const VcsProjectSettings& vcsSettings = project->getVcsProjectSettings(); vcsSettings != VcsProjectSettings()) {
+    if (const VcsProjectSettings& vcsSettings = project->settings().getVcsProjectSettings(); vcsSettings != VcsProjectSettings()) {
         YAML::Node vcsNode(YAML::NodeType::Map);
         if (vcsSettings.provider != vcs::ProviderChoice::Auto) vcsNode["provider"] = vcs::providerChoiceName(vcsSettings.provider);
         if (vcsSettings.lfs) vcsNode["lfs"] = true;
@@ -3086,16 +3149,16 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         root["versionControl"] = vcsNode;
     }
 
-    if (!project->getTags().empty()) {
+    if (!project->settings().getTags().empty()) {
         YAML::Node tagsNode;
-        for (const std::string& tag : project->getTags()) {
+        for (const std::string& tag : project->settings().getTags()) {
             tagsNode.push_back(tag);
         }
         root["tags"] = tagsNode;
     }
     {
         YAML::Node layersNode;
-        const std::vector<std::string>& layerNames = project->getLayerNames();
+        const std::vector<std::string>& layerNames = project->settings().getLayerNames();
         for (int layer = 0; layer < (int)layerNames.size(); layer++) {
             if (!layerNames[layer].empty()) {
                 // a string key keeps the node a map (an integer key can turn it into a sequence)
@@ -3108,7 +3171,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
     {
         // Sorting Layers in draw order, written only past Default alone (S52 R39)
-        const std::vector<SortingLayerInfo>& sortingLayers = project->getSortingLayers();
+        const std::vector<SortingLayerInfo>& sortingLayers = project->settings().getSortingLayers();
         if (sortingLayers.size() > 1) {
             YAML::Node layersNode;
             for (const SortingLayerInfo& layer : sortingLayers) {
@@ -3124,9 +3187,9 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         for (const SortingLayerInfo& layer : sortingLayers) maxId = std::max(maxId, layer.id);
         if (SortingLayers::getNextId() > maxId + 1)
             root["sortingLayerNextId"] = SortingLayers::getNextId();
-        if (project->getTransparencySortMode() != TransparencySortMode::DEFAULT)
-            root["transparencySortMode"] = SortingLayers::transparencySortModeToken(project->getTransparencySortMode());
-        const Vector3 axis = project->getTransparencySortAxis();
+        if (project->settings().getTransparencySortMode() != TransparencySortMode::DEFAULT)
+            root["transparencySortMode"] = SortingLayers::transparencySortModeToken(project->settings().getTransparencySortMode());
+        const Vector3 axis = project->settings().getTransparencySortAxis();
         if (axis != Vector3(0.0f, 1.0f, 0.0f)) {
             YAML::Node axisNode(YAML::NodeType::Sequence);
             axisNode.push_back(editor::YamlNumbers::text(axis.x));
@@ -3154,8 +3217,8 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             return pairs;
         };
         YAML::Node ignoredNode;
-        YAML::Node pairs3D = encodeIgnoredPairs(project->getLayerCollisionMatrix3D());
-        YAML::Node pairs2D = encodeIgnoredPairs(project->getLayerCollisionMatrix2D());
+        YAML::Node pairs3D = encodeIgnoredPairs(project->settings().getLayerCollisionMatrix3D());
+        YAML::Node pairs2D = encodeIgnoredPairs(project->settings().getLayerCollisionMatrix2D());
         if (pairs3D.size() != 0) ignoredNode["physics"] = pairs3D;
         if (pairs2D.size() != 0) ignoredNode["physics2D"] = pairs2D;
         if (ignoredNode.size() != 0) {
@@ -3164,8 +3227,8 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     // Project Settings > Graphics > Shader Globals: {name, type, arraySize (arrays), default}
-    if (!project->getShaderGlobals().empty()) {
-        YAML::Node globals = shaderGlobalsJsonToYaml(ShaderGlobalsJson::listToJson(project->getShaderGlobals(), "arraySize"));
+    if (!project->shaders().getShaderGlobals().empty()) {
+        YAML::Node globals = shaderGlobalsJsonToYaml(ShaderGlobalsJson::listToJson(project->shaders().getShaderGlobals(), "arraySize"));
         for (YAML::Node global : globals) {
             if (global["default"] && global["default"].IsSequence()) global["default"].SetStyle(YAML::EmitterStyle::Flow);
         }
@@ -3174,8 +3237,8 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
 
     // Project Settings > Physics > 3D World Capacity: only when it differs from the defaults (its own key:
     // physics3D is the 3D physics on/off switch)
-    if (project->getPhysics3DWorldSettings() != Physics3DWorldSettings()) {
-        const Physics3DWorldSettings& world = project->getPhysics3DWorldSettings();
+    if (project->settings().getPhysics3DWorldSettings() != Physics3DWorldSettings()) {
+        const Physics3DWorldSettings& world = project->settings().getPhysics3DWorldSettings();
         YAML::Node physicsNode;
         physicsNode["maxBodies"] = world.maxBodies;
         physicsNode["maxBodyPairs"] = world.maxBodyPairs;
@@ -3184,39 +3247,54 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     // Project Settings > Physics / Physics 2D > Queries Hit Triggers: only when one is off
-    if (project->getPhysicsQuerySettings() != PhysicsQuerySettings()) {
-        const PhysicsQuerySettings& queries = project->getPhysicsQuerySettings();
+    if (project->settings().getPhysicsQuerySettings() != PhysicsQuerySettings()) {
+        const PhysicsQuerySettings& queries = project->settings().getPhysicsQuerySettings();
         YAML::Node queriesNode;
         queriesNode["hitTriggers3D"] = queries.hitTriggers3D;
         queriesNode["hitTriggers2D"] = queries.hitTriggers2D;
         root["physicsQueries"] = queriesNode;
     }
 
+    // Project Settings > Physics 2D > New Scenes: only when one is on (missing: off, every project before it)
+    if (project->settings().getPhysics2DNewSceneSettings() != Physics2DNewSceneSettings()) {
+        const Physics2DNewSceneSettings& newScenes = project->settings().getPhysics2DNewSceneSettings();
+        YAML::Node newScenesNode;
+        newScenesNode["continuousChains"] = newScenes.continuousChains;
+        newScenesNode["continuousPairs"] = newScenes.continuousPairs;
+        root["physics2DNewScenes"] = newScenesNode;
+    }
+
 
     {
         YAML::Node exportNode;
 
-        const ShaderOverrides& shaders = project->getShaderOverrides();
+        const ShaderOverrides& shaders = project->shaders().getShaderOverrides();
         if (!shaders.additions.empty()) exportNode["shaderAdditions"] = Stream::encodeShaderKeys(shaders.additions);
         if (!shaders.exclusions.empty()) exportNode["shaderExclusions"] = Stream::encodeShaderKeys(shaders.exclusions);
 
-        const SourceCodeExportSettings& sourceCode = project->getSourceCodeExportSettings();
+        const SourceCodeExportSettings& sourceCode = project->settings().getSourceCodeExportSettings();
         if (sourceCode.graphicBackendsConfigured) {
             YAML::Node sourceCodeNode;
             sourceCodeNode["graphicBackends"] = encodeExportBackendSet(sourceCode.graphicBackends);
             exportNode["sourceCode"] = sourceCodeNode;
         }
 
-        if (project->isDevelopmentBuild()) {
+        if (project->settings().isDevelopmentBuild()) {
             exportNode["developmentBuild"] = true;
         }
-        if (project->isIncludeTests()) exportNode["includeTests"] = true;
-        if (project->getBuildMethod() != "auto") exportNode["method"] = project->getBuildMethod();
-        if (project->isPackContent()) exportNode["pack"] = true;
-        if (!project->isStripEngineCode()) exportNode["stripEngineCode"] = false;
-        if (!project->getSizeBudgets().empty()) {
+        if (project->settings().isIncludeTests()) exportNode["includeTests"] = true;
+        if (project->settings().getBuildMethod() != "auto") exportNode["method"] = project->settings().getBuildMethod();
+        if (project->settings().isPackContent()) exportNode["pack"] = true;
+        if (!project->settings().isStripEngineCode()) exportNode["stripEngineCode"] = false;
+        // written only when set: a project without it saves as it was
+        if (!project->settings().getAlwaysIncludeModules().empty()) exportNode["alwaysIncludeModules"] = project->settings().getAlwaysIncludeModules();
+        // content-bundles R50, R55, R19: written only when set, so a project without them saves as it was
+        if (project->settings().isProtectContent()) exportNode["protectContent"] = true;
+        if (project->settings().isStripLuaLineNumbers()) exportNode["stripLuaLineNumbers"] = true;
+        if (project->settings().getBundleApplyUpdates() != "next_start") exportNode["bundles"]["applyUpdates"] = project->settings().getBundleApplyUpdates();
+        if (!project->settings().getSizeBudgets().empty()) {
             YAML::Node budgetsNode(YAML::NodeType::Sequence);
-            for (const SizeBudgetRow& row : project->getSizeBudgets()) {
+            for (const SizeBudgetRow& row : project->settings().getSizeBudgets()) {
                 YAML::Node rowNode;
                 rowNode["platform"] = row.platform;
                 rowNode["category"] = row.category;
@@ -3226,33 +3304,33 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             }
             exportNode["sizeBudgets"] = budgetsNode;
         }
-        if (project->isSizeBudgetFail()) exportNode["sizeBudgetAction"] = "fail";
+        if (project->settings().isSizeBudgetFail()) exportNode["sizeBudgetAction"] = "fail";
         // Download Budget (S99 R11): only the families that have one, so an old project.yaml stays as it was
         {
             YAML::Node budgetNode;
             for (size_t f = 0; f < kModelFamilyCount; f++) {
-                const double megabytes = project->getDownloadBudgetMB((ModelFamily)f);
+                const double megabytes = project->settings().getDownloadBudgetMB((ModelFamily)f);
                 if (megabytes > 0.0) budgetNode[modelFamilyName((ModelFamily)f)] = megabytes;
             }
             if (budgetNode.size()) exportNode["downloadBudgetMB"] = budgetNode;
         }
         // S98 REQ-8: written only when set, so an old project's file stays as it was
-        const AssetStrippingSettings& stripping = project->getAssetStripping();
+        const AssetStrippingSettings& stripping = project->settings().getAssetStripping();
         if (stripping.mode == AssetStrippingMode::ReferencedOnly) exportNode["assetStripping"] = "referencedOnly";
         if (!stripping.alwaysInclude.empty()) exportNode["alwaysInclude"] = stripping.alwaysInclude;
         if (!stripping.exclude.empty()) exportNode["exclude"] = stripping.exclude;
         // Player > Target Platforms: only when not all six, in BuildPlatform order
-        if (project->getTargetPlatforms() != Project::allTargetPlatforms) {
+        if (project->settings().getTargetPlatforms() != ProjectSettings::allTargetPlatforms) {
             YAML::Node targetsNode(YAML::NodeType::Sequence);
             for (BuildPlatform platform : {BuildPlatform::Windows, BuildPlatform::Linux, BuildPlatform::MacOS, BuildPlatform::Android,
                                            BuildPlatform::IOS, BuildPlatform::Web}) {
-                if (project->isTargetPlatform(platform)) targetsNode.push_back(buildPlatformName(platform));
+                if (project->settings().isTargetPlatform(platform)) targetsNode.push_back(buildPlatformName(platform));
             }
             targetsNode.SetStyle(YAML::EmitterStyle::Flow);
             exportNode["targetPlatforms"] = targetsNode;
         }
 
-        const DesktopExportSettings& desktop = project->getDesktopExportSettings();
+        const DesktopExportSettings& desktop = project->settings().getDesktopExportSettings();
         if (desktop.graphicBackendConfigured) {
             YAML::Node desktopNode;
             desktopNode["graphicBackend"] = ShaderPool::getShaderBackendCliToken(desktop.graphicBackend);
@@ -3264,11 +3342,11 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         }
     }
     // S102 R15: optional, written only when it is not auto
-    if (project->getEngineLibrary() != "auto") root["build"]["engineLibrary"] = project->getEngineLibrary();
+    if (project->settings().getEngineLibrary() != "auto") root["build"]["engineLibrary"] = project->settings().getEngineLibrary();
 
     {
         // Player > Resolution and Presentation (non-defaults only)
-        const PresentationSettings& presentation = project->getPresentationSettings();
+        const PresentationSettings& presentation = project->settings().getPresentationSettings();
         const PresentationSettings defaults;
         YAML::Node presentationNode;
         if (presentation.defaultOrientation != defaults.defaultOrientation) {
@@ -3285,7 +3363,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
 
     {
         // Project Settings > Localization (S87 R64; non-defaults only)
-        const LocalizationSettings& localization = project->getLocalizationSettings();
+        const LocalizationSettings& localization = project->settings().getLocalizationSettings();
         YAML::Node localizationNode;
         if (!localization.languages.empty()) {
             YAML::Node list(YAML::NodeType::Sequence);
@@ -3310,7 +3388,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
 
     // Project Settings > Dialogue (dialogue-graphs.md R31): written only when something is declared
     {
-        const DialogueSettings& dialogue = project->getDialogueSettings();
+        const DialogueSettings& dialogue = project->settings().getDialogueSettings();
         YAML::Node dialogueNode(YAML::NodeType::Map);
         auto prefixes = [](const std::vector<DialogueSettings::Prefix>& list) {
             YAML::Node out(YAML::NodeType::Sequence);
@@ -3351,7 +3429,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     {
-        const ApplicationSettings& application = project->getApplicationSettings();
+        const ApplicationSettings& application = project->settings().getApplicationSettings();
         const ApplicationSettings defaultApplication;
         YAML::Node applicationNode;
         if (!application.name.empty()) applicationNode["name"] = application.name;
@@ -3359,13 +3437,14 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         if (application.version != defaultApplication.version) applicationNode["version"] = application.version;
         if (application.build != defaultApplication.build) applicationNode["build"] = application.build;
         if (application.allowInsecureHttp != defaultApplication.allowInsecureHttp) applicationNode["allowInsecureHttp"] = application.allowInsecureHttp;
+        if (!application.microphoneUsageDescription.empty()) applicationNode["microphoneUsageDescription"] = application.microphoneUsageDescription;
         if (applicationNode.size() != 0) root["application"] = applicationNode;
     }
 
     // The platform nodes below only carry overrides; an omitted key inherits
     // from the application block.
     {
-        const WebProjectSettings& web = project->getWebProjectSettings();
+        const WebProjectSettings& web = project->settings().getWebProjectSettings();
         const WebProjectSettings defaultWeb;
         YAML::Node webNode;
         if (!web.applicationName.empty()) webNode["applicationName"] = web.applicationName;
@@ -3380,7 +3459,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     {
-        const LinuxProjectSettings& linuxSettings = project->getLinuxProjectSettings();
+        const LinuxProjectSettings& linuxSettings = project->settings().getLinuxProjectSettings();
         const LinuxProjectSettings defaultLinux;
         YAML::Node linuxNode;
         if (!linuxSettings.applicationName.empty()) linuxNode["applicationName"] = linuxSettings.applicationName;
@@ -3390,17 +3469,32 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     {
-        const WindowsProjectSettings& windows = project->getWindowsProjectSettings();
+        const WindowsProjectSettings& windows = project->settings().getWindowsProjectSettings();
         YAML::Node windowsNode;
         if (!windows.productName.empty()) windowsNode["productName"] = windows.productName;
         if (!windows.companyName.empty()) windowsNode["companyName"] = windows.companyName;
         if (!windows.fileVersion.empty()) windowsNode["fileVersion"] = windows.fileVersion;
         if (!windows.productVersion.empty()) windowsNode["productVersion"] = windows.productVersion;
+        // only what differs from the defaults: a project that never set Code Signing writes no key
+        const WindowsCodeSigning& signing = windows.signing;
+        const WindowsCodeSigning defaultSigning;
+        YAML::Node signingNode;
+        if (signing.enabled != defaultSigning.enabled) signingNode["enabled"] = signing.enabled;
+        if (signing.method != defaultSigning.method) signingNode["method"] = signing.method;
+        if (!signing.certificate.empty()) signingNode["certificate"] = signing.certificate.generic_string();
+        if (signing.passwordEnv != defaultSigning.passwordEnv) signingNode["passwordEnv"] = signing.passwordEnv;
+        if (!signing.endpoint.empty()) signingNode["endpoint"] = signing.endpoint;
+        if (!signing.accountName.empty()) signingNode["accountName"] = signing.accountName;
+        if (!signing.certificateProfile.empty()) signingNode["certificateProfile"] = signing.certificateProfile;
+        if (!signing.timestampUrl.empty()) signingNode["timestampUrl"] = signing.timestampUrl;
+        if (!signing.description.empty()) signingNode["description"] = signing.description;
+        if (!signing.descriptionUrl.empty()) signingNode["descriptionUrl"] = signing.descriptionUrl;
+        if (signingNode.size() != 0) windowsNode["signing"] = signingNode;
         if (windowsNode.size() != 0) root["windows"] = windowsNode;
     }
 
     {
-        const MacOSProjectSettings& macOS = project->getMacOSProjectSettings();
+        const MacOSProjectSettings& macOS = project->settings().getMacOSProjectSettings();
         const MacOSProjectSettings defaultMacOS;
         YAML::Node macOSNode;
         if (!macOS.applicationName.empty()) macOSNode["applicationName"] = macOS.applicationName;
@@ -3415,7 +3509,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     {
-        const IOSProjectSettings& ios = project->getIOSProjectSettings();
+        const IOSProjectSettings& ios = project->settings().getIOSProjectSettings();
         const IOSProjectSettings defaultIOS;
         YAML::Node iosNode;
         if (!ios.applicationName.empty()) iosNode["applicationName"] = ios.applicationName;
@@ -3457,10 +3551,10 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         if (ios.deploymentTarget != defaultIOS.deploymentTarget) iosNode["deploymentTarget"] = ios.deploymentTarget;
         if (iosNode.size() != 0) root["ios"] = iosNode;
     }
-    encodeApplePrivacy(root, project->getApplePrivacy());
+    encodeApplePrivacy(root, project->settings().getApplePrivacy());
 
     {
-        const AndroidProjectSettings& android = project->getAndroidProjectSettings();
+        const AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
         YAML::Node androidNode;
         if (!android.applicationName.empty()) {
             androidNode["applicationName"] = android.applicationName;
@@ -3498,6 +3592,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
 
         if (android.allowBackup != defaults.allowBackup) androidNode["allowBackup"] = android.allowBackup;
         if (android.fullscreen != defaults.fullscreen) androidNode["fullscreen"] = android.fullscreen;
+        if (android.endProcessOnQuit != defaults.endProcessOnQuit) androidNode["endProcessOnQuit"] = android.endProcessOnQuit;
         if (android.packageFormat != defaults.packageFormat) androidNode["packageFormat"] = android.packageFormat;
         if (!android.keystorePath.empty() || !android.keystoreAlias.empty()) {
             YAML::Node keystoreNode;
@@ -3506,20 +3601,22 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             androidNode["keystore"] = keystoreNode;
         }
         if (!android.debugPackageSuffix.empty()) androidNode["debugPackageSuffix"] = android.debugPackageSuffix;
+        if (android.debugSymbols != defaults.debugSymbols) androidNode["debugSymbols"] = android.debugSymbols;
         encodeStringList(androidNode, "gradleDependencies", android.gradleDependencies);
         encodeStringList(androidNode, "gradleRepositories", android.gradleRepositories);
         encodeStringList(androidNode, "gradleProperties", android.gradleProperties);
         encodeStringList(androidNode, "gradlePlugins", android.gradlePlugins);
         encodeStringList(androidNode, "extraPermissions", android.extraPermissions);
+        encodeStringList(androidNode, "allowedSigningCertificates", android.allowedSigningCertificates);
         if (!android.manifestXml.empty()) androidNode["manifestXml"] = android.manifestXml;
         if (!android.manifestApplicationXml.empty()) androidNode["manifestApplicationXml"] = android.manifestApplicationXml;
         if (androidNode.size()) root["android"] = androidNode;
     }
 
     // the drop-in native plugins' per-project values (S103 R21): written only when there are some
-    if (!project->getNativePluginValues().empty()) {
+    if (!project->settings().getNativePluginValues().empty()) {
         YAML::Node pluginsNode;
-        for (const auto& [plugin, values] : project->getNativePluginValues()) {
+        for (const auto& [plugin, values] : project->settings().getNativePluginValues()) {
             YAML::Node valuesNode;
             for (const auto& [name, value] : values) valuesNode[name] = value;
             if (valuesNode.size()) pluginsNode[plugin] = valuesNode;
@@ -3532,7 +3629,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     }
 
     {
-        const LoadingSettings& loading = project->getLoadingSettings();
+        const LoadingSettings& loading = project->settings().getLoadingSettings();
         const LoadingSettings defaults;
         YAML::Node loadingNode;
         if (loading.sceneId != defaults.sceneId) loadingNode["sceneId"] = loading.sceneId;
@@ -3544,7 +3641,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
 
     {
         // only what differs from Auto: an old project.yaml stays as it was
-        const ThreadingProjectSettings& threading = project->getThreadingSettings();
+        const ThreadingProjectSettings& threading = project->settings().getThreadingSettings();
         const ThreadingProjectSettings defaults;
         YAML::Node threadingNode;
         if (threading.workers != defaults.workers) threadingNode["workers"] = threading.workers;
@@ -3554,9 +3651,10 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         if (threading.webMultithreaded != defaults.webMultithreaded) threadingNode["webMultithreaded"] = threading.webMultithreaded;
         if (threadingNode.size()) root["threading"] = threadingNode;
         // only when set: an old project.yaml stays as it was
-        if (project->getParticleWorldBudget() != 0) root["particleWorldBudget"] = project->getParticleWorldBudget();
+        if (project->settings().getParticleWorldBudget() != 0) root["particleWorldBudget"] = project->settings().getParticleWorldBudget();
+        if (project->settings().getMaxDecals() != ProjectSettings::defaultMaxDecals) root["maxDecals"] = project->settings().getMaxDecals();
         {
-            const ParticleQaSettings& qa = project->getParticleQaSettings();
+            const ParticleQaSettings& qa = project->settings().getParticleQaSettings();
             const ParticleQaSettings defaults;
             YAML::Node qaNode;
             for (const ParticleQaField& field : particleQaFields()) {
@@ -3566,7 +3664,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             if (qaNode.size()) root["particleQa"] = qaNode;
         }
         {
-            const procmat::ProcMatQaSettings& qa = project->getProcMatQaSettings();
+            const procmat::ProcMatQaSettings& qa = project->settings().getProcMatQaSettings();
             const procmat::ProcMatQaSettings defaults;
             YAML::Node qaNode;
             for (const procmat::ProcMatQaField& field : procmat::procMatQaFields()) {
@@ -3576,7 +3674,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             if (qaNode.size()) root["proceduralMaterialQa"] = qaNode;
         }
         {
-            const vfxedit::VfxQaSettings& qa = project->getVfxQaSettings();
+            const vfxedit::VfxQaSettings& qa = project->settings().getVfxQaSettings();
             const vfxedit::VfxQaSettings defaults;
             YAML::Node qaNode;
             for (const vfxedit::VfxQaField& field : vfxedit::vfxQaFields()) {
@@ -3586,44 +3684,44 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
             if (qaNode.size()) root["vfxQa"] = qaNode;
         }
         // Project Settings > Graphics > Visual Effects (VFX R35), written when not the default
-        if (project->getVfxReduceFlashing() != Project::defaultVfxReduceFlashing) {
-            root["visualEffects"]["reduceFlashing"] = project->getVfxReduceFlashing();
+        if (project->settings().getVfxReduceFlashing() != ProjectSettings::defaultVfxReduceFlashing) {
+            root["visualEffects"]["reduceFlashing"] = project->settings().getVfxReduceFlashing();
         }
         // Shader Creation (spec S32): the values away from their defaults, by its reflection table
-        const YAML::Node shaderCreationNode = reflect::encode(reflect::shaderCreationStruct(), &project->getShaderCreationSettings(), reflect::EncodeContext{});
+        const YAML::Node shaderCreationNode = reflect::encode(reflect::shaderCreationStruct(), &project->shaders().getShaderCreationSettings(), reflect::EncodeContext{});
         if (shaderCreationNode.IsMap() && shaderCreationNode.size()) root["shaderCreation"] = shaderCreationNode;
         // Player > Saved Data: the values away from their defaults, by its reflection table
-        const YAML::Node saveGameNode = reflect::encode(reflect::saveGameSettingsStruct(), &project->getSaveGameSettings(), reflect::EncodeContext{});
+        const YAML::Node saveGameNode = reflect::encode(reflect::saveGameSettingsStruct(), &project->settings().getSaveGameSettings(), reflect::EncodeContext{});
         if (saveGameNode.IsMap() && saveGameNode.size()) root["saveGame"] = saveGameNode;
     }
 
     {
         // Project Settings > Navigation (S19): only what differs from the defaults
-        const YAML::Node navigationNode = encodeNavigationProjectSettings(project->getNavigationSettings());
+        const YAML::Node navigationNode = encodeNavigationProjectSettings(project->settings().getNavigationSettings());
         if (navigationNode.size() > 0) root["navigation"] = navigationNode;
     }
 
     {
         // Project Settings > Voxels (T6 R7): only what differs from the defaults
-        const YAML::Node voxelNode = encodeVoxelProjectSettings(project->getVoxelSettings());
+        const YAML::Node voxelNode = encodeVoxelProjectSettings(project->settings().getVoxelSettings());
         if (voxelNode.size() > 0) root["voxel"] = voxelNode;
     }
 
     {
         // Project Settings > Texture (S14 R24): only what differs from the defaults
-        const YAML::Node textureNode = encodeTextureProjectSettings(project->getTextureSettings());
+        const YAML::Node textureNode = encodeTextureProjectSettings(project->settings().getTextureSettings());
         if (textureNode.size() > 0) root["texture"] = textureNode;
     }
 
     {
         // Project Settings > Mesh and the render budgets (S53 R19, R25): only what differs
-        const YAML::Node meshNode = encodeModelProjectSettings(project->getModelSettings());
+        const YAML::Node meshNode = encodeModelProjectSettings(project->models().getModelSettings());
         if (meshNode.size() > 0) root["mesh"] = meshNode;
     }
 
     // Project Settings > Audio: only what differs from the defaults (old projects have no node)
     {
-        const AudioSettings& audio = project->getAudioSettings();
+        const AudioSettings& audio = project->settings().getAudioSettings();
         const AudioSettings defaults;
         YAML::Node audioNode;
         if (audio.mixer != defaults.mixer) audioNode["mixer"] = audio.mixer;
@@ -3652,27 +3750,38 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         if (audio.truePeakCeilingDbtp != defaults.truePeakCeilingDbtp) audioNode["truePeakCeilingDbtp"] = audio.truePeakCeilingDbtp;
         if (audio.outputStage != defaults.outputStage) audioNode["outputStage"] = audio.outputStage;
         if (audio.iosSessionCategory != defaults.iosSessionCategory) audioNode["iosSessionCategory"] = audio.iosSessionCategory;
+        // Import Defaults: only the platforms that set a value, only the values set
+        YAML::Node importDefaults(YAML::NodeType::Map);
+        for (size_t p = 0; p < kAudioPlatformCount; p++) {
+            YAML::Node platform(YAML::NodeType::Map);
+            for (const auto& [key, text] : audioCookEntries(audio.importDefaults[p])) {
+                if (key == "quality" || key == "sample_rate") platform[audioCookCamelKey(key)] = std::atoi(text.c_str());
+                else platform[audioCookCamelKey(key)] = text;
+            }
+            if (platform.size()) importDefaults[audioPlatformName((AudioPlatform)p)] = platform;
+        }
+        if (importDefaults.size()) audioNode["importDefaults"] = importDefaults;
         if (audioNode.size()) root["audio"] = audioNode;
     }
 
     // Project Settings > Debug: what differs from the defaults (its reflection table)
     {
-        const YAML::Node debugNode = reflect::encode(reflect::debugSettingsStruct(), &project->getDebugSettings(), reflect::EncodeContext{});
+        const YAML::Node debugNode = reflect::encode(reflect::debugSettingsStruct(), &project->settings().getDebugSettings(), reflect::EncodeContext{});
         if (debugNode.IsMap() && debugNode.size()) root["debug"] = debugNode;
     }
 
     // Project Settings > Title Art: what differs from the defaults
     {
-        const YAML::Node titleArtNode = project->getTitleArtSettings().encode();
+        const YAML::Node titleArtNode = project->settings().getTitleArtSettings().encode();
         if (titleArtNode.IsMap() && titleArtNode.size()) root["titleArt"] = titleArtNode;
     }
 
-    if (!project->getStandalonePrefabs().empty()) {
+    if (!project->prefabs().getStandalonePrefabs().empty()) {
         YAML::Node prefabsNode;
-        for (const fs::path& prefabPath : project->getStandalonePrefabs()) {
+        for (const fs::path& prefabPath : project->prefabs().getStandalonePrefabs()) {
             YAML::Node prefabNode;
             prefabNode["path"] = prefabPath.generic_string();
-            const std::string guid = project->getPrefabGuid(prefabPath);
+            const std::string guid = project->prefabs().getPrefabGuid(prefabPath);
             if (!guid.empty()) {
                 prefabNode["guid"] = guid;
             }
@@ -3736,7 +3845,7 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
                 continue;
             }
             appendUnresolved();
-            appendScene(sceneProject.filepath.string());
+            appendScene(portablePath(sceneProject.filepath));
         }
         appendUnresolved();
     }
@@ -3760,8 +3869,8 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
         root["savedSearches"] = searches;
     }
     // S45 R18: Project Settings > 2D > Sprite Atlas > Mode, written only when not the default
-    if (project->getSpriteAtlasMode() != "enabled") {
-        root["spriteAtlas"]["mode"] = project->getSpriteAtlasMode();
+    if (project->settings().getSpriteAtlasMode() != "enabled") {
+        root["spriteAtlas"]["mode"] = project->settings().getSpriteAtlasMode();
     }
 
     return root;
@@ -3788,31 +3897,32 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
     // selects itself and would overwrite a value applied here.
 
     if (node["canvasWidth"] && node["canvasHeight"]) {
-        project->setCanvasSize(
+        project->settings().setCanvasSize(
             YamlNumbers::as<unsigned int>(node["canvasWidth"]),
             YamlNumbers::as<unsigned int>(node["canvasHeight"])
         );
     }
 
     if (node["scalingMode"]) {
-        project->setScalingMode(decodeEnum(node, "scalingMode", StreamSchema::scalingMode()));
+        project->settings().setScalingMode(decodeEnum(node, "scalingMode", StreamSchema::scalingMode()));
     }
 
-    project->setUIScale(decodeCanvasScaler(node["uiScale"]));
+    project->settings().setUIScale(decodeCanvasScaler(node["uiScale"]));
+    project->settings().setUIDefaultFont(node["uiDefaultFont"] && node["uiDefaultFont"].IsScalar() ? node["uiDefaultFont"].Scalar() : std::string());
 
     if (node["textureStrategy"]) {
-        project->setTextureStrategy(decodeEnum(node, "textureStrategy", StreamSchema::textureStrategy()));
+        project->settings().setTextureStrategy(decodeEnum(node, "textureStrategy", StreamSchema::textureStrategy()));
     }
 
     if (node["vsync"].IsDefined()) {
-        project->setVSyncEnabled(YamlNumbers::as<bool>(node["vsync"]));
+        project->settings().setVSyncEnabled(YamlNumbers::as<bool>(node["vsync"]));
     }
 
-    project->setDynamicBatching(node["dynamicBatching"].IsDefined() ? YamlNumbers::as<bool>(node["dynamicBatching"]) : Project::defaultDynamicBatching);
+    project->settings().setDynamicBatching(node["dynamicBatching"].IsDefined() ? YamlNumbers::as<bool>(node["dynamicBatching"]) : ProjectSettings::defaultDynamicBatching);
 
     {
         // omitted at the defaults; each platform group defaults on its own
-        std::array<AtmosphereQuality, 3> quality = Project::defaultAtmosphereQuality;
+        std::array<AtmosphereQuality, 3> quality = ProjectSettings::defaultAtmosphereQuality;
         const YAML::Node qualityNode = node["atmosphereQuality"];
         if (qualityNode.IsDefined() && qualityNode.IsMap()) {
             const char* keys[3] = {"desktop", "mobile", "web"};
@@ -3821,19 +3931,19 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                     quality[i] = decodeEnum(qualityNode, keys[i], StreamSchema::atmosphereQuality());
             }
         }
-        project->setAtmosphereQuality(quality);
+        project->settings().setAtmosphereQuality(quality);
     }
 
     {
         const YAML::Node palettes = node["palettes"];
         // (a missing key is an undefined node: IsMap on it would throw)
         const bool hasDefaultPalette = palettes.IsDefined() && palettes.IsMap() && palettes["default"].IsDefined() && palettes["default"].IsScalar();
-        project->setDefaultPalette(hasDefaultPalette ? fs::path(palettes["default"].as<std::string>()) : fs::path());
+        project->settings().setDefaultPalette(hasDefaultPalette ? fs::path(palettes["default"].as<std::string>()) : fs::path());
     }
 
     {
         // T5 R21, F12: no key is High everywhere, with no caps
-        std::array<FoliageQuality, 3> quality = Project::defaultFoliageQuality;
+        std::array<FoliageQuality, 3> quality = ProjectSettings::defaultFoliageQuality;
         const YAML::Node qualityNode = node["foliageQuality"];
         const bool declared = qualityNode.IsDefined() && qualityNode.IsMap();
         if (declared) {
@@ -3843,29 +3953,33 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                     quality[i] = decodeEnum(qualityNode, keys[i], StreamSchema::foliageQuality());
             }
         }
-        project->setFoliageQuality(quality, declared);
+        project->settings().setFoliageQuality(quality, declared);
 
-        std::array<float, 3> scale = Project::defaultFoliageDistanceScale;
+        std::array<float, 3> scale = ProjectSettings::defaultFoliageDistanceScale;
         const YAML::Node scaleNode = node["foliageDistanceScale"];
         if (scaleNode.IsDefined() && scaleNode.IsMap()) {
             const char* keys[3] = {"desktop", "mobile", "web"};
             for (int i = 0; i < 3; i++)
                 scale[i] = decodeFinite(scaleNode[keys[i]], scale[i]);
         }
-        project->setFoliageDistanceScale(scale);
+        project->settings().setFoliageDistanceScale(scale);
     }
 
     {
-        project->setSimulateTouchFromMouse(node["simulateTouchFromMouse"].IsDefined() && node["simulateTouchFromMouse"].as<bool>(false));
+        project->settings().setSimulateTouchFromMouse(node["simulateTouchFromMouse"].IsDefined() && node["simulateTouchFromMouse"].as<bool>(false));
         const YAML::Node time = node["time"];
         const bool timeMap = time.IsDefined() && time.IsMap();
         // out of range (a hand edit): the default, as Project Settings > Time accepts no other
         auto timeValue = [&](const char* key, double fallback) {
             const double value = timeMap ? decodeFiniteDouble(time[key], fallback) : fallback;
-            return (value >= Project::minFixedTimestep && value <= Project::maxFixedTimestep) ? value : fallback;
+            return (value >= ProjectSettings::minFixedTimestep && value <= ProjectSettings::maxFixedTimestep) ? value : fallback;
         };
-        project->setFixedTimestep(timeValue("fixedTimestep", Project::defaultFixedTimestep));
-        project->setMaximumDeltaTime(timeValue("maximumDeltaTime", Project::defaultMaximumDeltaTime));
+        project->settings().setFixedTimestep(timeValue("fixedTimestep", ProjectSettings::defaultFixedTimestep));
+        project->settings().setMaximumDeltaTime(timeValue("maximumDeltaTime", ProjectSettings::defaultMaximumDeltaTime));
+        // out of range: 0 (off)
+        const YAML::Node frames = timeMap ? time["smoothStartFrames"] : YAML::Node();
+        const int smoothStart = frames.IsDefined() && frames.IsScalar() ? frames.as<int>(0) : 0;
+        project->settings().setSmoothStartFrames(smoothStart >= 0 && smoothStart <= ProjectSettings::maxSmoothStartFrames ? smoothStart : 0);
     }
 
     {
@@ -3879,19 +3993,19 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (InputManagerFormat::parseActionsJson(inputYamlToJson(input).dump(), actions, &error)) {
                 const InputActionsMigration migration = convertInputManagerNode(project, actions);
                 project->setInputActionsMigration(migration);
-                project->setInputActionsAsset(migration.asset);
+                project->settings().setInputActionsAsset(migration.asset);
             } else {
                 Out::error("Project Settings > Input could not be read from project.yaml (%s): Unity's default "
                            "actions are used, and the input node is kept as it is until an actions asset is set",
                            error.c_str());
                 project->setUnreadableInputNode(YAML::Dump(input));
-                project->setInputActionsAsset(fs::path());
+                project->settings().setInputActionsAsset(fs::path());
             }
-            project->setInputDeadzone(Project::defaultInputDeadzone);
+            project->settings().setInputDeadzone(ProjectSettings::defaultInputDeadzone);
         } else {
             const bool map = input.IsDefined() && input.IsMap();
-            project->setInputActionsAsset(map && input["actions"].IsDefined() ? fs::path(input["actions"].as<std::string>()) : fs::path());
-            project->setInputDeadzone(map && input["deadzone"].IsDefined() ? YamlNumbers::as<float>(input["deadzone"]) : Project::defaultInputDeadzone);
+            project->settings().setInputActionsAsset(map && input["actions"].IsDefined() ? fs::path(input["actions"].as<std::string>()) : fs::path());
+            project->settings().setInputDeadzone(map && input["deadzone"].IsDefined() ? YamlNumbers::as<float>(input["deadzone"]) : ProjectSettings::defaultInputDeadzone);
         }
         // Input > Gamepad Cursor (absent: the defaults)
         GamepadCursorSettings cursor;
@@ -3908,7 +4022,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (hot.IsDefined() && hot.IsSequence() && hot.size() == 2)
                 cursor.hotSpot = Vector2(YamlNumbers::as<float>(hot[0]), YamlNumbers::as<float>(hot[1]));
         }
-        project->setGamepadCursorSettings(cursor);
+        project->settings().setGamepadCursorSettings(cursor);
     }
 
     {
@@ -3922,7 +4036,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (loggingNode["fileLog"].IsDefined()) logging.fileLog = YamlNumbers::as<bool>(loggingNode["fileLog"]);
             if (loggingNode["backtrace"].IsDefined()) logging.backtrace = YamlNumbers::as<bool>(loggingNode["backtrace"]);
         }
-        project->setPlayerLogging(logging);
+        project->settings().setPlayerLogging(logging);
     }
 
     {
@@ -3942,12 +4056,12 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             }
             if (crashNode["journalEngineEvents"].IsDefined()) crash.journalEngineEvents = YamlNumbers::as<bool>(crashNode["journalEngineEvents"]);
         }
-        project->setPlayerCrash(crash);
+        project->settings().setPlayerCrash(crash);
     }
 
     // S92 R16: a project saved without the key had 4 samples (new projects are Auto, 0)
-    project->setHtmlUiMsaaSamples(node["htmlUiMsaaSamples"].IsDefined() ? YamlNumbers::as<int>(node["htmlUiMsaaSamples"])
-                                                                         : Project::legacyHtmlUiMsaaSamples);
+    project->settings().setHtmlUiMsaaSamples(node["htmlUiMsaaSamples"].IsDefined() ? YamlNumbers::as<int>(node["htmlUiMsaaSamples"])
+                                                                         : ProjectSettings::legacyHtmlUiMsaaSamples);
 
     // S56: a project saved before it has no device block, and gets the defaults
     {
@@ -3959,7 +4073,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 device = DeviceSettings();
             }
         }
-        project->setDeviceSettings(device);
+        project->settings().setDeviceSettings(device);
     }
 
     // S16: projects saved before them take the defaults
@@ -3973,7 +4087,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             htmlUiRender.transformAwareText = YamlNumbers::as<bool>(node["htmlUiTransformAwareText"]);
         if (node["htmlUiImageCacheMiB"].IsDefined())
             htmlUiRender.imageCacheMiB = YamlNumbers::as<int>(node["htmlUiImageCacheMiB"]);
-        project->setHtmlUiRenderSettings(htmlUiRender);
+        project->settings().setHtmlUiRenderSettings(htmlUiRender);
     }
 
     // graphics.gpuInstancing (S55): projects saved before it take the default
@@ -3984,7 +4098,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (graphics["gpuInstancing"].IsDefined())
                 drawSubmission.gpuInstancing = YamlNumbers::as<bool>(graphics["gpuInstancing"]);
         }
-        project->setDrawSubmissionSettings(drawSubmission);
+        project->settings().setDrawSubmissionSettings(drawSubmission);
     }
 
     // graphics.screenTransitions (S48): projects saved before it, or a key left out, take the default
@@ -4011,7 +4125,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (values["coverUI"].IsDefined())
                 transitions.coverUI = YamlNumbers::as<bool>(values["coverUI"]);
         }
-        project->setTransitionDefaults(transitions);
+        project->settings().setTransitionDefaults(transitions);
     }
 
     // graphics.shadowTier.<platform>: an absent platform takes its default tier
@@ -4019,24 +4133,24 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         ShadowTier tier = ShadowTiers::defaultTier(platform);
         const YAML::Node graphics = node["graphics"];
         if (graphics && graphics.IsMap() && graphics["shadowTier"] && graphics["shadowTier"].IsMap()){
-            const YAML::Node value = graphics["shadowTier"][Project::getShadowTierPlatformName(platform)];
+            const YAML::Node value = graphics["shadowTier"][ProjectSettings::getShadowTierPlatformName(platform)];
             if (value && value.IsScalar())
                 tier = StreamSchema::shadowTier().fromString(value.Scalar());
         }
-        project->setShadowTier(platform, tier);
+        project->settings().setShadowTier(platform, tier);
     }
     // graphics.pixelsPerUnit (S41): absent is 1
     {
         const YAML::Node graphics = node["graphics"];
-        int pixelsPerUnit = Project::defaultPixelsPerUnit;
+        int pixelsPerUnit = ProjectSettings::defaultPixelsPerUnit;
         if (graphics && graphics.IsMap() && graphics["pixelsPerUnit"] && graphics["pixelsPerUnit"].IsScalar())
             pixelsPerUnit = YamlNumbers::as<int>(graphics["pixelsPerUnit"]);
-        project->setPixelsPerUnit(pixelsPerUnit);
+        project->settings().setPixelsPerUnit(pixelsPerUnit);
         // graphics.bitmapTextCacheMiB (S51): absent is 0, the platform's default
         int bitmapTextCacheMiB = 0;
         if (graphics && graphics.IsMap() && graphics["bitmapTextCacheMiB"] && graphics["bitmapTextCacheMiB"].IsScalar())
             bitmapTextCacheMiB = YamlNumbers::as<int>(graphics["bitmapTextCacheMiB"]);
-        project->setBitmapTextCacheMiB(bitmapTextCacheMiB);
+        project->settings().setBitmapTextCacheMiB(bitmapTextCacheMiB);
         // graphics.defaultFilterMode (S42): absent or not point is Bilinear
         TextureFilterMode filterMode = TextureFilterMode::Bilinear;
         if (graphics && graphics.IsMap() && graphics["defaultFilterMode"] && graphics["defaultFilterMode"].IsScalar()) {
@@ -4046,7 +4160,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             else
                 StreamLoad::unknownEnumValue(graphics["defaultFilterMode"], "DefaultFilterMode", {"bilinear", "point"});
         }
-        project->setDefaultFilterMode(filterMode);
+        project->settings().setDefaultFilterMode(filterMode);
     }
     // Project Settings > Pixel Art (S42): absent is every default
     {
@@ -4054,81 +4168,83 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         pixelart::PixelArtSettings settings;
         if (pixelArt.IsDefined())
             pixelart::decodePixelArtSettings(pixelArt, settings);
-        project->setPixelArtSettings(settings);
+        project->settings().setPixelArtSettings(settings);
     }
     // graphics.lightMode: absent or unknown is Automatic
     {
-        LightMode lightMode = Project::defaultLightMode;
+        LightMode lightMode = ProjectSettings::defaultLightMode;
         const YAML::Node graphics = node["graphics"];
         if (graphics && graphics.IsMap() && graphics["lightMode"] && graphics["lightMode"].IsScalar()){
             const std::string name = graphics["lightMode"].Scalar();
             if (!LightingTiers::modeFromName(name.c_str(), lightMode)){
                 StreamLoad::unknownEnumValue(graphics["lightMode"], "LightMode", {"automatic", "per_object", "tiled"});
-                lightMode = Project::defaultLightMode;
+                lightMode = ProjectSettings::defaultLightMode;
             }
         }
-        project->setLightMode(lightMode);
+        project->settings().setLightMode(lightMode);
     }
     // T3 R51: graphics.terrainQuality.<platform>: absent means High on every platform
     {
         const YAML::Node graphics = node["graphics"];
         const bool written = graphics && graphics.IsMap() && graphics["terrainQuality"] && graphics["terrainQuality"].IsMap();
-        project->setTerrainQualityWritten(written);
+        project->settings().setTerrainQualityWritten(written);
         for (int platform = 0; platform < terraincore::TerrainQualitySettings::PLATFORM_COUNT; platform++){
             terraincore::TerrainQuality tier = terraincore::TerrainQuality::HIGH;
             if (written){
-                const YAML::Node value = graphics["terrainQuality"][Project::getShadowTierPlatformName(platform)];
+                const YAML::Node value = graphics["terrainQuality"][ProjectSettings::getShadowTierPlatformName(platform)];
                 if (value && value.IsScalar())
                     terraincore::terrainQualityFromName(value.Scalar().c_str(), tier);
             }
-            project->setTerrainQualityTier(platform, tier);
+            project->settings().setTerrainQualityTier(platform, tier);
         }
-        project->setShipAllTerrainTiers(graphics && graphics.IsMap() && graphics["shipAllTerrainTiers"] && YamlNumbers::as<bool>(graphics["shipAllTerrainTiers"]));
-        project->setCompressTerrainLayers(graphics && graphics.IsMap() && graphics["compressTerrainLayers"] && YamlNumbers::as<bool>(graphics["compressTerrainLayers"]));
+        project->settings().setShipAllTerrainTiers(graphics && graphics.IsMap() && graphics["shipAllTerrainTiers"] && YamlNumbers::as<bool>(graphics["shipAllTerrainTiers"]));
+        project->settings().setCompressTerrainLayers(graphics && graphics.IsMap() && graphics["compressTerrainLayers"] && YamlNumbers::as<bool>(graphics["compressTerrainLayers"]));
     }
 
     if (node["windowMode"]) {
-        project->setWindowMode(decodeEnum(node, "windowMode", StreamSchema::windowMode()));
+        project->settings().setWindowMode(decodeEnum(node, "windowMode", StreamSchema::windowMode()));
     }
 
     if (node["windowWidth"] && node["windowHeight"]) {
-        project->setWindowSize(
+        project->settings().setWindowSize(
             YamlNumbers::as<unsigned int>(node["windowWidth"]),
             YamlNumbers::as<unsigned int>(node["windowHeight"])
         );
     } else {
         // Projects saved before window settings existed follow the canvas size
-        project->setWindowSize(project->getCanvasWidth(), project->getCanvasHeight());
+        project->settings().setWindowSize(project->settings().getCanvasWidth(), project->settings().getCanvasHeight());
     }
 
     if (node["windowResizable"].IsDefined()) {
-        project->setWindowResizable(YamlNumbers::as<bool>(node["windowResizable"]));
+        project->settings().setWindowResizable(YamlNumbers::as<bool>(node["windowResizable"]));
     }
 
     if (node["windowTitle"]) {
-        project->setWindowTitle(node["windowTitle"].as<std::string>());
+        project->settings().setWindowTitle(node["windowTitle"].as<std::string>());
     }
 
     if (node["windowIcon"]) {
-        project->setWindowIcon(FileUtils::pathFromUtf8(portablePath(node["windowIcon"].as<std::string>())));
+        project->settings().setWindowIcon(FileUtils::pathFromUtf8(portablePath(node["windowIcon"].as<std::string>())));
     }
 
     if (node["assetsDir"]) {
-        project->setAssetsDir(FileUtils::pathFromUtf8(portablePath(node["assetsDir"].as<std::string>())));
+        project->settings().setAssetsDir(FileUtils::pathFromUtf8(portablePath(node["assetsDir"].as<std::string>())));
     }
 
     if (node["luaDir"]) {
-        project->setLuaDir(FileUtils::pathFromUtf8(portablePath(node["luaDir"].as<std::string>())));
+        project->settings().setLuaDir(FileUtils::pathFromUtf8(portablePath(node["luaDir"].as<std::string>())));
     }
 
-    project->setExcludedFolders(decodeExcludedFolders(node));
+    project->settings().setExcludedFolders(decodeExcludedFolders(node));
+    // absent: no default presets (scene-check-presets-build-content R32)
+    project->settings().setPresetManager(presets::decodeManager(node["presetManager"]));
 
     if (node["scriptDirs"]) {
         std::vector<fs::path> scriptDirs;
         for (const auto& dirNode : node["scriptDirs"]) {
             scriptDirs.push_back(FileUtils::pathFromUtf8(portablePath(dirNode.as<std::string>())));
         }
-        project->setScriptDirs(std::move(scriptDirs));
+        project->settings().setScriptDirs(std::move(scriptDirs));
     }
 
     if (node["cxxStandard"]) {
@@ -4136,32 +4252,34 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         // C++17 projects (and unknown values) move to the default: the engine API needs C++20
         if (!isSupportedCxxStandard(cxxStandard)) {
             Out::warning("Project C++ standard %d is no longer supported; the project now builds with C++%d (see docs: cpp-scripting, \"Moving from C++17\")",
-                cxxStandard, Project::defaultCxxStandard);
+                cxxStandard, ProjectSettings::defaultCxxStandard);
         }
-        project->setCxxStandard(cxxStandard);
+        project->settings().setCxxStandard(cxxStandard);
     }
 
     {
-        ChangedPropertyDefaults mode = Project::defaultChangedPropertyDefaults;
+        ChangedPropertyDefaults mode = ProjectSettings::defaultChangedPropertyDefaults;
         if (node["changedPropertyDefaults"]) {
             const std::string text = node["changedPropertyDefaults"].Scalar();
             if (text == "keep") mode = ChangedPropertyDefaults::Keep;
             else if (text != "follow") Out::warning("Project changedPropertyDefaults '%s' is not keep or follow; defaults are followed", text.c_str());
         }
-        project->setChangedPropertyDefaults(mode);
+        project->settings().setChangedPropertyDefaults(mode);
     }
+    project->settings().setSharedScriptModules(node["sharedScriptModules"] && node["sharedScriptModules"].IsScalar() &&
+                                    node["sharedScriptModules"].as<bool>(false));
 
     if (node["physics2D"]) {
-        project->setPhysics2DEnabled(YamlNumbers::as<bool>(node["physics2D"]));
+        project->settings().setPhysics2DEnabled(YamlNumbers::as<bool>(node["physics2D"]));
     }
     if (node["physics3D"]) {
-        project->setPhysics3DEnabled(YamlNumbers::as<bool>(node["physics3D"]));
+        project->settings().setPhysics3DEnabled(YamlNumbers::as<bool>(node["physics3D"]));
     }
     if (node["runtimeShaders"]) {
-        project->setRuntimeShadersEnabled(YamlNumbers::as<bool>(node["runtimeShaders"]));
+        project->shaders().setRuntimeShadersEnabled(YamlNumbers::as<bool>(node["runtimeShaders"]));
     }
     if (node["mobilePbrTier"]) {
-        project->setMobilePbrTier(stringToPbrTier(node["mobilePbrTier"].as<std::string>()));
+        project->settings().setMobilePbrTier(stringToPbrTier(node["mobilePbrTier"].as<std::string>()));
     }
 
     // Backward compatibility: the compiler and job count used to live here before
@@ -4184,11 +4302,11 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
     }
 
     if (node["packNativeResources"].IsDefined()) {
-        project->setPackNativeResources(YamlNumbers::as<bool>(node["packNativeResources"]));
+        project->settings().setPackNativeResources(YamlNumbers::as<bool>(node["packNativeResources"]));
     }
 
     if (node["versionControlMetadata"].IsDefined()) {
-        project->setVersionControlMetadata(YamlNumbers::as<bool>(node["versionControlMetadata"]));
+        project->settings().setVersionControlMetadata(YamlNumbers::as<bool>(node["versionControlMetadata"]));
     }
     {
         VcsProjectSettings vcsSettings;
@@ -4199,14 +4317,14 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (vcsNode["lfs"]) vcsSettings.lfs = YamlNumbers::as<bool>(vcsNode["lfs"]);
             if (vcsNode["lockScenes"]) vcsSettings.lockScenes = YamlNumbers::as<bool>(vcsNode["lockScenes"]);
         }
-        project->setVcsProjectSettings(vcsSettings, false);
+        project->settings().setVcsProjectSettings(vcsSettings, false);
     }
 
     // S45 R18: the Sprite Atlas mode (enabled when absent)
     {
         const std::string mode = node["spriteAtlas"] && node["spriteAtlas"].IsMap() && node["spriteAtlas"]["mode"]
                                      ? node["spriteAtlas"]["mode"].as<std::string>("enabled") : std::string("enabled");
-        project->setSpriteAtlasMode(mode == "enabled_for_builds" || mode == "disabled" ? mode : "enabled");
+        project->settings().setSpriteAtlasMode(mode == "enabled_for_builds" || mode == "disabled" ? mode : "enabled");
     }
 
     // S25: label colours, saved searches of scope project
@@ -4241,7 +4359,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 layerNames[layer] = layerNode.second.as<std::string>();
             }
         }
-        project->setTagsAndLayers(tags, layerNames);
+        project->settings().setTagsAndLayers(tags, layerNames);
     }
 
     {
@@ -4259,7 +4377,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 sortingLayers.push_back({(int32_t)id, layerNode["name"].as<std::string>()});
             }
         }
-        project->setSortingLayers(sortingLayers);
+        project->settings().setSortingLayers(sortingLayers);
         int nextId = 0;
         if (node["sortingLayerNextId"] && YAML::convert<int>::decode(node["sortingLayerNextId"], nextId))
             SortingLayers::setNextId(nextId);
@@ -4274,7 +4392,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             axis = Vector3(editor::YamlNumbers::as<float>(node["transparencySortAxis"][0]), editor::YamlNumbers::as<float>(node["transparencySortAxis"][1]),
                            editor::YamlNumbers::as<float>(node["transparencySortAxis"][2]));
         }
-        project->setTransparencySort(mode, axis);
+        project->settings().setTransparencySort(mode, axis);
     }
 
     {
@@ -4306,7 +4424,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         if (ignoredNode && !isMap) {
             Out::warning("Ignoring ignoredLayerCollisions in project settings: not a map");
         }
-        project->setLayerCollisionMatrices(
+        project->settings().setLayerCollisionMatrices(
             decodeIgnoredPairs(isMap ? ignoredNode["physics"] : YAML::Node(), "physics"),
             decodeIgnoredPairs(isMap ? ignoredNode["physics2D"] : YAML::Node(), "physics2D"));
     }
@@ -4334,7 +4452,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         } else if (globalsNode && !globalsNode.IsNull()) {
             Out::error("Project Settings > Graphics > Shader Globals: shaderGlobals in project.yaml is not a list (ignored)");
         }
-        project->setShaderGlobals(globals);
+        project->shaders().setShaderGlobals(globals);
     }
 
     {
@@ -4348,7 +4466,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         } else if (physicsNode) {
             Out::warning("Ignoring physics3DWorld in project settings: not a map");
         }
-        project->setPhysics3DWorldSettings(world);
+        project->settings().setPhysics3DWorldSettings(world);
     }
 
     {
@@ -4361,14 +4479,27 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         } else if (queriesNode) {
             Out::warning("Ignoring physicsQueries in project settings: not a map");
         }
-        project->setPhysicsQuerySettings(queries);
+        project->settings().setPhysicsQuerySettings(queries);
+    }
+
+    {
+        // Project Settings > Physics 2D > New Scenes; missing: off
+        Physics2DNewSceneSettings newScenes;
+        const YAML::Node newScenesNode = node["physics2DNewScenes"];
+        if (newScenesNode && newScenesNode.IsMap()) {
+            if (newScenesNode["continuousChains"]) newScenes.continuousChains = YamlNumbers::as<bool>(newScenesNode["continuousChains"]);
+            if (newScenesNode["continuousPairs"]) newScenes.continuousPairs = YamlNumbers::as<bool>(newScenesNode["continuousPairs"]);
+        } else if (newScenesNode) {
+            Out::warning("Ignoring physics2DNewScenes in project settings: not a map");
+        }
+        project->settings().setPhysics2DNewSceneSettings(newScenes);
     }
 
 
     {
         // Player > Target Platforms; missing: all six (every project before it). Unknown names are
         // dropped, and a list left empty targets all six, each with a warning
-        uint8_t targets = Project::allTargetPlatforms;
+        uint8_t targets = ProjectSettings::allTargetPlatforms;
         // without an export map the key is missing: YAML::Node() is a defined null, read as "not a list"
         const YAML::Node targetsNode = node["export"] && node["export"].IsMap() ? node["export"]["targetPlatforms"]
                                                                                 : YAML::Node(YAML::NodeType::Undefined);
@@ -4378,7 +4509,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 const std::string name = entry.IsScalar() ? entry.as<std::string>() : std::string();
                 BuildPlatform platform;
                 if (parseBuildPlatform(name, platform)) {
-                    targets |= Project::targetPlatformBit(platform);
+                    targets |= ProjectSettings::targetPlatformBit(platform);
                 } else {
                     Out::warning("Project Settings > Player > Target Platforms: unknown platform '%s' in export.targetPlatforms (dropped)",
                                  entry.IsScalar() ? name.c_str() : "(not a name)");
@@ -4388,20 +4519,20 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         if (targetsNode && (!targetsNode.IsSequence() || targets == 0)) {
             Out::warning("Project Settings > Player > Target Platforms: export.targetPlatforms in project.yaml is %s: targeting all six platforms",
                          targetsNode.IsSequence() ? "empty" : "not a list");
-            targets = Project::allTargetPlatforms;
+            targets = ProjectSettings::allTargetPlatforms;
         }
-        project->setTargetPlatforms(targets);
+        project->settings().setTargetPlatforms(targets);
     }
 
     if (node["build"] && node["build"].IsMap() && node["build"]["engineLibrary"] && node["build"]["engineLibrary"].IsScalar()) {
         const std::string mode = node["build"]["engineLibrary"].as<std::string>();
-        project->setEngineLibrary(mode == "prebuilt" || mode == "local" ? mode : "auto");
+        project->settings().setEngineLibrary(mode == "prebuilt" || mode == "local" ? mode : "auto");
     }
 
     if (node["export"] && node["export"].IsMap()) {
         const YAML::Node& exportNode = node["export"];
 
-        ShaderOverrides& shaders = project->getShaderOverrides();
+        ShaderOverrides& shaders = project->shaders().getShaderOverrides();
         for (ShaderKey key : Stream::decodeShaderKeys(exportNode["shaderAdditions"])) shaders.additions.insert(key);
         for (ShaderKey key : Stream::decodeShaderKeys(exportNode["shaderExclusions"])) {
             shaders.exclusions.insert(key);
@@ -4410,21 +4541,36 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
         if (exportNode["sourceCode"] && exportNode["sourceCode"].IsMap()) {
             const YAML::Node& sourceCodeNode = exportNode["sourceCode"];
-            SourceCodeExportSettings& sourceCode = project->getSourceCodeExportSettings();
+            SourceCodeExportSettings& sourceCode = project->settings().getSourceCodeExportSettings();
             if (sourceCodeNode["graphicBackends"]) {
                 sourceCode.graphicBackends = decodeExportBackendSet(sourceCodeNode["graphicBackends"]);
                 sourceCode.graphicBackendsConfigured = true;
             }
         }
 
-        project->setDevelopmentBuild(exportNode["developmentBuild"] && exportNode["developmentBuild"].as<bool>());
-        project->setIncludeTests(exportNode["includeTests"] && exportNode["includeTests"].as<bool>());
+        project->settings().setDevelopmentBuild(exportNode["developmentBuild"] && exportNode["developmentBuild"].as<bool>());
+        project->settings().setIncludeTests(exportNode["includeTests"] && exportNode["includeTests"].as<bool>());
         if (exportNode["method"] && exportNode["method"].IsScalar()) {
             const std::string method = exportNode["method"].as<std::string>();
-            project->setBuildMethod(method == "prebuilt" || method == "compile" ? method : "auto");
+            project->settings().setBuildMethod(method == "prebuilt" || method == "compile" ? method : "auto");
         }
-        project->setPackContent(exportNode["pack"] && exportNode["pack"].as<bool>());
-        project->setStripEngineCode(!exportNode["stripEngineCode"] || exportNode["stripEngineCode"].as<bool>());
+        project->settings().setPackContent(exportNode["pack"] && exportNode["pack"].as<bool>());
+        project->settings().setStripEngineCode(!exportNode["stripEngineCode"] || exportNode["stripEngineCode"].as<bool>());
+        // every id as written, an unknown one too (the build and Project Settings say it is unknown)
+        std::vector<std::string> alwaysIncludeModules;
+        if (exportNode["alwaysIncludeModules"] && exportNode["alwaysIncludeModules"].IsSequence()) {
+            for (const YAML::Node& item : exportNode["alwaysIncludeModules"])
+                if (item.IsScalar()) alwaysIncludeModules.push_back(item.as<std::string>());
+        }
+        project->settings().setAlwaysIncludeModules(alwaysIncludeModules);
+        // absent: off, and Apply Updates At Next Start (every project before content-bundles)
+        project->settings().setProtectContent(exportNode["protectContent"] && YamlNumbers::as<bool>(exportNode["protectContent"]));
+        project->settings().setStripLuaLineNumbers(exportNode["stripLuaLineNumbers"] && YamlNumbers::as<bool>(exportNode["stripLuaLineNumbers"]));
+        {
+            const YAML::Node bundlesNode = exportNode["bundles"];
+            const YAML::Node applyNode = bundlesNode && bundlesNode.IsMap() ? bundlesNode["applyUpdates"] : YAML::Node(YAML::NodeType::Undefined);
+            project->settings().setBundleApplyUpdates(applyNode && applyNode.IsScalar() && applyNode.Scalar() == "when_mounted" ? "when_mounted" : "next_start");
+        }
         // build-size-tools R40: optional, none and warn by default; a row this editor cannot read is dropped
         std::vector<SizeBudgetRow> sizeBudgets;
         if (exportNode["sizeBudgets"] && exportNode["sizeBudgets"].IsSequence()) {
@@ -4438,15 +4584,15 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 if (sizebudget::fromJson(mcp::Json::array({row}), parsed, rowError)) sizeBudgets.push_back(parsed.front());
             }
         }
-        project->setSizeBudgets(sizeBudgets);
-        project->setSizeBudgetFail(exportNode["sizeBudgetAction"] && exportNode["sizeBudgetAction"].IsScalar() &&
+        project->settings().setSizeBudgets(sizeBudgets);
+        project->settings().setSizeBudgetFail(exportNode["sizeBudgetAction"] && exportNode["sizeBudgetAction"].IsScalar() &&
                                    exportNode["sizeBudgetAction"].as<std::string>() == "fail");
         // absent families are off; a negative or non-finite value is off too
         for (size_t f = 0; f < kModelFamilyCount; f++) {
             const YAML::Node budgetNode = exportNode["downloadBudgetMB"];
             const char* family = modelFamilyName((ModelFamily)f);
             const double megabytes = budgetNode && budgetNode.IsMap() ? decodeFiniteDouble(budgetNode[family], 0.0) : 0.0;
-            project->setDownloadBudgetMB((ModelFamily)f, std::max(0.0, megabytes));
+            project->settings().setDownloadBudgetMB((ModelFamily)f, std::max(0.0, megabytes));
         }
         {
             // S98 REQ-50: absent keys are Ship All Assets and empty lists
@@ -4460,12 +4606,12 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 for (const YAML::Node& item : list)
                     if (item.IsScalar() && !item.as<std::string>().empty()) globs.push_back(item.as<std::string>());
             }
-            project->setAssetStripping(stripping);
+            project->settings().setAssetStripping(stripping);
         }
 
         if (exportNode["desktop"] && exportNode["desktop"].IsMap()) {
             const YAML::Node& desktopNode = exportNode["desktop"];
-            DesktopExportSettings& desktop = project->getDesktopExportSettings();
+            DesktopExportSettings& desktop = project->settings().getDesktopExportSettings();
             if (desktopNode["graphicBackend"]) {
                 ShaderBackend backend;
                 if (ShaderPool::parseShaderBackend(desktopNode["graphicBackend"].as<std::string>(), backend)) {
@@ -4481,7 +4627,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         (node["presentation"]["defaultOrientation"] || node["presentation"]["allowedOrientations"]);
     if (node["presentation"] && node["presentation"].IsMap()) {
         const YAML::Node& presentationNode = node["presentation"];
-        PresentationSettings& presentation = project->getPresentationSettings();
+        PresentationSettings& presentation = project->settings().getPresentationSettings();
         if (presentationNode["defaultOrientation"]) {
             ScreenOrientation orientation;
             if (PlatformRules::parseOrientationName(presentationNode["defaultOrientation"].as<std::string>(), orientation)) {
@@ -4499,7 +4645,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["localization"] && node["localization"].IsMap()) {
         const YAML::Node& localizationNode = node["localization"];
-        LocalizationSettings& localization = project->getLocalizationSettings();
+        LocalizationSettings& localization = project->settings().getLocalizationSettings();
         localization = LocalizationSettings();
         if (localizationNode["languages"] && localizationNode["languages"].IsSequence()) {
             for (const YAML::Node& code : localizationNode["languages"]) {
@@ -4528,7 +4674,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
     }
 
     if (node["dialogue"] && node["dialogue"].IsMap()) {
-        DialogueSettings& dialogue = project->getDialogueSettings();
+        DialogueSettings& dialogue = project->settings().getDialogueSettings();
         dialogue = DialogueSettings();
         const YAML::Node dialogueNode = node["dialogue"];
         auto prefixes = [](const YAML::Node& list, std::vector<DialogueSettings::Prefix>& out) {
@@ -4562,17 +4708,18 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["application"] && node["application"].IsMap()) {
         const YAML::Node& applicationNode = node["application"];
-        ApplicationSettings& application = project->getApplicationSettings();
+        ApplicationSettings& application = project->settings().getApplicationSettings();
         if (applicationNode["name"]) application.name = applicationNode["name"].as<std::string>();
         if (applicationNode["identifier"]) application.identifier = applicationNode["identifier"].as<std::string>();
         if (applicationNode["version"]) application.version = applicationNode["version"].as<std::string>();
         if (applicationNode["build"]) application.build = std::max(1u, YamlNumbers::as<unsigned int>(applicationNode["build"]));
         if (applicationNode["allowInsecureHttp"].IsDefined()) application.allowInsecureHttp = YamlNumbers::as<bool>(applicationNode["allowInsecureHttp"]);
+        if (applicationNode["microphoneUsageDescription"]) application.microphoneUsageDescription = applicationNode["microphoneUsageDescription"].as<std::string>();
     }
 
     if (node["web"] && node["web"].IsMap()) {
         const YAML::Node& webNode = node["web"];
-        WebProjectSettings& web = project->getWebProjectSettings();
+        WebProjectSettings& web = project->settings().getWebProjectSettings();
         if (webNode["applicationName"]) web.applicationName = webNode["applicationName"].as<std::string>();
         if (webNode["favicon"]) web.favicon = webNode["favicon"].as<std::string>();
         if (webNode["customHtmlShell"]) web.customHtmlShell = webNode["customHtmlShell"].as<std::string>();
@@ -4585,7 +4732,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["linux"] && node["linux"].IsMap()) {
         const YAML::Node& linuxNode = node["linux"];
-        LinuxProjectSettings& linuxSettings = project->getLinuxProjectSettings();
+        LinuxProjectSettings& linuxSettings = project->settings().getLinuxProjectSettings();
         if (linuxNode["applicationName"]) linuxSettings.applicationName = linuxNode["applicationName"].as<std::string>();
         if (linuxNode["comment"]) linuxSettings.comment = linuxNode["comment"].as<std::string>();
         if (linuxNode["categories"]) linuxSettings.categories = linuxNode["categories"].as<std::string>();
@@ -4593,16 +4740,32 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["windows"] && node["windows"].IsMap()) {
         const YAML::Node& windowsNode = node["windows"];
-        WindowsProjectSettings& windows = project->getWindowsProjectSettings();
+        WindowsProjectSettings& windows = project->settings().getWindowsProjectSettings();
         if (windowsNode["productName"]) windows.productName = windowsNode["productName"].as<std::string>();
         if (windowsNode["companyName"]) windows.companyName = windowsNode["companyName"].as<std::string>();
         if (windowsNode["fileVersion"]) windows.fileVersion = windowsNode["fileVersion"].as<std::string>();
         if (windowsNode["productVersion"]) windows.productVersion = windowsNode["productVersion"].as<std::string>();
+        // (absent in a project older than Code Signing: off)
+        windows.signing = WindowsCodeSigning();
+        if (windowsNode["signing"] && windowsNode["signing"].IsMap()) {
+            const YAML::Node& signingNode = windowsNode["signing"];
+            WindowsCodeSigning& signing = windows.signing;
+            if (signingNode["enabled"].IsDefined()) signing.enabled = YamlNumbers::as<bool>(signingNode["enabled"]);
+            if (signingNode["method"]) signing.method = signingNode["method"].as<std::string>();
+            if (signingNode["certificate"]) signing.certificate = signingNode["certificate"].as<std::string>();
+            if (signingNode["passwordEnv"]) signing.passwordEnv = signingNode["passwordEnv"].as<std::string>();
+            if (signingNode["endpoint"]) signing.endpoint = signingNode["endpoint"].as<std::string>();
+            if (signingNode["accountName"]) signing.accountName = signingNode["accountName"].as<std::string>();
+            if (signingNode["certificateProfile"]) signing.certificateProfile = signingNode["certificateProfile"].as<std::string>();
+            if (signingNode["timestampUrl"]) signing.timestampUrl = signingNode["timestampUrl"].as<std::string>();
+            if (signingNode["description"]) signing.description = signingNode["description"].as<std::string>();
+            if (signingNode["descriptionUrl"]) signing.descriptionUrl = signingNode["descriptionUrl"].as<std::string>();
+        }
     }
 
     if (node["macos"] && node["macos"].IsMap()) {
         const YAML::Node& macOSNode = node["macos"];
-        MacOSProjectSettings& macOS = project->getMacOSProjectSettings();
+        MacOSProjectSettings& macOS = project->settings().getMacOSProjectSettings();
         if (macOSNode["applicationName"]) macOS.applicationName = macOSNode["applicationName"].as<std::string>();
         if (macOSNode["bundleIdentifier"]) macOS.bundleIdentifier = macOSNode["bundleIdentifier"].as<std::string>();
         if (macOSNode["versionName"]) macOS.versionName = macOSNode["versionName"].as<std::string>();
@@ -4613,12 +4776,12 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         macOS.frameworks = decodeStringList(macOSNode["frameworks"]);
     }
 
-    project->setApplePrivacy(node["apple"] && node["apple"].IsMap() ? decodeApplePrivacy(node["apple"]["privacy"])
+    project->settings().setApplePrivacy(node["apple"] && node["apple"].IsMap() ? decodeApplePrivacy(node["apple"]["privacy"])
                                                                     : ApplePrivacy::Manifest());
 
     if (node["ios"] && node["ios"].IsMap()) {
         const YAML::Node& iosNode = node["ios"];
-        IOSProjectSettings& ios = project->getIOSProjectSettings();
+        IOSProjectSettings& ios = project->settings().getIOSProjectSettings();
         if (iosNode["applicationName"]) ios.applicationName = iosNode["applicationName"].as<std::string>();
         if (iosNode["bundleIdentifier"]) ios.bundleIdentifier = iosNode["bundleIdentifier"].as<std::string>();
         if (iosNode["versionName"]) ios.versionName = iosNode["versionName"].as<std::string>();
@@ -4663,7 +4826,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["android"] && node["android"].IsMap()) {
         const YAML::Node& androidNode = node["android"];
-        AndroidProjectSettings& android = project->getAndroidProjectSettings();
+        AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
 
         if (androidNode["applicationName"]) android.applicationName = androidNode["applicationName"].as<std::string>();
         if (androidNode["packageName"]) android.packageName = androidNode["packageName"].as<std::string>();
@@ -4678,7 +4841,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         // Resolution and Presentation), unless the project already has it; written back as
         // presentation on the next save
         if (androidNode["orientation"] && !hasPresentationOrientation) {
-            migrateAndroidOrientation(androidNode["orientation"].as<std::string>(), project->getPresentationSettings());
+            migrateAndroidOrientation(androidNode["orientation"].as<std::string>(), project->settings().getPresentationSettings());
         }
 
         if (androidNode["architectures"] && androidNode["architectures"].IsMap()) {
@@ -4710,6 +4873,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         }
         if (androidNode["allowBackup"].IsDefined()) android.allowBackup = YamlNumbers::as<bool>(androidNode["allowBackup"]);
         if (androidNode["fullscreen"].IsDefined()) android.fullscreen = YamlNumbers::as<bool>(androidNode["fullscreen"]);
+        if (androidNode["endProcessOnQuit"].IsDefined()) android.endProcessOnQuit = YamlNumbers::as<bool>(androidNode["endProcessOnQuit"]);
         // android.keepScreenOn is dropped: exported games always kept the screen on (the native
         // window flag), which presentation.keepScreenOn (default true) keeps doing
         if (androidNode["packageFormat"]) {
@@ -4723,11 +4887,18 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (androidNode["keystore"]["alias"]) android.keystoreAlias = androidNode["keystore"]["alias"].as<std::string>();
         }
         if (androidNode["debugPackageSuffix"]) android.debugPackageSuffix = androidNode["debugPackageSuffix"].as<std::string>();
+        if (androidNode["debugSymbols"]) {
+            // full, symbol_table or none; anything else builds as full, which keeps every symbol Play can read
+            const std::string level = androidNode["debugSymbols"].as<std::string>();
+            if (androidnative::isDebugSymbolsLevel(level)) android.debugSymbols = level;
+            else Out::warning("project.yaml: android.debugSymbols '%s' is not full, symbol_table or none: full is used", level.c_str());
+        }
         android.gradleDependencies = decodeStringList(androidNode["gradleDependencies"]);
         android.gradleRepositories = decodeStringList(androidNode["gradleRepositories"]);
         android.gradleProperties = decodeStringList(androidNode["gradleProperties"]);
         android.gradlePlugins = decodeStringList(androidNode["gradlePlugins"]);
         android.extraPermissions = decodeStringList(androidNode["extraPermissions"]);
+        android.allowedSigningCertificates = decodeStringList(androidNode["allowedSigningCertificates"]);
         if (androidNode["manifestXml"]) android.manifestXml = androidNode["manifestXml"].as<std::string>();
         if (androidNode["manifestApplicationXml"]) android.manifestApplicationXml = androidNode["manifestApplicationXml"].as<std::string>();
     }
@@ -4743,7 +4914,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 }
             }
         }
-        project->setNativePluginValues(pluginValues);
+        project->settings().setNativePluginValues(pluginValues);
     }
 
     if (node["startSceneId"]) {
@@ -4752,7 +4923,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
     if (node["loading"]) {
         const YAML::Node loadingNode = node["loading"];
-        LoadingSettings& loading = project->getLoadingSettings();
+        LoadingSettings& loading = project->settings().getLoadingSettings();
         if (loadingNode["sceneId"]) loading.sceneId = YamlNumbers::as<uint32_t>(loadingNode["sceneId"]);
         loading.delay = std::max(0.0f, decodeFinite(loadingNode["delay"], loading.delay));
         loading.timeout = std::max(0.0f, decodeFinite(loadingNode["timeout"], loading.timeout));
@@ -4776,9 +4947,11 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             threading.webPumpBudgetMs = std::max(0.5f, std::min(50.0f, decodeFinite(threadingNode["webPumpBudgetMs"], threading.webPumpBudgetMs)));
             if (threadingNode["webMultithreaded"]) threading.webMultithreaded = YamlNumbers::as<bool>(threadingNode["webMultithreaded"]);
         }
-        project->setThreadingSettings(threading);
+        project->settings().setThreadingSettings(threading);
         // missing: 0, the platform's default
-        project->setParticleWorldBudget(node["particleWorldBudget"] ? std::min(YamlNumbers::as<unsigned int>(node["particleWorldBudget"]), Project::maxParticleWorldBudget) : 0u);
+        project->settings().setParticleWorldBudget(node["particleWorldBudget"] ? std::min(YamlNumbers::as<unsigned int>(node["particleWorldBudget"]), ProjectSettings::maxParticleWorldBudget) : 0u);
+        // missing: the default pool (setMaxDecals clamps to 1..4096)
+        project->settings().setMaxDecals(node["maxDecals"] ? YamlNumbers::as<unsigned int>(node["maxDecals"]) : ProjectSettings::defaultMaxDecals);
         ParticleQaSettings particleQa;
         if (node["particleQa"] && node["particleQa"].IsMap()) {
             const YAML::Node qaNode = node["particleQa"];
@@ -4788,7 +4961,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 else particleQa.*field.whole = std::clamp(YamlNumbers::as<int>(qaNode[field.yaml]), (int)field.minimum, (int)field.maximum);
             }
         }
-        project->setParticleQaSettings(particleQa);
+        project->settings().setParticleQaSettings(particleQa);
         procmat::ProcMatQaSettings procMatQa;
         if (node["proceduralMaterialQa"] && node["proceduralMaterialQa"].IsMap()) {
             const YAML::Node qaNode = node["proceduralMaterialQa"];
@@ -4798,7 +4971,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 else procMatQa.*field.whole = std::clamp(YamlNumbers::as<int>(qaNode[field.yaml]), (int)field.minimum, (int)field.maximum);
             }
         }
-        project->setProcMatQaSettings(procMatQa);
+        project->settings().setProcMatQaSettings(procMatQa);
         vfxedit::VfxQaSettings vfxQa;
         if (node["vfxQa"] && node["vfxQa"].IsMap()) {
             const YAML::Node qaNode = node["vfxQa"];
@@ -4808,9 +4981,9 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 else vfxQa.*field.whole = std::clamp(YamlNumbers::as<int>(qaNode[field.yaml]), (int)field.minimum, (int)field.maximum);
             }
         }
-        project->setVfxQaSettings(vfxQa);
+        project->settings().setVfxQaSettings(vfxQa);
         const bool vfxSettings = node["visualEffects"] && node["visualEffects"].IsMap() && node["visualEffects"]["reduceFlashing"];
-        project->setVfxReduceFlashing(vfxSettings ? YamlNumbers::as<float>(node["visualEffects"]["reduceFlashing"]) : Project::defaultVfxReduceFlashing);
+        project->settings().setVfxReduceFlashing(vfxSettings ? YamlNumbers::as<float>(node["visualEffects"]["reduceFlashing"]) : ProjectSettings::defaultVfxReduceFlashing);
     }
 
     {
@@ -4821,7 +4994,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             reflect::decode(reflect::shaderCreationStruct(), node["shaderCreation"], &shaderCreation, ctx);
             shaderCreation.clamp();
         }
-        project->setShaderCreationSettings(shaderCreation);
+        project->shaders().setShaderCreationSettings(shaderCreation);
     }
 
     {
@@ -4833,19 +5006,19 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             saveGame.clamp();
         }
         // a project without the node (older ones) gets the defaults
-        project->setSaveGameSettings(saveGame);
+        project->settings().setSaveGameSettings(saveGame);
     }
 
-    project->setNavigationSettings(decodeNavigationProjectSettings(node["navigation"]));
-    project->setVoxelSettings(decodeVoxelProjectSettings(node["voxel"]));
+    project->settings().setNavigationSettings(decodeNavigationProjectSettings(node["navigation"]));
+    project->settings().setVoxelSettings(decodeVoxelProjectSettings(node["voxel"]));
 
     {
         TextureProjectSettings textureSettings;
         decodeTextureProjectSettings(node["texture"], textureSettings);
-        project->setTextureSettings(textureSettings);
+        project->settings().setTextureSettings(textureSettings);
         ModelProjectSettings modelSettings;
         decodeModelProjectSettings(node["mesh"], modelSettings);
-        project->setModelSettings(modelSettings);
+        project->models().setModelSettings(modelSettings);
         AudioSettings audio;
         if (node["audio"] && node["audio"].IsMap()) {
             const YAML::Node audioNode = node["audio"];
@@ -4875,9 +5048,24 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (audioNode["truePeakCeilingDbtp"]) audio.truePeakCeilingDbtp = YamlNumbers::as<float>(audioNode["truePeakCeilingDbtp"]);
             if (audioNode["outputStage"]) audio.outputStage = audioNode["outputStage"].as<std::string>();
             if (audioNode["iosSessionCategory"]) audio.iosSessionCategory = audioNode["iosSessionCategory"].as<std::string>();
+            // a value that does not read keeps the built-in default, reported (a later editor's value)
+            if (audioNode["importDefaults"] && audioNode["importDefaults"].IsMap()) {
+                for (const auto& platformEntry : audioNode["importDefaults"]) {
+                    AudioPlatform platform;
+                    if (!audioPlatformFromName(platformEntry.first.as<std::string>(""), platform) || !platformEntry.second.IsMap()) continue;
+                    for (const std::string& key : audioCookKeys()) {
+                        const YAML::Node value = platformEntry.second[audioCookCamelKey(key)];
+                        std::string reason;
+                        if (value && (!value.IsScalar() || !setAudioCookValue(audio.importDefaults[(size_t)platform], key, value.Scalar(), reason))) {
+                            Log::warn("project.yaml audio.importDefaults.%s.%s: %s", audioPlatformName(platform), audioCookCamelKey(key).c_str(),
+                                      reason.empty() ? "not a scalar" : reason.c_str());
+                        }
+                    }
+                }
+            }
         }
         // also without a node: a project opened after another one does not keep its mixer
-        project->setAudioSettings(audio);
+        project->settings().setAudioSettings(audio);
     }
 
     // Project Settings > Debug by its reflection table; a value that does not read keeps its
@@ -4893,13 +5081,13 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             });
         }
         // a project without the node (older ones) gets the defaults
-        project->setDebugSettings(debug);
+        project->settings().setDebugSettings(debug);
     }
 
     // Project Settings > Title Art; older projects have no node and take the defaults
     {
         std::vector<std::string> warnings;
-        project->setTitleArtSettings(TitleArtProjectSettings::decode(node["titleArt"], &warnings));
+        project->settings().setTitleArtSettings(TitleArtProjectSettings::decode(node["titleArt"], &warnings));
         for (const std::string& warning : warnings) Out::warning("Ignoring %s in project settings", warning.c_str());
     }
 
@@ -4909,23 +5097,27 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             // {path, guid}, or a plain path from an older file
             fs::path path = pathNode.IsMap() ? fs::path(pathNode["path"].as<std::string>("")) : fs::path(pathNode.as<std::string>());
             const std::string guid = pathNode.IsMap() && pathNode["guid"] ? pathNode["guid"].as<std::string>() : std::string();
-            fs::path resolved = project->resolvePrefabPath(guid, path);
+            fs::path resolved = project->prefabs().resolvePrefabPath(guid, path);
             prefabPaths.push_back(resolved.empty() ? path : resolved);
         }
-        project->setStandalonePrefabs(std::move(prefabPaths));
+        project->prefabs().setStandalonePrefabs(std::move(prefabPaths));
     }
 
     if (workspace.hasTerrainEditorSettings()) {
-        project->setTerrainEditorSettings(workspace.getTerrainEditorSettings());
+        project->settings().setTerrainEditorSettings(workspace.getTerrainEditorSettings());
     }
-    project->getPhysicsPlacementSettings() = workspace.getPhysicsPlacementSettings();
-    project->getSpriteNormalsSettings() = workspace.getSpriteNormalsSettings();
+    project->settings().getPhysicsPlacementSettings() = workspace.getPhysicsPlacementSettings();
+    project->settings().getSpriteNormalsSettings() = workspace.getSpriteNormalsSettings();
 
-    project->setSimulateTouch(workspace.isSimulateTouch());
+    project->settings().setSimulateTouch(workspace.isSimulateTouch());
     // an unknown name (a newer editor's) leaves it on Auto
-    if (!project->setInputSchemeOverride(workspace.getInputScheme()))
-        project->setInputSchemeOverride("auto");
-    project->setCustomResolutions(workspace.getCustomResolutions());
+    if (!project->settings().setInputSchemeOverride(workspace.getInputScheme()))
+        project->settings().setInputSchemeOverride("auto");
+    project->settings().setCustomResolutions(workspace.getCustomResolutions());
+
+    // the scenes below read their sprites' sheets (the frame names): through this project's
+    // import cache, not the textures' single frame (#1015)
+    project->provideImportedSheets();
 
     // Which scenes are open is a per-user choice, so the tab list decides it. With no
     // workspace yet, the first scene opens, as it does for a fresh clone.
@@ -4941,6 +5133,38 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         }
     }
 
+    // the workspace's view of a scene file: display settings, the Scene view's state and its camera
+    const auto applySceneState = [&workspace](SceneProject& loadedScene, const std::string& relStr) {
+        const Workspace::SceneState* state = workspace.getSceneState(relStr);
+        if (!state) {
+            return;
+        }
+        if (state->hasDisplaySettings) {
+            loadedScene.displaySettings = state->displaySettings;
+        }
+        // the Scene view's own state (S26): applied once the camera below is in place
+        loadedScene.viewState = state->viewState;
+        if (!state->editorCamera.IsDefined()) {
+            return;
+        }
+
+        loadedScene.editorCameraState = YAML::Clone(state->editorCamera);
+        Camera* editorCam = loadedScene.sceneRender ? loadedScene.sceneRender->getCamera() : nullptr;
+        if (!editorCam) {
+            return;
+        }
+
+        float zoom = 0.0f;
+        float walkSpeedOffset = 0.0f;
+        Stream::decodeEditorCamera(editorCam, state->editorCamera, zoom, walkSpeedOffset);
+        if ((loadedScene.sceneType == SceneType::SCENE_2D || loadedScene.sceneType == SceneType::SCENE_UI) && zoom > 0.0f) {
+            static_cast<SceneRender2D*>(loadedScene.sceneRender)->setZoom(zoom);
+        }
+        if (loadedScene.sceneType == SceneType::SCENE_3D) {
+            static_cast<SceneRender3D*>(loadedScene.sceneRender)->setWalkSpeedOffset(walkSpeedOffset);
+        }
+    };
+
     bool isFirstScene = true;
     size_t listPosition = 0;
     std::unordered_set<std::string> listedFiles;
@@ -4950,7 +5174,8 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 continue;
             }
 
-            std::string relStr = sceneNode["filepath"].as<std::string>();
+            // with '/' whatever wrote it: an older Windows editor wrote backslashes (FileUtils::portablePath)
+            std::string relStr = portablePath(sceneNode["filepath"].as<std::string>());
             const size_t position = listPosition++;
             // S04: a scene file moved since is found by its GUID
             if (sceneNode["filepathGuid"] && !fs::exists(project->getProjectPath() / relStr)) {
@@ -4994,39 +5219,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
                 continue;
             }
 
-            const Workspace::SceneState* state = workspace.getSceneState(relStr);
-            if (!state) {
-                continue;
-            }
-
-            SceneProject& loadedScene = scenes.back();
-            if (state->hasDisplaySettings) {
-                loadedScene.displaySettings = state->displaySettings;
-            }
-            // the Scene view's own state (S26): applied once the camera below is in place
-            loadedScene.viewState = state->viewState;
-            if (!state->editorCamera.IsDefined()) {
-                continue;
-            }
-
-            loadedScene.editorCameraState = YAML::Clone(state->editorCamera);
-            if (!loadedScene.sceneRender) {
-                continue;
-            }
-            Camera* editorCam = loadedScene.sceneRender->getCamera();
-            if (!editorCam) {
-                continue;
-            }
-
-            float zoom = 0.0f;
-            float walkSpeedOffset = 0.0f;
-            Stream::decodeEditorCamera(editorCam, state->editorCamera, zoom, walkSpeedOffset);
-            if ((loadedScene.sceneType == SceneType::SCENE_2D || loadedScene.sceneType == SceneType::SCENE_UI) && zoom > 0.0f) {
-                static_cast<SceneRender2D*>(loadedScene.sceneRender)->setZoom(zoom);
-            }
-            if (loadedScene.sceneType == SceneType::SCENE_3D) {
-                static_cast<SceneRender3D*>(loadedScene.sceneRender)->setWalkSpeedOffset(walkSpeedOffset);
-            }
+            applySceneState(scenes.back(), relStr);
         }
     }
 
@@ -5046,6 +5239,7 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
             if (project->loadScene(scenePath, true, true, true)) {
                 if (SceneProject* opened = project->getScene(project->findSceneByPath(scenePath))) {
                     opened->inBuild = false;
+                    applySceneState(*opened, tab.filepath);
                 }
             }
         }
@@ -5064,10 +5258,14 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
 
 YAML::Node editor::Stream::encodePlaySnapshot(const Project* project, const SceneProject* sceneProject) {
     reflect::PlaySnapshotEncodeScope snapshot;
-    return encodeSceneProject(project, sceneProject);
+    YAML::Node root = encodeSceneProject(project, sceneProject);
+    // Debug View belongs to the editor session. It can change from Lua in Play,
+    // so keep the original alongside the snapshot and out of the scene file.
+    root["editSSAODebug"] = sceneProject->scene->isSSAODebug();
+    return root;
 }
 
-YAML::Node editor::Stream::encodeSceneProject(const Project* project, const SceneProject* sceneProject) {
+YAML::Node editor::Stream::encodeSceneProject(const Project* project, const SceneProject* sceneProject, PlainObjects* later) {
     StoredLayoutScope storedLayout(sceneProject->scene);
     // a scene file: without the values loading computes (S29 R20)
     reflect::DocumentEncodeScope document;
@@ -5101,6 +5299,19 @@ YAML::Node editor::Stream::encodeSceneProject(const Project* project, const Scen
             childScenesNode.push_back(childSceneNode);
         }
         root["childScenes"] = childScenesNode;
+    }
+
+    // content-bundles R48: only a scene that lists String Tables has the keys, so a scene saved
+    // before them saves as it was
+    if (!sceneProject->stringTables.empty()) {
+        YAML::Node pathsNode(YAML::NodeType::Sequence);
+        YAML::Node guidsNode(YAML::NodeType::Sequence);
+        for (const AssetRef& table : sceneProject->stringTables) {
+            pathsNode.push_back(table.path);
+            guidsNode.push_back(table.guid.isNull() ? std::string() : table.guid.str());
+        }
+        root["stringTables"] = pathsNode;
+        root["stringTablesGuid"] = guidsNode;
     }
 
     if (!sceneProject->cppScripts.empty()) {
@@ -5159,13 +5370,14 @@ YAML::Node editor::Stream::encodeSceneProject(const Project* project, const Scen
     // Every GameObject of the scene goes into the node, or nothing does: a save (or an autosave,
     // a Play snapshot) that would lose one fails, naming them, and the file stays as it was
     SavedEntitiesCheck check(sceneProject);
+    const SceneEncodeIndex index(project, sceneProject, later);
     YAML::Node entitiesNode;
     for (Entity entity : sceneProject->entities) {
         // Skip prefab children (they are stored in the prefab file)
         if (project) {
-            fs::path prefabPath = project->findPrefabPathFor(sceneProject->id, entity);
+            fs::path prefabPath = SceneEncodeIndex::prefabPathFor(project, sceneProject, entity);
             if (!prefabPath.empty()) {
-                const Prefab* prefab = project->getPrefab(prefabPath);
+                const Prefab* prefab = project->prefabs().getPrefab(prefabPath);
                 if (prefab && prefab->getRootEntity(sceneProject->id, entity) != entity) {
                     continue;
                 }
@@ -5232,7 +5444,7 @@ std::vector<Entity> editor::Stream::SavedEntitiesCheck::leftOut(const Project* p
         // An instance whose root is in the file holds its members, a nested instance's root
         // among them: as deep as the nesting goes
         std::vector<const Prefab::Instance*> instances;
-        for (const auto& [path, prefab] : project->getPrefabs(sceneProject->id)) {
+        for (const auto& [path, prefab] : project->prefabs().getPrefabs(sceneProject->id)) {
             auto it = prefab->instances.find(sceneProject->id);
             if (it != prefab->instances.end()) {
                 for (const Prefab::Instance& instance : it->second) {
@@ -5365,6 +5577,18 @@ void editor::Stream::decodeSceneProject(SceneProject* sceneProject, const YAML::
         }
     }
 
+    // absent (every scene before content-bundles R48): none
+    sceneProject->stringTables.clear();
+    if (node["stringTables"] && node["stringTables"].IsSequence()) {
+        const YAML::Node guids = node["stringTablesGuid"];
+        for (size_t i = 0; i < node["stringTables"].size(); i++) {
+            const YAML::Node pathNode = node["stringTables"][i];
+            if (!pathNode.IsScalar() || pathNode.Scalar().empty()) continue;
+            const bool hasGuid = guids && guids.IsSequence() && i < guids.size() && guids[i].IsScalar();
+            sceneProject->stringTables.emplace_back(pathNode.Scalar(), hasGuid ? Guid::parse(guids[i].Scalar()) : Guid());
+        }
+    }
+
     decodeSceneCppScripts(sceneProject, node);
 
     sceneProject->prefabs.clear();
@@ -5447,9 +5671,25 @@ void collectSerializedEntities(const YAML::Node& entityNode, std::unordered_set<
 }
 
 void editor::Stream::decodeSceneProjectEntities(Project* project, SceneProject* sceneProject, const YAML::Node& node, Entity reservedBelow){
+    beginSceneProjectEntities(sceneProject, node, reservedBelow);
+    // the file holds no world values: computed once every GameObject (and Prefab instance) is in
+    WorldTransformScope worldTransforms(sceneProject->scene);
+    try {
+        for (const auto& entityNode : node["entities"]){
+            decodeSceneProjectEntity(project, sceneProject, entityNode);
+        }
+    } catch (...) {
+        sceneProject->reservedEntityIds.clear();
+        throw;
+    }
+    endSceneProjectEntities(sceneProject);
+}
+
+void editor::Stream::beginSceneProjectEntities(SceneProject* sceneProject, const YAML::Node& node, Entity reservedBelow){
     sceneProject->entities.clear();
     sceneProject->selectedEntities.clear();
     sceneProject->missingPrefabs.clear();
+    sceneProject->keptEntityIds.clear();
     sceneProject->prefabRefsChanged = false;
 
     auto entitiesNode = node["entities"];
@@ -5476,18 +5716,29 @@ void editor::Stream::decodeSceneProjectEntities(Project* project, SceneProject* 
     }
     sceneProject->scene->setLastEntity(lastEntity);
     sceneProject->reservedEntityIds = std::move(serialized);
+}
 
-    // the file holds no world values: computed once every GameObject (and Prefab instance) is in
-    WorldTransformScope worldTransforms(sceneProject->scene);
-    try {
-        for (const auto& entityNode : entitiesNode){
-            decodeEntity(entityNode, sceneProject->scene, &sceneProject->entities, project, sceneProject);
-        }
-    } catch (...) {
-        sceneProject->reservedEntityIds.clear();
-        throw;
-    }
+void editor::Stream::decodeSceneProjectEntity(Project* project, SceneProject* sceneProject, const YAML::Node& entityNode){
+    decodeEntity(entityNode, sceneProject->scene, &sceneProject->entities, project, sceneProject);
+}
+
+void editor::Stream::endSceneProjectEntities(SceneProject* sceneProject){
     sceneProject->reservedEntityIds.clear();
+
+    // Building a prefab instance over its prefab changes sizes and positions as an edit would, which
+    // asks the next layout to turn them back into anchor offsets under whatever canvas lays it out
+    // first. An instance root's placement is in the file in full (PREFABS.md, default overrides), and a
+    // stretched element's size and position only follow its anchors: their offsets are the file's
+    // (#997: a size saved for a landscape UI stayed one in a portrait Play, and a save wrote it). A
+    // member moved through a position override still takes its offsets from that position.
+    auto layouts = sceneProject->scene->getComponentArray<RectTransformComponent>();
+    for (size_t i = 0; i < layouts->size(); i++) {
+        RectTransformComponent& layout = layouts->getComponentFromIndex(i);
+        const bool stretched = layout.anchorPointLeft != layout.anchorPointRight && layout.anchorPointTop != layout.anchorPointBottom;
+        if (layout.needUpdateAnchorOffsets && (stretched || sceneProject->scene->findComponent<PrefabComponent>(layouts->getEntity(i)))) {
+            layout.needUpdateAnchorOffsets = false;
+        }
+    }
 
     CameraTextureLink::resolve(sceneProject->scene);
     reportUnknownSortingLayers(sceneProject->scene);
@@ -5644,6 +5895,23 @@ YAML::Node editor::Stream::encodeScene(Scene* scene) {
             sceneNode["bakeBounceSamples"] = scene->getBakeBounceSamples();
         if (scene->getBakeDepthTileSize() != defaults.bakeDepthTileSize)
             sceneNode["bakeDepthTileSize"] = scene->getBakeDepthTileSize();
+        // docs/specs/baked-probes-and-indirect.md R59: the same way
+        if (scene->getBakeIndirect() != defaults.bakeIndirect)
+            sceneNode["bakeIndirect"] = YamlNumbers::text(scene->getBakeIndirect());
+        if (scene->getBakeIndirectBounces() != defaults.bakeIndirectBounces)
+            sceneNode["bakeIndirectBounces"] = scene->getBakeIndirectBounces();
+        if (scene->getBakeSkySamples() != defaults.bakeSkySamples)
+            sceneNode["bakeSkySamples"] = scene->getBakeSkySamples();
+        if (scene->getBakeIndirectResolution() != defaults.bakeIndirectResolution)
+            sceneNode["bakeIndirectResolution"] = YamlNumbers::text(scene->getBakeIndirectResolution());
+        if (scene->getBakeLightProbes() != defaults.bakeLightProbes)
+            sceneNode["bakeLightProbes"] = bakedlighting::lightProbeBakeModeName((LightProbeBakeMode)scene->getBakeLightProbes());
+        if (scene->getBakeProbeSpacing() != defaults.bakeProbeSpacing)
+            sceneNode["bakeProbeSpacing"] = YamlNumbers::text(scene->getBakeProbeSpacing());
+        if (scene->getBakeMaxProbes() != defaults.bakeMaxProbes)
+            sceneNode["bakeMaxProbes"] = scene->getBakeMaxProbes();
+        if (scene->getBakeReflectionBounces() != defaults.bakeReflectionBounces)
+            sceneNode["bakeReflectionBounces"] = scene->getBakeReflectionBounces();
     }
     sceneNode["lightState"] = lightStateToString(scene->getLightState());
     sceneNode["globalIlluminationIntensity"] = scene->getGlobalIlluminationIntensity();
@@ -5693,6 +5961,20 @@ YAML::Node editor::Stream::encodeScene(Scene* scene) {
     sceneNode["ssaoRadius"] = scene->getSSAORadius();
     sceneNode["ssaoIntensity"] = scene->getSSAOIntensity();
     sceneNode["ssaoBias"] = scene->getSSAOBias();
+    // Older scenes keep exactly their four keys. Remember inactive choices on a method switch.
+    {
+        const SceneSettings defaults;
+        if (scene->getSSAOMethod() != defaults.ssaoMethod)
+            sceneNode["ssaoMethod"] = StreamSchema::ssaoMethod().toString(scene->getSSAOMethod());
+        if (scene->getSSAOQuality() != defaults.ssaoQuality)
+            sceneNode["ssaoQuality"] = StreamSchema::ssaoQuality().toString(scene->getSSAOQuality());
+        if (scene->getSSAOCombine() != defaults.ssaoCombine)
+            sceneNode["ssaoCombine"] = StreamSchema::ssaoCombine().toString(scene->getSSAOCombine());
+        if (scene->isSSAOBentNormals()) sceneNode["ssaoBentNormals"] = true;
+        if (scene->isSSAOTemporal()) sceneNode["ssaoTemporal"] = true;
+        if (scene->isSSAOHalfResolution()) sceneNode["ssaoHalfResolution"] = true;
+        if (scene->isSSAODepthPyramid()) sceneNode["ssaoDepthPyramid"] = true;
+    }
     sceneNode["ssrEnabled"] = scene->isSSREnabled();
     sceneNode["ssrMaxDistance"] = scene->getSSRMaxDistance();
     sceneNode["ssrThickness"] = scene->getSSRThickness();
@@ -5849,6 +6131,19 @@ Scene* editor::Stream::decodeScene(Scene* scene, const YAML::Node& node) {
     scene->setBakeBounceChannels(node["bakeBounceChannels"] ? YamlNumbers::as<int>(node["bakeBounceChannels"]) : planarDefaults.bakeBounceChannels);
     scene->setBakeBounceSamples(node["bakeBounceSamples"] ? YamlNumbers::as<int>(node["bakeBounceSamples"]) : planarDefaults.bakeBounceSamples);
     scene->setBakeDepthTileSize(node["bakeDepthTileSize"] ? YamlNumbers::as<int>(node["bakeDepthTileSize"]) : planarDefaults.bakeDepthTileSize);
+    scene->setBakeIndirect(node["bakeIndirect"] ? YamlNumbers::as<bool>(node["bakeIndirect"]) : planarDefaults.bakeIndirect);
+    scene->setBakeIndirectBounces(node["bakeIndirectBounces"] ? YamlNumbers::as<int>(node["bakeIndirectBounces"]) : planarDefaults.bakeIndirectBounces);
+    scene->setBakeSkySamples(node["bakeSkySamples"] ? YamlNumbers::as<int>(node["bakeSkySamples"]) : planarDefaults.bakeSkySamples);
+    scene->setBakeIndirectResolution(decodeFinite(node["bakeIndirectResolution"], planarDefaults.bakeIndirectResolution));
+    {
+        LightProbeBakeMode probes = (LightProbeBakeMode)planarDefaults.bakeLightProbes;
+        if (node["bakeLightProbes"] && !bakedlighting::lightProbeBakeModeFromName(node["bakeLightProbes"].as<std::string>(), probes))
+            probes = (LightProbeBakeMode)planarDefaults.bakeLightProbes;
+        scene->setBakeLightProbes((int)probes);
+    }
+    scene->setBakeProbeSpacing(decodeFinite(node["bakeProbeSpacing"], planarDefaults.bakeProbeSpacing));
+    scene->setBakeMaxProbes(node["bakeMaxProbes"] ? YamlNumbers::as<int>(node["bakeMaxProbes"]) : planarDefaults.bakeMaxProbes);
+    scene->setBakeReflectionBounces(node["bakeReflectionBounces"] ? YamlNumbers::as<int>(node["bakeReflectionBounces"]) : planarDefaults.bakeReflectionBounces);
 
     if (node["lightState"]) {
         scene->setLightState(decodeEnum(node, "lightState", StreamSchema::lightState()));
@@ -5903,17 +6198,27 @@ Scene* editor::Stream::decodeScene(Scene* scene, const YAML::Node& node) {
         scene->setShadow2DQuality(decodeEnum(node, "shadow2DQuality", StreamSchema::shadowQuality()));
     }
 
-    if (node["ssaoEnabled"]) {
-        scene->setSSAOEnabled(YamlNumbers::as<bool>(node["ssaoEnabled"]));
-    }
-    if (node["ssaoRadius"]) {
-        scene->setSSAORadius(YamlNumbers::as<float>(node["ssaoRadius"]));
-    }
-    if (node["ssaoIntensity"]) {
-        scene->setSSAOIntensity(YamlNumbers::as<float>(node["ssaoIntensity"]));
-    }
-    if (node["ssaoBias"]) {
-        scene->setSSAOBias(YamlNumbers::as<float>(node["ssaoBias"]));
+    // Play restore decodes into the live scene. Omitted options must clear runtime overrides.
+    {
+        const SceneSettings defaults;
+        auto toggle = [](const YAML::Node& field) {
+            if (!field) return false;
+            bool enabled = false;
+            if (YAML::convert<bool>::decode(field, enabled)) return enabled;
+            StreamLoad::invalidValue(field, "a boolean");
+            return false;
+        };
+        scene->setSSAOEnabled(toggle(node["ssaoEnabled"]));
+        scene->setSSAORadius(decodeFinite(node["ssaoRadius"], defaults.ssaoRadius));
+        scene->setSSAOIntensity(decodeFinite(node["ssaoIntensity"], defaults.ssaoIntensity));
+        scene->setSSAOBias(decodeFinite(node["ssaoBias"], defaults.ssaoBias));
+        scene->setSSAOMethod(node["ssaoMethod"] ? decodeEnum(node, "ssaoMethod", StreamSchema::ssaoMethod()) : defaults.ssaoMethod);
+        scene->setSSAOQuality(node["ssaoQuality"] ? decodeEnum(node, "ssaoQuality", StreamSchema::ssaoQuality()) : defaults.ssaoQuality);
+        scene->setSSAOCombine(node["ssaoCombine"] ? decodeEnum(node, "ssaoCombine", StreamSchema::ssaoCombine()) : defaults.ssaoCombine);
+        scene->setSSAOBentNormals(toggle(node["ssaoBentNormals"]));
+        scene->setSSAOTemporal(toggle(node["ssaoTemporal"]));
+        scene->setSSAOHalfResolution(toggle(node["ssaoHalfResolution"]));
+        scene->setSSAODepthPyramid(toggle(node["ssaoDepthPyramid"]));
     }
     if (node["ssrEnabled"]) {
         scene->setSSREnabled(YamlNumbers::as<bool>(node["ssrEnabled"]));
@@ -6068,7 +6373,7 @@ YAML::Node editor::Stream::encodeEntity(const Entity entity, const EntityRegistr
             return path;
         }
         const PrefabComponent& component = registry->getComponent<PrefabComponent>(candidate);
-        const Prefab* prefab = project->getPrefab(component.path);
+        const Prefab* prefab = project->prefabs().getPrefab(component.path);
         const Prefab::Instance* instance = prefab ?
             prefab->getInstance(sceneProject->id, candidate) : nullptr;
         if (instance && instance->rootEntity == candidate) {
@@ -6077,8 +6382,7 @@ YAML::Node editor::Stream::encodeEntity(const Entity entity, const EntityRegistr
         return path;
     };
 
-    bool hasCurrentEntity = !sceneProject ||
-        std::find(sceneProject->entities.begin(), sceneProject->entities.end(), entity) != sceneProject->entities.end();
+    bool hasCurrentEntity = !sceneProject || SceneEncodeIndex::inScene(sceneProject, entity);
 
     if (hasCurrentEntity) {
         fs::path currentPrefabPath = ignoreContainingPrefab ? fs::path{} : importedPrefabPath(entity);
@@ -6109,8 +6413,7 @@ YAML::Node editor::Stream::encodeEntity(const Entity entity, const EntityRegistr
                     continue;
                 }
 
-                hasCurrentEntity = !sceneProject ||
-                    std::find(sceneProject->entities.begin(), sceneProject->entities.end(), currentEntity) != sceneProject->entities.end();
+                hasCurrentEntity = !sceneProject || SceneEncodeIndex::inScene(sceneProject, currentEntity);
                 if (hasCurrentEntity) {
                     // Past the branch: stop before encoding an entity outside it
                     auto parentIt = entityNodes.find(transform.parent);
@@ -6148,11 +6451,11 @@ YAML::Node editor::Stream::encodeEntityAux(const Entity entity, const EntityRegi
 
     fs::path prefabPath = prefabPathOverride;
     if (prefabPath.empty() && project && sceneProject) {
-        prefabPath = project->findPrefabPathFor(sceneProject->id, entity);
+        prefabPath = SceneEncodeIndex::prefabPathFor(project, sceneProject, entity);
     }
 
     if (!prefabPath.empty()) {
-        const Prefab* prefab = project->getPrefab(prefabPath);
+        const Prefab* prefab = project->prefabs().getPrefab(prefabPath);
         const Entity rootEntity = prefab->getRootEntity(sceneProject->id, entity);
 
         if (rootEntity == entity) {
@@ -6171,10 +6474,15 @@ YAML::Node editor::Stream::encodeEntityAux(const Entity entity, const EntityRegi
                 }
 
                 // Encode prefab overrides and local entities
+                const SceneEncodeIndex::EncodeNow now;
                 encodePrefabInstance(entityNode, entity, registry, project, sceneProject, prefab);
             }
         // Prefab children are not encoded (they live in the prefab file)
     }else{
+        if (PlainObjects* later = SceneEncodeIndex::laterOf(registry); later && later->take(entity, registry, entityNode)) {
+            SavedEntitiesCheck::written(registry, entity);
+            return entityNode;
+        }
         entityNode["type"] = "Entity";
 
         entityNode["entity"] = YamlNumbers::integerText(entity);
@@ -6197,16 +6505,148 @@ YAML::Node editor::Stream::encodeEntityAux(const Entity entity, const EntityRegi
     return entityNode;
 }
 
+struct editor::Stream::PlainObjects::Object {
+    YAML::Node node;
+    Entity entity = NULL_ENTITY;
+    std::string name;
+    std::string tag;
+    int layer = 0;
+    bool active = true;
+    Transform transform;
+    std::unique_ptr<MeshComponent> mesh;
+    std::unique_ptr<ModelComponent> model;
+    // the mesh's geometry is its model file's (isModelBackedMesh)
+    bool modelBacked = false;
+};
+
+namespace {
+
+    // Does the encode of this mesh write its texture's pixels, or a buffer's bytes that are not its
+    // own? Those may change or go while the worker reads
+    bool writesBorrowedBytes(const MeshComponent& mesh, bool (*hasPath)(const Texture&)) {
+        const auto embeds = [&](const Texture& texture) { return !texture.empty() && !hasPath(texture); };
+        const auto anyEmbeds = [&](const std::vector<std::pair<std::string, Texture>>& textures) {
+            return std::any_of(textures.begin(), textures.end(), [&](const auto& entry) { return embeds(entry.second); });
+        };
+        // (a .mesh asset's geometry is not written)
+        for (unsigned int i = 0; mesh.meshAsset.empty() && i < mesh.numExternalBuffers; i++) {
+            const ExternalBuffer& buffer = mesh.eBuffers[i];
+            if (buffer.getData() && buffer.getSize() > 0 && !buffer.ownsData()) return true;
+        }
+        if (anyEmbeds(mesh.propertyOverrides->textures)) return true;
+        for (unsigned int i = 0; i < mesh.numSubmeshes; i++) {
+            const Material& material = mesh.submeshes[i].material;
+            if (embeds(material.baseColorTexture) || embeds(material.emissiveTexture) || embeds(material.metallicRoughnessTexture) ||
+                embeds(material.occlusionTexture) || embeds(material.normalTexture) || anyEmbeds(material.shaderTextures) ||
+                anyEmbeds(material.extraPass->shaderTextures) || anyEmbeds(mesh.submeshes[i].propertyOverrides->textures)) {
+                return true;
+            }
+            if (!material.pbr.isSet()) continue;
+            MaterialPbrExtensions& pbr = const_cast<MaterialPbrExtensions&>(material.pbr.get());
+            for (const PbrField& field : MaterialPbr::getFields()) {
+                if (field.type == PbrFieldType::Texture && embeds(*static_cast<const Texture*>(field.ref(pbr)))) return true;
+            }
+        }
+        return false;
+    }
+
+}
+
+editor::Stream::PlainObjects::PlainObjects() = default;
+editor::Stream::PlainObjects::~PlainObjects() = default;
+
+size_t editor::Stream::PlainObjects::size() const {
+    return objects.size();
+}
+
+bool editor::Stream::PlainObjects::take(Entity entity, const EntityRegistry* registry, YAML::Node& node) {
+    const Signature signature = registry->getSignature(entity);
+    const ComponentId meshId = registry->getComponentId<MeshComponent>();
+    const ComponentId modelId = registry->getComponentId<ModelComponent>();
+    Signature plain;
+    plain.set(registry->getComponentId<Transform>());
+    if (signature.test(meshId)) plain.set(meshId);
+    if (signature.test(modelId)) plain.set(modelId);
+    if (signature != plain) {
+        return false;
+    }
+    if (const PreservedStore* store = findPreservedStore(registry); store && store->holds(entity)) {
+        return false;
+    }
+    Object object;
+    if (signature.test(meshId)) {
+        const MeshComponent& mesh = registry->getComponent<MeshComponent>(entity);
+        object.modelBacked = isModelBackedMesh(entity, registry, signature);
+        if (!object.modelBacked && writesBorrowedBytes(mesh, &hasTexturePath)) {
+            return false;
+        }
+        object.mesh = std::make_unique<MeshComponent>(mesh);
+    }
+    if (signature.test(modelId)) {
+        object.model = std::make_unique<ModelComponent>(registry->getComponent<ModelComponent>(entity));
+    }
+    object.entity = entity;
+    object.name = registry->getEntityName(entity);
+    object.tag = registry->getEntityTag(entity);
+    object.layer = registry->getEntityLayer(entity);
+    object.active = registry->isEntityActive(entity);
+    object.transform = registry->getComponent<Transform>(entity);
+    node = YAML::Node(YAML::NodeType::Map);
+    object.node = node;
+    objects.push_back(std::move(object));
+    return true;
+}
+
+void editor::Stream::PlainObjects::encode() {
+    // (the scene's document, as encodeSceneProject)
+    const reflect::DocumentEncodeScope document;
+    const EncodingCopies copies;
+    for (Object& object : objects) {
+        YAML::Node& node = object.node;
+        // the children came first: after its own keys, as encodeEntity puts them
+        const bool parent = node.size() != 0;
+        const YAML::Node children = parent ? YAML::Node(node["children"]) : YAML::Node();
+        if (parent) {
+            node.remove("children");
+        }
+        node["type"] = "Entity";
+        node["entity"] = YamlNumbers::integerText(object.entity);
+        node["name"] = object.name;
+        encodeEntityState(node, object.active, object.tag, object.layer);
+        // (in serializationOrder()'s order)
+        YAML::Node components = node["components"];
+        components[reflect::kTransformDesc.key] = reflect::encode(reflect::kTransformDesc, &object.transform, reflect::EncodeContext());
+        if (object.mesh) {
+            components[reflect::kMeshDesc.key] = encodeMeshComponent(*object.mesh, !object.modelBacked, !object.modelBacked, !object.modelBacked,
+                                                                     object.mesh->numSubmeshes, true);
+        }
+        if (object.model) {
+            components[reflect::kModelDesc.key] = reflect::encode(reflect::kModelDesc, object.model.get(), reflect::EncodeContext());
+        }
+        if (parent) {
+            node["children"] = children;
+        }
+        // the document's node only: the copy waits for clear()
+        node.reset();
+    }
+}
+
+void editor::Stream::PlainObjects::clear() {
+    objects.clear();
+}
+
 void editor::Stream::encodeEntityState(YAML::Node& entityNode, const Entity entity, const EntityRegistry* registry) {
+    encodeEntityState(entityNode, registry->isEntityActive(entity), registry->getEntityTag(entity), registry->getEntityLayer(entity));
+}
+
+void editor::Stream::encodeEntityState(YAML::Node& entityNode, bool active, const std::string& tag, int layer) {
     // only what differs from a new GameObject is written
-    if (!registry->isEntityActive(entity)) {
+    if (!active) {
         entityNode["active"] = false;
     }
-    std::string tag = registry->getEntityTag(entity);
     if (tag != DEFAULT_ENTITY_TAG) {
         entityNode["tag"] = tag;
     }
-    int layer = registry->getEntityLayer(entity);
     if (layer != 0) {
         entityNode["layer"] = layer;
     }
@@ -6327,7 +6767,7 @@ YAML::Node editor::Stream::encodeScriptProperty(const ScriptProperty& prop) {
             auto encodePrefab = [](const PrefabAsset& prefab) {
                 YAML::Node value(YAML::NodeType::Map);
                 if (!prefab.getGuid().empty()) value["guid"] = prefab.getGuid();
-                if (!prefab.getPath().empty()) value["path"] = prefab.getPath();
+                if (!prefab.getPath().empty()) value["path"] = Stream::portablePath(prefab.getPath());
                 return value;
             };
             node["value"] = encodePrefab(prop.getValue<PrefabAsset>());
@@ -6339,7 +6779,7 @@ YAML::Node editor::Stream::encodeScriptProperty(const ScriptProperty& prop) {
             auto encodeAsset = [](const AssetRef& ref) {
                 YAML::Node value(YAML::NodeType::Map);
                 if (!ref.guid.isNull()) value["guid"] = ref.guid.str();
-                if (!ref.path.empty()) value["path"] = ref.path;
+                if (!ref.path.empty()) value["path"] = Stream::portablePath(ref.path);
                 return value;
             };
             if (!prop.assetType.empty()) node["assetType"] = prop.assetType;
@@ -6419,7 +6859,7 @@ ScriptProperty editor::Stream::decodeScriptProperty(const YAML::Node& node) {
                         return PrefabAsset();
                     }
                     return PrefabAsset(value["guid"] ? value["guid"].as<std::string>() : std::string(),
-                                       value["path"] ? value["path"].as<std::string>() : std::string());
+                                       value["path"] ? Stream::portablePath(value["path"].as<std::string>()) : std::string());
                 };
                 prop.value = decodePrefab(node["value"]);
                 prop.defaultValue = decodePrefab(node["defaultValue"]);
@@ -6430,7 +6870,7 @@ ScriptProperty editor::Stream::decodeScriptProperty(const YAML::Node& node) {
                     if (!value || !value.IsMap()) {
                         return AssetRef();
                     }
-                    return AssetRef(value["path"] ? value["path"].as<std::string>() : std::string(),
+                    return AssetRef(value["path"] ? Stream::portablePath(value["path"].as<std::string>()) : std::string(),
                                     value["guid"] ? Guid::parse(value["guid"].as<std::string>()) : Guid());
                 };
                 prop.value = decodeAsset(node["value"]);
@@ -6652,6 +7092,8 @@ YAML::Node editor::Stream::encodeMaterial(const Material& material, bool embedTe
     // the extended lobes and the emission intensity, the same way (a material without them is
     // stored as it was before they existed)
     if (material.emissiveStrength != 1.0f) node["emissiveStrength"] = YamlNumbers::text(finiteOr(material.emissiveStrength, 1.0f));
+    // docs/specs/baked-probes-and-indirect.md R2: Emission Global Illumination, written away from Baked
+    if (material.emissionGI != MaterialEmissionGI::BAKED) node["emissionGI"] = StreamSchema::materialEmissionGI().toString(material.emissionGI);
     if (material.pbr != MaterialPbrExtensions()) {
         YAML::Node pbr = encodeMaterialPbr(material.pbr, embedTextureData);
         if (pbr.size() > 0) node["pbr"] = pbr;
@@ -6825,6 +7267,7 @@ Material editor::Stream::decodeMaterial(const YAML::Node& node, const Material* 
     decodeStencilAndColorWrite(node, material.stencil, material.colorWrite);
     material.extraPass = decodeMaterialPass(node["extraPass"]);
     material.emissiveStrength = std::max(decodeFinite(node["emissiveStrength"], 1.0f), 0.0f);
+    material.emissionGI = node["emissionGI"] ? decodeEnum(node, "emissionGI", StreamSchema::materialEmissionGI()) : MaterialEmissionGI::BAKED;
     material.pbr = decodeMaterialPbr(node["pbr"]);
 
     return material;
@@ -6881,17 +7324,28 @@ bool editor::Stream::isGeneratedMesh(const EntityRegistry* registry, Signature s
            signature.test(registry->getComponentId<SplineExtrudeComponent>());
 }
 
+bool editor::Stream::generatorSetsSubmeshes(const EntityRegistry* registry, Signature signature) {
+    return signature.test(registry->getComponentId<SpriteComponent>()) ||
+           signature.test(registry->getComponentId<MeshPolygonComponent>()) ||
+           signature.test(registry->getComponentId<DecalProjectorComponent>()) ||
+           signature.test(registry->getComponentId<TerrainComponent>());
+}
+
 unsigned int editor::Stream::savedSubmeshCount(const MeshComponent& mesh, const EntityRegistry* registry, Signature signature) {
     // a Terrain has its two (full and half resolution) only once it first ran (MeshSystem::createTerrain)
     if (signature.test(registry->getComponentId<TerrainComponent>())) {
         return std::max(mesh.numSubmeshes, 2u);
     }
     // a Spline Extrude's template has the one holding its chunks' material only once SplineSystem ran
-    // so has a Sprite or a Mesh Polygon its one (MeshSystem::prepareSpriteMesh, prepareMeshPolygonMesh),
-    // whose material (a texture set right after creating it) a save before that frame keeps
+    // so has a Sprite, a Mesh Polygon, a Tilemap or a Decal Projector its one (prepareSpriteMesh,
+    // prepareMeshPolygonMesh, the tilemap's and the decal's build), whose material (a texture set
+    // right after creating it) a save before that frame keeps
     if (signature.test(registry->getComponentId<SplineExtrudeComponent>()) ||
         signature.test(registry->getComponentId<SpriteComponent>()) ||
-        signature.test(registry->getComponentId<MeshPolygonComponent>())) {
+        signature.test(registry->getComponentId<MeshPolygonComponent>()) ||
+        signature.test(registry->getComponentId<TilemapComponent>()) ||
+        signature.test(registry->getComponentId<TilemapLayerComponent>()) ||
+        signature.test(registry->getComponentId<DecalProjectorComponent>())) {
         return std::max(mesh.numSubmeshes, 1u);
     }
     return mesh.numSubmeshes;
@@ -6922,9 +7376,11 @@ YAML::Node editor::Stream::encodeComponentsLive(const Entity entity, const Entit
     ctx.entity = entity;
     ctx.signature = signature;
     EntityRegistry* mutableRegistry = const_cast<EntityRegistry*>(registry);
-    for (const reflect::ComponentDesc* desc : reflect::serializationOrder()) {
-        if (!signature.test(desc->componentId(registry))) continue;
-        compNode[desc->key] = reflect::encode(*desc, desc->find(mutableRegistry, entity), ctx);
+    const std::span<const reflect::ComponentDesc* const> order = reflect::serializationOrder();
+    const std::vector<ComponentId>* ids = SceneEncodeIndex::componentIdsOf(registry);
+    for (size_t i = 0; i < order.size(); i++) {
+        if (!signature.test(ids ? (*ids)[i] : order[i]->componentId(registry))) continue;
+        compNode[order[i]->key] = reflect::encode(*order[i], order[i]->find(mutableRegistry, entity), ctx);
     }
     return compNode;
 }
@@ -7000,7 +7456,12 @@ namespace {
     void decodeComponentInto(const reflect::ComponentDesc& desc, Entity entity, Entity parent, EntityRegistry* registry, bool had,
                              const YAML::Node& componentNode, bool keepSameMeshes) {
         void* existing = had ? desc.find(registry, entity) : nullptr;
-        if (keepSameMeshes && existing && desc.type == ComponentType::MeshComponent &&
+        if (!existing) {
+            reflect::Value value = editor::Stream::decodeNewComponent(desc, entity, registry, componentNode);
+            editor::Stream::addDecodedComponent(desc, entity, parent, registry, value.get());
+            return;
+        }
+        if (keepSameMeshes && desc.type == ComponentType::MeshComponent &&
                 keepSameMesh(desc, entity, registry, existing, componentNode)) {
             return;
         }
@@ -7015,13 +7476,6 @@ namespace {
         const bool isTransform = desc.type == ComponentType::Transform;
         if (isTransform) {
             static_cast<Transform*>(value.get())->parent = parent;
-        }
-        if (!existing) {
-            desc.add(registry, entity, value.get());
-            if (desc.structuralUpdateFlags) {
-                Catalog::updateEntity(registry, entity, desc.structuralUpdateFlags);
-            }
-            return;
         }
         const bool update = desc.decodeApply == reflect::DecodeApply::UpdateFlags;
         uint64_t flags = update ? Catalog::getChangedUpdateFlags(desc.type, existing, value.get()) : 0;
@@ -7041,6 +7495,27 @@ namespace {
         }
     }
 
+}
+
+reflect::Value editor::Stream::decodeNewComponent(const reflect::ComponentDesc& desc, Entity entity, EntityRegistry* registry, const YAML::Node& node) {
+    reflect::Value value(desc.body.ops);
+    reflect::DecodeContext ctx;
+    ctx.registry = registry;
+    ctx.entity = entity;
+    ctx.component = desc.key;
+    reflect::DecodeReport report;
+    reflect::decode(desc, node, value.get(), ctx, report);
+    return value;
+}
+
+void editor::Stream::addDecodedComponent(const reflect::ComponentDesc& desc, Entity entity, Entity parent, EntityRegistry* registry, void* value) {
+    if (desc.type == ComponentType::Transform) {
+        static_cast<Transform*>(value)->parent = parent;
+    }
+    desc.add(registry, entity, value);
+    if (desc.structuralUpdateFlags) {
+        Catalog::updateEntity(registry, entity, desc.structuralUpdateFlags);
+    }
 }
 
 void editor::Stream::decodeComponents(Entity entity, Entity parent, EntityRegistry* registry, const YAML::Node& compNode, bool keepSameMeshes){
@@ -7285,8 +7760,14 @@ YAML::Node editor::Stream::encodeVideoPlayerComponent(const VideoPlayerComponent
     // only what differs from the defaults (Unity's); decode restores the defaults
     const VideoPlayerComponent defaults;
     if (player.source != defaults.source) node["source"] = videoPlayerSourceName(player.source);
-    if (player.clip != defaults.clip) node["clip"] = player.clip;
-    if (player.url != defaults.url) node["url"] = player.url;
+    if (player.clip != defaults.clip) {
+        node["clip"] = player.clip;
+        PathOnlyGuids::encode(node, "clip", player.clip, AssetType::Video);
+    }
+    if (player.url != defaults.url) {
+        node["url"] = player.url;
+        PathOnlyGuids::encode(node, "url", player.url, AssetType::Video);
+    }
     if (player.playOnAwake != defaults.playOnAwake) node["playOnAwake"] = player.playOnAwake;
     if (player.waitForFirstFrame != defaults.waitForFirstFrame) node["waitForFirstFrame"] = player.waitForFirstFrame;
     if (player.isLooping != defaults.isLooping) node["isLooping"] = player.isLooping;
@@ -7326,8 +7807,8 @@ VideoPlayerComponent editor::Stream::decodeVideoPlayerComponent(const YAML::Node
         return value && !value.IsNull() && !(value.IsScalar() && value.Scalar().empty());
     };
     player.source = given("source") ? videoPlayerSourceOf(node["source"].as<std::string>(), defaults.source) : defaults.source;
-    player.clip = given("clip") ? node["clip"].as<std::string>() : defaults.clip;
-    player.url = given("url") ? node["url"].as<std::string>() : defaults.url;
+    player.clip = given("clip") ? PathOnlyGuids::decode(node, "clip", node["clip"].as<std::string>(), AssetType::Video, "VideoPlayer.clip") : defaults.clip;
+    player.url = given("url") ? PathOnlyGuids::decode(node, "url", node["url"].as<std::string>(), AssetType::Video, "VideoPlayer.url") : defaults.url;
     player.playOnAwake = given("playOnAwake") ? YamlNumbers::as<bool>(node["playOnAwake"]) : defaults.playOnAwake;
     player.waitForFirstFrame = given("waitForFirstFrame") ? YamlNumbers::as<bool>(node["waitForFirstFrame"]) : defaults.waitForFirstFrame;
     player.isLooping = given("isLooping") ? YamlNumbers::as<bool>(node["isLooping"]) : defaults.isLooping;
@@ -7359,6 +7840,7 @@ YAML::Node editor::Stream::encodeCameraShakerComponent(const CameraShakerCompone
     encodeFinite(node, "positionScale", shaker.positionScale);
     encodeFinite(node, "rotationScale", shaker.rotationScale);
     node["startPreset"] = shaker.startPreset;
+    PathOnlyGuids::encode(node, "startPreset", shaker.startPreset, AssetType::ShakePreset);
     encodeFinite(node, "traumaDecay", shaker.traumaDecay);
     encodeFinite(node, "traumaPower", shaker.traumaPower);
     node["traumaMaxOffset"] = encodeVector3(shaker.traumaMaxOffset);
@@ -7385,7 +7867,7 @@ CameraShakerComponent editor::Stream::decodeCameraShakerComponent(const YAML::No
     }
     if (node["positionScale"]) shaker.positionScale = std::max(0.0f, decodeFinite(node["positionScale"], shaker.positionScale));
     if (node["rotationScale"]) shaker.rotationScale = std::max(0.0f, decodeFinite(node["rotationScale"], shaker.rotationScale));
-    if (node["startPreset"]) shaker.startPreset = node["startPreset"].as<std::string>();
+    if (node["startPreset"]) shaker.startPreset = PathOnlyGuids::decode(node, "startPreset", node["startPreset"].as<std::string>(), AssetType::ShakePreset, "CameraShaker.startPreset");
     if (node["traumaDecay"]) shaker.traumaDecay = std::max(0.0f, decodeFinite(node["traumaDecay"], shaker.traumaDecay));
     if (node["traumaPower"]) shaker.traumaPower = std::max(1.0f, std::min(4.0f, decodeFinite(node["traumaPower"], shaker.traumaPower)));
     if (node["traumaMaxOffset"]) shaker.traumaMaxOffset = decodeVector3(node["traumaMaxOffset"]);
@@ -7412,6 +7894,13 @@ YAML::Node editor::Stream::encodeCameraFollowComponent(const CameraFollowCompone
     node["boundsMin"] = encodeVector3(follow.boundsMin);
     node["boundsMax"] = encodeVector3(follow.boundsMax);
     node["unscaledTime"] = YamlNumbers::text(follow.unscaledTime);
+    // Obstacle Avoidance: each key only away from its default, so a scene that never used it saves as before
+    const CameraFollowComponent defaults;
+    if (follow.avoidObstacles != defaults.avoidObstacles) node["avoidObstacles"] = YamlNumbers::text(follow.avoidObstacles);
+    if (follow.obstacleRadius != defaults.obstacleRadius) encodeFinite(node, "obstacleRadius", follow.obstacleRadius);
+    if (follow.obstacleLayers != defaults.obstacleLayers) node["obstacleLayers"] = follow.obstacleLayers;
+    if (follow.obstacleMinDistance != defaults.obstacleMinDistance) encodeFinite(node, "obstacleMinDistance", follow.obstacleMinDistance);
+    if (follow.obstacleRecoverTime != defaults.obstacleRecoverTime) encodeFinite(node, "obstacleRecoverTime", follow.obstacleRecoverTime);
     return node;
 }
 
@@ -7435,6 +7924,11 @@ CameraFollowComponent editor::Stream::decodeCameraFollowComponent(const YAML::No
         follow.boundsMin = defaults.boundsMin;
         follow.boundsMax = defaults.boundsMax;
         follow.unscaledTime = defaults.unscaledTime;
+        follow.avoidObstacles = defaults.avoidObstacles;
+        follow.obstacleRadius = defaults.obstacleRadius;
+        follow.obstacleLayers = defaults.obstacleLayers;
+        follow.obstacleMinDistance = defaults.obstacleMinDistance;
+        follow.obstacleRecoverTime = defaults.obstacleRecoverTime;
         // a scene file names a GameObject of its own scene
         follow.targetPersistent = false;
     }
@@ -7461,5 +7955,10 @@ CameraFollowComponent editor::Stream::decodeCameraFollowComponent(const YAML::No
     if (node["boundsMin"]) follow.boundsMin = decodeVector3(node["boundsMin"]);
     if (node["boundsMax"]) follow.boundsMax = decodeVector3(node["boundsMax"]);
     if (node["unscaledTime"]) follow.unscaledTime = YamlNumbers::as<bool>(node["unscaledTime"]);
+    if (node["avoidObstacles"]) follow.avoidObstacles = YamlNumbers::as<bool>(node["avoidObstacles"]);
+    if (node["obstacleRadius"]) follow.obstacleRadius = std::max(0.0f, decodeFinite(node["obstacleRadius"], follow.obstacleRadius));
+    if (node["obstacleLayers"]) follow.obstacleLayers = decodeLayerMask(node["obstacleLayers"], follow.obstacleLayers);
+    if (node["obstacleMinDistance"]) follow.obstacleMinDistance = std::max(0.0f, decodeFinite(node["obstacleMinDistance"], follow.obstacleMinDistance));
+    if (node["obstacleRecoverTime"]) follow.obstacleRecoverTime = std::max(0.0f, decodeFinite(node["obstacleRecoverTime"], follow.obstacleRecoverTime));
     return follow;
 }

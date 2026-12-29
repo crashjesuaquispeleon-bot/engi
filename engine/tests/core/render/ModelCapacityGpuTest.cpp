@@ -13,9 +13,11 @@
 #include "component/CameraComponent.h"
 #include "component/MeshComponent.h"
 #include "component/Transform.h"
+#include "jobs/Primitives.h"
 #include "object/Camera.h"
 #include "object/Light.h"
 #include "object/Model.h"
+#include "pool/MeshLodPool.h"
 #include "render/ObjectRender.h"
 #include "render/SystemRender.h"
 #include "render/VisibleList.h"
@@ -31,13 +33,17 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace jasperengine {
+    struct RenderSystemTestAccess {
+        static void updateSubmeshBounds(RenderSystem& render, MeshComponent& mesh) { render.updateSubmeshBounds(mesh); }
+    };
+}
 
 namespace ModelCapacityGpuTest_cpp {
 
@@ -45,6 +51,32 @@ using namespace jasperengine;
 using namespace jasperengine::test;
 
 namespace {
+
+    // `plates` quads along x from `base` (plate p from base + p to 0.8 further), a submesh each over
+    // its six indices, with their GPU buffers made (the map keys on their ids)
+    void makePlatesMesh(MeshComponent& mesh, int plates, float base){
+        mesh.buffer.addAttribute(AttributeType::POSITION, 3);
+        Attribute* position = mesh.buffer.getAttribute(AttributeType::POSITION);
+        for (int p = 0; p < plates; p++){
+            const float x0 = base + (float)p, x1 = x0 + 0.8f;
+            mesh.buffer.addVector3(position, Vector3(x0, 0.0f, -1.0f));
+            mesh.buffer.addVector3(position, Vector3(x1, 0.0f, -1.0f));
+            mesh.buffer.addVector3(position, Vector3(x1, 0.0f, 1.0f));
+            mesh.buffer.addVector3(position, Vector3(x0, 0.0f, 1.0f));
+            for (uint16_t i : {0, 2, 1, 0, 3, 2})
+                mesh.indices.addUInt16(AttributeType::INDEX, (uint16_t)(p * 4 + i));
+        }
+        mesh.numSubmeshes = (unsigned int)plates;
+        for (int p = 0; p < plates; p++){
+            Submesh& submesh = mesh.submeshes[p];
+            submesh.primitiveType = PrimitiveType::TRIANGLES;
+            submesh.attributes[AttributeType::POSITION] = *position;
+            submesh.attributes[AttributeType::POSITION].setBufferName("vertices");
+            submesh.attributes[AttributeType::INDEX] = Attribute(AttributeDataType::UNSIGNED_SHORT, "indices", 1, (size_t)p * 6 * 2, 6, false, false);
+        }
+        mesh.buffer.getRender()->createBuffer((unsigned int)mesh.buffer.getSize(), mesh.buffer.getData(), BufferType::VERTEX_BUFFER, BufferUsage::IMMUTABLE);
+        mesh.indices.getRender()->createBuffer((unsigned int)mesh.indices.getSize(), mesh.indices.getData(), BufferType::INDEX_BUFFER, BufferUsage::IMMUTABLE);
+    }
 
     std::string khronosFile(const std::string& sample){
         return std::string(JASPER_TEST_REPO_DIR "/engine/tests/render/assets/khronos/") + sample + "/glTF-Binary/" + sample + ".glb";
@@ -89,7 +121,7 @@ namespace {
         Engine::setScene(&frames);
 
         Preview* preview = nullptr;
-        std::atomic<bool> finished{false};
+        jobs::Event finished;
         bool loaded = false;
         std::thread strand([&](){
             {
@@ -116,19 +148,24 @@ namespace {
                     Engine::executeSceneOnce(&preview->scene);
                 }
             }
-            finished.store(true);
+            finished.set();
         });
 
         // (a commit of the strand's queue waits for a frame, and a preview is drawn in one)
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
-        while (!finished.load() && std::chrono::steady_clock::now() < deadline)
-            GpuEnvironment::drawFrames(1);
-        ASSERT_TRUE(finished.load()) << file << ": the strand never finished";
+        const bool ready = GpuEnvironment::runFrames([&](){
+            return finished.isSet() && (!preview || !Engine::isSceneRunning(&preview->scene));
+        });
         strand.join();
-        while (preview && Engine::isSceneRunning(&preview->scene))
-            GpuEnvironment::drawFrames(1);
+        ASSERT_TRUE(ready) << file << ": the preview never finished";
         ASSERT_TRUE(loaded) << file;
         look(*preview);
+        // the load started the submeshes' detail levels on Background jobs: they end in this
+        // test, not in the next ones
+        const MeshComponent& mesh = preview->scene.getComponent<MeshComponent>(preview->model.getEntity());
+        for (unsigned int s = 0; s < mesh.numSubmeshes; s++){
+            if (mesh.submeshes[s].lodKey != 0)
+                MeshLodPool::wait(mesh.submeshes[s].lodKey);
+        }
         Engine::removeScene(&preview->scene);
         delete preview;
         GpuEnvironment::drawFrames(2);
@@ -288,6 +325,46 @@ TEST(ModelCapacityGpu, APreviewOffTheMainThreadKeepsEveryPrimitive){
         expectWholePrimitives(mesh, "AnisotropyStrengthTest");
     });
     EXPECT_EQ(log.count(D_LOG_WARN, "left out"), 0u);
+}
+
+// RenderSystem::updateSubmeshBounds keeps the bounds of every scene's submeshes in one static
+// map, and two threads may load meshes at once (a preview strand's Engine::executeSceneOnce, a
+// scene loading thread): an unlocked map changed by both crashed the editor in its find (merge
+// queue run 49696148894). Two scenes' render systems compute the bounds of new meshes on two
+// threads at the same time, nothing between them; under TSan main's map is a reported race. Each
+// submesh keeps its own plate's box either way
+TEST(ModelCapacityGpu, TwoThreadsComputeSubmeshBoundsAtOnce){
+    JASPER_REQUIRE_GPU();
+    Scene first;
+    Scene second;
+    RenderSystem& firstRender = *first.getSystem<RenderSystem>();
+    RenderSystem& secondRender = *second.getSystem<RenderSystem>();
+    constexpr int kPlates = 64;
+    for (int round = 0; round < 20; round++){
+        SCOPED_TRACE("round " + std::to_string(round));
+        // new GPU buffers each round: new ids, so every submesh is a new entry of the map
+        MeshComponent meshes[2];
+        const float bases[2] = {0.0f, 1000.0f};
+        for (int m = 0; m < 2; m++)
+            makePlatesMesh(meshes[m], kPlates, bases[m]);
+        std::atomic<bool> go{false};
+        std::thread other([&](){
+            while (!go.load()){}
+            RenderSystemTestAccess::updateSubmeshBounds(secondRender, meshes[1]);
+        });
+        go.store(true);
+        RenderSystemTestAccess::updateSubmeshBounds(firstRender, meshes[0]);
+        other.join();
+        for (int m = 0; m < 2; m++){
+            for (unsigned int s = 0; s < meshes[m].numSubmeshes; s++){
+                const AABB& bounds = meshes[m].submeshes[s].localBounds;
+                EXPECT_NEAR(bounds.getMinimum().x, bases[m] + (float)s, 1e-3f) << "mesh " << m << " plate " << s;
+                EXPECT_NEAR(bounds.getMaximum().x, bases[m] + (float)s + 0.8f, 1e-3f) << "mesh " << m << " plate " << s;
+            }
+            meshes[m].buffer.getRender()->destroyBuffer();
+            meshes[m].indices.getRender()->destroyBuffer();
+        }
+    }
 }
 
 namespace {

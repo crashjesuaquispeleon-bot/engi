@@ -19,11 +19,14 @@
 #include "support/EditorTestSupport.h"
 
 #include "TempDir.h"
+#include "command/CommandHistory.h"
+#include "project/ProjectSettings.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -94,6 +97,42 @@ namespace {
         return text.str();
     }
 
+}
+
+// #1466: a .hdr that ships its display-encoded version and the one with the file's values is two rows of
+// one asset
+TEST(BuildReportTest, BothVersionsOfAFloatImageAreTheirImages) {
+    jasperengine::test::TempDir dir;
+    dir.write("project/raw/depth.hdr", std::string(500, 'x'));
+    dir.write("build/assets/je-cooked/desktop/e.ktx2", std::string(100, 'x'));
+    dir.write("build/assets/je-cooked/desktop/v.ktx2", std::string(200, 'x'));
+    dir.write("build/assets/je-cooked/desktop/index.json",
+              R"({"textures": {"raw/depth.hdr": {"file": "e.ktx2"}, "raw/depth.hdr?fileValues": {"file": "v.ktx2"}}})");
+    const auto cooked = BuildReport::cookedTextures(dir.path() / "build/assets", dir.path() / "project");
+    BuildReport report;
+    report.addTree(dir.path() / "build/assets", cooked, {}, "assets/");
+    std::map<std::string, BuildReportFile> bySource;
+    for (const BuildReportFile& file : report.files)
+        if (!file.source.empty()) bySource[file.source] = file;
+    ASSERT_EQ(bySource.size(), 2u);
+    ASSERT_TRUE(bySource.count("raw/depth.hdr") && bySource.count("raw/depth.hdr?fileValues"));
+    for (const auto& [source, file] : bySource) {
+        EXPECT_EQ(file.sourceBytes, 500u) << source;
+        EXPECT_EQ(BuildReport::sourceAsset(source), "raw/depth.hdr");
+    }
+    // a file whose entry names no asset ships its source's
+    BuildReport loaded;
+    for (BuildReportFile& file : report.files) file.asset = file.source.empty() ? "je-cooked/desktop/index.json" : "raw/depth.hdr";
+    ASSERT_TRUE(BuildReport::parse(report.toText(), loaded));
+    for (const BuildReportFile& file : loaded.files)
+        EXPECT_EQ(file.asset, file.source.empty() ? "je-cooked/desktop/index.json" : "raw/depth.hdr") << file.path;
+    // one version growing is that version's change
+    BuildReport grown = report;
+    for (BuildReportFile& file : grown.files)
+        if (file.source == "raw/depth.hdr?fileValues") file.bytes += 50;
+    const BuildReportDiff diff = compareBuildReports(report, grown);
+    ASSERT_EQ(diff.changes.size(), 1u);
+    EXPECT_EQ(diff.changes[0].key, "raw/depth.hdr?fileValues");
 }
 
 TEST(BuildReportTest, FullListAndOptionalKeys) {
@@ -252,6 +291,7 @@ TEST(BuildReportTest, TextRoundTrips) {
     report.addFile(odd);
     report.leftOut = {{"textures/big.psd", 900, "cooked_texture"}};
     report.budgets = {{"all", "textures", 1048576, 4000}};
+    report.runtimeKept = {{"scripts/Hud.lua", 2, "assets/ui/icons/*.png", false, 2, 17}, {"scripts/Hud.lua", 5, "assets/bg/*", true, 40, 9000}};
     report.reachability = std::map<std::string, BuildReportReach>{
         {"project.yaml", {"", "", "root", ""}},
         {"scenes/Main.scene", {"project.yaml", "project/scenes[0].filepath", "scene_list", ""}},
@@ -272,6 +312,12 @@ TEST(BuildReportTest, TextRoundTrips) {
     EXPECT_EQ(read.reachability->at("textures/a\tb.png").object, "Root/\u00c9cran");
     EXPECT_EQ(read.leftOut.size(), 1u);
     EXPECT_EQ(read.budgets.size(), 1u);
+    ASSERT_EQ(read.runtimeKept.size(), 2u);
+    EXPECT_EQ(read.runtimeKept[1].pattern, "assets/bg/*");
+    EXPECT_TRUE(read.runtimeKept[1].broad);
+    EXPECT_FALSE(read.runtimeKept[0].broad);
+    EXPECT_EQ(read.runtimeKept[1].count, 40u);
+    EXPECT_EQ(read.runtimeKept[1].line, 5u);
     // a report without a file list, and text that is no report
     BuildReport old;
     ASSERT_TRUE(BuildReport::parse(editor::test::readText(editor::test::fixture("build-report/v1-largest-only.json")), old));
@@ -379,22 +425,22 @@ TEST(BuildReport, DownloadBudgetIsAnUndoableSettingInProjectYaml) {
     Project project;
     project.setSkipProjectLock(true);
     ASSERT_TRUE(project.loadProject(root, false));
-    for (size_t f = 0; f < kModelFamilyCount; f++) EXPECT_EQ(project.getDownloadBudgetMB((ModelFamily)f), 0.0) << "an old project has none";
+    for (size_t f = 0; f < kModelFamilyCount; f++) EXPECT_EQ(project.settings().getDownloadBudgetMB((ModelFamily)f), 0.0) << "an old project has none";
 
     auto* command = new ProjectSettingsValuesCmd(&project, {{"player.download_budget_mb.web", 12.5}, {"player.download_budget_mb.mobile", 150}},
                                                  "Change Download Budget");
     command->setNoMerge();
     ASSERT_TRUE(project.getProjectCommandHistory()->addCommand(command));
-    EXPECT_EQ(project.getDownloadBudgetMB(ModelFamily::Web), 12.5);
-    EXPECT_EQ(project.getDownloadBudgetMB(ModelFamily::Mobile), 150.0);
+    EXPECT_EQ(project.settings().getDownloadBudgetMB(ModelFamily::Web), 12.5);
+    EXPECT_EQ(project.settings().getDownloadBudgetMB(ModelFamily::Mobile), 150.0);
     const YAML::Node saved = YAML::Load(buildReportReadText(root / "project.yaml"));
     ASSERT_TRUE(saved["export"] && saved["export"]["downloadBudgetMB"]) << buildReportReadText(root / "project.yaml");
     EXPECT_EQ(saved["export"]["downloadBudgetMB"]["web"].as<double>(), 12.5);
     EXPECT_FALSE(saved["export"]["downloadBudgetMB"]["desktop"]) << "a family without a budget writes no key";
 
     ASSERT_TRUE(project.getProjectCommandHistory()->undo());
-    EXPECT_EQ(project.getDownloadBudgetMB(ModelFamily::Web), 0.0);
-    EXPECT_EQ(project.getDownloadBudgetMB(ModelFamily::Mobile), 0.0);
+    EXPECT_EQ(project.settings().getDownloadBudgetMB(ModelFamily::Web), 0.0);
+    EXPECT_EQ(project.settings().getDownloadBudgetMB(ModelFamily::Mobile), 0.0);
     const YAML::Node undone = YAML::Load(buildReportReadText(root / "project.yaml"));
     EXPECT_FALSE(undone["export"] && undone["export"]["downloadBudgetMB"]) << "off again: the key is gone";
 
@@ -406,9 +452,9 @@ TEST(BuildReport, DownloadBudgetIsAnUndoableSettingInProjectYaml) {
     Project reloaded;
     reloaded.setSkipProjectLock(true);
     ASSERT_TRUE(reloaded.loadProject(root, false));
-    EXPECT_EQ(reloaded.getDownloadBudgetMB(ModelFamily::Web), 20.0);
-    EXPECT_EQ(reloaded.getDownloadBudgetMB(ModelFamily::Mobile), 0.0);
-    EXPECT_EQ(reloaded.getDownloadBudgetMB(ModelFamily::Desktop), 0.0);
+    EXPECT_EQ(reloaded.settings().getDownloadBudgetMB(ModelFamily::Web), 20.0);
+    EXPECT_EQ(reloaded.settings().getDownloadBudgetMB(ModelFamily::Mobile), 0.0);
+    EXPECT_EQ(reloaded.settings().getDownloadBudgetMB(ModelFamily::Desktop), 0.0);
 }
 
 }  // namespace BuildReportTest_cpp

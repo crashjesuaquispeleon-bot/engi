@@ -16,6 +16,7 @@
 #include "util/CanvasScalerRef.h"
 #include "component/CameraComponent.h"
 #include "component/RectTransformComponent.h"
+#include "component/SafeAreaComponent.h"
 #include "component/ImageComponent.h"
 #include "component/UIComponent.h"
 #include "component/Transform.h"
@@ -31,6 +32,8 @@
 #include "command/type/CreatePrefabCmd.h"
 #include "command/type/MultiPropertyCmd.h"
 #include "command/CommandHandle.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectPrefabs.h"
 
 #include <cmath>
 
@@ -421,11 +424,11 @@ TEST_F(EditCanvasProjectTest, EditModeDocumentsLayOutAtTheGameViewCanvas) {
     ASSERT_NE(hud->scene, nullptr);
     ASSERT_EQ(hud->name, "Hud");
     UIDocumentSystem* documents = hud->scene->getSystem<UIDocumentSystem>().get();
-    ASSERT_EQ(project->getCanvasWidth(), 1280u);
-    ASSERT_EQ(project->getCanvasHeight(), 720u);
+    ASSERT_EQ(project->settings().getCanvasWidth(), 1280u);
+    ASSERT_EQ(project->settings().getCanvasHeight(), 720u);
     ASSERT_FALSE(hud->scene->getCanvasScale().scaled);
 
-    project->setScalingMode(Scaling::FITWIDTH);
+    project->settings().setScalingMode(Scaling::FITWIDTH);
     project->setEditViewSize(1280.0f, 590.0f, 0.0f);
     int width = 0, height = 0;
     documents->getLayoutSize(width, height);
@@ -442,7 +445,7 @@ TEST_F(EditCanvasProjectTest, EditModeDocumentsLayOutAtTheGameViewCanvas) {
     EXPECT_EQ(width, 1280);
     EXPECT_EQ(height, 576);
 
-    project->setScalingMode(Scaling::LETTERBOX);
+    project->settings().setScalingMode(Scaling::LETTERBOX);
     project->setEditViewSize(1280.0f, 590.0f, 0.0f);
     documents->getLayoutSize(width, height);
     EXPECT_EQ(width, 1280);
@@ -461,7 +464,7 @@ TEST_F(EditCanvasProjectTest, SavedLayoutIsTheProjectCanvasWhateverTheGameView) 
     ASSERT_NE(hud->scene, nullptr);
     Scene* scene = hud->scene;
     UISystem* ui = scene->getSystem<UISystem>().get();
-    project->setScalingMode(Scaling::FITWIDTH);
+    project->settings().setScalingMode(Scaling::FITWIDTH);
     project->setEditViewSize(1280.0f, 720.0f, 0.0f);
 
     // a panel stretched to the canvas 10 px in, a bar 40 px tall along its bottom
@@ -517,6 +520,88 @@ TEST_F(EditCanvasProjectTest, SavedLayoutIsTheProjectCanvasWhateverTheGameView) 
     EXPECT_FALSE(hud->isModified) << "opening or resizing the view marks nothing modified";
 }
 
+// #1139: with the UI scaled with the screen size, what is written is the layout at the Canvas Scaler's
+// UI size for the project canvas too, not for the Game view: a save under a portrait view wrote a scene
+// authored landscape with its stretched root 6187 high and a Safe Area panel's bottom anchor at 0.99995
+TEST_F(EditCanvasProjectTest, SavedScaledLayoutIsTheProjectCanvasWhateverTheGameView) {
+    if (SceneProject* current = project->getSelectedScene()) current->isModified = false;
+    project->createNewScene("Hud", SceneType::SCENE_UI);
+    SceneProject* hud = project->getScene(project->getSelectedSceneId());
+    ASSERT_NE(hud, nullptr);
+    ASSERT_NE(hud->scene, nullptr);
+    Scene* scene = hud->scene;
+    UISystem* ui = scene->getSystem<UISystem>().get();
+    // (the Engine's default Canvas Scaler is the project's: put back for the next test)
+    struct DefaultScale {
+        Project* owner;
+        ~DefaultScale() { owner->settings().setUIScale(CanvasScalerSettings()); }
+    } defaultScale{project.get()};
+    project->settings().setScalingMode(Scaling::FITWIDTH);
+    project->settings().setCanvasSize(2784, 1566);
+    project->settings().setUIScale(scaleWithScreenSize(2784.0f, 1566.0f, ScreenMatchMode::Expand));
+    project->setEditViewSize(2400.0f, 1080.0f, 0.0f);
+
+    // a root stretched over the UI, a Safe Area panel in it, a title hung from the panel's top centre
+    const Entity root = scene->createUserEntity();
+    scene->addComponent<Transform>(root, {});
+    RectTransformComponent rootLayout;
+    rootLayout.usingAnchors = true;
+    rootLayout.anchorPointRight = 1.0f;
+    rootLayout.anchorPointBottom = 1.0f;
+    scene->addComponent<RectTransformComponent>(root, rootLayout);
+    const Entity safe = scene->createUserEntity();
+    scene->addComponent<Transform>(safe, {});
+    scene->addComponent<RectTransformComponent>(safe, rootLayout);
+    scene->addComponent<SafeAreaComponent>(safe, {});
+    scene->addEntityChild(root, safe, false);
+    const Entity title = scene->createUserEntity();
+    scene->addComponent<Transform>(title, {});
+    RectTransformComponent titleLayout;
+    titleLayout.usingAnchors = true;
+    titleLayout.anchorPointLeft = 0.5f;
+    titleLayout.anchorPointRight = 0.5f;
+    titleLayout.anchorOffsetLeft = -400;
+    titleLayout.anchorOffsetTop = 40;
+    titleLayout.anchorOffsetRight = 400;
+    titleLayout.anchorOffsetBottom = 190;
+    scene->addComponent<RectTransformComponent>(title, titleLayout);
+    scene->addEntityChild(safe, title, false);
+    hud->entities.push_back(root);
+    hud->entities.push_back(safe);
+    hud->entities.push_back(title);
+    ui->update(0);
+    ui->update(0);
+    ASSERT_NEAR((float)scene->getComponent<RectTransformComponent>(root).width, 3480.0f, 1.0f) << "the landscape view's UI size";
+    hud->isModified = false;
+
+    auto saved = [&]() { return YAML::Dump(Stream::encodeSceneProject(project.get(), hud)); };
+    const std::string landscape = saved();
+    const YAML::Node stored = Stream::encodeEntity(root, scene, project.get(), hud);
+    EXPECT_EQ(stored["components"]["recttransform"]["width"].as<unsigned int>(), 2784u) << "the project canvas's UI size";
+    EXPECT_EQ(stored["components"]["recttransform"]["height"].as<unsigned int>(), 1566u);
+
+    // the view portrait: its UI 2784 x 6186.7, the root 6187 high and the Safe Area panel's anchor a fraction of it
+    project->setEditViewSize(1080.0f, 2400.0f, 0.0f);
+    ui->update(0);
+    ui->update(0);
+    ASSERT_EQ(scene->getComponent<RectTransformComponent>(root).height, 6187u) << "the view lays it out at its own";
+    EXPECT_EQ(saved(), landscape) << "a save does not depend on the Game view";
+    EXPECT_EQ(scene->getComponent<RectTransformComponent>(root).height, 6187u) << "the view keeps its layout after the save";
+    EXPECT_FALSE(hud->isModified);
+
+    // Play this UI scene in place. Stop restores a project-sized snapshot over the portrait layout.
+    hud->playStateSnapshot = Stream::encodePlaySnapshot(nullptr, hud);
+    hud->playPrefabState = project->prefabs().capturePlayPrefabState(hud);
+    const auto alive = scene->getEntityList();
+    hud->playStateEntities.insert(alive.begin(), alive.end());
+    ASSERT_TRUE(project->restorePlaySnapshot(hud));
+    ui->update(0);
+    const auto& restored = scene->getComponent<RectTransformComponent>(root);
+    EXPECT_EQ(restored.anchorOffsetBottom, 0);
+    EXPECT_EQ(restored.height, 6187u) << "Stop lays out the restored anchors in the portrait view";
+    EXPECT_EQ(saved(), landscape) << "saving after Stop keeps the entire scene file";
+}
+
 // #610 follow-up (#691): a Scene-view drag of a custom-anchored element made while the Game view's canvas
 // differs from the project canvas records anchor offsets, which mean the same at any canvas: undo and redo
 // after the view changed, the saved file and the prefab instance's overrides are right
@@ -527,7 +612,7 @@ TEST_F(EditCanvasProjectTest, SceneViewDragRecordsCanvasIndependentValues) {
     ASSERT_NE(hud, nullptr);
     Scene* scene = hud->scene;
     UISystem* ui = scene->getSystem<UISystem>().get();
-    project->setScalingMode(Scaling::FITWIDTH);
+    project->settings().setScalingMode(Scaling::FITWIDTH);
     project->setEditViewSize(1280.0f, 720.0f, 0.0f);
 
     // a panel stretched to the canvas 10 px in, a bar 40 px tall along its bottom
@@ -558,7 +643,7 @@ TEST_F(EditCanvasProjectTest, SceneViewDragRecordsCanvasIndependentValues) {
     ui->update(0);
     CommandHandle::get(hud->id)->addCommandNoMerge(new CreatePrefabCmd(project.get(), hud->id, "prefabs/Hud.prefab",
         Stream::encodeEntity(panel, scene, project.get(), hud)));
-    ASSERT_TRUE(project->isPrefabInstanceRoot(hud->id, panel));
+    ASSERT_TRUE(project->prefabs().isPrefabInstanceRoot(hud->id, panel));
     ui->update(0);
 
     // the Game view of a 1280x590 device; the bar's top edge dragged 20 px up there

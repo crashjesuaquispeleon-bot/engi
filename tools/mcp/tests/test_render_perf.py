@@ -20,6 +20,10 @@ particle systems, the rest cubes) under 12 groups, the Hierarchy fully expanded,
   8 ms; in Play with the Game view maximised, the Hierarchy and the Scene view within 1 ms. Both
   are budgets: reported through harness.over_budget, enforced in the benchmark run.
 - A light's icon is still picked where it is drawn.
+
+Play updates the played scene's render system once a frame (#104): the frame's own update, not
+also the editor's early one (kept for a held or paused game), and the Game view draws the same
+frame as with the early update.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import harness
 from harness import Editor, over_budget
 
 HERE = Path(__file__).resolve().parent
@@ -79,11 +84,23 @@ async def errors(ed: Editor):
     return [e for e in await ed.console_since(None) if e.get("type") == "error"]
 
 
+async def wait_for_shaders(ed: Editor, frames: int = 30, *, ssr: bool = False):
+    # The scene is drawn in the editor. Wait in short steps while its GPU work is pending.
+    for _ in range(0, frames, 2):
+        await ed.call("wait", frames=2)
+        stats = await ed.call("get_render_stats")
+        pending = stats["shader_creation"]
+        if ssr and "ssr" not in stats:
+            continue
+        if not (pending["pending_shaders"] or pending["pending_pipelines"] or pending["pending_warm_draws"]):
+            break
+
+
 async def prepare_scene(ed: Editor):
     if S.get("editor") is ed:
         return
     S.clear()
-    sid = (await ed.call("create_scene", name="RenderPerf", type="3D", path="scenes/RenderPerf"))["scene"]["id"]
+    sid = (await ed.call("create_scene", name="RenderPerf", type="3D", path="scenes/RenderPerf", in_build=True))["scene"]["id"]
     S["scene"] = sid
     await ed.call("create_entity", scene=sid, type="plane", name="Ground", scale=[30, 1, 30],
                   values={"mesh": {M + "baseColorFactor": [0.7, 0.7, 0.7, 1], M + "roughnessFactor": 0.3,
@@ -108,7 +125,7 @@ async def prepare_scene(ed: Editor):
                   values={"reflectionprobe": {"boxSize": [30, 10, 30]}})
     await ed.call("set_scene_settings", scene=sid, settings={"shadows_quality": "high"})
     await ed.call("configure_game_view", aspect="16:9")
-    await ed.call("wait", frames=30)
+    await wait_for_shaders(ed)
     S["base"] = await ed.screenshot(view="game", path=shots(ed) / "base.png", max_width=960)
     ed.check(not await errors(ed), "no console errors building the scene")
     S["editor"] = ed
@@ -120,17 +137,14 @@ async def test_offview_caster_still_shadows_the_view(ed: Editor):
     sid = S["scene"]
     lit = S["base"]
     await ed.call("set_properties", scene=sid, entity="Slab", values={"mesh": {"castShadows": False}})
-    await ed.call("wait", frames=10)
     unshadowed = await ed.screenshot(view="game", path=shots(ed) / "slab-no-shadow.png", max_width=960)
     # the slab itself is not in the picture: moved away (casting nothing) it looks the same
     await ed.call("set_transform", scene=sid, entity="Slab", position=[0, 60, 1.5])
-    await ed.call("wait", frames=10)
     away = await ed.screenshot(view="game", path=shots(ed) / "slab-away.png", max_width=960)
     ok, fraction, _ = pngdiff.compare(pngdiff.decode(unshadowed), pngdiff.decode(away), channel_tolerance=8, max_fraction=0.002)
     ed.check(ok, f"the slab is out of the camera's view ({fraction:.4f} of the pixels change when it moves)")
     await ed.call("set_transform", scene=sid, entity="Slab", position=[0, 14, 1.5])
     await ed.call("set_properties", scene=sid, entity="Slab", values={"mesh": {"castShadows": True}})
-    await ed.call("wait", frames=10)
 
     # its shadow: the ground under it is darker with it casting
     ok, fraction, _ = pngdiff.compare(pngdiff.decode(lit), pngdiff.decode(unshadowed), channel_tolerance=24, max_fraction=0.01)
@@ -148,7 +162,7 @@ async def test_probe_ssr_and_shadows_render(ed: Editor):
     ed.check("Probe Filter" in names, f"the probe filter ships with a probe: {sorted(names)}")
 
     await ed.call("set_scene_settings", scene=sid, settings={"ssr_enabled": True})
-    await ed.call("wait", frames=30)
+    await wait_for_shaders(ed, ssr=True)
     ssr = await ed.screenshot(view="game", path=shots(ed) / "ssr.png", max_width=960)
     for tag, png in (("probe and shadows", S["base"]), ("with SSR", ssr)):
         black, magenta = stats(png)
@@ -199,13 +213,16 @@ def fixture_calls(scene: int, groups: list[int]) -> list[dict]:
 
 
 async def cost_scene(ed: Editor) -> int:
-    if "scene" in COST:
+    if COST.get("editor") is ed and "scene" in COST:
         return COST["scene"]
+    COST.clear()
+    COST["editor"] = ed
     made = await ed.call("create_scene", name="EditorCost", type="3D", path="scenes/EditorCost")
     scene = made["scene"]["id"]
-    groups = []
-    for g in range(COST_GROUPS):
-        groups.append((await ed.call("create_entity", scene=scene, type="cube", name=f"Group {g}", select=False))["entity_id"])
+    roots = await ed.batch([("create_entity", {"scene": scene, "type": "cube", "name": f"Group {g}", "select": False})
+                            for g in range(COST_GROUPS)])
+    ed.check_eq(roots["succeeded"], COST_GROUPS, "all fixture groups were created")
+    groups = [row["structured"]["entity_id"] for row in roots["results"]]
     calls = fixture_calls(scene, groups)
     for at in range(0, len(calls), 200):
         batch = await ed.call("batch", calls=calls[at:at + 200], timeout=600)
@@ -218,7 +235,7 @@ async def cost_scene(ed: Editor) -> int:
     await ed.call("select_entities", scene=scene, entities=[])
     await ed.call("focus_window", window="hierarchy")
     await ed.call("set_scene_camera", scene=scene, position=[0, 0, 12], target=[0, 0, 0])
-    await ed.call("wait", frames=10)
+    await wait_for_shaders(ed, frames=10)
     COST["scene"] = scene
     return scene
 
@@ -240,11 +257,11 @@ async def test_large_scene_takes_no_system_slots(ed: Editor):
     errors = await slot_errors(ed)
     ed.check(not errors, f"the gizmos of {COST_TOTAL} GameObjects took no system entity slot each: {len(errors)} errors, {errors[:1]}")
     await ed.call("close_scene", scene=scene, unsaved="discard")
-    S.pop("scene")
+    COST.pop("scene")
     reopened = (await ed.call("open_scene", scene="scenes/EditorCost.scene"))["scene"]["id"]
     await ed.call("focus_window", window="hierarchy")
     await ed.call("set_scene_camera", scene=reopened, position=[0, 0, 12], target=[0, 0, 0])
-    await ed.call("wait", frames=10)
+    await wait_for_shaders(ed, frames=10)
     COST["scene"] = reopened
     COST["light"] = (await ed.call("find_entities", scene=reopened, name="PickLight"))["entities"][0]["id"]
     errors = await slot_errors(ed)
@@ -258,12 +275,19 @@ async def test_light_icon_is_picked(ed: Editor):
     ed.check_eq((picked.get("would_select") or {}).get("entity"), COST["light"], f"a click on the light's icon selects the light: {picked}")
 
 
+async def editor_profile(ed: Editor) -> dict:
+    """The two edit-mode budgets read the same idle Hierarchy capture."""
+    await cost_scene(ed)
+    if "profile" not in COST:
+        await ed.call("focus_window", window="hierarchy")
+        await ed.call("wait", frames=5)
+        COST["profile"] = await ed.call("capture_profile", frames=60, gpu=False)
+    return COST["profile"]
+
+
 async def test_editor_frame_budget(ed: Editor):
     """AC24 (b), REQ-41: the editor-side scopes of a frame with the fixture open, nothing selected."""
-    await cost_scene(ed)
-    await ed.call("focus_window", window="hierarchy")
-    await ed.call("wait", frames=5)
-    capture = (await ed.call("capture_profile", frames=60, gpu=False))["capture_id"]
+    capture = (await editor_profile(ed))["capture_id"]
     measured = {name: await scope_ms(ed, capture, name)
                 for name in ("Editor UI", "Scene View Gizmos", "Hierarchy", "Hierarchy Rows", "Hierarchy Scene Sync",
                              "Hierarchy Search Order", "Hierarchy Popups", "Hierarchy Tree Rebuild", "Inspector", "Scene Window")}
@@ -279,24 +303,21 @@ async def test_hierarchy_rebuild_budget(ed: Editor):
     """The Hierarchy's timed tree rebuild (at most every 0.5 s and 15 frames; it refreshes the rows
     in place while the structure stays) with the fixture: the median of those in 60 frames, at most
     1 ms (a budget). No full rebuild runs while nothing changes the structure."""
-    await cost_scene(ed)
-    await ed.call("focus_window", window="hierarchy")
-    await ed.call("wait", frames=5)
-    # 60 frames: capture_profile allows 250 ms a frame (30 s at least), and this scene draws at about
-    # 4 fps on a software renderer, where 120 frames ran out of time; 60 hold four timed rebuilds or more
-    capture = await ed.call("capture_profile", frames=60, gpu=False)
+    capture = await editor_profile(ed)
+    first = capture["first_frame"]
+    batch = await ed.batch([
+        ("get_cpu_profile", {"capture_id": capture["capture_id"], "view": "flat", "frame": index, "filter": "Hierarchy Tree"})
+        for index in range(first, first + capture["frames"])
+    ])
+    ed.check_eq(batch["succeeded"], capture["frames"], "the whole capture was read")
     rebuilds: list[float] = []
     full = 0
-    first = capture["first_frame"]
-    for index in range(first, first + capture["frames"]):
-        flat = await ed.call("get_cpu_profile", capture_id=capture["capture_id"], view="flat", frame=index,
-                             filter="Hierarchy Tree Rebuild")
-        ms = sum(row["total_ms"] for row in flat.get("rows", []) if row["name"] == "Hierarchy Tree Rebuild")
+    for result in batch["results"]:
+        rows = result["structured"]["rows"]
+        ms = sum(row["total_ms"] for row in rows if row["name"] == "Hierarchy Tree Rebuild")
         if ms > 0.0:
             rebuilds.append(ms)
-            deep = await ed.call("get_cpu_profile", capture_id=capture["capture_id"], view="flat", frame=index,
-                                 filter="Hierarchy Tree Full Rebuild")
-            full += sum(1 for row in deep.get("rows", []) if row["name"] == "Hierarchy Tree Full Rebuild")
+        full += sum(1 for row in rows if row["name"] == "Hierarchy Tree Full Rebuild")
     ed.check(rebuilds, "the Hierarchy rebuilt its tree within 60 frames (the timed rebuild)")
     ed.check_eq(full, 0, "the timed rebuilds refreshed the rows in place (no full rebuild without a structural change)")
     rebuilds.sort()
@@ -325,3 +346,87 @@ async def test_play_maximized_budget(ed: Editor):
     finally:
         await ed.call("play", action="stop")
         await ed.call("configure_game_view", maximize_on_play=False)
+
+
+SPIN = """
+local Spin = {}
+
+function Spin:init()
+    self.go = GameObject(self.scene, self.entity)
+    RegisterEngineEvent(self, "onUpdate")
+end
+
+function Spin:onUpdate()
+    local t = Time.time
+    self.go:setRotation(0, t * 90, 0)
+    self.go.position = Vector3(math.sin(t * 2), 0.5, -2.5)
+end
+
+return Spin
+"""
+
+
+async def spun_frame(ed: Editor, scene: int, label: str) -> tuple[bytes, list[int]]:
+    """The Game view after 20 fixed steps of the spinning box from Play's start (held between
+    calls: the same frames in every editor), then each frame's Render Objects passes in a Play
+    that runs freely"""
+    await ed.call("play", action="start", scene=scene, fixed_fps=30, auto_pause=True)
+    try:
+        await ed.call("play", action="pause")
+        await ed.call("play", action="step", frames=20)
+        shot = await ed.screenshot(view="game", path=shots(ed) / f"spin-{label}.png", max_width=640)
+    finally:
+        await ed.call("play", action="stop")
+    await ed.call("play", action="start", scene=scene, fixed_fps=30, auto_pause=False)
+    try:
+        await ed.call("wait", frames=5)
+        capture = await ed.call("capture_profile", frames=10, gpu=False)
+        # The capture is immutable. Read it in one trip while Play is still drawing.
+        first = capture["first_frame"]
+        batch = await ed.batch([
+            ("get_cpu_profile", {"capture_id": capture["capture_id"], "view": "flat", "frame": index,
+                                 "filter": "Render Objects", "max_rows": 5})
+            for index in range(first, first + capture["frames"])
+        ])
+        ed.check_eq(batch["succeeded"], 10, "all ten profiled frames were read")
+        passes = [sum(row["calls"] for row in result["structured"]["rows"] if row["name"] == "Render Objects")
+                  for result in batch["results"]]
+    finally:
+        await ed.call("play", action="stop")
+    return shot, passes
+
+
+async def test_play_updates_the_scene_once_a_frame(ed: Editor):
+    """#104: in Play the played scene's render system updates once a frame (the Engine's frame),
+    and the Game view after the same 20 steps is the frame drawn with the editor's early update
+    (an editor with JASPER_EDITOR_PLAY_EARLY_UPDATE=1), pixel for pixel."""
+    sid = (await ed.call("create_scene", name="PlaySpin", type="3D", path="scenes/PlaySpin", overwrite=True))["scene"]["id"]
+    await ed.call("create_entity", scene=sid, type="plane", name="Ground", scale=[10, 1, 10])
+    await ed.call("create_entity", scene=sid, type="cube", name="Box", position=[0, 0.5, -2.5])
+    await ed.call("create_entity", scene=sid, type="camera", name="Main Camera", position=[0, 3, 6], rotation={"euler": [-20, 0, 0]})
+    await ed.call("set_main_camera", scene=sid, entity="Main Camera")
+    await ed.call("set_properties", scene=sid, entity="Directional Light", values={"light": {"direction": [0.3, -1.0, -0.4], "shadows": True}})
+    await ed.call("create_script", kind="lua", name="Spin", content=SPIN)
+    await ed.call("attach_script", scene=sid, entity="Box", path="Spin.lua")
+    await ed.call("save_scene", scene=sid)
+    # two editors on copies of the saved project, alike but for the variable (an editor that made the
+    # scene itself draws its sky from other state than one that opened it)
+    runs = {}
+    for label, env in (("once", {}), ("early", {"JASPER_EDITOR_PLAY_EARLY_UPDATE": "1"})):
+        async with Editor(project=ed.project, env=env, label=f"play-{label}") as run:
+            opened = (await run.call("open_scene", scene="scenes/PlaySpin.scene"))["scene"]["id"]
+            # Render at the size compared below instead of downsampling a full viewport.
+            await run.call("configure_game_view", resolution="640x360")
+            runs[label] = await spun_frame(run, opened, label)
+    (shot, passes), (before, early_passes) = runs["once"], runs["early"]
+    evidence = harness.REPO / "build" / "test-results"
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "play-once.png").write_bytes(shot)
+    (evidence / "play-early.png").write_bytes(before)
+    width, height, a = pngdiff.decode(shot)
+    other_width, other_height, b = pngdiff.decode(before)
+    ed.check_eq((width, height), (other_width, other_height), "both editors drew the same size")
+    differing = sum(1 for i in range(0, min(len(a), len(b)), 4) if a[i:i + 3] != b[i:i + 3])
+    ed.check(len(a) == len(b) and differing == 0, f"the Game view after 20 steps differs in {differing} of {width * height} pixels")
+    ed.check(early_passes and all(p == 2 for p in early_passes), f"the control: two passes a frame with the early update: {early_passes}")
+    ed.check(passes and all(p == 1 for p in passes), f"one Render Objects pass a frame in Play: {passes}")

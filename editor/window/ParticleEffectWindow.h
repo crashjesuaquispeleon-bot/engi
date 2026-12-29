@@ -160,7 +160,6 @@ namespace jasperengine::editor {
         void setMovingEmitter(bool on);
         bool isMovingEmitter() const { return moving; }
         void setOverdraw(bool on);
-        bool isOverdraw() const { return overdraw; }
         ParticlePreviewRender::StageStats stageStats() { return stage.stats(); }
         ParticlePreviewRender& getStage() { return stage; }
 
@@ -260,6 +259,10 @@ namespace jasperengine::editor {
         unsigned int stageHeight = 0;
         // the Curve window was opened on a curve over the emitter's time: it shows the playhead
         bool curvePlayhead = false;
+        // the stage's share of the window, and the pane shown when only one fits (this session's)
+        static constexpr float DEFAULT_STAGE_SHARE = 0.64f;
+        float stageShare = DEFAULT_STAGE_SHARE;
+        int narrowTab = 0;
         std::vector<ExposedRow> exposedOverrides;
 
         // the merging step of a drag in the rows (ended by commit)

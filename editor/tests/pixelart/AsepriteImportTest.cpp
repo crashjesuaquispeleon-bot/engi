@@ -9,6 +9,8 @@
 #include "pixelart/aseprite/AsepriteImporter.h"
 #include "util/AssetDatabase.h"
 
+#include "support/TestTempDir.h"
+
 #include "animation/AnimationClipIO.h"
 #include "sprite/SpriteSheetIO.h"
 
@@ -285,16 +287,20 @@ TEST(AsepriteImportTest, Slices) {
     const AsepriteImport moved = importOf(importFixture("aseprite-tests", "slices-moving.aseprite"));
     ASSERT_TRUE(moved.ok());
     ASSERT_FALSE(moved.sheet.slices.empty());
-    EXPECT_EQ(moved.sheet.slices[0].keys.size(), moving.slices[0].keys.size());
+    ASSERT_EQ(moved.sheet.slices[0].keys.size(), moving.slices[0].keys.size());
+    for (size_t i = 0; i < moving.slices[0].keys.size(); i++) {
+        EXPECT_EQ(moved.sheet.slices[0].keys[i].frame, static_cast<int>(moving.slices[0].keys[i].frame));
+    }
 }
 
 // AC8: the asset database's sub-asset GUIDs of a file survive a rename of the file (with its meta),
 // an added frame and a renamed tag (the clip keeps its GUID, its key and name follow the tag), and
 // the import hands out exactly those GUIDs (derived ones for index keys, the database's for named)
 TEST(AsepriteImportTest, GuidsAreStable) {
-    const fs::path root = fs::temp_directory_path() / ("je-aseprite-guids-" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
-                                                       "-" + std::to_string(reinterpret_cast<uintptr_t>(&root) & 0xffff));
-    fs::remove_all(root);
+    // declared before the database: removed after the database is gone (its destructor waits for
+    // the index.json it is still writing on a worker; a removal while it writes raced it)
+    jasperengine::test::TestTempDir scratch("aseprite-guids");
+    const fs::path root = scratch.path();
     fs::create_directories(root / "assets/sprites");
     const fs::path source = importFixture("asefile", "layers_and_tags.aseprite");
     fs::copy_file(source, root / "assets/sprites/hero.aseprite");
@@ -366,7 +372,6 @@ TEST(AsepriteImportTest, GuidsAreStable) {
     EXPECT_EQ(afterRename.at("animation:Walk"), first.at("animation:T1"));
     EXPECT_EQ(afterRename.at("animation:T2"), first.at("animation:T2"));
     EXPECT_EQ(importGuids("characters/knight.aseprite", afterRename).at("animation:Walk"), first.at("animation:T1"));
-    fs::remove_all(root);
 }
 
 // The import cache is keyed by the file's path and GUID too: a copy of a file under another name

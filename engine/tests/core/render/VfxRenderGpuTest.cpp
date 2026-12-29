@@ -301,6 +301,8 @@ TEST_F(VfxGpu, RingWithRampAndPatternDraws){
     EXPECT_GT(countChanged(rgba, black), 1000u) << "the ring shows";
     EXPECT_LT(pixelAt(rgba, 0.0f, 0.0f)[2], 12) << "its hole is empty";
     EXPECT_GOLDEN("vfx_ring");
+    // the texture pool keeps the pattern's pixels by id, and they are this test's
+    pattern->destroy();
     vfx::PatternCache::clear();
     EXPECT_TRUE(log.errors().empty()) << log.describeErrors();
 }
@@ -513,6 +515,9 @@ TEST_F(VfxGpu, FlashCostsOnlyWhenLive){
     EXPECT_EQ(system->getVfxScreenCopies(), copies);
     EXPECT_EQ(Engine::getFrameStats().drawCalls, baseline + 1);
     EXPECT_GT(pixelAt(readTarget(), -60.0f, 60.0f)[0], 100) << "the flash adds its colour";
+    const std::vector<std::string> leftOut = system->getFloatSceneLeftOut();
+    ASSERT_EQ(leftOut.size(), 1u) << "the Recorder's EXR files say they have no flash (#1468)";
+    EXPECT_NE(leftOut[0].find("Visual Effects"), std::string::npos) << leftOut[0];
     EXPECT_GOLDEN("vfx_flash_add");
 
     // an Impact Frame: its draw and one copy of the frame; the white cube becomes Color 2 (red),
@@ -533,6 +538,7 @@ TEST_F(VfxGpu, FlashCostsOnlyWhenLive){
     // over: nothing more
     mode = Mode::None;
     GpuEnvironment::drawFrames(2);
+    EXPECT_TRUE(system->getFloatSceneLeftOut().empty());
     draws = system->getVfxScreenDraws();
     GpuEnvironment::drawFrames(1);
     EXPECT_EQ(system->getVfxScreenDraws(), draws);

@@ -10,6 +10,7 @@
 #include "asset/DepEdge.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,9 +22,23 @@ namespace jasperengine::editor {
         DepEdgeKind kind = DepEdgeKind::Other;
     };
 
+    // A Lua string built with `..`: each operand's text when the file fixes it (a literal, or a
+    // local assigned a literal once in the file), nullopt when it is known only at runtime
+    struct LuaConcatenation {
+        std::vector<std::optional<std::string>> parts;
+        uint32_t line = 1;      // 1-based, of its first operand
+        // the calls it is an argument of, by the name before "(" ("Texture", "loadSound",
+        // "DataAsset.load"), directly or
+        // through a local assigned it once
+        std::vector<std::string> callees;
+    };
+
     class TextReferences {
     public:
         static std::vector<TextReference> scanHtml(const std::string& text);
+        // The Lua of the document's inline <script type="text/lua"> blocks, at their own lines (all else is
+        // blank); empty without one
+        static std::string inlineLua(const std::string& html);
         static std::vector<TextReference> scanCss(const std::string& text);
         static std::vector<TextReference> scanLua(const std::string& text);
         static std::vector<TextReference> scanShader(const std::string& text);
@@ -31,6 +46,8 @@ namespace jasperengine::editor {
         // ("..", '..'), comments skipped, escapes left as written: what Referenced Only keeps when a
         // literal names a file (S98 REQ-9)
         static std::vector<std::string> scanStringLiterals(const std::string& text, bool lua);
+        // Every `a .. b ..` chain of a Lua source that has a string literal in it
+        static std::vector<LuaConcatenation> scanLuaConcatenations(const std::string& text);
 
         // A target that names a file of the project: not a URL, data URI, anchor or absolute path
         static bool isLocalTarget(const std::string& target);

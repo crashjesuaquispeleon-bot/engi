@@ -11,6 +11,8 @@
 #include "lattice/LatticeTypes.h"
 #include "animation/VertexAnimation.h"
 #include "shader/ShaderManifest.h"
+#include "render/SSAOVariants.h"
+#include "render/ViewDrawMode.h"
 #include "texture/MaterialPbr.h"
 
 #include <algorithm>
@@ -438,14 +440,21 @@ void addMeshPropertyDefinitions(std::vector<shadercompiler::define_t>& defs, con
     if (prop & ShaderPool::getTileClampProperty()) defs.push_back({"TILE_CLAMP_FRAME", "1"}); // 'Tcl'
     if (prop & ShaderPool::getSpriteBatchProperty(ShaderType::MESH, ShaderPool::SpriteBatchInput::SNAP_PIVOT)) defs.push_back({"HAS_SNAP_PIVOT", "1"}); // 'Spv'
     // V1 R102: the Vertex Color Draw Mode's view of the variant ('Vcv', 'Vcs', 'Vk1', 'Vk2'; its
-    // main is wrapped, prepareVariantArgs): -1 the colour, 0-3 one channel (R, G, B, A)
-    if (prop & ShaderPool::getVertexColorViewProperties(0)) {
+    // main is wrapped, prepareVariantArgs): -1 the colour, 0-3 one channel (R, G, B, A). With
+    // 'Mcv' the same bits are the material channel view's
+    if ((prop & ShaderPool::getVertexColorViewProperties(0)) && ShaderPool::getMaterialChannel(prop) < 0) {
         defs.push_back({"VERTEX_COLOR_VIEW", "1"});
         int channel = -1;
         if (prop & shaderPropertyBit(57))
             channel = ((prop & shaderPropertyBit(58)) ? 1 : 0) + ((prop & shaderPropertyBit(59)) ? 2 : 0);
         defs.push_back({"VERTEX_COLOR_VIEW_CHANNEL", std::to_string(channel)});
     }
+#ifdef JE_VIEW_DRAW_MODES
+    // scene-rendering-controls R29: the material channel Draw Modes' view ('Mcv', its channel in
+    // 56-59; its main is wrapped, prepareVariantArgs): 0 Unlit .. 8 Validate Albedo
+    if (ShaderPool::getMaterialChannel(prop) >= 0)
+        defs.push_back({"MATERIAL_CHANNEL_VIEW", std::to_string(ShaderPool::getMaterialChannel(prop))});
+#endif
     // S105 R57: a baked receiver's shadow masks ('Bk2'), with its bounce light ('Bk1' too; prepareVariantArgs
     // drops both for a vertex stage without the lightmap coordinate), the moving objects' depth tiles
     // ('Bk1' alone), the light patterns ('Lpt')
@@ -508,7 +517,7 @@ void addGBufferMeshPropertyDefinitions(std::vector<shadercompiler::define_t>& de
     if (prop & shaderPropertyBit(9))  defs.push_back({"HAS_TERRAIN_PBR", "1"});               // 'Tpb'
     if (prop & shaderPropertyBit(10)) defs.push_back({"USE_STOCHASTIC_TILING", "1"});         // 'Sto'
     if ((prop & shaderPropertyBit(11)) && !(prop & shaderPropertyBit(6))) defs.push_back({"HAS_LATTICE", "1"}); // 'Ltc' (never on a terrain)
-    if (prop & shaderPropertyBit(12)) defs.push_back({"HAS_VERTEX_COLOR_VEC3", "1"});         // 'Vc3' (a lattice mask's)
+    if (prop & shaderPropertyBit(12)) defs.push_back({"HAS_VERTEX_COLOR_VEC3", "1"});         // 'Vc3'
     if (prop & shaderPropertyBit(13)) defs.push_back({"HAS_VERTEX_COLOR_VEC4", "1"});         // 'Vc4'
     if (vat) defs.push_back({"HAS_VAT", "1"});                                                  // 'Vat', 'Vab'
     if (vat && (prop & shaderPropertyBit(15))) defs.push_back({"HAS_VAT_BONES", "1"});          // 'Vab'
@@ -527,6 +536,7 @@ void addGBufferMeshPropertyDefinitions(std::vector<shadercompiler::define_t>& de
     if (prop & ShaderPool::getFoliageProperties(ShaderType::GBUFFER, false, false, true)) defs.push_back({"USE_FOLIAGE_DITHER", "1"});
     if (prop & ShaderPool::getGBufferVoxelProperty()) defs.push_back({"HAS_VOXEL", "1"});                       // 'Vox'
     if (prop & ShaderPool::getGBufferTextureRectProperty()) defs.push_back({"HAS_TEXTURERECT", "1"});           // 'Trt' (#592)
+    if (prop & ShaderPool::getGBufferVertexOcclusionProperty()) defs.push_back({"GBUFFER_VERTEX_OCCLUSION", "1"}); // 'Vao'
 }
 
 void addUIPropertyDefinitions(std::vector<shadercompiler::define_t>& defs, const uint64_t prop) {
@@ -536,6 +546,13 @@ void addUIPropertyDefinitions(std::vector<shadercompiler::define_t>& defs, const
     if (prop & shaderPropertyBit(3))  defs.push_back({"HAS_VERTEX_COLOR_VEC4", "1"});    // 'Vc4'
     if (prop & shaderPropertyBit(4))  defs.push_back({"HAS_FONTATLAS_SDF", "1"});        // 'Sdf' (with 'Ftx')
     if (prop & shaderPropertyBit(5))  defs.push_back({"PIXEL_SNAP", "1"});               // 'Pxs' (S41)
+    if (prop & ShaderPool::getUIWorldFogProperty()){                                      // 'Wld' (S107)
+        defs.push_back({"HAS_FOG", "1"});
+        // the height fog as the mesh variants take it, chosen by its block at run time (includes/fog.glsl)
+        defs.push_back({"HAS_HEIGHT_FOG", "1"});
+    }
+    if (prop & ShaderPool::getPostColorProperty(ShaderType::UI)) defs.push_back({"USE_POST_COLOR", "1"}); // 'Pcl' (S107)
+    if (prop & ShaderPool::getFogSlicesProperty(ShaderType::UI)) defs.push_back({"FOG_SLICES", "1"});       // 'Fsl' (S12)
 }
 
 void addHtmlUIPropertyDefinitions(std::vector<shadercompiler::define_t>& defs, const uint64_t prop) {
@@ -595,6 +612,7 @@ void addParticlesPropertyDefinitions(std::vector<shadercompiler::define_t>& defs
     if (prop & (1 << 13)) defs.push_back({"PARTICLE_ANALYTIC", "1"});        // 'Ana' (S49)
     if (prop & (1 << 14)) defs.push_back({"PARTICLE_ALPHA_CLIP", "1"});      // 'Clp'
     if (prop & (1 << 15)) defs.push_back({"PARTICLE_PATH", "1"});            // 'Pth' (VFX R11)
+    if (prop & ShaderPool::getFogSlicesProperty(ShaderType::PARTICLES)) defs.push_back({"FOG_SLICES", "1"}); // 'Fsl' (S12)
 }
 
 // the uber pass's features (RenderSystem::UberFeature)
@@ -663,7 +681,7 @@ void addSkyPropertyDefinitions(std::vector<shadercompiler::define_t>& defs, cons
 }
 
 // Entry points and #defines of a built-in variant
-bool setupShaderArgs(shadercompiler::args_t& args, ShaderType shaderType, uint64_t properties) {
+bool setupShaderArgs(shadercompiler::args_t& args, ShaderType shaderType, uint64_t properties, std::string& error) {
     if (shaderType == ShaderType::MESH){
         args.vert_file = "mesh.vert";
         args.frag_file = "mesh.frag";
@@ -698,10 +716,35 @@ bool setupShaderArgs(shadercompiler::args_t& args, ShaderType shaderType, uint64
         addSkyPropertyDefinitions(args.defines, properties);
     }else if (shaderType == ShaderType::SSAO){
         args.vert_file = "fullscreen.vert";
-        args.frag_file = "ssao.frag";
+        if (properties == 0){
+            args.frag_file = "ssao.frag";
+            args.defines.push_back({"SSAO_KERNEL_SIZE", std::to_string(SSAO_KERNEL_SIZE)});
+        }else{
+            const int samples = ssao::sampleCount(properties);
+            if (!samples){
+                error = "Use ssao for Classic or select one of C08, C12 and C16 with optional Pyr and Bnt";
+                return false;
+            }
+            args.frag_file = "cortao.frag";
+            args.defines.push_back({"CORTAO_SAMPLES", std::to_string(samples)});
+            // ES 3.0 and WebGL 2 have shifts but lack the population-count intrinsic.
+            if (!args.es) args.defines.push_back({"CORTAO_NATIVE_BIT_COUNT", "1"});
+            if (properties & ssao::PYRAMID) args.defines.push_back({"CORTAO_PYRAMID", "1"});
+            if (properties & ssao::BENT) args.defines.push_back({"CORTAO_BENT", "1"});
+        }
     }else if (shaderType == ShaderType::SSAO_BLUR){
         args.vert_file = "fullscreen.vert";
-        args.frag_file = "ssao_blur.frag";
+        switch (properties){
+            case 0:              args.frag_file = "ssao_blur.frag"; break;
+            case ssao::FILTER:   args.frag_file = "cortao_filter.frag"; break;
+            case ssao::REDUCE:   args.frag_file = "cortao_reduce.frag"; break;
+            case ssao::TEMPORAL: args.frag_file = "cortao_temporal.frag"; break;
+            case ssao::PUBLISH:  args.frag_file = "cortao_publish.frag"; break;
+            case ssao::HISTORY:  args.frag_file = "cortao_history.frag"; break;
+            default:
+                error = "Use ssaoblur for Classic or select one of Flt, Rdc, Tmp, Pub and His";
+                return false;
+        }
     }else if (shaderType == ShaderType::SSR){
         args.vert_file = "fullscreen.vert";
         args.frag_file = "ssr.frag";
@@ -853,6 +896,7 @@ bool setupShaderArgs(shadercompiler::args_t& args, ShaderType shaderType, uint64
         if (properties & (1 << 1)) args.defines.push_back({"PREVIEW_CUBE", "1"});    // 'Cub'
         if (properties & (1 << 2)) args.defines.push_back({"PREVIEW_3D", "1"});      // 'Tx3'
     }else{
+        error = "Unknown shader type";
         return false;
     }
 
@@ -898,9 +942,6 @@ bool setupShaderArgs(shadercompiler::args_t& args, ShaderType shaderType, uint64
         // suppresses the terrain texture-coordinate varyings in the shared includes
         // (the G-buffer fragment does not consume them); mirrors depth.vert
         args.defines.push_back({"DEPTH_SHADER", "1"});
-    }
-    if (shaderType == ShaderType::SSAO){
-        args.defines.push_back({"SSAO_KERNEL_SIZE", "32"});
     }
     if (shaderType == ShaderType::SSR){
         args.defines.push_back({"SSR_MAX_STEPS", "128"});
@@ -962,6 +1003,62 @@ const std::unordered_map<std::string, std::string>& ShaderVariantCompiler::getLi
     return *sources;
 }
 
+bool ShaderVariantCompiler::hasMaterialChannelHook(const CustomShaderSources* customSources){
+#ifdef JE_VIEW_DRAW_MODES
+    // the define mesh.frag makes (a fork of it keeps it), in the entry point or a project file it includes
+    static const std::string marker = "MATERIAL_CHANNEL_VIEW_HOOK";
+    const auto& library = getLibrarySources();
+    if (!customSources){
+        // (a build without the library draws its precompiled built-in variants, mesh.frag's)
+        auto builtin = library.find("mesh.frag");
+        return builtin == library.end() || builtin->second.find(marker) != std::string::npos;
+    }
+    if (!customSources->valid)
+        return false;
+    auto own = customSources->files.find(customSources->fragFile);
+    if (own == customSources->files.end()){
+        auto entry = library.find(customSources->fragFile);
+        if (entry != library.end() && entry->second.find(marker) != std::string::npos)
+            return true;
+    }
+    for (const auto& [path, content] : customSources->files){
+        if (content.find(marker) != std::string::npos)
+            return true;
+    }
+    return false;
+#else
+    (void)customSources;
+    return false;
+#endif
+}
+
+bool ShaderVariantCompiler::reachesFogSlices(const CustomShaderSources& customSources){
+    const auto& library = getLibrarySources();
+    // (sources that cannot be read say nothing: the variant is kept)
+    if (!customSources.valid || library.empty())
+        return true;
+    std::vector<std::string> pending = {customSources.fragFile};
+    std::set<std::string> seen;
+    while (!pending.empty()){
+        const std::string file = pending.back();
+        pending.pop_back();
+        if (!seen.insert(file).second)
+            continue;
+        if (file == "includes/height_fog.glsl")
+            return true;
+        const std::string* source = nullptr;
+        if (auto own = customSources.files.find(file); own != customSources.files.end())
+            source = &own->second;
+        else if (auto engine = library.find(file); engine != library.end())
+            source = &engine->second;
+        if (!source)
+            continue;
+        for (const std::string& include : getIncludeKeys(*source))
+            pending.push_back(include);
+    }
+    return false;
+}
+
 uint64_t ShaderVariantCompiler::hash(const std::string& data, uint64_t seed){
     uint64_t h = seed;
     for (unsigned char c : data){
@@ -989,7 +1086,9 @@ uint64_t ShaderVariantCompiler::getLibraryHash(){
             std::to_string(SPOT_MASK_ATLAS_TILES) + "," + std::to_string(LATTICE_MAX_PER_MESH) + "," +
             std::to_string(LATTICE_TEXTURE_WIDTH) + "," + std::to_string(LATTICE_RECORD_HEADER) + "," +
             std::to_string(MAX_POINT_SHADOW_LIGHTS) + "," + std::to_string(SHADOW_CUBE_FACES) + "," +
-            std::to_string(vat::VAT_MAX_CLIPS));
+            std::to_string(vat::VAT_MAX_CLIPS) + "," + std::to_string(SSAO_KERNEL_SIZE));
+        for (int quality = 0; quality < 3; ++quality)
+            appendSignaturePart(input, "cortaoSamples", std::to_string(ssao::sampleCount(ssao::estimatorKey(quality, false, false))));
 
         const auto& sources = getLibrarySources();
         std::vector<std::string> names;
@@ -1481,10 +1580,8 @@ bool prepareVariantArgs(ShaderKey key, ShaderBackend backend, const CustomShader
 
     // Built-in entry-point files + property #defines (the variant system is identical
     // for forked shaders)
-    if (!setupShaderArgs(args, shaderType, properties)){
-        error = "Unknown shader type";
+    if (!setupShaderArgs(args, shaderType, properties, error))
         return false;
-    }
 
     if (args.lang == shadercompiler::LANG_GLSL &&
             (shaderType == ShaderType::MESH || shaderType == ShaderType::DEPTH ||
@@ -1574,7 +1671,7 @@ bool prepareVariantArgs(ShaderKey key, ShaderBackend backend, const CustomShader
     // the fragment stage draws that colour, its own main left behind a test no fragment passes,
     // so the view variant keeps every block, texture and sampler of its base at the same slots
     // (the draw keeps the base's bindings, RenderSystem::sameLodFadeBindings)
-    if (shaderType == ShaderType::MESH && (properties & ShaderPool::getVertexColorViewProperties(0))){
+    if (shaderType == ShaderType::MESH && (properties & ShaderPool::getVertexColorViewProperties(0)) && ShaderPool::getMaterialChannel(properties) < 0){
         if (properties & ShaderPool::getLightingProperty(ShaderPool::LightingFeature::OIT)){
             error = "The Vertex Color Draw Mode has no Order Independent transparency variant";
             return false;
@@ -1598,6 +1695,40 @@ bool prepareVariantArgs(ShaderKey key, ShaderBackend backend, const CustomShader
             args.fileBuffers[file] = wrapped;
         }
     }
+
+#ifdef JE_VIEW_DRAW_MODES
+    // scene-rendering-controls R29, D8: the material channel Draw Modes' view of a mesh variant.
+    // The Lit path (mesh.frag) writes the channel and returns where its material values are known
+    // (MATERIAL_CHANNEL_VIEW); a fragment stage without its marker draws the stand-in, its own main
+    // left behind a test no fragment passes. Either way every block, texture and sampler of the
+    // base stays at its slot (RenderSystem::sameLodFadeBindings), and the vertex stage is the base's
+    if (shaderType == ShaderType::MESH && ShaderPool::getMaterialChannel(properties) >= 0){
+        if (properties & ShaderPool::getLightingProperty(ShaderPool::LightingFeature::OIT)){
+            error = "The material Draw Modes have no Order Independent transparency variant";
+            return false;
+        }
+        auto source = args.fileBuffers.find(args.frag_file);
+        const size_t versionEnd = source == args.fileBuffers.end() ? std::string::npos : source->second.find('\n');
+        if (versionEnd == std::string::npos || source->second.compare(0, 8, "#version") != 0){
+            error = "The material Draw Modes need a mesh fragment shader starting with #version (" + args.frag_file + ")";
+            return false;
+        }
+        if (!ShaderVariantCompiler::hasMaterialChannelHook(customId == 0 ? nullptr : customSources))
+            args.defines.push_back({"MATERIAL_CHANNEL_VIEW_STANDIN", "1"});
+        std::string wrapped = source->second;
+        wrapped.insert(versionEnd + 1, "#define main materialChannelShadeMain\n#line 2\n");
+        wrapped += "\n#undef main\n#include \"includes/material_channel_view.glsl\"\n"
+                   "void main(){\n"
+                   "#ifdef MATERIAL_CHANNEL_VIEW_STANDIN\n"
+                   "    if (gl_FragCoord.x < -1.0){\n        materialChannelShadeMain();\n        return;\n    }\n"
+                   "    g_finalColor = vec4(MATERIAL_CHANNEL_STANDIN_COLOR, 1.0);\n"
+                   "#else\n"
+                   "    materialChannelShadeMain();\n"
+                   "#endif\n"
+                   "}\n";
+        args.fileBuffers[args.frag_file] = wrapped;
+    }
+#endif
 
     // S100's normals of the depth pre-pass ('Cvn'): the program's own main runs, then
     // includes/depth_normals.glsl writes the second attachment, so a fork of depth.frag of any
@@ -1838,6 +1969,7 @@ bool ShaderVariantCompiler::compile(ShaderKey key, ShaderBackend backend, const 
     // what a pass leaves out or reads otherwise (the fallbacks below, in their order)
     struct Fallbacks {
         bool lightRecords = false;
+        bool fogSlicesOff = false;
         bool rawViewOff = false;
         bool spotMasksOff = false;
         bool shadows2DOff = false;
@@ -1847,7 +1979,7 @@ bool ShaderVariantCompiler::compile(ShaderKey key, ShaderBackend backend, const 
     Fallbacks taken;
     auto build = [&](const Fallbacks& fallbacks) -> std::string {
         // (a retry reports no progress: the first pass did)
-        const bool retry = fallbacks.lightRecords || fallbacks.rawViewOff || fallbacks.spotMasksOff || fallbacks.shadows2DOff ||
+        const bool retry = fallbacks.lightRecords || fallbacks.fogSlicesOff || fallbacks.rawViewOff || fallbacks.spotMasksOff || fallbacks.shadows2DOff ||
                            fallbacks.lightProfilesOff || fallbacks.bakedLightingOff;
         shadercompiler::args_t args;
         std::string setupError;
@@ -1855,6 +1987,8 @@ bool ShaderVariantCompiler::compile(ShaderKey key, ShaderBackend backend, const 
             return setupError;
         if (fallbacks.lightRecords)
             args.defines.push_back({"LIGHTS_FS_RECORDS", "1"});
+        if (fallbacks.fogSlicesOff)
+            args.defines.push_back({"FOG_SLICES_OFF", "1"});
         if (fallbacks.rawViewOff)
             args.defines.push_back({"SHADOW_RAW_VIEW_OFF", "1"});
         if (fallbacks.spotMasksOff)
@@ -1951,6 +2085,14 @@ bool ShaderVariantCompiler::compile(ShaderKey key, ShaderBackend backend, const 
             taken.lightRecords = false;
             failure = build(taken);
         }
+    }
+    // a transparent surface's variant the volumetric fog's slices take past the bind limits is built
+    // without them, before anything else is left out: it keeps the analytic fog
+    if (failure.empty() && isOverBindLimits(out) && out.getTextureIndexByName("u_fogSlices").first >= 0) {
+        compileLog += std::string(FOG_SLICES_LEFT_OUT) + ": the fog slices would take the variant past 16 samplers or "
+                      "16 fragment textures; it takes the analytic fog, without shadows, lights or volumes\n";
+        taken.fogSlicesOff = true;
+        failure = build(taken);
     }
     // a variant the raw-depth view of the shadow atlas (PCSS) takes past the bind limits is built
     // without it (on every backend: the same program everywhere), and filters the Ultra tier's

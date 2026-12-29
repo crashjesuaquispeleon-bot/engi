@@ -13,7 +13,6 @@ say things are drawn now):
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import random
@@ -155,22 +154,19 @@ async def close_window(ed: Editor, ui: ui_input.Ui) -> None:
     ed.fail(f"no close button on the window's tab above {rect}")
 
 
-async def test_badge_reads_fixable(ed: Editor):
-    (ed.project / ART).mkdir(parents=True, exist_ok=True)
-    (ed.project / HERO).write_bytes(upscale(sprite()))
-    await ed.call("tool_groups", enable=["pixel_art", "editor_ux"])
-    await ed.call("sync_files", paths=[HERO], full=False)
-    item = await open_on(ed, HERO, "Fixable")
-    ed.check(badge(item).startswith("Fixable"), f"badge: {item['label']}")
-    await shot(ed, "1-opened")
-
-
 async def source_view(ed: Editor) -> None:
     await ui_of(ed).click_revealed("Source", WINDOW)
     await until_state(ed, lambda s: s["view"] == "source", "the Source view is shown")
 
 
 async def test_drag_grid_line_moves_it(ed: Editor):
+    (ed.project / ART).mkdir(parents=True, exist_ok=True)
+    (ed.project / HERO).write_bytes(upscale(sprite()))
+    await ed.call("tool_groups", enable=["pixel_art", "editor_ux"])
+    await ed.call("sync_files", paths=[HERO], full=False)
+    await open_on(ed, HERO, "Fixable")
+    await shot(ed, "1-opened")
+
     ui = ui_of(ed)
     await source_view(ed)
     await ui.click_revealed("Lines", WINDOW)
@@ -205,7 +201,7 @@ async def test_undo_inside_the_window_only(ed: Editor):
     start_x = state["image_min"][0] + state["xs"][3] * state["zoom"]
     await ui.drag(ui.at({"x": start_x, "y": y}), ui.at({"x": start_x + 16, "y": y}), steps=10)
     await until_state(ed, lambda s: s["recipe_moved"] == 1, "the line is dragged again")
-    await ed.call("focus_window", window="hierarchy")
+    await ui.focus_window("hierarchy")
     await ui_input.frames(ed, 4)
     await ui.key("ctrl+z")
     await ui_input.frames(ed, 6)
@@ -241,8 +237,8 @@ async def test_lost_colors_highlight_and_lint_click(ed: Editor):
     await ed.call("sync_files", paths=[output], full=False)
     await open_on(ed, output)
     await ui.click_revealed("Lost Colors", WINDOW)
-    row = await ui.find("###cleanup_lost_0", WINDOW, frames=120)
-    ed.check(row is not None, "the Lost Colors tab lists the accent")
+    # (a row under the tab: scrolled to whole, so a row cut at the edge is not hovered on the edge)
+    row = await ui.reveal("###cleanup_lost_0", WINDOW, frames=120)
     await ui.move(ui.centre(row["rect"]))
     await ui_input.frames(ed, 3)
     highlight = await ui.find("##cleanup_highlight", WINDOW, frames=30)
@@ -320,7 +316,7 @@ def menu(state: dict, label: str) -> list | None:
 
 
 async def show_art_folder(ed: Editor, ui: ui_input.Ui) -> dict:
-    await ed.call("focus_window", window="project")
+    await ui.focus_window("project")
     state = await until_project(ed, lambda s: s["drawn"] and tree_node(s, "assets"), "the tree shows assets")
     if not tree_node(state, "assets/art"):
         x, y = tree_node(state, "assets")["arrow"]
@@ -347,16 +343,10 @@ async def test_project_window_entries(ed: Editor):
     state = await until_project(ed, lambda s: s["context_menu"], "the output's menu opens")
     rerun = menu(state, "Re-run Pixel Art Cleanup")
     ed.check(rerun is not None, f"an output offers Re-run: {[i['label'] for i in state['context_menu']]}")
-    await ed.console_since("last")
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     await ui.click(ui.centre(rerun))
-    await asyncio.sleep(0)
-    for _ in range(400):
-        lines = await ed.console_since("last")
-        if any("re-ran" in str(line) for line in lines):
-            break
-        await ui_input.frames(ed, 2)
-    else:
-        ed.fail("Re-run Pixel Art Cleanup reported on the Console")
+    event = await ed.call("wait_for_log", since=cursor, contains="re-ran", timeout_ms=30000)
+    ed.check(any("re-ran" in e["message"] for e in event.get("entries", [])), "Re-run Pixel Art Cleanup reported on the Console")
 
     # an .aseprite output carries its recipe in its .meta: the same badge
     written = await ed.call_raw("fix_pixel_art", {"source": HERO, "format": "aseprite", "output": True})
@@ -367,18 +357,8 @@ async def test_project_window_entries(ed: Editor):
     # the source changes: the outputs' badges go stale
     (ed.project / HERO).write_bytes(upscale(sprite(), seed=99))
     await ed.call("sync_files", paths=[HERO], full=False)
-    for _ in range(200):
-        if await ed.ui_rect("project.generatedStale.hero_clean.png", timeout=0.5):
-            break
-        await ui_input.frames(ed, 2)
-    else:
-        ed.fail("the output's Source changed badge shows")
-    for _ in range(200):
-        if await ed.ui_rect("project.generatedStale.hero_clean.aseprite", timeout=0.5):
-            break
-        await ui_input.frames(ed, 2)
-    else:
-        ed.fail("the .aseprite output's Source changed badge shows")
+    for name in ("hero_clean.png", "hero_clean.aseprite"):
+        await ui.wait_probe("project.generatedStale." + name, frames=ui_input.LOADING_FRAMES)
     await shot(ed, "6-source-changed-badge")
 
 
@@ -443,14 +423,15 @@ async def test_add_to_palette_from_lost_colors(ed: Editor):
     output = f"{ART}/accent_clean.png"
     await open_on(ed, output)
     await ui.click_revealed("Lost Colors", WINDOW)
-    await ui.find("###cleanup_lost_0", WINDOW, frames=120)
+    await ui.reveal("###cleanup_lost_0", WINDOW, frames=120)
     before = await recipe_where(ed, lambda r: r["palette"]["colors"], "the output's palette")
     count = len(before["palette"]["colors"])
     await ui.click_revealed("Add to Palette", WINDOW)
     recipe = await recipe_where(ed, lambda r: len(r["palette"]["colors"]) == count + 1, "the colour joins the palette")
     ed.check_eq(len(recipe["palette"]["colors"]), count + 1, "one colour added")
     for _ in range(200):
-        if await ui.find("###cleanup_lost_0", WINDOW, frames=2) is None:
+        # gone from the list, not merely cut at the window's edge: any match, drawn in view or not
+        if not (await ed.call("find_ui_item", label="###cleanup_lost_0", window=WINDOW)).get("items"):
             return
         await ui_input.frames(ed, 4)
     ed.fail("the added colour's cells stay lost")
@@ -565,7 +546,7 @@ async def open_sheet_frames(ed: Editor) -> ui_input.Ui:
     await open_on(ed, SHEET)
     await ui.click_revealed("Frames", WINDOW)
     await source_view(ed)
-    await ui.find("###cleanup_play", WINDOW, frames=120)
+    await ui.reveal("###cleanup_play", WINDOW, frames=120)
     return ui
 
 
@@ -603,7 +584,14 @@ async def test_frames_boxes_move_resize_add_exclude(ed: Editor):
 
     state = await window_state(ed)
     current = added["sheet"]["frames"]
-    await ui.double_click(ui.at(box_screen(state, current[1], 0.5, 0.5)))
+    # a toggle: a second double click would undo a slow first one, so it waits for the edit's undo
+    # step (no pointer move, unlike Copy Recipe) and resends only when none came
+    depth = state["undo_depth"]
+
+    async def edited() -> bool:
+        return (await window_state(ed))["undo_depth"] > depth
+
+    ed.check(await ui.double_click(ui.at(box_screen(state, current[1], 0.5, 0.5)), until=edited, effect_frames=60), "the double click edits the recipe")
     excluded = await recipe_where(ed, lambda r: not r["sheet"]["frames"][1]["include"], "a double-click excludes the box")
     ed.check(excluded["sheet"]["frames"][0]["include"], "only that box")
     await shot(ed, "7-frames-edited")
@@ -615,14 +603,14 @@ async def test_split_here_and_join_with_next(ed: Editor):
     start = (await recipe_where(ed, lambda r: isinstance(r.get("sheet"), dict) and r["sheet"].get("animations"), "the animations"))["sheet"]["animations"]
     ed.check_eq(len(start), 1, f"{start}")
     frames = start[0]["frames"]
-    slider = await ui.find("##cleanup_frame", WINDOW, frames=120)
+    slider = await ui.reveal("##cleanup_frame", WINDOW, frames=120)
     rect = slider["rect"]
     await ui.click(ui.at(rect, (rect["width"] - 3, rect["height"] / 2)))
     await ui_input.frames(ed, 4)
     await ui.click_revealed("Split Here", WINDOW)
     split = await recipe_where(ed, lambda r: len(r["sheet"]["animations"]) == 2, "Split Here makes two animations")
     # the player's frame belongs to the selected animation: another row cannot split there
-    other = await ui.find("Split Here", WINDOW, index=1, frames=60)
+    other = await ui.reveal("Split Here", WINDOW, index=1, frames=60)
     ed.check(other is not None and other.get("enabled") is False, f"Split Here on an unselected row is greyed out: {other}")
     ed.check_eq(split["sheet"]["animations"][0]["frames"], frames[:-1], "the head keeps the frames before")
     ed.check_eq(split["sheet"]["animations"][1]["frames"], frames[-1:], "the tail starts at the player's frame")
@@ -635,8 +623,8 @@ async def test_nudge_with_alt_arrows(ed: Editor):
     """R42 Frames: Alt+Arrows nudge the player's frame by one pixel"""
     ui = await open_sheet_frames(ed)
     await until_state(ed, lambda s: s["tab"] == "frames", "the Frames tab is on")
-    await ui.click(ui.centre((await ui.find("###cleanup_play", WINDOW, frames=60))["rect"]))
-    await ui.click(ui.centre((await ui.find("###cleanup_play", WINDOW, frames=60))["rect"]))
+    await ui.click(ui.centre((await ui.reveal("###cleanup_play", WINDOW, frames=60))["rect"]))
+    await ui.click(ui.centre((await ui.reveal("###cleanup_play", WINDOW, frames=60))["rect"]))
     await ui.key("alt+Right")
     await ui.key("alt+Down")
     recipe = await recipe_where(ed, lambda r: any(f.get("nudge", {}).get("x") == 1 and f.get("nudge", {}).get("y") == 1 for f in r["sheet"]["frames"]),

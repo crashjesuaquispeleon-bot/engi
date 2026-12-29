@@ -50,6 +50,7 @@
 #include "component/SpriteComponent.h"
 #include "component/TerrainComponent.h"
 #include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/TilemapComponent.h"
 #include "component/Transform.h"
 #include "component/TranslateTracksComponent.h"
@@ -62,6 +63,8 @@
 #include "Scene.h"
 #include "Catalog.h"
 #include "component/BuoyancyComponent.h"
+#include "component/EffectorComponents.h"
+#include "component/LaunchPadComponent.h"
 #include "component/CapsuleShadowCasterComponent.h"
 #include "component/CharacterController2DComponent.h"
 #include "component/CharacterControllerComponent.h"
@@ -86,10 +89,12 @@
 #include "component/ObjectLayerComponent.h"
 #include "particles/ParticleEffectCodec.h"
 #include "support/EditorTestSupport.h"
+#include "reflect/Enums.h"
 #include "reflect/Reflect.h"
 #include "component/ActionComponent.h"
 
 #include "LogCapture.h"
+#include "Out.h"
 
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
@@ -188,6 +193,44 @@ TEST(StreamComponent, UIDocumentMsaaSamplesRoundTrip){
 STABLE(CameraComponent, CameraComponent,
     component.type = CameraType::CAMERA_PERSPECTIVE; component.target = Vector3(0, 1, -5); component.cullingMask = 0x5u;
     component.transparencyMode = TransparencyMode::ORDER_INDEPENDENT; component.oitWeightScale = 0.5f)
+// scene-rendering-controls R15: a render-to-texture camera's Update Mode, Interval and Render
+// Shadows, written only away from their defaults; a camera saved before them renders every frame
+TEST(StreamComponent, CameraUpdateModeRoundTrip){
+    CameraComponent component{};
+    const YAML::Node defaults = reflect::encodeValue(ComponentType::CameraComponent, &component);
+    EXPECT_FALSE(defaults["updateMode"]) << "the default is not written";
+    EXPECT_FALSE(defaults["updateInterval"]);
+    EXPECT_FALSE(defaults["renderShadows"]);
+    component.renderToTexture = true;
+    component.updateMode = CameraUpdateMode::WHEN_VISIBLE;
+    component.updateInterval = 0.25f;
+    component.renderShadows = false;
+    const YAML::Node node = reflect::encodeValue(ComponentType::CameraComponent, &component);
+    EXPECT_EQ(node["updateMode"].as<std::string>(), "when_visible");
+    EXPECT_FLOAT_EQ(node["updateInterval"].as<float>(), 0.25f);
+    EXPECT_FALSE(node["renderShadows"].as<bool>());
+    CameraComponent decoded = reflect::decodeValue<CameraComponent>(ComponentType::CameraComponent, node);
+    EXPECT_EQ(decoded.updateMode, CameraUpdateMode::WHEN_VISIBLE);
+    EXPECT_FLOAT_EQ(decoded.updateInterval, 0.25f);
+    EXPECT_FALSE(decoded.renderShadows);
+    releaseOwned(decoded);
+    releaseOwned(component);
+    // a camera saved before them
+    CameraComponent old = reflect::decodeValue<CameraComponent>(ComponentType::CameraComponent,
+        YAML::Load("renderToTexture: true\nframebufferWidth: 256\nframebufferHeight: 256\nframebufferFilter: linear\n"));
+    EXPECT_EQ(old.updateMode, CameraUpdateMode::EVERY_FRAME);
+    EXPECT_FLOAT_EQ(old.updateInterval, 1.0f);
+    EXPECT_TRUE(old.renderShadows);
+    releaseOwned(old);
+    for (const char* token : {"every_frame", "when_visible", "interval", "via_scripting"}){
+        YAML::Node mode;
+        mode["updateMode"] = token;
+        CameraComponent read = reflect::decodeValue<CameraComponent>(ComponentType::CameraComponent, mode);
+        EXPECT_STREQ(reflect::enumToken(reflect::enums::kCameraUpdateMode, (int)read.updateMode), token);
+        releaseOwned(read);
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
 STABLE(AudioSourceComponent, AudioSourceComponent, component.filename = "sounds/hit.wav")
 STABLE(ScriptComponent, ScriptComponent, )
 STABLE(SkyboxComponent, SkyboxComponent, )
@@ -249,6 +292,17 @@ STABLE(DialogueRunnerComponent, DialogueRunnerComponent, component.dialogue = "d
     component.autoStart = true; component.seed = 42)
 STABLE(BuoyancyComponent, BuoyancyComponent, component.columns = BuoyancyColumns::CUSTOM;
     component.customPoints = {Vector3(-1.0f, 0.0f, -1.0f), Vector3(1.0f, 0.0f, 1.0f)}; component.volumeScale = 0.8f)
+// docs/specs/physics-gameplay-volumes.md AC8: the Launch Pads and effectors, 3D and 2D
+STABLE(LaunchPadComponent, LaunchPadComponent, component.target = 7; component.targetOffset = Vector3(1.0f, 2.0f, 3.0f);
+    component.mode = LaunchMode::FIXED_SPEED_HIGH_ARC; component.speed = 22.0f; component.refireDelay = 0.25f; component.layers = 0x0F)
+STABLE(LaunchPad2DComponent, LaunchPad2DComponent, component.targetOffset = Vector2(100.0f, 50.0f); component.flightTime = 0.8f)
+STABLE(AreaEffectorComponent, AreaEffectorComponent, component.useColliderMask = true; component.colliderMask = 6;
+    component.forceDirection = Vector3(0.0f, 0.0f, 1.0f); component.forceMagnitude = 3.5f; component.forceVariation = 1.0f;
+    component.drag = 0.5f; component.angularDrag = 0.25f; component.forceTarget = EffectorForceTarget::COLLIDER)
+STABLE(AreaEffector2DComponent, AreaEffector2DComponent, component.useGlobalAngle = true; component.forceAngle = 45.0f)
+STABLE(SurfaceEffectorComponent, SurfaceEffectorComponent, component.speed = 2.0f; component.forceScale = 0.5f;
+    component.direction = Vector3(0.0f, 0.0f, -1.0f))
+STABLE(SurfaceEffector2DComponent, SurfaceEffector2DComponent, component.speed = -128.0f; component.speedVariation = 4.0f)
 // S96 vehicles: the nested spring and friction curves, the drivetrain's lists
 STABLE(WheelColliderComponent, WheelColliderComponent, component.radius = 0.35f; component.suspensionSpring.spring = 50000.0f;
     component.sidewaysFriction.stiffness = 1.3f; component.driveTransform = false; component.center = Vector3(0.0f, 0.1f, 0.0f))
@@ -413,6 +467,38 @@ TEST(StreamComponent, ParticleSystemFieldsRoundTrip){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+// (docs/specs/particle-limits-paths-skinned-shape.md R28, AC13) the Path and the Skinned Mesh
+// Renderer: written only when set (an old scene reads and writes as it was), read back; absent
+// over a component that had them is their default again
+TEST(StreamComponent, ParticleSystemBindings){
+    ParticleSystemComponent plain{};
+    const YAML::Node plainNode = reflect::encodeValue(ComponentType::ParticleSystemComponent, &plain);
+    EXPECT_FALSE(plainNode["path"]) << "Authored: not written";
+    EXPECT_FALSE(plainNode["skinnedMeshRenderer"]);
+
+    ParticleSystemComponent bound{};
+    bound.path.mode = VisualEffectPathMode::Endpoints;
+    bound.path.fromObject = 7;
+    bound.path.from = Vector3(0.0f, 1.0f, 0.0f);
+    bound.path.to = Vector3(4.0f, 5.0f, 6.0f);
+    bound.skinnedMeshRenderer = 9;
+    ParticleSystemComponent decoded = streamComponentRoundTrip(ComponentType::ParticleSystemComponent, bound);
+    EXPECT_EQ(decoded.path, bound.path);
+    EXPECT_EQ(decoded.skinnedMeshRenderer, Entity(9));
+
+    ParticleSystemComponent spline{};
+    spline.path.mode = VisualEffectPathMode::Spline;
+    spline.path.spline = 11;
+    decoded = streamComponentRoundTrip(ComponentType::ParticleSystemComponent, spline);
+    EXPECT_EQ(decoded.path, spline.path);
+
+    // the old component decoded over: absent keys are the defaults again
+    const ParticleSystemComponent over = Stream::decodeParticleSystemComponent(plainNode, &bound);
+    EXPECT_EQ(over.path, VisualEffectPathBinding());
+    EXPECT_EQ(over.skinnedMeshRenderer, NULL_ENTITY);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
 // (ui-scaling-text) the GameObject's Unscaled Time: written only when on (a file from before it
 // reads and writes as it was), read back; absent over a component that had it is off
 TEST(StreamComponent, ParticleSystemUnscaledTimeOnlyWhenOn){
@@ -431,6 +517,80 @@ TEST(StreamComponent, ParticleSystemUnscaledTimeOnlyWhenOn){
     const ParticleSystemComponent over = Stream::decodeParticleSystemComponent(plainNode, &unscaled);
     EXPECT_FALSE(over.useUnscaledTime);
     EXPECT_NO_ENGINE_ERRORS();
+}
+
+namespace {
+
+    // a scene of one GameObject, Explosion, whose system holds `effect` inline
+    std::string streamComponentEffectScene(const std::string& effect){
+        return "formatVersion: 1\nid: 79\nname: Fx\nscene:\n  backgroundColor: [0, 0, 0, 1]\nsceneType: scene_3d\nmainCamera: 0\n"
+               "entities:\n  - type: Entity\n    entity: 1001\n    name: Explosion\n    components:\n      transform:\n        position: [0, 0, 0]\n"
+               "      particlesystem:\n        inlineEffect: '" + effect + "'\n";
+    }
+
+}
+
+// #1102: an inline effect stored with a Start Lifetime under 0.001 s (Unity's 0.0001) reads
+// raised, with one warning naming its GameObject and the file and line, where it used to not read
+// at all (the console said only "main.startLifetime", and the two that failed were looked for in
+// the wrong scene)
+TEST(StreamComponent, ParticleSystemInlineEffectRaisedLifetimeNamesTheGameObject){
+    if (!Out::memorySinkId()) Out::startLogging();
+    auto logsSince = [](uint64_t cursor, LogType type){
+        std::vector<std::string> lines;
+        for (const jasperengine::editor::LogEntry& entry : Out::getLogsSince(cursor)){
+            if (entry.type == type && entry.message.find("inline particle effect") != std::string::npos) lines.push_back(entry.message);
+        }
+        return lines;
+    };
+
+    uint64_t cursor = Out::lastLogId();
+    jasperengine::editor::test::DecodedScene raised = jasperengine::editor::test::decodeSceneText(streamComponentEffectScene(
+        R"({"version": 1, "modules": [{"type": "main", "startLifetime": {"mode": "twoConstants", "constant": 0.0001, "constantMax": 2}}]})"));
+    ASSERT_TRUE(raised.scene);
+    const ParticleSystemComponent* system = raised.scene->scene->findComponent<ParticleSystemComponent>(1001);
+    ASSERT_NE(system, nullptr);
+    EXPECT_FLOAT_EQ(system->inlineEffect.main.startLifetime.constant, 0.001f) << "read, raised";
+    EXPECT_FLOAT_EQ(system->inlineEffect.main.startLifetime.constantMax, 2.0f);
+    std::vector<std::string> warnings = logsSince(cursor, LogType::Warning);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_EQ(warnings[0].rfind("The inline particle effect of \"Explosion\" (test.scene:", 0), 0u) << warnings[0];
+    EXPECT_NE(warnings[0].find("): main.startLifetime: must be within 0.001 and 100000; "
+                               "found Random Between Two Constants 0.0001 to 2; read as Random Between Two Constants 0.001 to 2"), std::string::npos)
+        << warnings[0];
+    EXPECT_TRUE(logsSince(cursor, LogType::Error).empty());
+}
+
+// #1102: an inline effect that does not read is named by the load report (GameObject, file and
+// line), and kept: a save writes it back as authored, not the default effect the component then
+// holds (the next save used to lose it)
+TEST(StreamComponent, ParticleSystemInlineEffectThatDoesNotReadIsKeptOnSave){
+    const std::string brokenEffect =
+        R"({"version": 1, "modules": [{"type": "main", "startSize": {"mode": "twoConstants", "constant": -1, "constantMax": 2}}]})";
+    jasperengine::editor::test::DecodedScene broken = jasperengine::editor::test::decodeSceneText(streamComponentEffectScene(brokenEffect));
+    ASSERT_TRUE(broken.scene);
+    const YAML::Node saved = YAML::Load(jasperengine::editor::test::encodeSceneText(broken));
+    YAML::Node savedSystem;
+    for (const YAML::Node& entity : saved["entities"]) {
+        if (entity["name"] && entity["name"].as<std::string>() == "Explosion") savedSystem = entity["components"]["particlesystem"];
+    }
+    ASSERT_TRUE(savedSystem && savedSystem["inlineEffect"]) << jasperengine::editor::test::encodeSceneText(broken);
+    EXPECT_EQ(savedSystem["inlineEffect"].as<std::string>(), brokenEffect) << "written back as authored";
+
+    const LoadIssue* issue = nullptr;
+    for (const LoadIssue& each : broken.report.issues) {
+        if (each.field == "inlineEffect") issue = &each;
+    }
+    ASSERT_NE(issue, nullptr) << "the load report says it";
+    EXPECT_EQ(issue->fate, LoadIssueFate::Preserved);
+    EXPECT_EQ(issue->entityPath, "Explosion");
+    EXPECT_GT(issue->line, 0);
+    EXPECT_TRUE(issue->value.empty()) << "the reason, not the whole effect's text";
+    const std::string line = issue->consoleLine();
+    EXPECT_NE(line.find("test.scene:"), std::string::npos) << line;
+    EXPECT_NE(line.find("main.startSize: must be within 0 and "), std::string::npos) << line;
+    EXPECT_NE(line.find("; found Random Between Two Constants -1 to 2"), std::string::npos) << line;
+    EXPECT_NE(line.find("(in Explosion)"), std::string::npos) << line;
 }
 
 // (runtime-core) an action's Start Offset and Random Start: written only away from their defaults
@@ -562,6 +722,70 @@ TEST(StreamComponent, CharacterControllersRoundTrip){
     EXPECT_FALSE(decoded2d.movingPlatforms);
     EXPECT_EQ(decoded2d.categoryBits, 8);
     EXPECT_EQ(decoded2d.maskBits, 0x0F0F);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST(StreamComponent, PhysicsVolumeFieldsRoundTrip){
+    LaunchPadComponent pad{};
+    pad.mode = LaunchMode::FIXED_SPEED_LOW_ARC;
+    pad.speed = 18.0f;
+    pad.targetOffset = Vector3(0.0f, 1.0f, 12.0f);
+    pad.layers = 0x3;
+    const LaunchPadComponent decodedPad = streamComponentRoundTrip(ComponentType::LaunchPadComponent, pad);
+    EXPECT_EQ(decodedPad.mode, LaunchMode::FIXED_SPEED_LOW_ARC);
+    EXPECT_FLOAT_EQ(decodedPad.speed, 18.0f);
+    EXPECT_EQ(decodedPad.targetOffset, Vector3(0.0f, 1.0f, 12.0f));
+    EXPECT_EQ(decodedPad.layers, 0x3u);
+    AreaEffector2DComponent area{};
+    area.forceAngle = 135.0f;
+    area.forceTarget = EffectorForceTarget::COLLIDER;
+    const AreaEffector2DComponent decodedArea = streamComponentRoundTrip(ComponentType::AreaEffector2DComponent, area);
+    EXPECT_FLOAT_EQ(decodedArea.forceAngle, 135.0f);
+    EXPECT_EQ(decodedArea.forceTarget, EffectorForceTarget::COLLIDER);
+
+    // the controllers' opt-in, and their keys absent while off (old files stay as they were)
+    CharacterControllerComponent controller{};
+    controller.affectedByEffectors = true;
+    EXPECT_TRUE(streamComponentRoundTrip(ComponentType::CharacterControllerComponent, controller).affectedByEffectors);
+    const CharacterControllerComponent off{};
+    const YAML::Node offNode = reflect::encodeValue(ComponentType::CharacterControllerComponent, &off);
+    EXPECT_FALSE(offNode["affectedByEffectors"].IsDefined());
+    CharacterController2DComponent controller2d{};
+    controller2d.affectedByEffectors = true;
+    controller2d.mass = 35.0f;
+    const CharacterController2DComponent decoded2d = streamComponentRoundTrip(ComponentType::CharacterController2DComponent, controller2d);
+    EXPECT_TRUE(decoded2d.affectedByEffectors);
+    EXPECT_FLOAT_EQ(decoded2d.mass, 35.0f);
+    const CharacterController2DComponent default2d{};
+    const YAML::Node off2d = reflect::encodeValue(ComponentType::CharacterController2DComponent, &default2d);
+    EXPECT_FALSE(off2d["mass"].IsDefined());
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST(StreamComponent, PerPartPhysicsMaterialsRoundTrip){
+    RigidbodyComponent body{};
+    body.colliders.resize(2);
+    body.colliders[0].type = Collider3DType::MESH;
+    body.colliders[0].source = Collider3DSource::ENTITY_MESH;
+    body.colliders[0].physicsMaterials = {"", "physics/Rubber.physicsmaterial"};
+    const RigidbodyComponent decoded = streamComponentRoundTrip(ComponentType::RigidbodyComponent, body);
+    ASSERT_EQ(decoded.colliders.size(), 2u);
+    ASSERT_EQ(decoded.colliders[0].physicsMaterials.size(), 2u);
+    EXPECT_EQ(decoded.colliders[0].physicsMaterials[0], "");
+    EXPECT_EQ(decoded.colliders[0].physicsMaterials[1], "physics/Rubber.physicsmaterial");
+    EXPECT_TRUE(decoded.colliders[1].physicsMaterials.empty()) << "an empty list stays empty: the collider's material";
+
+    TerrainComponent terrain{};
+    terrain.surfaceLayers.resize(2);
+    terrain.surfaceLayers[1].physicsMaterial = "physics/Grass.physicsmaterial";
+    const TerrainComponent decodedTerrain = streamComponentRoundTrip(ComponentType::TerrainComponent, terrain);
+    ASSERT_GE(decodedTerrain.surfaceLayers.size(), 2u);
+    EXPECT_EQ(decodedTerrain.surfaceLayers[0].physicsMaterial, "");
+    EXPECT_EQ(decodedTerrain.surfaceLayers[1].physicsMaterial, "physics/Grass.physicsmaterial");
+    // an old layer without the key reads as none, and a layer without one writes no key
+    const YAML::Node layerNode = Stream::encodeTerrainSurfaceLayer(TerrainSurfaceLayer{});
+    EXPECT_FALSE(layerNode["physicsMaterial"].IsDefined());
+    EXPECT_EQ(Stream::decodeTerrainSurfaceLayer(layerNode).physicsMaterial, "");
     EXPECT_NO_ENGINE_ERRORS();
 }
 
@@ -928,6 +1152,57 @@ TEST(StreamComponent, LevelComponentsAtTheirDefaultsReadBack){
     EXPECT_FALSE(mapImport.linked);
     EXPECT_EQ(mapImport.autoLayers, MapAutoLayers::Baked);
     EXPECT_FALSE(reflect::encodeValue(ComponentType::MapImportComponent, &mapImport)["source"]) << "no source written while it has none";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// #1139: a Text's UI box is its glyphs' at the raster scale the view draws it at: not written (every
+// load builds it again), and still read from a file an older editor wrote; any other UI keeps it
+TEST(StreamComponent, ATextsUIBoxIsNotWrittenAndStillRead){
+    UIComponent ui;
+    ui.aabb = AABB(1, 2, 0, 510.41663f, 56.874996f, 0);
+    EXPECT_FALSE(Stream::encodeUIComponent(ui, false, false, true)["aabb"]) << "a Text's";
+    EXPECT_TRUE(Stream::encodeUIComponent(ui, false, false, false)["aabb"]) << "an Image's";
+    const YAML::Node old = Stream::encodeUIComponent(ui, false, false, false);
+    const UIComponent read = Stream::decodeUIComponent(old, nullptr, true);
+    EXPECT_FLOAT_EQ(read.aabb.getMaximum().x, 510.41663f);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+
+// S107 R2, AC13: every Text Mesh field is optional. The defaults are not written, so a component
+// saved before a field existed (or `textmesh: {}`) reads as the defaults. A non-default value of
+// each field round-trips, and Sort Priority is clamped to -100..100 on load
+TEST(StreamComponent, TextMeshRoundTrips){
+    TextMeshComponent defaults{};
+    const YAML::Node plain = reflect::encodeValue(ComponentType::TextMeshComponent, &defaults);
+    for (const char* key : {"pixelsPerUnit", "width", "height", "sortPriority", "receiveFog"})
+        EXPECT_FALSE(plain[key]) << key << ": the default is not written";
+
+    const TextMeshComponent empty = reflect::decodeValue<TextMeshComponent>(ComponentType::TextMeshComponent, YAML::Load("{}"));
+    EXPECT_TRUE(empty.enabled);
+    EXPECT_FLOAT_EQ(empty.pixelsPerUnit, 100.0f);
+    EXPECT_EQ(empty.width, 200u);
+    EXPECT_EQ(empty.height, 50u);
+    EXPECT_EQ(empty.sortPriority, 0);
+    EXPECT_TRUE(empty.receiveFog);
+
+    TextMeshComponent edited{};
+    edited.enabled = false;
+    edited.pixelsPerUnit = 50.0f;
+    edited.width = 320;
+    edited.height = 90;
+    edited.sortPriority = -7;
+    edited.receiveFog = false;
+    const TextMeshComponent decoded = streamComponentRoundTrip(ComponentType::TextMeshComponent, edited);
+    EXPECT_FALSE(decoded.enabled);
+    EXPECT_FLOAT_EQ(decoded.pixelsPerUnit, 50.0f);
+    EXPECT_EQ(decoded.width, 320u);
+    EXPECT_EQ(decoded.height, 90u);
+    EXPECT_EQ(decoded.sortPriority, -7);
+    EXPECT_FALSE(decoded.receiveFog);
+
+    const TextMeshComponent far = reflect::decodeValue<TextMeshComponent>(ComponentType::TextMeshComponent, YAML::Load("sortPriority: 500\n"));
+    EXPECT_EQ(far.sortPriority, 100);
     EXPECT_NO_ENGINE_ERRORS();
 }
 

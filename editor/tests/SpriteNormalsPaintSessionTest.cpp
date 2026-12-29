@@ -19,6 +19,7 @@
 #include "command/CommandHistory.h"
 #include "mcp/McpServer.h"
 #include "spritenormals/SpriteNormalsPaint.h"
+#include "SpriteNormalsRunTestAccess.h"
 #include "spritenormals/SpriteNormalsSession.h"
 #include "texsynth/SynthesisRecipe.h"
 #include "texsynth/SynthesisSession.h"
@@ -27,6 +28,7 @@
 
 #include "support/PosixCompat.h"
 #include "support/EditorTestSupport.h"
+#include "util/FileUtils.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -125,7 +127,7 @@ namespace {
     void spriteNormalsPaintSessionWritePng(const std::string& rel, const sn::Image& image) {
         std::vector<uint8_t> png;
         ASSERT_TRUE(ts::encodePng(image, png));
-        spriteNormalsPaintSessionWriteBytes(spriteNormalsPaintSessionRoot() / fs::u8path(rel), png);
+        spriteNormalsPaintSessionWriteBytes(spriteNormalsPaintSessionRoot() / jasperengine::editor::FileUtils::pathFromUtf8(rel), png);
     }
 
     std::vector<sn::PaintOp> ops(const char* text) {
@@ -442,7 +444,7 @@ TEST(SpriteNormalsPaintSession, TheRunCompositesThePaint) {
     ASSERT_TRUE(sn::prepare(spriteNormalsPaintSessionRoot(), spec(dir + "/hero.png", R"([{"op":"flatten","where":{"rect":[8,8,6,6]}}])", sn::PaintMode::Replace), nullptr,
                             prepared, problems));
     std::shared_ptr<sn::SpriteNormalsRun> worker = sn::SpriteNormalsRun::start(std::move(prepared), 2);
-    for (int i = 0; i < 2000 && !worker->finished(); i++) usleep(5000);
+    sn::SpriteNormalsRunTestAccess::drain();
     ASSERT_TRUE(worker->finished());
     ASSERT_EQ(worker->result().status, sn::Status::Ok);
     EXPECT_EQ(worker->prepared().paint.stats.painted, 36);

@@ -12,10 +12,17 @@
 #include "Scene.h"
 #include "TestSystem.h"
 #include "component/Transform.h"
+#include "device/Device.h"
 #include "input/InputRecorder.h"
 #include "input/InputScriptRunner.h"
 #include "input/StateHash.h"
+#include "io/FileData.h"
+#include "jobs/JobSystem.h"
+#include "script/LuaBinding.h"
 #include "support/AllocationCounter.h"
+
+#include "input/InputActions.h"
+#include "lua.hpp"
 
 #include <gtest/gtest.h>
 
@@ -23,12 +30,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <utility>
 
 namespace jasperengine {
     // the frame counter Engine::systemDraw advances after the latch
     struct EngineTestAccess {
-        static void countGameFrame() { Engine::gameFrames++; Engine::totalGameFrames++; }
+        static void countGameFrame() { Engine::gameFrames++; Engine::totalGameFrames++; Engine::gameFrameCounted = true; }
+        // a frame's start, before its count (the input latch's callbacks run here)
+        static void beginFrame() { Engine::gameFrameCounted = false; }
     };
 }
 
@@ -53,8 +65,14 @@ namespace {
             Engine::onBack.remove("core-tests-input-recorder");
             InputRecorder::end();
             ScriptRunner::stopAll();
+            // The synthetic frames never consume the recorded low-memory notifications.
+            Device::resetSession();
             Engine::systemTouchCancel();
             Engine::systemGamepadDisconnect(0);
+            // a focus loss (Engine::systemFocus(false), a script's focus_lost) took the window focus
+            // too, which systemFocus(true) does not give back: as a platform gives it on return
+            Engine::systemFocusChanged(true);
+            Engine::systemFocus(true);
             Input::resetFrameState();
         }
 
@@ -207,6 +225,46 @@ TEST_F(InputRecorderTest, ReplayHitsTheSameFrameEdges){
     EXPECT_TRUE(Input::getKeyUp(D_KEY_P));
 }
 
+// indicators-camera-avoidance-stick-response R25: look acceleration through a recording and its
+// replay at the same fixed delta gives the same values, frame for frame, bit for bit
+TEST_F(InputRecorderTest, LookAccelerationReplaysBitForBit){
+    ASSERT_TRUE(InputActions::loadFromText("replay-look.inputactions", R"({"version":1,"maps":[{"name":"Gameplay","actions":[
+        {"name":"Look","type":"VECTOR2","bindings":[{"id":"0000b001","path":"gamepad/right_stick","responseCurve":"quadratic",
+         "lookAcceleration":{"threshold":0.8,"rampTime":0.4,"maxMultiplier":3}}]}]}]})"));
+    const float dt = 1.0f / 60.0f;
+    auto frame = [&](){
+        runFrame();
+        InputActions::evaluate(dt);
+        return InputActions::get("Gameplay/Look")->readVector2();
+    };
+    std::string error;
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    std::vector<Vector2> live;
+    Engine::systemGamepadConnect(0, "Pad");
+    live.push_back(frame());
+    for (int i = 0; i < 30; i++){
+        Engine::systemGamepadAxisMove(0, D_GAMEPAD_AXIS_RIGHT_X, i < 20 ? 1.0f : 0.6f);
+        Engine::systemGamepadAxisMove(0, D_GAMEPAD_AXIS_RIGHT_Y, i < 10 ? -0.3f : 0.0f);
+        live.push_back(frame());
+    }
+    std::shared_ptr<ParsedScript> script = stop();
+    ASSERT_GT(live[20].x, 1.5f) << "the factor grew while held";
+
+    Engine::systemGamepadDisconnect(0);
+    Input::resetFrameState();
+    InputActions::resetSession();
+    auto player = std::make_shared<ScriptPlayer>(script, PlayerHost(), PlayOptions());
+    ScriptRunner::start(player);
+    std::vector<Vector2> replayed;
+    for (size_t i = 0; i < live.size(); i++)
+        replayed.push_back(frame());
+    for (size_t i = 0; i < live.size(); i++){
+        EXPECT_EQ(replayed[i].x, live[i].x) << "frame " << i;
+        EXPECT_EQ(replayed[i].y, live[i].y) << "frame " << i;
+    }
+    InputActions::unload();
+}
+
 TEST_F(InputRecorderTest, ReplayLastsToTheStopFrame){
     std::string error;
     ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
@@ -291,6 +349,84 @@ TEST_F(InputRecorderTest, DropsAMouseMoveThatGoesNowhere){
     EXPECT_EQ(moves, (std::vector<uint32_t>{0, 5})) << trace(*script);
 }
 
+// #967: an accelerometer sample is recorded once per frame (the frame's last: the one its latch
+// takes), not when it repeats the last value, and a replay gives the game the same value each frame
+TEST_F(InputRecorderTest, RecordsTheAccelerometerOncePerFrame){
+    std::string error;
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    std::vector<Vector3> recorded;
+    Engine::systemAcceleration(0.1f, 0.0f, -1.0f);
+    Engine::systemAcceleration(0.2f, 0.0f, -1.0f);     // the same frame: only this one stays
+    runFrame();
+    recorded.push_back(Input::getDeviceAcceleration());
+    Engine::systemAcceleration(0.2f, 0.0f, -1.0f);     // unchanged: nothing to replay
+    runFrame();
+    recorded.push_back(Input::getDeviceAcceleration());
+    runFrame();
+    recorded.push_back(Input::getDeviceAcceleration());
+    Engine::systemAcceleration(0.5f, 0.0f, -0.866f);
+    runFrame();
+    recorded.push_back(Input::getDeviceAcceleration());
+    std::shared_ptr<ParsedScript> script = stop();
+    std::vector<std::pair<uint32_t, Vector3>> samples;
+    for (const ScriptAction& a : script->actions) {
+        if (a.type == ActionType::Accelerometer)
+            samples.emplace_back(a.frame, Vector3(a.value, a.value2, a.value3));
+    }
+    const decltype(samples) expected = {{0, Vector3(0.2f, 0.0f, -1.0f)}, {3, Vector3(0.5f, 0.0f, -0.866f)}};
+    EXPECT_EQ(samples, expected) << trace(*script);
+    std::string written;
+    ASSERT_TRUE(writeScript(*script, written, error)) << error;
+    const ScriptJson lastSample = {{"frame", 3}, {"type", "accelerometer"}, {"x", 0.5}, {"y", 0.0}, {"z", -0.866}};
+    EXPECT_EQ(ScriptJson::parse(written).at("events").at(1), lastSample) << written;
+
+    Input::reset();
+    auto player = std::make_shared<ScriptPlayer>(script, PlayerHost(), PlayOptions());
+    ScriptRunner::start(player);
+    for (size_t i = 0; i < recorded.size(); i++) {
+        runFrame();
+        EXPECT_EQ(Input::getDeviceAcceleration(), recorded[i]) << "frame " << i;
+    }
+    Input::reset();
+}
+
+// #1232 review: a frame keeps ONE accelerometer record (spec R14) also when other events come between
+// its samples: sample, key, sample -> one record holding the last value, at the first sample's place
+// (a sample is a level the latch takes, so its place among the frame's events is not observable), and
+// the key record as it was; its replay gives the game that one value
+TEST_F(InputRecorderTest, OneAccelerometerRecordPerFrameAroundOtherEvents){
+    std::string error;
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    Engine::systemAcceleration(0.1f, 0.0f, -1.0f);
+    Engine::systemKeyDown(D_KEY_A, false, 0);
+    Engine::systemAcceleration(0.3f, 0.0f, -0.9f);
+    runFrame();
+    Engine::systemKeyUp(D_KEY_A, false, 0);
+    runFrame();
+    std::shared_ptr<ParsedScript> script = stop();
+    std::vector<std::pair<uint32_t, ActionType>> recorded;
+    for (const ScriptAction& a : script->actions) {
+        recorded.emplace_back(a.frame, a.type);
+        if (a.type == ActionType::Accelerometer) {
+            EXPECT_EQ(Vector3(a.value, a.value2, a.value3), Vector3(0.3f, 0.0f, -0.9f));
+        } else {
+            EXPECT_EQ(a.code, D_KEY_A);
+        }
+    }
+    const decltype(recorded) expected = {{0, ActionType::Accelerometer}, {0, ActionType::KeyDown}, {1, ActionType::KeyUp}};
+    EXPECT_EQ(recorded, expected) << trace(*script);
+
+    Input::reset();
+    auto player = std::make_shared<ScriptPlayer>(script, PlayerHost(), PlayOptions());
+    ScriptRunner::start(player);
+    runFrame();
+    EXPECT_EQ(Input::getDeviceAcceleration(), Vector3(0.3f, 0.0f, -0.9f));
+    EXPECT_TRUE(Input::getKeyDown(D_KEY_A));
+    runFrame();
+    EXPECT_TRUE(Input::getKeyUp(D_KEY_A));
+    Input::reset();
+}
+
 TEST_F(InputRecorderTest, RecordsEachBackOnce){
     std::vector<std::string> heard;
     Engine::onBack.add("core-tests-input-recorder", std::function<void(const std::string&)>([&](const std::string& source) { heard.push_back(source); }));
@@ -355,7 +491,7 @@ TEST_F(InputRecorderTest, IdleCostsNothing){
     // the entry points' own first-call setup, before counting
     Engine::systemGamepadAxisMove(0, D_GAMEPAD_AXIS_LEFT_X, 0.0f);
     Engine::systemKeyUp(D_KEY_Q, false, 0);
-    testsupport::AllocationCountScope allocations;
+    testsupport::ThreadAllocationCount allocations;
     for (int i = 0; i < 100000; i++) {
         Engine::systemGamepadAxisMove(0, D_GAMEPAD_AXIS_LEFT_X, (i & 1) ? 0.25f : 0.5f);
         Engine::systemKeyUp(D_KEY_Q, false, 0);
@@ -377,6 +513,23 @@ TEST(InputRecorderBench, IdleSite){
     std::printf("[bench] InputRecorder idle site: %.3f ns a call (budget 2 ns)\n", ns);
     if (testsupport::perfSlack() > 0.0) {
         EXPECT_LE(ns, 2.0 * testsupport::perfSlack());
+    }
+}
+
+// replay-transport-and-benchmark.md R23: InputRecording.marker's recorder call, 1000 markers (the cap)
+TEST(InputRecorderBench, Marker){
+    RecordOptions o;
+    o.checkpointFrames = 0;
+    std::string error;
+    ASSERT_TRUE(InputRecorder::begin(o, error)) << error;
+    const std::string name = "boss_start";
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < SCRIPT_MAX_MARKERS; i++) ASSERT_TRUE(InputRecorder::marker(name, error)) << error;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / SCRIPT_MAX_MARKERS;
+    InputRecorder::end();
+    std::printf("[bench] InputRecorder marker: %.3f us a call (budget 2 us)\n", us);
+    if (testsupport::perfSlack() > 0.0) {
+        EXPECT_LE(us, 2.0 * testsupport::perfSlack());
     }
 }
 
@@ -442,6 +595,88 @@ TEST_F(InputRecorderTest, CheckpointsCompareOnReplay){
         ScriptRunner::stopAll();
     }
     Engine::removeAllScenes();
+}
+
+// replay-transport-and-benchmark.md AC2: a marker set during a frame's update has the frames run once
+// that frame ends, and reaches the file; refused when nothing records and past the cap
+TEST_F(InputRecorderTest, MarkersCarryTheirFrame){
+    std::string error;
+    EXPECT_FALSE(InputRecorder::marker("idle", error));
+    EXPECT_NE(error.find("no recording runs"), std::string::npos) << error;
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    for (int frame = 0; frame < 10; frame++) {
+        EngineTestAccess::beginFrame();
+        // the input latch's callbacks (an action's performed, onButtonDown) and a scene load at the
+        // frame's start run before the frame counts itself: frame 3's still belongs to frame 3
+        if (frame == 3) {
+            EXPECT_TRUE(InputRecorder::marker("jump", error)) << error;
+        }
+        if (ScriptRunner::isActive()) ScriptRunner::beforeFrame(true);
+        Input::beginFrame();
+        EngineTestAccess::countGameFrame();
+        // the scripts' update of frame 3 and of frame 7
+        if (frame == 3) {
+            EXPECT_TRUE(InputRecorder::marker("boss_start", error)) << error;
+        }
+        if (frame == 7) {
+            EXPECT_TRUE(InputRecorder::marker("boss_dead", error)) << error;
+        }
+        if (InputRecorder::isActive()) InputRecorder::afterUpdate();
+    }
+    // frames of the editor's Pause are not the recording's: a marker after them has the same count
+    Engine::pauseGameEvents(true);
+    for (int frame = 0; frame < 5; frame++) {
+        EngineTestAccess::beginFrame();
+        EngineTestAccess::countGameFrame();
+        if (InputRecorder::isActive()) InputRecorder::afterUpdate();
+    }
+    Engine::pauseGameEvents(false);
+    EXPECT_EQ(InputRecorder::frame(), 10u) << "paused frames do not count";
+    EXPECT_TRUE(InputRecorder::marker("after_pause", error)) << error;
+    EXPECT_FALSE(InputRecorder::marker("", error));
+    EXPECT_FALSE(InputRecorder::marker(std::string(65, 'x'), error));
+    EXPECT_FALSE(InputRecorder::marker("2024", error));
+    std::shared_ptr<ParsedScript> script = stop();
+    const std::vector<Marker> expected = {{4, "jump"}, {4, "boss_start"}, {8, "boss_dead"}, {10, "after_pause"}};
+    EXPECT_EQ(script->header.markers, expected);
+    EXPECT_EQ(script->header.frames, 10u);
+    std::string written;
+    ASSERT_TRUE(writeScript(*script, written, error)) << error;
+    EXPECT_NE(written.find("{\"frame\":4,\"name\":\"boss_start\"}"), std::string::npos) << written;
+
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    for (size_t i = 0; i < SCRIPT_MAX_MARKERS; i++)
+        ASSERT_TRUE(InputRecorder::marker("m", error)) << error;
+    EXPECT_FALSE(InputRecorder::marker("one more", error));
+    EXPECT_NE(error.find("at most 1000 markers"), std::string::npos) << error;
+    EXPECT_EQ(stop()->header.markers.size(), SCRIPT_MAX_MARKERS);
+    // a new recording starts without the last one's markers
+    ASSERT_TRUE(InputRecorder::begin(options(), error)) << error;
+    EXPECT_TRUE(stop()->header.markers.empty());
+}
+
+// AC3: a replay's frameDone sees every frame it runs, once its checkpoint was compared (a divergence
+// is known when the frame that found it is reported)
+TEST_F(InputRecorderTest, FrameDoneSeesEveryFrameAndDivergence){
+    ParsedScript script;
+    std::string error;
+    ASSERT_TRUE(parseScript(R"({"format": "jasperengine-input", "version": 1, "kind": "recording", "start": "play", "frames": 5,
+        "platform": ")" + platformTag() + R"(", "events": [{"frame": 0, "type": "key", "key": "a", "action": "down"}],
+        "checkpoints": [{"frame": 3, "hash": "1", "values": {"lives": 3}}]})", script, error)) << error;
+    std::vector<uint64_t> frames;
+    std::vector<int64_t> divergedSeen;
+    std::shared_ptr<ScriptPlayer> player;
+    PlayerHost host;
+    host.frameDone = [&](uint64_t framesRun) {
+        frames.push_back(framesRun);
+        divergedSeen.push_back(player->report().divergedAtFrame);
+    };
+    player = std::make_shared<ScriptPlayer>(std::make_shared<ParsedScript>(script), host, PlayOptions());
+    ScriptRunner::start(player);
+    for (int i = 0; i < 8; i++) runFrame();
+    EXPECT_EQ(frames, std::vector<uint64_t>({1, 2, 3, 4, 5}));
+    EXPECT_EQ(divergedSeen, std::vector<int64_t>({-1, -1, 3, 3, 3})) << "frame 3's report already has its divergence";
+    EXPECT_TRUE(player->finished());
 }
 
 TEST(InputReplay, OtherPlatformIsNotComparable){
@@ -570,6 +805,38 @@ TEST_F(InputRecorderTest, SendInputParityEventsGiveTheSameSystemCalls){
     const std::string file = trace(*stop());
     EXPECT_GT(live.size(), 1000u);
     EXPECT_EQ(live, file);
+}
+
+// InputRecording.stop returns a path a script reads at once: the file is written before stop returns.
+// The Background lane is held so that no job could write it in between (main wrote it on a job: the
+// read in the same chunk found nothing, and test_lua_input_recording read it 10 frames later)
+TEST_F(InputRecorderTest, LuaStopWritesTheFileBeforeItReturns){
+    lua_State* L = LuaBinding::getLuaState();
+    ASSERT_NE(L, nullptr);
+    const std::string systemPath = FileData::getSystemPath("data://input-recorder-test-stop.input.json");
+    std::error_code ec;
+    std::filesystem::remove(systemPath, ec);
+    jobs::BackgroundGate& gate = jobs::system().getGate();
+    gate.setMaxOverride(1);
+    const bool held = gate.tryAcquire(jobs::GateClass::Default);
+    const int status = luaL_dostring(L, R"(
+        assert(InputRecording.start() == true, "start")
+        local path = InputRecording.stop("data://input-recorder-test-stop.input.json")
+        assert(path == "data://input-recorder-test-stop.input.json", "stop returns the path: " .. tostring(path))
+        local text, err = File.readText(path)
+        assert(text and text:find("jasperengine-input", 1, true), "read right after stop: " .. tostring(err))
+    )");
+    const std::string error = status == LUA_OK ? std::string() : (lua_tostring(L, -1) ? lua_tostring(L, -1) : "(error)");
+    if (status != LUA_OK) {
+        lua_pop(L, 1);
+    }
+    if (held) {
+        gate.release(jobs::GateClass::Default);
+    }
+    gate.setMaxOverride(0);
+    EXPECT_TRUE(held) << "the Background lane was held";
+    EXPECT_EQ(error, "");
+    std::filesystem::remove(systemPath, ec);
 }
 
 }  // namespace InputRecorderTest_cpp

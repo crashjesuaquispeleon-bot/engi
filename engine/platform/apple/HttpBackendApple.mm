@@ -44,6 +44,22 @@ namespace {
         return s ? s : @"";
     }
 
+    HttpHeaders responseHeaders(NSHTTPURLResponse* http){
+        __block HttpHeaders headers;
+        [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL* stop) {
+            (void)stop;
+            if ([key isKindOfClass:[NSString class]] && [value isKindOfClass:[NSString class]]){
+                const auto name = utf8((NSString*)key);
+                if (HttpUtil::lower(name) == "set-cookie"){
+                    HttpUtil::appendSetCookieFields(headers, utf8((NSString*)value));
+                } else {
+                    headers.emplace_back(name, utf8((NSString*)value));
+                }
+            }
+        }];
+        return headers;
+    }
+
     std::string mapError(NSError* error){
         if ([error.domain isEqualToString:NSURLErrorDomain]){
             switch (error.code){
@@ -168,7 +184,7 @@ namespace {
     HttpTransfer& t = *job->transfer;
     std::string location = utf8([response valueForHTTPHeaderField:@"Location"]);
     if (location.empty()) location = utf8(request.URL.absoluteString);
-    switch (t.redirect((int)response.statusCode, location)){
+    switch (t.redirect((int)response.statusCode, location, responseHeaders(response))){
         case HttpRedirect::Action::Follow: {
             NSMutableURLRequest* next = AppleBackend::makeRequest(t);
             if (!next){
@@ -202,16 +218,11 @@ namespace {
         return;
     }
     int status = 200;
-    __block HttpHeaders headers;
+    HttpHeaders headers;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]){
         NSHTTPURLResponse* http = (NSHTTPURLResponse*)response;
         status = (int)http.statusCode;
-        [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL* stop) {
-            (void)stop;
-            if ([key isKindOfClass:[NSString class]] && [value isKindOfClass:[NSString class]]){
-                headers.emplace_back(utf8((NSString*)key), utf8((NSString*)value));
-            }
-        }];
+        headers = responseHeaders(http);
     }
     const bool keep = job->transfer->begin(status, std::move(headers), utf8(response.URL.absoluteString));
     completionHandler(keep ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
@@ -316,7 +327,10 @@ void AppleBackend::start(const std::shared_ptr<HttpTransfer>& transfer){
     if (transfer->totalTimeout() > 0.0){
         std::weak_ptr<AppleJob> weak = job;
         const double seconds = std::max(0.001, transfer->remainingTimeout());
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        // user-initiated, as the engine's Normal threads: at utility, under CPU contention the
+        // timer and the cancel it starts waited behind every default-QoS thread, and the request
+        // ended up to 1.2 s past its 0.3 s timeout (macOS 26, CPUs oversubscribed 4x)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             std::shared_ptr<AppleJob> expired = weak.lock();
             if (!expired) return;
             NSURLSessionDataTask* running = nil;

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pngdiff
 import ui_input
-from harness import REPO, Editor, TestFailure
+from harness import Editor, TestFailure
 
 CI = True
 EDITOR = {"create": True, "name": "SpriteAtlasEditor", "xvfb": "harness", "ui_probe": True}
@@ -47,21 +47,23 @@ async def select_entry(ed: Editor, helper: ui_input.Ui, name: str) -> None:
 
 
 async def wait_item(ed: Editor, helper: ui_input.Ui, item: str, frames: int = 120) -> list:
-    for _ in range(frames // 4):
-        items = ed.ui_items()
-        if item in items:
-            return items[item]
-        await helper.frames(4)
-    ed.fail(f"the UI item {item} never showed: {sorted(i for i in ed.ui_items() if 'sprite' in i.lower() or 'texture' in i.lower())}")
+    return await helper.wait_probe(item, frames)
+
+
+async def wait_packed(ed: Editor, member: str, atlas: str) -> None:
+    """Until the atlas builder says `member` is packed in `atlas`: what the importer's Packed in line
+    shows (the build_state of the atlas can be built while its pages still load)"""
+    for _ in range(150):
+        got = await ed.call("get_sprite_atlas", path=member)
+        if got.get("packed_in") == atlas:
+            return
+        await ed.call("wait", frames=4)
+    ed.fail(f"{member} is never packed in {atlas}: {got}")
 
 
 async def shot(ed: Editor, name: str) -> None:
     png = await ed.screenshot("editor", path=ed.scratch.root / f"{name}.png", max_width=0)
     check(png and not pngdiff.flat(pngdiff.decode(png)), f"{name}: the editor window draws")
-    # also beside the build (not committed), for the review's evidence
-    evidence = REPO / "build" / "s45-evidence"
-    evidence.mkdir(parents=True, exist_ok=True)
-    (evidence / f"{name}.png").write_bytes(png)
 
 
 async def test_atlas_inspector(ed: Editor):
@@ -79,7 +81,7 @@ async def test_atlas_inspector(ed: Editor):
         got = await ed.call("get_sprite_atlas", path="icons.spriteatlas")
         if got.get("build_state") == "built":
             break
-        await ed.call("wait", seconds=0.2)
+        await ed.call("wait", frames=4)
     check(got.get("build_state") == "built", f"built: {got}")
     await select_entry(ed, helper, "icons.spriteatlas")
     await helper.reveal("Objects for Packing", "Inspector")
@@ -96,12 +98,13 @@ async def test_atlas_inspector(ed: Editor):
 async def test_texture_importer_sprite_mode(ed: Editor):
     helper = ui_input.Ui(ed)
     await select_entry(ed, helper, "coin@8x8.png")
-    await helper.reveal("Sprite Mode", "Inspector")
+    await helper.reveal("Sprite Mode", "Inspector", room=ui_input.ROOM)
     await wait_item(ed, helper, "textureImporter.spriteMode")
     await wait_item(ed, helper, "textureImporter.gridFromFileName")
     await shot(ed, "texture-sprite-mode")
+    await wait_packed(ed, "a.png", "icons.spriteatlas")
     await select_entry(ed, helper, "a.png")
-    await helper.reveal("Sprite Mode", "Inspector")
+    await helper.reveal("Sprite Mode", "Inspector", room=ui_input.ROOM)
     await wait_item(ed, helper, "textureImporter.packedIn")
     await shot(ed, "texture-packed-in")
 

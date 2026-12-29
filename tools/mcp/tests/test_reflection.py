@@ -1,8 +1,8 @@
 """S08 reflection tables (docs/specs/S08-reflection.md), driven through a running editor.
 
 - test_golden_resave_<project> (AC5, AC6), a test for each tools/fixtures project and each prefab
-  project tools/prefab-fixtures.py writes from the TappyPlane fixture: it opens every scene, saves
-  it and the project; the scene files, project.yaml and prefab files, and the C++ the editor
+  project tools/prefab-fixtures.py writes. It opens every scene and saves it and the project.
+  The scene files, project.yaml and prefab files, and the C++ the editor
   generates when it saves those scenes (.jasperengine/generated), must equal the goldens in
   tools/fixtures/reflection-parity/golden/, captured with the editor before S08.
 - test_inspector_layout_parity (AC7): get_inspector_layout of a GameObject of each kind, in each
@@ -31,6 +31,7 @@ from pathlib import Path
 import yaml
 
 import harness
+import stored_rotations
 from harness import Editor
 
 CI = True
@@ -75,6 +76,8 @@ def first_difference(actual: str, expected: str) -> str:
 # - a Light's worldDirection and a Mesh's or UI's worldAABB;
 # - a Terrain's ranges under Auto Ranges, set from the camera's far clip;
 # - of a mesh a component generates, the vertex counts of its submeshes and its bounds;
+# - a Text's UI aabb, its glyphs' box at the raster scale the view drew it at (#1139);
+# - a cube texture's hasEmptyFaces, derived from its faces' paths and no longer written (#1018);
 # - in the code: a mesh's vertexCount (set when it loads), a rigidbody's runtime flags and, of a mesh
 #   a component generates, the geometry (the scene file never held it, the code held it when a
 #   frame had made it).
@@ -100,13 +103,19 @@ def block_end(lines: list[str], start: int) -> int:
     return end
 
 
-def scene_golden_as_now(golden: str) -> str:
-    """A golden scene or prefab file without the lines this editor no longer writes"""
+def scene_golden_as_now(golden: str, *, scene_project: str = "") -> str:
+    """The frozen scene or prefab with the changes to what this editor saves."""
+    # SceneInputs.lua and Stencil.lua can enable AO at runtime. Even scenes saved with
+    # AO off now need both Classic programs in their shader list for a stripped build.
+    if scene_project in ("scene-inputs", "stencil"):
+        first_blit = golden.index("  - type: blit\n", golden.index("\nshaderKeys:\n"))
+        golden = golden[:first_blit] + "  - type: ssao\n  - type: ssaoblur\n" + golden[first_blit:]
+
     lines = golden.splitlines(keepends=True)
     dropped: set[int] = set()
     for i, line in enumerate(lines):
         text = line.strip()
-        if text.endswith(": " + VIEW_MASKED) or text.startswith("worldDirection: "):
+        if text.endswith(": " + VIEW_MASKED) or text.startswith("worldDirection: ") or text.startswith("hasEmptyFaces: "):
             dropped.add(i)
         elif text == "worldAABB:":
             dropped.update(range(i, block_end(lines, i)))
@@ -120,6 +129,10 @@ def scene_golden_as_now(golden: str) -> str:
                     for k in body:
                         if lines[k].strip() == "ranges:":
                             dropped.update(range(k, block_end(lines, k)))
+            if "ui" in keys and "text" in keys:
+                for k in range(keys["ui"] + 1, block_end(lines, keys["ui"])):
+                    if lines[k].strip() == "aabb:" and indent_of(lines[k]) == indent_of(lines[keys["ui"]]) + 2:
+                        dropped.update(range(k, block_end(lines, k)))
             if "mesh" in keys and any(name in keys for name in GENERATED_MESH_COMPONENTS):
                 mesh_end = block_end(lines, keys["mesh"])
                 for k in range(keys["mesh"], mesh_end):
@@ -128,6 +141,33 @@ def scene_golden_as_now(golden: str) -> str:
                     elif lines[k].strip() in ("aabb:", "verticesAABB:"):
                         dropped.update(range(k, block_end(lines, k)))
     return "".join(line for i, line in enumerate(lines) if i not in dropped)
+
+
+def without_migrated_main_camera(actual: str, golden_path: Path) -> str:
+    """Scene format 12 (docs/specs/no-camera.md): a 2D scene the golden holds without a camera of its
+    own got a "Main Camera" GameObject, the last one, as its main camera when it loaded; the saved file
+    without it, and with the golden's mainCamera line, for the comparison"""
+    golden = golden_path.read_text(encoding="utf-8") if golden_path.exists() else ""
+    if "\nsceneType: scene_2d" not in golden or "\n    name: Main Camera\n" in golden:
+        return actual
+    lines = actual.splitlines(keepends=True)
+    names = [i for i, line in enumerate(lines) if line == "    name: Main Camera\n"]
+    if not names:
+        return actual
+    start = names[-1]
+    while start > 0 and lines[start] != "  - type: Entity\n":
+        start -= 1
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > 2):
+        end += 1
+    del lines[start:end]
+    # its only GameObject: an empty list, as the editor writes one
+    for i, line in enumerate(lines):
+        if line == "entities:\n" and (i + 1 == len(lines) or not lines[i + 1].startswith("  ")):
+            lines[i] = "entities: ~\n"
+    main = next((line for line in golden.splitlines(keepends=True) if line.startswith("mainCamera:")), None)
+    lines = [main if line.startswith("mainCamera:") and main else line for line in lines]
+    return "".join(lines)
 
 
 def without_camera_clips(text: str) -> str:
@@ -187,6 +227,15 @@ def code_golden_as_now(golden: str) -> str:
                 i = end
             i += 1
     return "".join(line for i, line in enumerate(lines) if i not in dropped)
+
+
+def golden_rotations_by_name(golden: str) -> str:
+    """A golden captured before scene format 13 / prefab version 12 as this editor writes it: its
+    rotations by name and its version line (all the 12 -> 13 migration changes in these files)"""
+    golden = stored_rotations.named(golden)
+    golden = re.sub(r"\AformatVersion: 12\n", "formatVersion: 13\n", golden)
+    # a prefab's version, and the one a scene's prefab instance records
+    return re.sub(r"(?m)^(\s*)version: 11$", r"\1version: 12", golden)
 
 
 MAX_VALUES_BLOCK = re.compile(r"(?m)^maxValues:\n(?:  .*\n)*")
@@ -303,9 +352,10 @@ async def resave(ed: Editor, project: Path, name: str, mismatches: list[str], so
             previous, text = text, (project / rel).read_text(encoding="utf-8")
             if text == previous:
                 break
-        actual = normalized_scene(text)
+        actual = without_migrated_main_camera(normalized_scene(text), GOLDEN / name / (rel + ".golden"))
         compare_or_update(GOLDEN / name / (rel + ".golden"), actual, f"{name}/{rel}", mismatches,
-                          golden_filter=lambda golden: max_values_as_now(scene_golden_as_now(golden), actual))
+                          golden_filter=lambda golden: max_values_as_now(
+                              golden_rotations_by_name(scene_golden_as_now(golden, scene_project=name)), actual))
     prefabs = sorted(p.relative_to(project).as_posix() for p in project.rglob("*.prefab")
                      if ".jasperengine" not in p.parts)
     for rel in prefabs:
@@ -314,7 +364,7 @@ async def resave(ed: Editor, project: Path, name: str, mismatches: list[str], so
         await ed.call("prefab_mode", action="close", unsaved="discard")
         text = (project / rel).read_text(encoding="utf-8")
         compare_or_update(GOLDEN / name / (rel + ".golden"), without_camera_clips(text), f"{name}/{rel}", mismatches,
-                          golden_filter=scene_golden_as_now)
+                          golden_filter=lambda golden: golden_rotations_by_name(scene_golden_as_now(golden)))
     await ed.call("save_project")
     compare_or_update(GOLDEN / name / "project.yaml.golden", (project / "project.yaml").read_text(encoding="utf-8"),
                       f"{name}/project.yaml", mismatches)
@@ -326,16 +376,10 @@ PREFAB_KINDS = ("legacy", "nested", "variant")
 
 
 def prefab_project(kind: str, root: Path) -> Path:
-    """The project tools/prefab-fixtures.py writes from the TappyPlane fixture, found where the
-    harness looks for it; without one the test skips, as every test that needs the fixture does"""
-    candidates = [Path(p) for p in (os.environ.get("JASPER_FIXTURE"), os.environ.get("FIXTURE")) if p]
-    fixture = next((c for c in candidates + harness.fixture_candidates() if (c / "project.yaml").exists()), None)
-    if fixture is None:
-        raise harness.FixtureMissing("the prefab projects are written from the TappyPlane fixture, found nowhere: set "
-                                     "JASPER_FIXTURE, or put it at " + ", ".join(str(c) for c in harness.fixture_candidates()))
+    """The generator owns all three projects, including their scenes and assets."""
     out = root / f"prefab-{kind}"
     run = subprocess.run([sys.executable, str(harness.REPO / "tools" / "prefab-fixtures.py"), kind, str(out)],
-                         env=dict(os.environ, FIXTURE=str(fixture)), capture_output=True, text=True, timeout=300)
+                         capture_output=True, text=True)
     check(run.returncode == 0, f"prefab-fixtures.py {kind}: {run.stderr[-2000:]}")
     return out
 
@@ -443,19 +487,22 @@ async def test_inspector_layout_parity(ed: Editor):
         if scene_type not in scenes:
             made = await ed.call("create_scene", name=f"Layout{scene_type}", type=scene_type, path=f"scenes/Layout{scene_type}")
             scenes[scene_type] = made["scene"]["id"]
+            await ed.call("select_scene", scene=scenes[scene_type])
         scene = scenes[scene_type]
-        await ed.call("select_scene", scene=scene)
-        made = await ed.call_raw("create_entity", {"scene": scene, "type": entity_type, "name": case})
+        # get_inspector_layout verifies this selection and waits for the Inspector to draw it.
+        made = await ed.call_raw("create_entity", {"scene": scene, "type": entity_type, "name": case, "select": True})
         if made.is_error:
             problems.append(f"{case}: create_entity {entity_type}: {made.text[:200]}")
             continue
         entity = made.value["entity_id"]
-        await ed.call("select_entities", scene=scene, entities=[entity])
         for index, values in enumerate(states):
             if values:
                 await ed.call("set_properties", scene=scene, entity=entity, values=values)
             layout = await ed.call("get_inspector_layout", scene=scene, entities=[entity])
             captured[f"{case}#{index}"] = layout_rows(layout)
+        # Keep the volumetric effects and dynamic probe out of later cases' frames.
+        if entity_type in ("fog", "local_volumetric_fog", "volumetric_clouds", "mirror", "reflection_probe", "terrain"):
+            await ed.call("delete_entities", scene=scene, entities=[entity])
     check(not problems, "\n".join(problems))
     golden = GOLDEN / "inspector_layouts.json"
     if UPDATE:
@@ -549,6 +596,53 @@ async def test_schema(ed: Editor):
     check(now["components"]["layoutgroup"]["useAllWrapSpace"] is True, f"alias not applied: {now['components']}")
 
 
+async def test_unknown_names_route_and_change_nothing(ed: Editor):
+    """#1005: the Dou port's call (Unity's startWidth / endWidth / startColor / endColor beside two
+    real names) is refused whole: one error names every unknown name and the stored property each
+    means (widthMultiplier and widthCurve, colorGradient) before the property list, whose top-level
+    names come before their parts; nothing of the call is set. The stored names then set a styled
+    line that a save and a reopen keep"""
+    scene = (await ed.call("create_scene", name="DouCrash", type="3D", path="scenes/DouCrash"))["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="line_renderer", name="Crash")
+    refused = await ed.call_raw("set_properties", {"scene": scene, "entity": "Crash", "values": {"linerenderer": {
+        "useWorldSpace": True, "startWidth": 0.021114635750000003, "endWidth": 0.065, "numCapVertices": 4,
+        "startColor": [0.083333254, 1, 0, 1], "endColor": [0.083333254, 1, 0, 1]}}})
+    text = refused.text
+    check(refused.is_error and text.startswith("Nothing was changed: "), f"refused whole: {text[:400]}")
+    check(all(f'"{name}"' in text for name in ("startWidth", "endWidth", "startColor", "endColor")), f"every unknown name: {text[:600]}")
+    # the client of the report cut its log at 400 characters: the routes come first
+    head = text[:text.index(" Properties: ")]
+    check("widthCurve" in head and "widthMultiplier" in head and "colorGradient" in head and "colorKeys" in head,
+          f"the stored properties and their shapes: {head}")
+    listed = text[text.index(" Properties: ") + len(" Properties: "):].split(" (custom ones")[0].split(", ")
+    check(len(listed) == len(set(listed)), f"no name twice: {listed}")
+    first_part = next((i for i, name in enumerate(listed) if "." in name or "[" in name), len(listed))
+    check(all("." in name or "[" in name for name in listed[first_part:]) and
+          {"widthMultiplier", "widthCurve", "useWorldSpace", "textureMode"} <= set(listed[:first_part]),
+          f"the whole properties first: {listed}")
+    caps = await ed.call("get_entity", scene=scene, entity="Crash", properties=["numCapVertices"])
+    check(caps["components"]["linerenderer"]["numCapVertices"] == 0, f"numCapVertices of the refused call not set: {caps['components']}")
+
+    d = 0.065 - 0.021114635750000003
+    styled = {"useWorldSpace": True, "widthMultiplier": 1, "numCapVertices": 4,
+              "widthCurve": [[0, 0.021114635750000003, d, d], [1, 0.065, d, d]],
+              "colorGradient": {"colorKeys": [[0, 0.3, 1, 0], [1, 0.3, 1, 0]], "alphaKeys": [[0, 1], [1, 1]]},
+              "positions": [[0, 0, 0], [1, 0.5, 0], [2, 2, 0]]}
+    await ed.call("set_properties", scene=scene, entity="Crash", values={"linerenderer": styled})
+    await ed.call("save_scene", scene=scene)
+    reopened = await ed.call("open_scene", scene="scenes/DouCrash.scene", close_previous=True)
+    scene = reopened["scene"]["id"] if isinstance(reopened.get("scene"), dict) else reopened.get("scene_id")
+    got = (await ed.call("get_entity", scene=scene, entity="Crash", properties=list(styled)))["components"]["linerenderer"]
+    check(got["useWorldSpace"] is True and got["numCapVertices"] == 4 and abs(got["widthMultiplier"] - 1) < 1e-6,
+          f"kept: {got}")
+    curve = got["widthCurve"]
+    keys = curve["keys"] if isinstance(curve, dict) else curve
+    check(abs(keys[0][1] - 0.021114635750000003) < 1e-5 and abs(keys[-1][1] - 0.065) < 1e-5, f"widthCurve kept: {got['widthCurve']}")
+    colors = got["colorGradient"]["colorKeys"]
+    check(abs(colors[0][1] - 0.3) < 1e-3 and abs(colors[0][2] - 1) < 1e-3, f"colorGradient kept: {got['colorGradient']}")
+    check([[round(c, 4) for c in p] for p in got["positions"]] == styled["positions"], f"positions kept: {got['positions']}")
+
+
 async def test_multi_edit_undo(ed: Editor):
     """AC8: one set_properties on three GameObjects is one undo step for all three"""
     scene = (await ed.call("create_scene", name="MultiEdit", type="3D", path="scenes/MultiEdit"))["scene"]["id"]
@@ -570,7 +664,9 @@ async def test_inspector_frame_cost(ed: Editor):
     component), median ms per frame of its profiler scope over 60 frames. Logged; held to 3 ms
     only in the benchmark run (JASPER_TEST_PERF_SLACK, docs/testing.md), times that factor."""
     scene = (await ed.call("create_scene", name="InspectorCost", type="2D", path="scenes/InspectorCost"))["scene"]["id"]
-    entities = [(await ed.call("create_entity", scene=scene, type="light_2d"))["entity_id"] for _ in range(200)]
+    lights = await ed.batch([("create_entity", {"scene": scene, "type": "light_2d"}) for _ in range(200)])
+    check(lights["succeeded"] == 200, "the Inspector benchmark needs 200 lights")
+    entities = [row["structured"]["entity_id"] for row in lights["results"]]
     await ed.call("select_scene", scene=scene)
     await ed.call("focus_window", window="inspector")
     await ed.call("select_entities", scene=scene, entities=entities)

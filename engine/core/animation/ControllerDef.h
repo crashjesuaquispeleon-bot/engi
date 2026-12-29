@@ -29,6 +29,7 @@
 #include "animation/AnimatorTypes.h"
 #include "math/Vector2.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -44,8 +45,17 @@ namespace jasperengine::anim{
     struct JASPERENGINE_API AnimatorAssetRef{
         std::string path;
         std::string guid;
+        // the model of a "<model>#<clip>" as the editor last wrote it (not in `guid`, which is an .anim's or a
+        // .mask's). No part of ==: two references to a clip are the same
+        std::string modelPath;
+        std::string modelGuid;
 
         bool empty() const { return path.empty() && guid.empty(); }
+        // the model's GUID: only for the path it was written with, one changed since in any way wins
+        std::string currentModelGuid() const {
+            const size_t length = modelPath.size();
+            return length > 0 && path.size() > length && path[length] == '#' && path.compare(0, length, modelPath) == 0 ? modelGuid : std::string();
+        }
         bool operator==(const AnimatorAssetRef& other) const { return path == other.path && guid == other.guid; }
         bool operator!=(const AnimatorAssetRef& other) const { return !(*this == other); }
     };
@@ -127,6 +137,20 @@ namespace jasperengine::anim{
     inline bool MotionDef::isTree() const { return !tree.empty(); }
     inline bool MotionDef::empty() const { return clip.empty() && tree.empty(); }
 
+    // when a state with Variations picks its clip again
+    enum class VariationPickOn : uint8_t { StateEnter, EachLoop };
+
+    // one clip of a state's Variations, picked at random by weight (Sound Events' `clips`)
+    struct JASPERENGINE_API StateVariationDef{
+        AnimatorAssetRef clip;
+        float weight = 1.0f;                // 0..VARIATION_WEIGHT_MAX; 0 never picked
+        AnimatorUnknownKeys unknownKeys;
+
+        bool operator==(const StateVariationDef& o) const { return clip == o.clip && weight == o.weight; }
+        bool operator!=(const StateVariationDef& o) const { return !(*this == o); }
+    };
+    constexpr float VARIATION_WEIGHT_MAX = 100.0f;
+
     struct JASPERENGINE_API StateDef{
         std::string name;
         Vector2 position = Vector2(0, 0);   // graph position (editor)
@@ -147,6 +171,14 @@ namespace jasperengine::anim{
         bool mirror = false;
         bool footIK = false;
         bool retarget = false;
+        // Variations: non-empty on a clip (or empty) Motion, the state plays one of these clips in
+        // place of its Motion, picked by weight on entry (and at each loop with EachLoop); the
+        // last pick of the state is left out while Avoid Repeat is on and another clip can play.
+        // The chosen index goes into variationParameter (an Int) when set.
+        std::vector<StateVariationDef> variations;
+        bool avoidRepeat = true;
+        VariationPickOn pickOn = VariationPickOn::StateEnter;
+        std::string variationParameter;
         std::vector<TransitionDef> transitions;
         AnimatorUnknownKeys unknownKeys;
     };

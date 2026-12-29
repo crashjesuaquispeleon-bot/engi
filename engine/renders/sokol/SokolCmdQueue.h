@@ -10,6 +10,7 @@
 // ----------------------------------------------------------------------------------------------------
 
 #include <vector>
+#include <memory>
 #include <mutex>
 #include <atomic>
 
@@ -64,6 +65,9 @@ namespace jasperengine {
 		uint32_t allocOwner = 0;
 		// and its label, copied: the caller's string is gone by the time the command runs
 		char allocLabel[40] = {};
+		// MAKE_BUFFER / MAKE_IMAGE / UPDATE_BUFFER / UPDATE_IMAGE: the bytes the command uploads,
+		// copied when it is queued: the caller's can be freed or changed before it runs (#1439)
+		std::shared_ptr<void> data;
 
 		union
 		{
@@ -225,6 +229,10 @@ namespace jasperengine {
 		// the commands waiting for a later frame's budget
 		static size_t get_deferred_count();
 		static uint64_t get_last_frame_upload_bytes();
+		// a texture the main thread makes now of `bytes` (a load that tries again next frame,
+		// Texture::BudgetedUploads): true and counted while this frame's uploads, the queue's
+		// included, leave room in the budget (the frame's first upload whatever its size)
+		static bool take_frame_upload(uint64_t bytes);
 		// runs what waits regardless of the budget (shutdown)
 		static void drain();
 
@@ -241,6 +249,7 @@ namespace jasperengine {
 		static void process_cleanups(int32_t frame_index);
 		static SokolRenderCommand& push_command(SokolRenderCommand::TYPE::ENUM type);
 		static void run_command(const SokolRenderCommand& command);
+		static void own_data(SokolRenderCommand& command, sg_range* ranges, size_t count);
 		static void run_backlog(uint64_t budget);
 
 		static void dealloc_buffer_cb(void* cleanup_data) { sg_dealloc_buffer({(uint32_t)(uintptr_t)cleanup_data}); }
@@ -253,8 +262,11 @@ namespace jasperengine {
 		static int32_t m_commit_commands_index;
 		static std::vector<SokolRenderCleanup> m_cleanups;
 		static std::mutex m_cleanups_mutex;
+		static std::atomic<size_t> m_waiting_cleanups;
 
 		static Semaphore m_update_semaphore;
+		friend struct FrameQueueTestAccess;
+		friend struct QueuedDataTestAccess;
 		static Semaphore m_render_semaphore;
 		static std::atomic<bool> m_flushing;
 		static std::atomic<bool> m_commited;
@@ -272,6 +284,8 @@ namespace jasperengine {
 		static uint64_t m_backlog_end;
 		static std::atomic<size_t> m_deferred;
 		static std::atomic<uint64_t> m_last_frame_bytes;
+		// this frame's uploads so far, the queue's and take_frame_upload's
+		static std::atomic<uint64_t> m_frame_upload_bytes;
 	};
 
 // ----------------------------------------------------------------------------------------------------

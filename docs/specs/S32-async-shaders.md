@@ -503,7 +503,8 @@ public:
 - A loaded object switches variants without an empty frame: once the new variant's shaders are
   built (`meshVariantShadersReady`), each of its objects (colour, depth, G-buffer, extra pass)
   makes its pipelines on the new shader ahead (`ObjectRender::prewarmWith`: its own description,
-  created where the backend creates pipelines) and warms them with its bindings. The reload
+  created where the backend creates pipelines) and warms them with the bindings its reload makes
+  (deviation 9). The reload
   waits for those, and its pipelines are then the same interned ones, ready at once. A stand-in
   that dropped a vertex attribute (Nmp, Tan, Uv1, Uv2) has another layout, so its exact
   variant's pipelines are new and that object can miss frames until they are made.
@@ -728,6 +729,97 @@ public:
    showed an empty frame per switch (the stand-in rule covers shaders, not pipelines). Released
    interned pipelines live one more frame (`SokolPipelineCache::collect`) so the reload finds
    them.
+8. **Frames under a held screen transition cover** (added; found on an Android emulator whose
+   SwiftShader made a game's 553 programs one a frame for two minutes under `Transition.loadScene`'s
+   cover). Nothing under a fully covered, holding transition is seen, so the creation's budget for
+   those frames is `coveredCreationBudgetMs` (`render/GpuCreation.h`) instead of the Main Thread
+   Budget: twice the rest of the last frame (`COVERED_CREATION_SHARE`: a slow GPU's frame is mostly
+   the covered scene's raster, which would leave the creation a sliver of it), at least
+   `COVERED_CREATION_MIN_MS` (50 ms) and at most `COVERED_CREATION_MAX_MS` (500 ms, well under the
+   hang watchdog and Android's input timeout); `COVERED_CREATION_SHOWN_MS` (16 ms, 60 fps) when
+   something may draw over the cover (Cover UI off: the layer scenes, a spinner or tips; the debug
+   overlay). `deferred` then takes every program due instead of "one program per frame" (Risks).
+   Visible frames keep one program per frame in `deferred`. Not rasterising the covered scene while
+   it loads was measured and dropped: with the adaptive budget it bought nothing, and alone it was
+   slower, the first draws' work piling into the frames between the load's end and the reveal.
+   Tests: `CoveredCreationBudget.IsTwiceTheRestOfTheFrameWithinItsBounds`,
+   `AsyncCreateGpu.ACoveredFrameCreatesSeveralDeferredPrograms`; the numbers:
+   `ScreenTransitionGpu.DISABLED_BenchAHiddenLoadOfManyPrograms`. Measured 2026-12-10 on llvmpipe,
+   `deferred`, Mesa's cache off, 300 programs, seconds from `Transition.loadScene` to the end of the
+   reveal, three runs each: a slow raster (80 screen-filling layers at 1920x1080, about 420 ms a frame,
+   publishes made to take 50 ms as on a driver that compiles at the status read) took 209-224 s at one
+   program a frame, 206-215 s with a fixed 50 ms budget, 67-72 s with the adaptive one; a cheap raster
+   (1280x720, about 3 ms a frame) took 11.2-12.7 s, 8.1-9.1 s and 8.2-10.3 s. With the raster
+   skipped (a slow raster of 40 layers, another run) 78-91 s against 52-58 s adaptive.
+9. **A variant switch warms with the bindings the reload makes, and its first draw never hides the
+   object** (R4, R8, §6.4, added for #1199). A mesh drew nothing for three frames after
+   `Light::setShadows(false)` on NVIDIA GL: the switch warmed its new pipelines with the loaded
+   variant's bindings, but a variant numbers its textures over what it uses, so the shadow-less one
+   had `u_baseTexture` where the loaded one had the shadow atlas; the reload's first draw asked for
+   another warm draw and waited for it. Now `ObjectRender::prewarmWith` warms with the bindings the
+   reloaded object's first draw has: each texture and sampler at its name's slot of the new shader,
+   and over those what the load binds, by the load's own binding into a scratch object
+   (`RenderSystem::bindSubmeshTextures`, which `loadMesh` binds with; an image it names still loading
+   holds the switch, the loaded variant drawing, until the load ends, loaded or failed). Where the
+   bindings cannot be known ahead (a texture bound outside that binding), the first draw after the
+   switch of a pipeline type the object drew asks for its warm draw and draws without waiting: one
+   compile of the driver on the render thread, never an empty frame. R4's "not until warm" stays for
+   a first appearance, where nothing was on screen to lose. The `VariantSwitchGpu` suite
+   (`AsyncCreateTest.cpp`) counts those first draws after a switch and controls when warm draws
+   complete, even on llvmpipe where none run.
+
+10. **An on-device cache of compiled programs** (added 2026-12-11, the owner's decision: "ideally
+   for Android, but it has to be supported on every device, not just one"). This spec ruled it out
+   (Out of scope: "GL program binaries (`glProgramBinary`). Mesa and the big desktop drivers already
+   keep their own disk caches, and the worker context covers the rest"; Risks: "The driver caches
+   cover restarts, and binaries are device-specific (they cannot ship)"). Both reasons still hold
+   where a driver cache exists, which is why the expected win there is small: real Android phones
+   keep the platform's EGL blob cache, and Mesa's disk cache already makes a second launch's
+   compile cheap (measured on llvmpipe: a first draw of 46 ms per program on the first launch, 2 ms
+   on the second, with or without this cache). It is built for the devices and backends where no
+   such cache does the work (drivers without one, the Android emulator's guest GLES if it returns
+   binaries, D3D11's HLSL compile, Metal's pipeline states), and nothing ships: the cache builds on
+   the player's device, as the Vulkan pipeline cache always did.
+   - **Project Settings > Graphics > Shader Creation > Cache Compiled Shaders** (default on;
+     `ShaderCreationSettings::cacheCompiledShaders`). Off, the GPU quirk `gl_no_program_binary`, a
+     driver with no binary formats (Mesa with its own cache off), the sync mode or WebGL2 (no
+     program-binary API; the browser caches): every program is created as before this deviation,
+     on the same code path, and no file is read or written.
+   - **GL and GLES3** (`sokol_async_impl.h`, no change to sokol's creation: `PATCHES.md` "Program
+     binaries"): a program whose binary is in the cache is made with `glProgramBinary` and adopted
+     by sokol's existing hook, so its uniform and sampler set-up run as for a compiled one; a miss
+     is compiled from source with `GL_PROGRAM_BINARY_RETRIEVABLE_HINT` and its binary saved. In
+     worker mode the worker reads and loads the entry; in parallel and deferred modes the entry is
+     read on the cache's IO thread and loaded when the program is published, inside the frame's
+     publishing budget, which also holds a miss's `glGetProgramBinary`. A binary the driver refuses
+     (link status false) is removed, the program compiled from source, and that is logged once.
+   - **Android emulator** (API 34 x86_64, SwiftShader on ANGLE 2.1.17841, 5fa2e61da947).
+     UnifiedLighting reached ready twice and both launches compiled all 53 programs. The GL
+     translator advertises format 0x93a6. In a separate diagnostic, reloading the first five
+     binaries in memory on the same context gave a false link status on both launches. The
+     `gl_no_program_binary` rule for that renderer and driver avoids the failed loads and writes.
+     Other driver versions and physical devices retain the normal capability check.
+   - **Vulkan**: the pipeline cache S32 made follows the same setting (off: none
+     made, no file), the same cap, and the removal of other devices' files.
+   - **Storage** (`render/ShaderBinaryCache.h`): `<cache path>/shadercache/<backend>-<hash of the
+     driver, its version and formats>/<program hash>-<length>.bin`, one file per program written
+     with `io::writeFileAtomic` (`Durability::Cache`), a header the read verifies (key, length,
+     checksum), 64 MB per backend (the oldest go first), other device keys' directories removed at
+     start. File work runs on the cache's own IO thread (or the GL worker), never on the render thread
+     and never on the job system's lanes, which the scenes' loads may fill.
+     The render thread reads the published index under a separate lock. A lookup before
+     the initial scan finishes queues behind it on the cache thread in parallel and deferred
+     modes. A miss there uses the same asynchronous source compilation as a known miss.
+   - **Surfaces**: `ShaderPool.getCachedShaderCount()` and `ShaderPool.clearShaderCache()` (Lua and
+     C++); the editor command Clear Compiled Shader Cache (the Clear button beside the setting; the
+     editor's own cache); `get_render_stats` `shader_creation.cache`; the setup line
+     `[gpu] compiled-shader cache: on (<dir>)` or `off (<reason>)`, the first creation run's
+     `... N of M programs loaded from the cache, K compiled`, and the ready line's `(N from the cache)`.
+   - **D3D11 and Metal** are a second part (D3D11: the DXBC of the HLSL compile, per source hash;
+     Metal: an MTLBinaryArchive of pipeline states); until it lands they report `off (not
+     implemented on this backend yet)`.
+   - Tests: `ShaderBinaryCache.*`, `AsyncCreateGpu.ACachedProgramIsLoadedOnTheNextSetup`,
+     `AsyncCreateGpu.TheCacheOffTakesTodaysPath`, `AsyncCreateGpu.ARefusedBinaryIsCompiledAgain`.
 
 ## Progress (implementation notes, keep updated)
 
@@ -948,3 +1040,13 @@ frame without the variant was captured). `run_build`'s timed window grab
 wait; `test_html_ui_effects_export.py::test_desktop_player_draws_the_effects` caught the effects'
 stand-ins that way with H at load 60 and now uses the player's own capture, which waits (BF12's
 `after_ready` + `fixed_fps` + `quit_after`, merged from oe-port in place of BF4's `screenshot_frame` one).
+11. **The render thread's GL compiles are issued within the Main Thread Budget too** (added for
+   #1365). Without a worker context (GL parallel and deferred modes: a software GL, a WebGL2
+   browser) the render thread issued every program a frame asked for, two `glCreateShader` and a
+   `glCreateProgram` round trip each, and parallel mode polled every pending one's completion
+   each frame; a scene's first frame made one long frame of them on a slow driver. A program is
+   now issued at once while the frame's budget lasts and none waits before it, else in order by
+   the next frames' `update()`, one at least a frame; the polls stay within the budget, one at
+   least, never in the frame a program was issued in. Test:
+   `AsyncCreateGpu.ManyProgramsIssueAndPollWithinTheFrameBudget`. One program's link status read,
+   where a deferred driver compiles, stays one driver call: no budget splits it.

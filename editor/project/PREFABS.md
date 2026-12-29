@@ -49,7 +49,7 @@ stripped:                                 # GameObjects of nested instances it r
 placement: {color: [0.9, 0.3, 0.3, 1], maxPerLevel: 1, limit: moveexisting}   # optional (20)
 ```
 
-- The header is always written (`Project::encodePrefabNode`). `stripped` only when the
+- The header is always written (`ProjectPrefabs::encodePrefabNode`). `stripped` only when the
   prefab has some, `placement` only when it has a placement block (section 20).
 - Version 2 had the header but the old wrapper-root model; version 1 (no header) is
   the root entity node itself (`type: Entity ...`) or `{type: Prefab, members: [...]}`.
@@ -147,22 +147,23 @@ project opens, and cached in `.jasperengine/assetdb/index.json` (a deletable cac
 | `project.yaml` `standalonePrefabs:` | `[{path, guid}]` (plain path strings read too) |
 | `prefabInstance.nested[]` (and the older nested entries of `prefabOverrides`, `prefabLocalEntities`, `prefabRemovedGameObjects`) | `prefabRootRegistryEntity` names the nested root (`prefabPath` is only informative; entries without a registry entity, from the oldest files, match by path) |
 
-The path is a hint. `Project::resolvePrefabPath(guid, pathHint)`:
+The path is a hint. `ProjectPrefabs::resolvePrefabPath(guid, pathHint)`:
 1. a GUID resolves to its file, or to nothing (Missing, even if some file sits at the
    path: Unity semantics); a file at the hint carrying that GUID but not indexed yet is
-   indexed on the spot;
+   indexed on the spot, and a GUID the database had for a file that was still being written
+   (S04, deviation 20) resolves to that file until the project closes;
 2. no GUID (written before GUIDs): the file whose GUID is `legacyGuid(pathHint)`, else
    the file at the path.
 
-`Project::resolvePrefabReference(PrefabComponent&)` applies it in place (updates `path`,
+`ProjectPrefabs::resolvePrefabReference(PrefabComponent&)` applies it in place (updates `path`,
 fills a missing `guid`). `importPrefab` resolves the root's `PrefabComponent` before
 anything else; when a scene's own reference resolved to a new path the loaded scene is
 marked modified (`SceneProject::prefabRefsChanged`). Paths inside prefab files are fixed in
 memory only (`resolveRegistryPrefabRefs`); the files get the new hint when saved anyway.
 Renaming or moving a prefab rewrites nothing on disk but the project's standalone list.
 
-Exported games: generated code sets `PrefabComponent::{name, path, guid}` on spawned
-roots, and PrefabManager registers every prefab of the build with its id, name and GUID;
+Exported games: the cooked prefab sets `PrefabComponent::{name, path, guid}` on spawned
+roots, and PrefabManager registers every prefab of the build by its GUID, with its name;
 Prefab script properties find theirs by GUID (section 18).
 
 ## 4. Missing Prefab
@@ -188,7 +189,7 @@ written back unchanged.
   copy/paste, duplicate, delete-undo recovery: the data keys go back next to it), and
   `encodePrefabInstance` for a missing prefab nested in a live instance (its whole block as
   the nested entry, at any depth).
-- Read by: `Project::getMissingPrefab(sceneId, entity)` (validated: the entity exists and
+- Read by: `ProjectPrefabs::getMissingPrefab(sceneId, entity)` (validated: the entity exists and
   still has a `PrefabComponent` with the record's GUID, and is not an instance again),
   `isMissingPrefab`. UI: red row and tooltip in the Hierarchy, "Missing Prefab" bar with
   the last known path in the Inspector.
@@ -215,7 +216,7 @@ written back unchanged.
   registry id -> local id) is the hook for persisted member ids, over the data's own
   `memberIds`.
 - Anything creating a prefab instance root must set `PrefabComponent::guid`
-  (`Project::getPrefabGuid(path)`).
+  (`ProjectPrefabs::getPrefabGuid(path)`).
 
 ## 6. Real single root (Unity's model)
 
@@ -230,7 +231,7 @@ action's virtual children) can sit next to the root at top level, as members.
 **Default overrides** (Unity's): an instance root's name, Transform `position` and
 `rotation`, and its RectTransform placement (`width height anchorPoint* anchorOffset*
 positionOffset pivot anchorPreset usingAnchors`) are always the instance's own: never
-listed as overrides, never applied, never propagated (`Project::isPrefabRootDefaultOverride`).
+listed as overrides, never applied, never propagated (`ProjectPrefabs::isPrefabRootDefaultOverride`).
 Everything else on the root is asset data, overridable like on any GameObject.
 
 - The instance root's node in a scene file is written in full (name, state, components,
@@ -322,7 +323,7 @@ Everything else on the root is asset data, overridable like on any GameObject.
     only the applied properties for outside references (`componentReferencesOutside(...,
     properties)`, `canApplyPrefabOverride`): a script property can be applied while another one
     of the component refers outside.
-- **Which level owns an override** (`Project::findPrefabObject`, `PrefabObjectRef`): the
+- **Which level owns an override** (`ProjectPrefabs::findPrefabObject`, `PrefabObjectRef`): the
   instance the GameObject is a member of, else the instance it is the root of. So a
   nested instance root's overrides belong to the instance holding it (where it is a
   member); only a top-level instance root owns overrides as a root.
@@ -438,16 +439,24 @@ comes back with that instance re-imported (`relinkMissingPrefabs`). Every entry 
 against the GameObject it names (registry entity -> this instance's local entity): a
 property or whole-component override needs the component on that GameObject, a removed
 component the prefab GameObject's component, an added one only adds when absent (when the
-prefab has it now, the instance's values become a `"*"` override); a GameObject the prefab
-lost or a property that no longer exists is dropped and logged, never applied to whatever
-else holds that id. A legacy nested root (prefab file older than v3) is converted once by
+prefab has it now, the instance's values become a `"*"` override); a property that no longer
+exists is dropped and logged, never applied to whatever else holds that id. What the scene holds
+for a GameObject the prefab does not have now stays in the scene, unused and logged
+(`Instance::unused`: its overrides, its removal, its id, all of an instance nested there; `unusedParents`:
+the place of what was added below it, which sits below the root meanwhile), and applies again when the
+GameObject returns. A legacy nested root (prefab file older than v3) is converted once by
 `nestedAssetLayer`: its values in the containing registry diffed against the nested prefab's
 root become that prefab's asset-level overrides (written on its next save); the copies of
 the nested prefab's GameObjects such files held below it are dropped when read.
 
-**The Transform order.** Every GameObject the import makes below one already in the scene is
-decoded by `Stream::decodeEntity`, which appends its Transform at the end of the array and then
-moves its branch to the end of its parent's (`ProjectUtils::keepInParentBranch`): a re-import
+**Templates.** The import does not decode a prefab's GameObject for each instance: it is encoded
+and decoded once (`PrefabImportTemplates`), and each instance gets copies of the decoded components.
+A component type not listed in `copiesDecodedValue`, and a GameObject with unknown data, are still
+decoded for each instance. A new component type is decoded until someone checks it and lists it.
+
+**The Transform order.** Every GameObject the import makes below one already in the scene has its
+Transform appended at the end of the array, and then its branch is moved to the end of its parent's
+(`ProjectUtils::keepInParentBranch`), as `Stream::decodeEntity` does: a re-import
 (an apply, Add to Prefab and its undo, Replace Prefab, a relinked Missing Prefab, a reverted
 removal) leaves every branch in one run, which the moves, the encoders and `placeAtChildIndex`
 read; the save refuses a file that would still leave a GameObject out (`docs/data-safety.md`).
@@ -457,7 +466,7 @@ import's held paths set aside: they are the scene's, so an instance of this pref
 
 ## 10. APIs
 
-On `Project` (`ProjectPrefabOverrideModel.cpp` unless noted); `sceneId, entity` is any
+On `ProjectPrefabs`, reached as `project->prefabs()` (`ProjectPrefabOverrideModel.cpp` unless noted); `sceneId, entity` is any
 GameObject of an instance, resolved to its owning level.
 
 | API | |
@@ -497,7 +506,8 @@ prefab records the value in that prefab's asset-level data for the nested instan
 (`Prefab::nestedInstances`, nested chain), references in that prefab's ids
 (`encodeComponentForPrefab`), and refreshes it. External edits: the asset
 database reports `Modified` for a prefab file changed on disk; a loaded prefab without
-unsaved changes is re-read and refreshed (`applyAssetChanges`).
+unsaved changes is re-read and refreshed (`applyAssetChanges`), one with them is not saved until
+the user chooses (`getReplacedPrefabs`, the Scene view's Reload / Keep Mine bar).
 
 Apply to the prefab of a nested instance root (`isNestedRootApplyTarget`, the first apply
 target of such a root) writes onto that prefab's root GameObject (its default overrides
@@ -578,7 +588,7 @@ scenes never see an instance edit. There is no "edit shared" path any more
   (`capturePlayPrefabState`: every prefab's `instances[scene]` and the Missing Prefab
   records); Stop's `restorePlaySnapshot` puts entities, components and that bookkeeping back,
   so nothing done while playing reaches the asset, another scene or the scene after Stop.
-- **Prefab Mode (section 16)**: `Project::isEditingPrefabAsset(sceneId, entity)` says
+- **Prefab Mode (section 16)**: `ProjectPrefabs::isEditingPrefabAsset(sceneId, entity)` says
   which GameObjects' edits are asset edits (a prefab stage's own GameObjects); the record
   calls ignore those. GameObjects of the instances nested in a stage are not: their edits
   record overrides, which the stage saves as the asset's overrides of them. The Prefab
@@ -628,7 +638,7 @@ after `playStop`; overrides survive a save and a reload.
   "Keep Overrides", "Rename Root"); a `.prefab` dropped from the Project window on an
   instance root row with **Alt** held (Alt+Shift: overrides cleared); a Missing Prefab
   row's Prefab > Replace... (relinks it). The whole selection when the row is part of it.
-- **Which roots** (`Project::canReplacePrefab`): an outermost instance root, an added
+- **Which roots** (`ProjectPrefabs::canReplacePrefab`): an outermost instance root, an added
   prefab instance's root, or a Missing Prefab root that is not nested in a live instance;
   never a nested instance root (it belongs to its prefab, as in Unity); not while playing.
 - **What it does** (Unity's `ReplacePrefabAssetOfPrefabInstance` with
@@ -657,7 +667,7 @@ after `playStop`; overrides survive a save and a reload.
 - **Missing Prefab roots**: the old asset cannot be read, so only the root's entry matches
   (the overridden object that is not in `memberIds`, else the one without values); the
   GameObjects the scene added below it stay and become added GameObjects.
-- **Steps** (each a `Project` API): `capturePrefabInstanceState` (the root's node, as
+- **Steps** (each a `ProjectPrefabs` API): `capturePrefabInstanceState` (the root's node, as
   `Stream::encodeEntity` writes it, and the member ids), `buildReplacedPrefabNode` (the
   same node, PrefabComponent swapped, data and ids remapped, the dropped list in a
   `PrefabReplaceReport`), `rebuildPrefabInstance` (the instance unimported keeping its
@@ -706,7 +716,7 @@ each tree rebuild), `SceneWindow::updatePrefabDrag`.
 
 - **Thumbnails** (`ProjectWindow::processPrefabThumbnails`, `render/preview/PrefabRender`):
   a `.prefab` in the Project window gets a rendered thumbnail, built on the main thread
-  (the instance comes from the project's prefab data: `Project::instantiatePrefabPreview`
+  (the instance comes from the project's prefab data: `ProjectPrefabs::instantiatePrefabPreview`
   imports it, nested prefabs and their overrides included, into a scene of its own,
   `SceneProject::prefabPreview`, and forgets it: no instance list, Hierarchy or Missing
   Prefab warning sees it). Framed like model thumbnails in perspective; a 2D or UI prefab
@@ -722,7 +732,7 @@ each tree rebuild), `SceneWindow::updatePrefabDrag`.
   files nesting it, and the build checkbox as before (a prefab a scene lists is always
   built). A Missing Prefabs section lists referenced GUIDs no file has, with their last
   path and Missing instances per scene. The counts come from
-  `Project::collectPrefabUsage`: loaded scenes from their instances (an instance whose
+  `ProjectPrefabs::collectPrefabUsage`: loaded scenes from their instances (an instance whose
   root is a member of another is "nested"), closed scenes from their file (each instance
   root node, then the nested prefabs of its asset minus the removed GameObjects of the
   scene's and the assets' layers, recursively, and the added GameObjects at every level),
@@ -730,8 +740,8 @@ each tree rebuild), `SceneWindow::updatePrefabDrag`.
 
 ## 16. Prefab Mode (prefab stages)
 
-Unity's Prefab Mode. `editor/PrefabStage.cpp` (Project), `PrefabStage` in `Project.h`, the
-Scene view bar in `window/PrefabStageBar.cpp`, the Hierarchy's part in
+Unity's Prefab Mode. `editor/PrefabStage.cpp` (Project), `PrefabStage` in
+`project/SceneProject.h`, the Scene view bar in `window/PrefabStageBar.cpp`, the Hierarchy's part in
 `window/HierarchyPrefabMode.cpp`.
 
 **A stage is a scene.** `PrefabStage::sceneProject` is a `SceneProject` kept outside
@@ -817,7 +827,7 @@ shader path changes, terrain maps, tools) use `getScenesAndPrefabStages()`.
   "Open as Text" keeps the YAML reachable), Hierarchy instance arrow and Prefab > Open Asset
   in Context / in Isolation, the Inspector's prefab bar through
   `EditorHost::openPrefabAsset(path, sceneId, instanceRoot, inContext)`.
-  `Project::isEditingPrefabAsset(sceneProject)` tells the override machinery it is in a
+  `ProjectPrefabs::isEditingPrefabAsset(sceneProject)` tells the override machinery it is in a
   stage. Headless: `scene-dump` ops `openPrefab`, `closePrefab`, `savePrefab`, `autoSave`,
   `tickPrefab`, `undoStage`/`redoStage`, `setCmd`, `create`, `createChild`, `deleteEntity`
   (`stage: true` addresses the shown stage); the dump lists the stages.
@@ -955,7 +965,7 @@ changed).
 
 ### Export: baked prefabs
 
-`Project::bakePrefabsForExport` imports each loaded prefab once into a scratch scene (its
+`ProjectPrefabs::bakePrefabsForExport` imports each loaded prefab once into a scratch scene (its
 own scene id, dropped right after) and lists its GameObjects in build order
 (`BakedPrefab::slots`: the prefab's members, then each nested root's prefab's slots,
 recursively; a GameObject a layer removed keeps an empty slot). `Factory::createPrefab`
@@ -1101,16 +1111,20 @@ targetRoot)` copies them, across registries too (Play copies from a template sce
 - Resolution at runtime: by GUID in `PrefabManager` (registered with GUIDs), the path only
   when the property has no GUID or the registry entry has none.
 
-### The build's prefabs and their ids (`collectAllPrefabs`)
+### The build's prefabs and their handles (`collectAllPrefabs`)
 
-One list for Play (`registerPrefabManager`) and the export (`Generator::configure` ->
-`main.cpp`): the prefabs scenes list (`sceneProject.prefabs`: instances, Missing Prefabs,
+One list for Play (`registerPrefabManager`) and the build (`SceneCooker::cookPrefabs` ->
+game.json): the prefabs scenes list (`sceneProject.prefabs`: instances, Missing Prefabs,
 and, through `updateScenePrefabs` -> `addScriptPrefabReferences`, the prefabs the scene's
 Prefab script properties reference, saved in the scene file's `prefabs:` so closed scenes
 keep them), the open scenes' script references as they are now, the standalone list, then
 everything those prefabs nest or their scripts reference, to any depth; files that exist
-only. Sorted by path: the id is the position + 1, the same in Play and the export,
-whatever is loaded. `loadBuildPrefabs()` (from `writeSceneSource` and Play) loads them all
+only. Sorted by path, whatever is loaded. A build cooks each one to `prefabs/<guid>.jpfb` and
+game.json lists them by GUID (content-bundles R12): no file name or entry depends on what else
+the build holds. The id Lua and C++ see is a handle `PrefabManager::registerPrefab(guid, name,
+factory)` hands out in registration order (1, 2, 3, ... for game.json's list, the same in Play);
+a later registration gets the next handle, and registering a GUID again replaces its factory
+under the handle it had. `loadBuildPrefabs()` (from `writeSceneSource` and Play) loads them all
 so `writePrefabSources` writes their sources; `appendPrefabCppScripts` adds the C++ scripts
 of those prefabs to the build (a prefab only scripts instantiate can carry C++ scripts
 no scene holds).
@@ -1127,12 +1141,13 @@ dropped, and the GameObjects kept (`playPrefabTemplates`). Each instantiate is t
 
 ### Export
 
-`main.cpp`: `PrefabManager::registerPrefab(id, name, guid, create_prefab_<name>)` per
-prefab, then `ObjectManager::setCppScriptHooks(initEntityScripts, cleanupEntityScripts)`.
+`player::runGame` (the prebuilt player and a Compile build alike):
+`PrefabManager::registerPrefab(guid, name, factory)` per prefab of game.json, the factory
+reading its cooked file, then `ObjectManager::setCppScriptHooks(initEntityScripts, cleanupEntityScripts)`.
 `scene_scripts.cpp` has, next to `initScripts` / `cleanupScripts`, those two functions
 (`extern "C"`; Play's script library exports them and `Conector::connect` hands them to
-the engine, `disconnect` takes them back). Factories build each instance in generated
-code: no file reading at runtime.
+the engine, `disconnect` takes them back). Factories build each instance from the cooked
+prefab, its file read once.
 
 ### Timings
 
@@ -1458,7 +1473,7 @@ placement:
 - **Where.** The file's top-level `placement` key, beside the header (`StreamSchema`'s prefab
   header keys list it). `Prefab::placement` holds it in memory (a shared, immutable block; null without one: `Prefab.h` only
   forward-declares it, so the component header stays out of its includers), read by
-  `Prefab::loadRegistry` and written by `Project::encodePrefabNode` and the Prefab Mode save
+  `Prefab::loadRegistry` and written by `ProjectPrefabs::encodePrefabNode` and the Prefab Mode save
   (`encodePrefabStage`) only when set. A file without the key is a prefab no palette lists;
   nothing else about it changes, and no prefab version bump goes with it. Unknown keys inside the
   block are dropped on the next write of the block; omitted keys take the defaults above.

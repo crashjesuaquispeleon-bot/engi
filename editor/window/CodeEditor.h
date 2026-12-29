@@ -7,9 +7,11 @@
 #include "widget/CustomTextEditor.h"
 #include "Project.h"
 #include "util/EntityPayload.h"
+#include "util/ScriptBreakpoints.h"
 #include "util/ScriptEvents.h"
 #include "vcs/TextBaselines.h"
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -29,20 +31,39 @@ namespace jasperengine::editor {
         fs::path filepath;
         SyntaxLanguage languageType;
         fs::file_time_type lastWriteTime;
+        // the file's content the buffer comes from, or was last written as; a save over any other asks
+        uint64_t fileHash = 0;
         bool isModified;
-        int savedUndoIndex;
+        uint64_t savedTextVersion = 0;
         int propertyInsertUndoIndex; // undo index after a drag-drop insertion, -1 if none pending
         bool pendingWindowFocus; // focus the window when it is drawn next
         uint64_t baselineVersion = 0; // of the vcs::TextBaseline the change markers come from
+        int breakpointMenuLine = -1;  // 1-based: the gutter's right click opened its settings
+        ScriptBreakpointDraft breakpointDraft;  // what that popup edits
+        bool breakpointCallbackSet = false;
+        // a refused breakpoint's reason, shown in the status row for a while
+        std::string breakpointMessage;
+        double breakpointMessageTime = 0.0;
+        // the buffer's lines with code (its breakpoints' dots are grey off them), at that text version
+        std::set<int> codeLines;
+        // its breakpoints (by id) whose text is gone from the buffer: follow() left them where they were
+        std::set<uint32_t> breakpointsAway;
+        uint64_t codeLinesTextVersion = 0;  // 0: not looked at yet
+        size_t breakpointsSeen = 0;  // ScriptBreakpoints::revision() when breakpointsAway was found
 
-        EditorInstance() : isOpen(true), languageType(SyntaxLanguage::None), isModified(false), savedUndoIndex(0), propertyInsertUndoIndex(-1), pendingWindowFocus(false) {}
+        EditorInstance() : isOpen(true), languageType(SyntaxLanguage::None), isModified(false), propertyInsertUndoIndex(-1), pendingWindowFocus(false) {}
     };
 
     class CodeEditor {
     private:
+        friend struct CodeEditorTestAccess;
+
         struct PendingFileChange {
             fs::path filepath;
             fs::file_time_type newWriteTime;
+            uint64_t newHash = 0;
+            // an agent was told, not only the prompt: its next save of the file keeps the buffer
+            bool agentTold = false;
         };
 
         Project* project;
@@ -67,7 +88,10 @@ namespace jasperengine::editor {
         vcs::TextBaselines baselines;
         void updateBaselines();
         // the status row's version control segment and its menu
-        void showVcsSegment(EditorInstance& instance);
+        // right: the screen x the row's segments end at
+        void showVcsSegment(EditorInstance& instance, float right);
+        // reserved: the width of the buttons at the row's end
+        void showStatusSegments(EditorInstance& instance, int line, int column, float reserved);
         // Added after the windows are drawn, it can open a file
         std::string pendingEventFile;
         size_t pendingEvent = 0;
@@ -77,6 +101,8 @@ namespace jasperengine::editor {
         bool reloadIfChangedOnDisk(EditorInstance& instance);
         bool loadFileContent(EditorInstance& instance);
         bool save(EditorInstance& instance);
+        // Whether the file is neither what the buffer read nor what a save would write: the prompt asks then
+        bool askIfChanged(EditorInstance& instance);
         void handleFileChangePopup();
         std::string getWindowTitle(const EditorInstance& instance) const;
         void updateScriptProperties(const EditorInstance& instance, const std::string& inMemoryContent = "");
@@ -100,6 +126,9 @@ namespace jasperengine::editor {
         fs::path findCompanionFile(const fs::path& relPath) const;
         void getScriptEventFiles(const EditorInstance& instance, std::vector<fs::path>& paths, std::vector<std::string>& texts) const;
         void showEventsButton(const EditorInstance& instance);
+        // the breakpoint gutter of a Lua file (script-debugging R37): its dots, clicks and settings
+        void syncBreakpointGutter(EditorInstance& instance);
+        void showBreakpointMenu(EditorInstance& instance);
         void addScriptEvent(const std::string& filepath, size_t event);
 
     public:
@@ -152,7 +181,14 @@ namespace jasperengine::editor {
         void onFilesChanged(const std::vector<fs::path>& files, std::vector<std::string>& reloaded, std::vector<std::string>& conflicts);
         // The same for every open buffer (a full sync)
         void syncWithDisk(std::vector<std::string>& reloaded, std::vector<std::string>& conflicts);
+        // An agent's save. False when another program changed the file since the buffer read it: the
+        // "Files Changed" prompt asks, and the call after the one that said so keeps the buffer
         bool saveFile(const std::string& filepath);
+        // The files the prompt asks about (project-relative), "" none
+        std::string filesChangedOnDisk() const;
+        bool isFileChangedOnDisk(const std::string& filepath) const;
+        // An agent is told of them all: saveFile keeps the buffer from now on, unless a file changes once more
+        void agentToldOfChanges();
         // Discards the buffer's unsaved edits and loads the file from disk
         bool reloadFile(const std::string& filepath);
         // Revert Change on the change at a 1-based line (or the line a deletion is marked at): one

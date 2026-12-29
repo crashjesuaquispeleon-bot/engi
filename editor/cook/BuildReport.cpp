@@ -5,6 +5,7 @@
 
 #include "io/AtomicFile.h"
 #include "texture/CookedTextures.h"
+#include "texture/TextureData.h"
 #include "util/FileUtils.h"
 
 #include "miniz.h"
@@ -155,6 +156,10 @@ void BuildReport::addTree(const fs::path& root, const std::map<std::string, std:
     }
 }
 
+std::string BuildReport::sourceAsset(const std::string& source){
+    return TextureData::isFileValuesPath(source) ? TextureData::parseSvgScalePath(source) : source;
+}
+
 std::map<std::string, std::pair<std::string, uint64_t>> BuildReport::cookedTextures(const fs::path& assetsDir, const fs::path& sourceAssets){
     std::map<std::string, std::pair<std::string, uint64_t>> out;
     std::error_code ec;
@@ -175,7 +180,8 @@ std::map<std::string, std::pair<std::string, uint64_t>> BuildReport::cookedTextu
                 continue;
             const std::string file = std::string("assets/") + CookedTextures::kCookedDir + "/" + it->path().filename().string() + "/" +
                                      value.value("file", std::string());
-            out[file] = {source, (uint64_t)fs::file_size(sourceAssets / FileUtils::pathFromUtf8(source), ec)};
+            const uintmax_t bytes = fs::file_size(sourceAssets / FileUtils::pathFromUtf8(sourceAsset(source)), ec);
+            out[file] = {source, ec ? 0 : (uint64_t)bytes};
         }
     }
     return out;
@@ -185,7 +191,7 @@ namespace {
 
     // the asset a file ships when its entry names none: a cooked file's source, assets/<rel>'s <rel>
     std::string impliedReportAsset(const BuildReportFile& file){
-        if (!file.source.empty()) return file.source;
+        if (!file.source.empty()) return BuildReport::sourceAsset(file.source);
         return file.path.rfind("assets/", 0) == 0 ? file.path.substr(7) : std::string();
     }
 
@@ -290,6 +296,11 @@ namespace {
         void other(){
             if (!frames.empty() && frames.back() == Frame::ReachItem) reachParts = 100;   // the entry is dropped
         }
+        void boolean(bool value){
+            other();
+            if (!frames.empty() && frames.back() == Frame::RuntimeItem && pending == "broad") runtime.broad = value;
+            if (!frames.empty() && frames.back() == Frame::AudioItem && pending == "cached") audio.cached = value;
+        }
         void string(std::string& value){
             const Frame top = frames.empty() ? Frame::Skip : frames.back();
             if (top == Frame::Top){
@@ -314,6 +325,9 @@ namespace {
             } else if (top == Frame::BudgetItem){
                 if (pending == "platform") budget.platform = std::move(value);
                 else if (pending == "category") budget.category = std::move(value);
+            } else if (top == Frame::RuntimeItem){
+                if (pending == "script") runtime.script = std::move(value);
+                else if (pending == "pattern") runtime.pattern = std::move(value);
             } else if (top == Frame::StrippedItem){
                 if (pending == "path") strippedItem.path = std::move(value);
                 else if (pending == "reason") strippedItem.reason = std::move(value);
@@ -321,6 +335,13 @@ namespace {
                 if (pending == "bake") unbaked.bake = std::move(value);
                 else if (pending == "name") unbaked.name = std::move(value);
                 else if (pending == "scene") unbaked.scene = std::move(value);
+            } else if (top == Frame::AudioItem){
+                if (pending == "path") audio.path = std::move(value);
+                else if (pending == "platform") audio.platform = std::move(value);
+                else if (pending == "kept") audio.kept = std::move(value);
+                else if (pending == "note") audio.note = std::move(value);
+                else if (pending == "load_before") audio.loadBefore = std::move(value);
+                else if (pending == "load_after") audio.loadAfter = std::move(value);
             }
         }
         // false: the scanner skips the object
@@ -339,7 +360,9 @@ namespace {
             else if (top == Frame::LeftList){ next = Frame::LeftItem; left = BuildReportLeftOut(); }
             else if (top == Frame::BudgetList){ next = Frame::BudgetItem; budget = BuildReportBudget(); }
             else if (top == Frame::StrippedList){ next = Frame::StrippedItem; strippedItem = BuildReportStripped(); }
+            else if (top == Frame::RuntimeList){ next = Frame::RuntimeItem; runtime = BuildReportRuntimeKept(); }
             else if (top == Frame::UnbakedList){ next = Frame::UnbakedItem; unbaked = BuildReportUnbakedLight(); }
+            else if (top == Frame::AudioList){ next = Frame::AudioItem; audio = BuildReportAudioCook(); }
             if (next == Frame::Skip) return false;
             frames.push_back(next);
             return true;
@@ -358,8 +381,12 @@ namespace {
                 report.budgets.push_back(std::move(budget));
             } else if (top == Frame::StrippedItem){
                 report.stripped.push_back(std::move(strippedItem));
+            } else if (top == Frame::RuntimeItem){
+                report.runtimeKept.push_back(std::move(runtime));
             } else if (top == Frame::UnbakedItem){
                 report.lightsWithoutBakedData.push_back(std::move(unbaked));
+            } else if (top == Frame::AudioItem){
+                report.audioCook.push_back(std::move(audio));
             }
         }
         bool startArray(){
@@ -370,7 +397,9 @@ namespace {
             else if (top == Frame::Top && pending == "left_out" && !comparisonOnly) next = Frame::LeftList;
             else if (top == Frame::Top && pending == "budgets" && !comparisonOnly) next = Frame::BudgetList;
             else if (top == Frame::Top && pending == "stripped" && !comparisonOnly) next = Frame::StrippedList;
+            else if (top == Frame::Top && pending == "runtime_paths_kept" && !comparisonOnly) next = Frame::RuntimeList;
             else if (top == Frame::Top && pending == "lights_without_baked_data" && !comparisonOnly) next = Frame::UnbakedList;
+            else if (top == Frame::Top && pending == "audio_cook" && !comparisonOnly) next = Frame::AudioList;
             else if (top == Frame::ReachAssets){ next = Frame::ReachItem; reachAsset = std::move(pending); reachParts = 0; }
             if (next == Frame::Skip) return false;
             frames.push_back(next);
@@ -406,15 +435,26 @@ namespace {
                 else if (pending == "bytes") budget.bytes = value;
             } else if (top == Frame::StrippedItem){
                 if (pending == "bytes") strippedItem.bytes = value;
+            } else if (top == Frame::RuntimeItem){
+                if (pending == "bytes") runtime.bytes = value;
+                else if (pending == "count") runtime.count = value;
+                else if (pending == "line") runtime.line = (uint32_t)value;
             } else if (top == Frame::UnbakedItem){
                 if (pending == "entity") unbaked.entity = value;
+            } else if (top == Frame::AudioItem){
+                if (pending == "after_bytes") audio.afterBytes = value;
+                else if (pending == "before_bytes") audio.beforeBytes = value;
+                else if (pending == "rate") audio.rate = value;
+                else if (pending == "source_rate") audio.sourceRate = value;
+                else if (pending == "channels") audio.channels = value;
+                else if (pending == "source_channels") audio.sourceChannels = value;
             } else if (top == Frame::ReachItem){
                 reachParts = 100;   // not a string: the entry is dropped
             }
         }
 
     private:
-        enum class Frame { Top, Categories, FileList, FileItem, LeftList, LeftItem, Reach, ReachAssets, ReachItem, BudgetList, BudgetItem, StrippedList, StrippedItem, UnbakedList, UnbakedItem, Skip };
+        enum class Frame { Top, Categories, FileList, FileItem, LeftList, LeftItem, Reach, ReachAssets, ReachItem, BudgetList, BudgetItem, StrippedList, StrippedItem, RuntimeList, RuntimeItem, UnbakedList, UnbakedItem, AudioList, AudioItem, Skip };
 
         BuildReport& report;
         bool comparisonOnly = false;
@@ -428,7 +468,9 @@ namespace {
         BuildReportLeftOut left;
         BuildReportBudget budget;
         BuildReportStripped strippedItem;
+        BuildReportRuntimeKept runtime;
         BuildReportUnbakedLight unbaked;
+        BuildReportAudioCook audio;
         std::string reachAsset;
         std::string reachPart[4];
         size_t reachParts = 0;
@@ -618,8 +660,8 @@ namespace {
                     if (!string()) return false;
                     reader.string(buffer);
                     return true;
-                case 't': reader.other(); return literal("true", 4);
-                case 'f': reader.other(); return literal("false", 5);
+                case 't': reader.boolean(true); return literal("true", 4);
+                case 'f': reader.boolean(false); return literal("false", 5);
                 case 'n': reader.other(); return literal("null", 4);
                 default: return number();
             }
@@ -640,6 +682,27 @@ std::string BuildReport::toText() const{
     w.out.reserve(256 + (files.size() + largest.size()) * 120 + (reachability ? reachability->size() * 110 : 0) + leftOut.size() * 80);
     bool first = true;
     w.out += '{';
+    if (!audioCook.empty()){
+        w.key("audio_cook", 1, first);
+        w.lines(audioCook, [&w](const BuildReportAudioCook& row){
+            bool member = true;
+            w.out += '{';
+            w.member("after_bytes", member); w.number(row.afterBytes);
+            w.member("before_bytes", member); w.number(row.beforeBytes);
+            w.member("cached", member); w.out += row.cached ? "true" : "false";
+            w.member("channels", member); w.number(row.channels);
+            if (!row.kept.empty()){ w.member("kept", member); w.string(row.kept); }
+            w.member("load_after", member); w.string(row.loadAfter);
+            w.member("load_before", member); w.string(row.loadBefore);
+            if (!row.note.empty()){ w.member("note", member); w.string(row.note); }
+            w.member("path", member); w.string(row.path);
+            w.member("platform", member); w.string(row.platform);
+            w.member("rate", member); w.number(row.rate);
+            w.member("source_channels", member); w.number(row.sourceChannels);
+            w.member("source_rate", member); w.number(row.sourceRate);
+            w.out += '}';
+        });
+    }
     if (hasFiles){
         w.key("budgets", 1, first);
         w.lines(budgets, [&w](const BuildReportBudget& budget){
@@ -738,6 +801,41 @@ std::string BuildReport::toText() const{
             w.close(1, '}');
         }
     }
+    // what runtime-built paths kept (absent when none: a report as it was)
+    if (!runtimeKept.empty()){
+        w.key("runtime_paths_kept", 1, first);
+        w.lines(runtimeKept, [&w](const BuildReportRuntimeKept& item){
+            bool member = true;
+            w.out += '{';
+            w.member("broad", member); w.out += item.broad ? "true" : "false";
+            w.member("bytes", member); w.number(item.bytes);
+            w.member("count", member); w.number(item.count);
+            w.member("line", member); w.number(item.line);
+            w.member("pattern", member); w.string(item.pattern);
+            w.member("script", member); w.string(item.script);
+            w.out += '}';
+        });
+    }
+    // absent when the build was not signed, so an unsigned build's report is as it was
+    if (!signing.empty()){
+        w.key("signed", 1, first);
+        bool member = true;
+        auto list = [&w](const std::vector<std::string>& names){
+            w.out += '[';
+            for (size_t i = 0; i < names.size(); i++){
+                if (i) w.out += ',';
+                w.string(names[i]);
+            }
+            w.out += ']';
+        };
+        w.out += '{';
+        w.member("files", member); list(signing.files);
+        w.member("kept", member); list(signing.kept);
+        w.member("method", member); w.string(signing.method);
+        w.member("timestamp", member); w.string(signing.timestamp);
+        w.member("tool", member); w.string(signing.tool);
+        w.out += '}';
+    }
     // S98 REQ-10: absent when nothing was stripped, so an old project's report is as it was
     if (!stripped.empty()){
         w.key("stripped", 1, first);
@@ -793,6 +891,7 @@ std::string BuildReport::leftOutReasonText(const std::string& reason){
         {"language_dropped", "a language the build leaves out"},
         {"procedural_material_baked", "ships as what it baked (PNGs and a .material)"},
         {"profile_excluded", "the Build Profile excludes it"},
+        {"editor_only", "an editor-only asset (a Preset): its values are in the scenes"},
         {"string_table_cooked", "ships cooked in assets/l10n"},
         {"light_bake_unreferenced", "no shipped scene's Baked Lighting references it"},
         {"tile_rules_cooked", "no Values layer reading it has Runtime Rules on: the scenes ship its tiles and value table cooked"},

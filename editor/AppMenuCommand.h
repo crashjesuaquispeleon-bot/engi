@@ -101,6 +101,7 @@ namespace jasperengine::editor {
         SearchAll,            // S25: Edit > Search All... (the Search palette)
         Shortcuts,            // Edit > Shortcuts...
         ToggleBookmarks,      // Window > General > Bookmarks
+        ToggleSceneCheck,     // Window > General > Scene Check (scene-check-presets-build-content R23)
         ToggleLocalizationTables,   // Window > Localization Tables (game-ui-localization.md R28)
         ToggleSavedData,      // Window > General > Saved Data
         ToggleDialogue,             // Window > Dialogue (dialogue-graphs.md R19)
@@ -192,7 +193,11 @@ namespace jasperengine::editor {
         AssetsCreateTileRules,        // Assets > Create > 2D > Tile Rules (S106 R117)
         ToggleTileRules,              // Window > 2D > Tile Rules (S106 R105; payload: a .tilerules to open)
         AssetsCreateVisualEffect,     // Assets > Create > Visual Effect (docs/specs/VFX-visual-effects.md R59)
-        ToggleVisualEffectDesigner    // Window > Visual Effects > Visual Effect Designer (VFX R78)
+        ToggleVisualEffectDesigner,   // Window > Visual Effects > Visual Effect Designer (VFX R78)
+        AssetsCreatePostProcessingProfile, // Assets > Create > Post-processing Profile (docs/specs/scene-rendering-controls.md R10)
+        SearchWindows,                // Window > Search Windows... (the Search palette's windows)
+        ToggleTerrainWorld,           // Window > Terrain > Terrain World
+        ToggleContactSheet            // Window > 2D > Contact Sheet (docs/specs/S48-pixel-fx.md R40)
     };
 
 }

@@ -41,6 +41,7 @@
 #include "log/Logger.h"
 #include "StreamPreserved.h"
 #include "StreamSchema.h"
+#include "asset/PathOnlyGuids.h"
 #include "Catalog.h"
 #include "util/ProjectUtils.h"
 #include "util/YamlNumbers.h"
@@ -171,6 +172,8 @@ YAML::Node editor::Stream::encodeMeshComponent(const MeshComponent& mesh, bool e
         node["contributeBakedLighting"] = YamlNumbers::text(mesh.contributeBakedLighting);
     if (mesh.lightmapScale != 1.0f)
         node["lightmapScale"] = YamlNumbers::text(mesh.lightmapScale);
+    if (mesh.lightProbeUsage != LightProbeUsage::BLEND_PROBES)
+        node["lightProbeUsage"] = StreamSchema::lightProbeUsage().toString(mesh.lightProbeUsage);
     // (S55) written when off
     if (!mesh.allowGpuInstancing)
         node["allowGpuInstancing"] = YamlNumbers::text(mesh.allowGpuInstancing);
@@ -308,6 +311,7 @@ MeshComponent editor::Stream::decodeMeshComponent(const YAML::Node& node, const 
     // omitted at their defaults (S105 R14); a scale out of 0.01..16 is clamped into it
     mesh.contributeBakedLighting = node["contributeBakedLighting"] ? YamlNumbers::as<bool>(node["contributeBakedLighting"]) : false;
     mesh.lightmapScale = std::clamp(decodeFinite(node["lightmapScale"], 1.0f), 0.01f, 16.0f);
+    mesh.lightProbeUsage = node["lightProbeUsage"] ? decodeEnum(node, "lightProbeUsage", StreamSchema::lightProbeUsage()) : LightProbeUsage::BLEND_PROBES;
     // omitted when true (scenes from before S55 allow it)
     mesh.allowGpuInstancing = node["allowGpuInstancing"] ? YamlNumbers::as<bool>(node["allowGpuInstancing"]) : true;
     // omitted when false (older scenes have none)
@@ -372,7 +376,11 @@ YAML::Node editor::Stream::encodeUIComponent(const UIComponent& ui, bool encodeB
     node["primitiveType"] = primitiveTypeToString(ui.primitiveType);
     node["vertexCount"] = ui.vertexCount;
 
-    node["aabb"] = encodeAABB(ui.aabb);
+    // a Text's box is its glyphs', snapped to the raster pixels of the scale the view draws it at: a
+    // cache every load builds again (an exported game never ships it), so a file does not depend on
+    // the view (#1139). One saved by an older editor still loads it.
+    if (!textureIsAtlas)
+        node["aabb"] = encodeAABB(ui.aabb);
     // computed from the aabb and the transform when the scene runs
     if (reflect::encodesComputedValues()) {
         node["worldAABB"] = encodeAABB(ui.worldAABB);
@@ -462,10 +470,10 @@ void editor::Stream::decodeSortingFields(const YAML::Node& node, int32_t& sortin
 YAML::Node editor::Stream::encodeSpriteComponent(const SpriteComponent& sprite) {
     YAML::Node node;
     node["enabled"] = YamlNumbers::text(sprite.enabled);
-    // #549: a size taken from the frame shown stays 0, so the sprite follows its frames once loaded
-    const bool sizedByFrame = sprite.isAutoSized();
-    node["width"] = YamlNumbers::integerText(sizedByFrame ? 0u : sprite.width);
-    node["height"] = YamlNumbers::integerText(sizedByFrame ? 0u : sprite.height);
+    // #549, #1006: an axis at 0 saves 0 (the native size, taken again from the frame once loaded);
+    // a size set by hand saves as it is, even when it equals the native one
+    node["width"] = YamlNumbers::integerText(sprite.width);
+    node["height"] = YamlNumbers::integerText(sprite.height);
     node["automaticFlipY"] = YamlNumbers::text(sprite.automaticFlipY);
     node["flipY"] = YamlNumbers::text(sprite.flipY);
     // S94: written only when set (a scene of before is unchanged)
@@ -711,6 +719,11 @@ YAML::Node editor::Stream::encodeTerrainSurfaceLayer(const TerrainSurfaceLayer& 
     if (layer.hexTiling) node["hexTiling"] = true;
     if (layer.hexRotation != TerrainSurfaceLayer().hexRotation) node["hexRotation"] = YamlNumbers::text(finiteOr(layer.hexRotation, 1.0f));
     if (layer.cliffProjection != TerrainCliffProjection::AUTO) node["cliffProjection"] = std::string(StreamSchema::terrainCliffProjection().toString(layer.cliffProjection));
+    // docs/specs/physics-gameplay-volumes.md R20: written only when set
+    if (!layer.physicsMaterial.empty()) {
+        node["physicsMaterial"] = layer.physicsMaterial;
+        PathOnlyGuids::encode(node, "physicsMaterial", layer.physicsMaterial, AssetType::PhysicsMaterial);
+    }
     return node;
 }
 
@@ -738,6 +751,8 @@ TerrainSurfaceLayer editor::Stream::decodeTerrainSurfaceLayer(const YAML::Node& 
     if (node["hexTiling"]) layer.hexTiling = YamlNumbers::as<bool>(node["hexTiling"]);
     layer.hexRotation = std::clamp(decodeFinite(node["hexRotation"], layer.hexRotation), 0.0f, 1.0f);
     if (node["cliffProjection"]) layer.cliffProjection = decodeEnum(node, "cliffProjection", StreamSchema::terrainCliffProjection());
+    if (node["physicsMaterial"] && node["physicsMaterial"].IsScalar())
+        layer.physicsMaterial = PathOnlyGuids::decode(node, "physicsMaterial", node["physicsMaterial"].as<std::string>(), AssetType::PhysicsMaterial, "Terrain.surfaceLayers.physicsMaterial");
     return layer;
 }
 
@@ -1138,8 +1153,16 @@ YAML::Node editor::Stream::encodeModelComponent(const ModelComponent& model) {
     if (!model.animationEntities) node["animationEntities"] = false;
     // written only when on, so files with models save as before; a missing key reads as off
     if (model.preserveHierarchy) node["preserveHierarchy"] = true;
+    // Removed Parts (#1061): written only when there are some, so files with models save as before
+    if (!model.removedParts.empty()) {
+        YAML::Node removed(YAML::NodeType::Sequence);
+        for (const std::string& part : model.removedParts) removed.push_back(part);
+        node["removedParts"] = removed;
+    }
 
     node["skeleton"] = static_cast<uint32_t>(model.skeleton);
+    // Wear on Skeleton: written only when set, so files with models save as before
+    if (model.rootBoneSource != NULL_ENTITY) node["rootBoneSource"] = static_cast<uint32_t>(model.rootBoneSource);
 
     YAML::Node animsNode(YAML::NodeType::Sequence);
     for (const auto& anim : model.animations) {
@@ -1223,7 +1246,16 @@ ModelComponent editor::Stream::decodeModelComponent(const YAML::Node& node, cons
             }
         }
     }
+    // a missing key reads as none, never as the old value (a cleared override decodes onto the prefab's)
+    model.removedParts.clear();
+    if (const YAML::Node removed = node["removedParts"]; removed && removed.IsSequence()) {
+        for (const auto& part : removed) {
+            if (part.IsScalar()) model.removedParts.push_back(part.Scalar());
+        }
+    }
     if (node["skeleton"]) model.skeleton = static_cast<Entity>(YamlNumbers::as<uint32_t>(node["skeleton"]));
+    // a missing key reads as none, never as the old value (a cleared override decodes onto the prefab's)
+    model.rootBoneSource = node["rootBoneSource"] ? static_cast<Entity>(YamlNumbers::as<uint32_t>(node["rootBoneSource"])) : NULL_ENTITY;
 
     if (node["animations"]) {
         model.animations.clear();
@@ -1528,6 +1560,7 @@ YAML::Node editor::Stream::encodeRigidbody2DComponent(const Rigidbody2DComponent
     node["autoInertia"] = body.autoInertia;
     node["inertia"] = body.inertia;
     node["material"] = body.material;
+    PathOnlyGuids::encode(node, "material", body.material, AssetType::PhysicsMaterial);
     // S96 WP-C: written only when set
     if (body.attachToParentBody) {
         node["attachToParentBody"] = true;
@@ -1547,6 +1580,7 @@ YAML::Node editor::Stream::encodeRigidbody2DComponent(const Rigidbody2DComponent
         shapeNode["restitution"] = collider.restitution;
         if (!collider.material.empty()) {
             shapeNode["material"] = collider.material;
+            PathOnlyGuids::encode(shapeNode, "material", collider.material, AssetType::PhysicsMaterial);
         }
         shapeNode["sensor"] = collider.sensor;
         shapeNode["enableHitEvents"] = collider.enableHitEvents;
@@ -1603,7 +1637,7 @@ Rigidbody2DComponent editor::Stream::decodeRigidbody2DComponent(const YAML::Node
     if (node["autoInertia"]) body.autoInertia = YamlNumbers::as<bool>(node["autoInertia"]);
     if (node["inertia"]) body.inertia = YamlNumbers::as<float>(node["inertia"]);
     // keys written only when set: absent is the default, also over an existing component
-    body.material = node["material"] ? node["material"].as<std::string>() : std::string();
+    body.material = node["material"] ? PathOnlyGuids::decode(node, "material", node["material"].as<std::string>(), AssetType::PhysicsMaterial, "Rigidbody2D.material") : std::string();
     body.attachToParentBody = node["attachToParentBody"] ? YamlNumbers::as<bool>(node["attachToParentBody"]) : false;
 
     if (node["colliders"]) {
@@ -1640,7 +1674,7 @@ Rigidbody2DComponent editor::Stream::decodeRigidbody2DComponent(const YAML::Node
             if (shapeNode["density"]) collider.density = YamlNumbers::as<float>(shapeNode["density"]);
             if (shapeNode["friction"]) collider.friction = YamlNumbers::as<float>(shapeNode["friction"]);
             if (shapeNode["restitution"]) collider.restitution = YamlNumbers::as<float>(shapeNode["restitution"]);
-            collider.material = shapeNode["material"] ? shapeNode["material"].as<std::string>() : std::string();
+            collider.material = shapeNode["material"] ? PathOnlyGuids::decode(shapeNode, "material", shapeNode["material"].as<std::string>(), AssetType::PhysicsMaterial, "Rigidbody2D.colliders.material") : std::string();
             collider.materialInstance.reset();
             collider.ownsMaterialInstance = false;
             if (shapeNode["sensor"]) collider.sensor = YamlNumbers::as<bool>(shapeNode["sensor"]);
@@ -1698,6 +1732,7 @@ YAML::Node editor::Stream::encodeRigidbodyComponent(const RigidbodyComponent& bo
     node["waterDrag"] = body.waterDrag;
     node["waterAngularDrag"] = body.waterAngularDrag;
     node["material"] = body.material;
+    PathOnlyGuids::encode(node, "material", body.material, AssetType::PhysicsMaterial);
     node["linearDamping"] = body.linearDamping;
     node["angularDamping"] = body.angularDamping;
     node["maxLinearVelocity"] = body.maxLinearVelocity;
@@ -1766,6 +1801,16 @@ YAML::Node editor::Stream::encodeRigidbodyComponent(const RigidbodyComponent& bo
         shapeNode["isTrigger"] = collider.isTrigger;
         if (!collider.material.empty()) {
             shapeNode["material"] = collider.material;
+            PathOnlyGuids::encode(shapeNode, "material", collider.material, AssetType::PhysicsMaterial);
+        }
+        // docs/specs/physics-gameplay-volumes.md R19: written only when set
+        if (!collider.physicsMaterials.empty()) {
+            YAML::Node partsNode = YAML::Node(YAML::NodeType::Sequence);
+            for (const std::string& path : collider.physicsMaterials) {
+                partsNode.push_back(path);
+            }
+            shapeNode["physicsMaterials"] = partsNode;
+            PathOnlyGuids::encode(shapeNode, "physicsMaterials", collider.physicsMaterials, AssetType::PhysicsMaterial);
         }
         if (collider.receiver != NULL_ENTITY) {
             shapeNode["receiver"] = collider.receiver;
@@ -1812,7 +1857,7 @@ RigidbodyComponent editor::Stream::decodeRigidbodyComponent(const YAML::Node& no
     if (node["waterDrag"]) body.waterDrag = YamlNumbers::as<float>(node["waterDrag"]);
     if (node["waterAngularDrag"]) body.waterAngularDrag = YamlNumbers::as<float>(node["waterAngularDrag"]);
     // the Rigidbody fields; a scene saved before them gets what Jolt used (the struct defaults)
-    if (node["material"]) body.material = node["material"].as<std::string>();
+    if (node["material"]) body.material = PathOnlyGuids::decode(node, "material", node["material"].as<std::string>(), AssetType::PhysicsMaterial, "Rigidbody.material");
     if (node["linearDamping"]) body.linearDamping = YamlNumbers::as<float>(node["linearDamping"]);
     if (node["angularDamping"]) body.angularDamping = YamlNumbers::as<float>(node["angularDamping"]);
     if (node["maxLinearVelocity"]) body.maxLinearVelocity = YamlNumbers::as<float>(node["maxLinearVelocity"]);
@@ -1823,7 +1868,7 @@ RigidbodyComponent editor::Stream::decodeRigidbodyComponent(const YAML::Node& no
     if (node["centerOfMass"]) body.centerOfMass = decodeVector3(node["centerOfMass"]);
     if (node["automaticInertiaTensor"]) body.automaticInertiaTensor = YamlNumbers::as<bool>(node["automaticInertiaTensor"]);
     if (node["inertiaTensor"]) body.inertiaTensor = decodeVector3(node["inertiaTensor"]);
-    if (node["inertiaTensorRotation"]) body.inertiaTensorRotation = decodeQuaternion(node["inertiaTensorRotation"]);
+    if (node["inertiaTensorRotation"]) body.inertiaTensorRotation = decodeQuaternion(node["inertiaTensorRotation"], body.inertiaTensorRotation);
     if (node["allowSleeping"]) body.allowSleeping = YamlNumbers::as<bool>(node["allowSleeping"]);
     if (node["collideKinematicVsNonDynamic"]) body.collideKinematicVsNonDynamic = YamlNumbers::as<bool>(node["collideKinematicVsNonDynamic"]);
     if (node["interpolation"]) body.interpolation = stringToRigidbodyInterpolation(node["interpolation"].as<std::string>());
@@ -1872,7 +1917,7 @@ RigidbodyComponent editor::Stream::decodeRigidbodyComponent(const YAML::Node& no
                     Log::warn("Rigidbody shape position after transform scale is too large (%.2f). Physics may be unstable.", physicsOffset);
                 }
             }
-            if (shapeNode["rotation"]) collider.rotation = decodeQuaternion(shapeNode["rotation"]);
+            if (shapeNode["rotation"]) collider.rotation = decodeQuaternion(shapeNode["rotation"], collider.rotation);
             if (shapeNode["width"]) collider.width = YamlNumbers::as<float>(shapeNode["width"]);
             if (shapeNode["height"]) collider.height = YamlNumbers::as<float>(shapeNode["height"]);
             if (shapeNode["depth"]) collider.depth = YamlNumbers::as<float>(shapeNode["depth"]);
@@ -1904,7 +1949,13 @@ RigidbodyComponent editor::Stream::decodeRigidbodyComponent(const YAML::Node& no
             if (shapeNode["sourceEntity"]) collider.sourceEntity = YamlNumbers::as<Entity>(shapeNode["sourceEntity"]);
             if (shapeNode["samplesSize"]) collider.samplesSize = YamlNumbers::as<unsigned int>(shapeNode["samplesSize"]);
             if (shapeNode["isTrigger"]) collider.isTrigger = YamlNumbers::as<bool>(shapeNode["isTrigger"]);
-            if (shapeNode["material"]) collider.material = shapeNode["material"].as<std::string>();
+            if (shapeNode["material"]) collider.material = PathOnlyGuids::decode(shapeNode, "material", shapeNode["material"].as<std::string>(), AssetType::PhysicsMaterial, "Rigidbody.colliders.material");
+            if (shapeNode["physicsMaterials"] && shapeNode["physicsMaterials"].IsSequence()) {
+                for (const YAML::Node& path : shapeNode["physicsMaterials"]) {
+                    collider.physicsMaterials.push_back(path.IsScalar() ? path.as<std::string>() : std::string());
+                }
+                PathOnlyGuids::decode(shapeNode, "physicsMaterials", collider.physicsMaterials, AssetType::PhysicsMaterial, "Rigidbody.colliders.physicsMaterials");
+            }
             if (shapeNode["receiver"]) collider.receiver = YamlNumbers::as<Entity>(shapeNode["receiver"]);
 
             if (shapeNode["vertices"]) {
@@ -1937,16 +1988,6 @@ RigidbodyComponent editor::Stream::decodeRigidbodyComponent(const YAML::Node& no
 // ==============================
 // Joint3DComponent encode/decode
 // ==============================
-
-// ── ActionComponent ──
-
-std::string editor::Stream::actionStateToString(ActionState state) {
-    return StreamSchema::actionState().toString(state);
-}
-
-ActionState editor::Stream::stringToActionState(const std::string& str) {
-    return StreamSchema::actionState().fromString(str);
-}
 
 // ── TweenComponent ──
 
@@ -2134,6 +2175,20 @@ YAML::Node editor::Stream::encodeParticleSystemComponent(const ParticleSystemCom
     }
     // written only for a migrated system: a file from before it stays as it was
     if (particles.legacyFrom != NULL_ENTITY) node["legacyFrom"] = particles.legacyFrom;
+    // the bindings (docs/specs/particle-limits-paths-skinned-shape.md R28), written only when set
+    if (particles.path != VisualEffectPathBinding()){
+        const VisualEffectPathBinding& path = particles.path;
+        YAML::Node binding;
+        static const char* const modes[] = {"authored", "endpoints", "spline"};
+        binding["mode"] = modes[std::min<size_t>((size_t)path.mode, 2)];
+        if (!(path.from == Vector3(0.0f, 0.0f, 0.0f))) binding["from"] = encodeVector3(path.from);
+        if (!(path.to == Vector3(0.0f, 0.0f, 0.0f))) binding["to"] = encodeVector3(path.to);
+        if (path.fromObject != NULL_ENTITY) binding["fromObject"] = path.fromObject;
+        if (path.toObject != NULL_ENTITY) binding["toObject"] = path.toObject;
+        if (path.spline != NULL_ENTITY) binding["spline"] = path.spline;
+        node["path"] = binding;
+    }
+    if (particles.skinnedMeshRenderer != NULL_ENTITY) node["skinnedMeshRenderer"] = particles.skinnedMeshRenderer;
     return node;
 }
 
@@ -2149,10 +2204,31 @@ ParticleSystemComponent editor::Stream::decodeParticleSystemComponent(const YAML
         particles.effect.clear();
         particles::ParticleEffectDocument document;
         std::vector<particles::Diagnostic> diagnostics;
-        if (particles::ParticleEffectCodec::read(node["inlineEffect"].as<std::string>(), document, diagnostics)){
+        const bool effectRead = particles::ParticleEffectCodec::read(node["inlineEffect"].as<std::string>(), document, diagnostics);
+        // the GameObject and the file: the effect's own paths ("main.startLifetime") do not say which
+        const std::string entityPath = StreamLoad::currentEntityPath();
+        std::string place = entityPath.empty() ? std::string("a GameObject") : "\"" + entityPath + "\"";
+        if (const LoadReport* report = ScopedLoadReport::current(); report && !report->documentPath.empty()){
+            const size_t slash = report->documentPath.find_last_of("/\\");
+            place += " (" + (slash == std::string::npos ? report->documentPath : report->documentPath.substr(slash + 1));
+            const YAML::Mark mark = node["inlineEffect"].Mark();
+            if (mark.line >= 0) place += ":" + std::to_string(mark.line + 1);
+            place += ")";
+        }
+        if (effectRead){
             particles.inlineEffect = document;
+            for (const particles::Diagnostic& d : diagnostics){
+                if (d.code == "start_lifetime_raised")
+                    Out::warning("The inline particle effect of %s: %s: %s", place.c_str(), d.path.c_str(), d.message.c_str());
+            }
         }else{
-            Out::error("The inline particle effect does not read: %s", particles::ParticleEffectCodec::format(diagnostics).c_str());
+            // the authored effect is kept and written back while the effect is not changed
+            // (docs/data-safety.md): a save must not replace it with the default it reads as;
+            // the load report names the GameObject, file and line
+            const std::string reason = "the inline particle effect does not read: " + particles::ParticleEffectCodec::format(diagnostics);
+            StreamLoad::unreadableDocument(node["inlineEffect"], reason);
+            if (!ScopedLoadReport::current())
+                Out::error("The inline particle effect of %s does not read: %s", place.c_str(), particles::ParticleEffectCodec::format(diagnostics).c_str());
         }
     }
     if (node["playOnAwake"]) particles.playOnAwake = YamlNumbers::as<bool>(node["playOnAwake"]);
@@ -2176,6 +2252,18 @@ ParticleSystemComponent editor::Stream::decodeParticleSystemComponent(const YAML
         for (const YAML::Node& plane : node["collisionPlanes"]) particles.collisionPlanes.push_back(YamlNumbers::as<Entity>(plane));
     }
     particles.legacyFrom = node["legacyFrom"] ? YamlNumbers::as<Entity>(node["legacyFrom"]) : NULL_ENTITY;
+    // absent: the defaults, over an old component too (they are written only when set)
+    particles.path = VisualEffectPathBinding();
+    if (const YAML::Node binding = node["path"]; binding && binding.IsMap()){
+        const std::string mode = binding["mode"] ? binding["mode"].as<std::string>() : std::string("authored");
+        particles.path.mode = mode == "endpoints" ? VisualEffectPathMode::Endpoints : mode == "spline" ? VisualEffectPathMode::Spline : VisualEffectPathMode::Authored;
+        if (binding["from"]) particles.path.from = decodeVector3(binding["from"]);
+        if (binding["to"]) particles.path.to = decodeVector3(binding["to"]);
+        if (binding["fromObject"]) particles.path.fromObject = YamlNumbers::as<Entity>(binding["fromObject"]);
+        if (binding["toObject"]) particles.path.toObject = YamlNumbers::as<Entity>(binding["toObject"]);
+        if (binding["spline"]) particles.path.spline = YamlNumbers::as<Entity>(binding["spline"]);
+    }
+    particles.skinnedMeshRenderer = node["skinnedMeshRenderer"] ? YamlNumbers::as<Entity>(node["skinnedMeshRenderer"]) : NULL_ENTITY;
     particles.needReload = true;
     return particles;
 }
@@ -2325,16 +2413,16 @@ LegacyParticleSystem editor::Stream::decodeLegacyParticleSystem(const YAML::Node
     }
     if (node["rotationInitializer"]) {
         const YAML::Node& n = node["rotationInitializer"];
-        if (n["minRotation"]) particles.rotationInitializer.minRotation = decodeQuaternion(n["minRotation"]);
-        if (n["maxRotation"]) particles.rotationInitializer.maxRotation = decodeQuaternion(n["maxRotation"]);
+        decodeQuaternionWXYZ(n["minRotation"], particles.rotationInitializer.minRotation);
+        decodeQuaternionWXYZ(n["maxRotation"], particles.rotationInitializer.maxRotation);
         if (n["shortestPath"]) particles.rotationInitializer.shortestPath = YamlNumbers::as<bool>(n["shortestPath"]);
     }
     if (node["rotationModifier"]) {
         const YAML::Node& n = node["rotationModifier"];
         if (n["fromTime"]) particles.rotationModifier.fromTime = YamlNumbers::as<float>(n["fromTime"]);
         if (n["toTime"]) particles.rotationModifier.toTime = YamlNumbers::as<float>(n["toTime"]);
-        if (n["fromRotation"]) particles.rotationModifier.fromRotation = decodeQuaternion(n["fromRotation"]);
-        if (n["toRotation"]) particles.rotationModifier.toRotation = decodeQuaternion(n["toRotation"]);
+        decodeQuaternionWXYZ(n["fromRotation"], particles.rotationModifier.fromRotation);
+        decodeQuaternionWXYZ(n["toRotation"], particles.rotationModifier.toRotation);
         if (n["function"]) particles.rotationModifier.function = decodeEase(n["function"]);
         if (n["shortestPath"]) particles.rotationModifier.shortestPath = YamlNumbers::as<bool>(n["shortestPath"]);
     }
@@ -2411,6 +2499,9 @@ YAML::Node editor::Stream::encodeCharacterController2DComponent(const CharacterC
     node["movingPlatforms"] = controller.movingPlatforms;
     node["categoryBits"] = controller.categoryBits;
     node["maskBits"] = controller.maskBits;
+    // docs/specs/physics-gameplay-volumes.md R16: written only when set, so old files stay as they were
+    if (controller.affectedByEffectors) node["affectedByEffectors"] = true;
+    if (controller.mass != CharacterController2DComponent().mass) node["mass"] = controller.mass;
     return node;
 }
 
@@ -2433,6 +2524,8 @@ CharacterController2DComponent editor::Stream::decodeCharacterController2DCompon
     if (node["movingPlatforms"]) controller.movingPlatforms = YamlNumbers::as<bool>(node["movingPlatforms"]);
     if (node["categoryBits"]) controller.categoryBits = YamlNumbers::as<uint16_t>(node["categoryBits"]);
     if (node["maskBits"]) controller.maskBits = YamlNumbers::as<uint16_t>(node["maskBits"]);
+    if (node["affectedByEffectors"]) controller.affectedByEffectors = YamlNumbers::as<bool>(node["affectedByEffectors"]);
+    if (node["mass"]) controller.mass = YamlNumbers::as<float>(node["mass"]);
     return controller;
 }
 
@@ -2528,6 +2621,8 @@ YAML::Node editor::Stream::encodeCharacterControllerComponent(const CharacterCon
     node["enhancedEdgeRemoval"] = controller.enhancedEdgeRemoval;
     node["categoryBits"] = controller.categoryBits;
     node["maskBits"] = controller.maskBits;
+    // docs/specs/physics-gameplay-volumes.md R16: written only when set
+    if (controller.affectedByEffectors) node["affectedByEffectors"] = true;
     return node;
 }
 
@@ -2556,6 +2651,7 @@ CharacterControllerComponent editor::Stream::decodeCharacterControllerComponent(
     if (node["enhancedEdgeRemoval"]) controller.enhancedEdgeRemoval = YamlNumbers::as<bool>(node["enhancedEdgeRemoval"]);
     if (node["categoryBits"]) controller.categoryBits = YamlNumbers::as<uint16_t>(node["categoryBits"]);
     if (node["maskBits"]) controller.maskBits = YamlNumbers::as<uint16_t>(node["maskBits"]);
+    if (node["affectedByEffectors"]) controller.affectedByEffectors = YamlNumbers::as<bool>(node["affectedByEffectors"]);
     return controller;
 }
 
@@ -2613,7 +2709,7 @@ InstancedMeshComponent editor::Stream::decodeInstancedMeshComponent(const YAML::
         for (const YAML::Node& instNode : node["instances"]) {
             InstanceData inst;
             if (instNode["position"]) inst.position = decodeVector3(instNode["position"]);
-            if (instNode["rotation"]) inst.rotation = decodeQuaternion(instNode["rotation"]);
+            if (instNode["rotation"]) inst.rotation = decodeQuaternion(instNode["rotation"], inst.rotation);
             if (instNode["scale"]) inst.scale = decodeVector3(instNode["scale"]);
             if (instNode["color"]) inst.color = decodeVector4(instNode["color"]);
             if (instNode["textureRect"]) inst.textureRect = decodeRect(instNode["textureRect"]);
@@ -3178,6 +3274,11 @@ YAML::Node editor::Stream::encodeAnimationPlayerComponent(const AnimationPlayerC
     for (const AnimationPlayerClip& entry : player.clips) {
         YAML::Node entryNode;
         entryNode["clip"] = entry.clip;
+        // an .anim's GUID is the entry's; a model's clip has its model's beside the path (PathOnlyGuids)
+        if (anim::isSubClipReference(entry.clip)) {
+            const Guid model = PathOnlyGuids::forValue(entry.clip, AssetType::AnimationClip);
+            if (!model.isNull()) entryNode["clipGuid"] = model.str();
+        }
         if (!entry.guid.empty()) entryNode["guid"] = entry.guid;
         if (!entry.name.empty()) entryNode["name"] = entry.name;
         if (entry.wrap != ClipWrapMode::Default) entryNode["wrap"] = anim::wrapName(entry.wrap);
@@ -3269,6 +3370,9 @@ AnimationPlayerComponent editor::Stream::decodeAnimationPlayerComponent(const YA
                     return value && value.IsScalar() ? value.Scalar() : std::string();
                 };
                 entry.clip = text("clip");
+                if (anim::isSubClipReference(entry.clip)) {
+                    entry.clip = PathOnlyGuids::resolved(entry.clip, Guid::parse(text("clipGuid")), AssetType::AnimationClip, "AnimationPlayer.clips.clip");
+                }
                 entry.guid = text("guid");
                 entry.name = text("name");
                 const std::string wrap = text("wrap");

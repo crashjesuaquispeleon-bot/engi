@@ -8,10 +8,13 @@
 #include "texture/Framebuffer.h"
 #include "texture/TextureData.h"
 #include "pool/TexturePool.h"
-#include "pool/TextureDataPool.h"
+#include "pool/TextureLoadResult.h"
 #include "asset/Guid.h"
+#include "math/Vector4.h"
+#include <span>
 #include <string>
 #include <memory>
+#include <vector>
 
 namespace jasperengine{
 
@@ -25,6 +28,10 @@ namespace jasperengine{
             std::shared_ptr<TextureRender> render = NULL;
             // the TextureRender::getRevision getRender last gave
             uint32_t renderRevision = 0;
+            // this instance counts itself a CPU reader of its id (TextureDataPool::setCpuReader;
+            // never copied: each instance counts once). In renderRevision's padding: a Texture
+            // does not grow (MeshMemory's ceilings)
+            mutable bool cpuReader = false;
             Framebuffer* framebuffer;
             // keeps a shared framebuffer alive while this texture shows it (one made with
             // std::make_shared, see Framebuffer); empty for the others
@@ -47,6 +54,9 @@ namespace jasperengine{
 
             bool loadFromPath;
             bool releaseDataAfterLoad;
+            // a runtime reader of the pixels needs them (never stored: releaseDataAfterLoad is the
+            // project's setting)
+            bool keepCpuData = false;
             bool needLoad;
 
             //render properties
@@ -62,6 +72,8 @@ namespace jasperengine{
             TextureAlphaBorder alphaBorder;
             // what AUTO means here, set by the system that draws the texture
             bool alphaBorderAuto;
+            // the slot that draws it reads a float image's own values, set by the system that binds it
+            bool fileValues = false;
 
             // The GPU texture of the image shown before a reload pointed this Texture at another
             // file (setPath, setSvgScale, the alpha border), kept while that one loads: the
@@ -75,15 +87,26 @@ namespace jasperengine{
             std::unique_ptr<ShownRender> takeShownRender();
             void keepShownRender(std::unique_ptr<ShownRender> previous);
             void releaseShownRender();
-            TextureRender* findRender(TextureRender* fallBackTexture);
+            TextureRender* findRender(TextureRender* fallBackTexture, bool deferAstc);
+            TextureLoadResult loadPixels(bool deferAstc);
 
             void reloadAlphaBorder(bool wasFixed);
+            // the id of the source paths, and their pool path (an SVG's scale, a float image's version)
+            std::string buildSourceId() const;
+            std::string poolPath(size_t face) const;
             // after a sampler change: lets go of the texture of the previous pool key
             void releaseSamplerRender(const std::string& previousRenderId);
             // Takes the pool's entry when it was replaced since `data` was taken: O(1), and
             // one atomic load while nothing was replaced
             void refreshFromPool() const;
             void adoptPoolData(std::shared_ptr<std::array<TextureData,6>> pooled) const;
+            // the pixels of the id are the pool's entry, one buffer every Texture naming the id shares:
+            // a Texture holding another one (released, then loaded again by another holder) takes it
+            void adoptPoolPixels() const;
+            // the pixels the write calls take (RGBA8, rows top first), checked: null with the reason
+            TextureData* findWritablePixels(std::string* reason);
+            // the same, made the texture's own plain level 0 first (a file's mip chain let go)
+            uint8_t* pixelsForWrite(std::string* reason);
 
         public:
             Texture();
@@ -106,6 +129,9 @@ namespace jasperengine{
 
             void setCubeDatas(const std::string& id, TextureData front, TextureData back, TextureData left, TextureData right, TextureData up, TextureData down);
             void setFramebuffer(Framebuffer* framebuffer);
+            // grows each time a texture comes to show a render target (made, set or copied with one):
+            // a scan for what samples a render target holds until it changes (RenderSystem's Update Mode)
+            static uint64_t getFramebufferLinkRevision();
 
             Texture(const Texture& rhs);
             Texture& operator=(const Texture& rhs);
@@ -126,6 +152,8 @@ namespace jasperengine{
             // (setDestroyedFramebufferFallback: RenderSystem's transparent black), else
             // fallBackTexture; with no fallBackTexture, its texture as it is
             TextureRender* getRender(TextureRender* fallBackTexture = NULL);
+            // Only a binding that retries next frame can defer a cooked ASTC fallback.
+            TextureRender* getRenderForBinding(TextureRender* fallBackTexture, bool deferAstc);
             // What getRender gave last (a framebuffer's texture), without asking again: nothing
             // loads, no framebuffer version is taken (a draw sort key reads it: the draw that binds
             // must still see a framebuffer that changed)
@@ -138,6 +166,20 @@ namespace jasperengine{
             // getRender's answers on this thread for an image still loading: a draw that got one
             // showed nothing of that image (a frame that must show it looks at this)
             static uint32_t getLoadingAnswerCount();
+            // While one lives on the calling thread, a GPU texture of pixels already loaded is made
+            // only while the frame's upload budget has room (SystemRender::takeFrameUploadBudget);
+            // past it getRender answers "loading", as for pixels still loading. Only a load that
+            // tries again next frame holds one (RenderSystem::loadMesh): a scene's first frame spreads
+            // its uploads over frames instead of making one long frame of them (#1365)
+            class BudgetedUploads {
+            public:
+                BudgetedUploads();
+                ~BudgetedUploads();
+                BudgetedUploads(const BudgetedUploads&) = delete;
+                BudgetedUploads& operator=(const BudgetedUploads&) = delete;
+            private:
+                bool previous;
+            };
             // Its GPU texture has new pixels to show (stale), or was made again in place since this
             // Texture took it: a binding made of it is out of date (TexturePool::getRebindEpoch)
             bool isRenderOutdated() const;
@@ -174,6 +216,12 @@ namespace jasperengine{
 
             void setReleaseDataAfterLoad(bool releaseDataAfterLoad);
             bool isReleaseDataAfterLoad() const;
+            // keeps the CPU pixels after the upload whatever releaseDataAfterLoad says, for a
+            // runtime reader (a terrain's layer physics materials read its blend maps); not saved
+            void setKeepCpuData(bool keep);
+            bool isKeepCpuData() const;
+            // counts this instance a CPU reader of its id while keepCpuData holds and it has one
+            void syncCpuReader() const;
 
             void releaseData();
 
@@ -210,6 +258,39 @@ namespace jasperengine{
 
             void setAlphaBorderAuto(bool fix);
             bool isAlphaBorderFixed() const;
+
+            // A shader's `@texture ... linear` slot reads a .hdr or .exr as the values the file has, not
+            // display-encoded (another pool entry: one image in both kinds of slot is two GPU textures).
+            // No effect on other images. The slot decides, each time it binds; never stored.
+            void setFileValues(bool fileValues);
+            bool isFileValues() const;
+
+            // ---- Pixel writes (docs/specs/texture-pixel-writes.md), Unity's Texture2D.SetPixel(s)
+            // and Apply. Texels are RGBA8, (0, 0) the bottom-left one; a channel v is stored as the
+            // byte round(clamp(v, 0, 1) * 255), with no colour-space conversion. A texture made by
+            // createPixels or from TextureData takes them, and a file texture imported with Read/Write
+            // as uncompressed RGBA8. Each call returns false with the reason, which names the fix.
+
+            // this texture becomes width x height transparent black texels under `id` (a new
+            // unique id when empty); an id that already names an image is refused
+            bool createPixels(int width, int height, const std::string& id = "", std::string* error = nullptr);
+            bool isWritable(std::string* reason = nullptr);
+            // its pixels are here and take writes, without loading anything: made from TextureData,
+            // or a file loaded with Read/Write (what a Sprite given it keeps it as: Mesh::setTexture)
+            bool hasWritablePixels() const;
+            // outside the texture, x and y wrap or clamp by wrapU and wrapV
+            bool setPixel(int x, int y, const Vector4& color, std::string* error = nullptr);
+            bool getPixel(int x, int y, Vector4& color, std::string* error = nullptr);
+            // width * height * 4 numbers, r, g, b, a a texel, rows from the bottom up; the rectangle
+            // lies inside the texture
+            bool setPixels(int x, int y, int width, int height, std::span<const float> rgba, std::string* error = nullptr);
+            bool getPixels(int x, int y, int width, int height, std::vector<float>& rgba, std::string* error = nullptr);
+            // clipped to the texture
+            bool fillRect(int x, int y, int width, int height, const Vector4& color, std::string* error = nullptr);
+            // Writes change the pixels on the CPU only; apply shows them: one upload of the whole
+            // image before the next frame's draw (TexturePool::flushPixelUploads), none when nothing
+            // was written since the last
+            void apply();
     };
 }
 

@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "Engine.h"
+#include "EngineTestAccess.h"
 #include "Input.h"
 #include "input/InputScheme.h"
 #include "subsystem/GamepadCursor.h"
@@ -27,12 +28,17 @@
 #include "window/DeviceProfiles.h"
 #include "support/EditorTestSupport.h"
 #include "support/SystemTestAccess.h"
+#include "project/ProjectSettings.h"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <functional>
 
 #include <chrono>
+#include <cstdarg>
+#include <cmath>
 #include <cstdio>
-#include <thread>
 #include <regex>
 #include <string>
 #include <vector>
@@ -66,8 +72,22 @@ namespace {
         std::vector<bool> keepScreenOn;
         std::vector<FramePacing> pacings;
         std::vector<std::string> opened;
+        // the accelerometer: whether there is one, what Input asked, the samples a poll delivers
+        bool accelerometer = false;
+        int displayRotation = 0;
+        std::vector<bool> accelerometerActive;
+        int accelerometerPolls = 0;
+        std::vector<Vector3> accelerometerSamples;
 
         int getScreenWidth() override { return width; }
+        bool hasAccelerometer() override { return accelerometer; }
+        void setAccelerometerActive(bool active) override { accelerometerActive.push_back(active); }
+        void pollAccelerometer() override {
+            accelerometerPolls++;
+            for (const Vector3& sample : accelerometerSamples) Engine::systemAcceleration(sample.x, sample.y, sample.z);
+            accelerometerSamples.clear();
+        }
+        int getDisplayRotation() override { return displayRotation; }
         int getScreenHeight() override { return height; }
         std::vector<std::string> getPreferredLocales() override { return locales; }
         std::string getRegionOverride() override { return region; }
@@ -77,6 +97,20 @@ namespace {
         }
         void setKeepScreenOn(bool keepOn) override { keepScreenOn.push_back(keepOn); }
         void applyFramePacing(const FramePacing& pacing) override { pacings.push_back(pacing); }
+        void platformLog(const int type, const char* fmt, va_list args) override {
+            if (type != D_LOG_WARN) return;
+            char text[1024];
+            std::vsnprintf(text, sizeof(text), fmt, args);
+            warnings.push_back(text);
+        }
+        std::vector<std::string> warnings;
+        // the warnings containing `needle` (the engine's logger delivers on its own thread)
+        size_t warningCount(const std::string& needle) {
+            ::jasperengine::Logger::flush();
+            size_t n = 0;
+            for (const std::string& w : warnings) if (w.find(needle) != std::string::npos) n++;
+            return n;
+        }
 
     protected:
         bool platformOpenURL(const std::string& url) override {
@@ -250,23 +284,18 @@ TEST(PlatformRules, AndroidRequestedOrientationOfEveryMask) {
         else expectedUnsupported = true;
         EXPECT_EQ(value, expected) << "mask " << (int)mask;
         EXPECT_EQ(unsupported, expectedUnsupported) << "mask " << (int)mask;
+        EXPECT_EQ(!PlatformRules::androidOrientationWarning(AUTO, mask).empty(), expectedUnsupported) << "mask " << (int)mask;
     }
+    // #1103: the warning names the set and what Android uses instead
+    EXPECT_EQ(PlatformRules::androidOrientationWarning(AUTO, platformServicesBits({P, PU, LR})),
+              "Android cannot auto-rotate within exactly Portrait, PortraitUpsideDown and LandscapeRight "
+              "(Screen.autorotateTo*): it allows all four orientations (fullUser)");
+    EXPECT_EQ(PlatformRules::androidOrientationWarning(LR, platformServicesBits({P, PU, LR})), "");
+    EXPECT_EQ(PlatformRules::orientationSetText(platformServicesBits({LL})), "LandscapeLeft");
+    EXPECT_EQ(PlatformRules::orientationSetText(platformServicesBits({P, LR})), "Portrait and LandscapeRight");
     EXPECT_STREQ(PlatformRules::androidManifestOrientation(PlatformRules::ANDROID_USER_LANDSCAPE), "userLandscape");
     EXPECT_STREQ(PlatformRules::androidManifestOrientation(PlatformRules::ANDROID_FULL_USER), "fullUser");
     EXPECT_STREQ(PlatformRules::androidManifestOrientation(PlatformRules::ANDROID_REVERSE_PORTRAIT), "reversePortrait");
-}
-
-TEST(PlatformRules, OrientationOfDisplayRotation) {
-    // a phone: rotation 90 = turned counter-clockwise = Unity's LandscapeLeft
-    EXPECT_EQ(PlatformRules::orientationFromRotation(0, true), P);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(90, true), LL);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(180, true), PU);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(270, true), LR);
-    // a tablet whose rotation 0 is landscape
-    EXPECT_EQ(PlatformRules::orientationFromRotation(0, false), LL);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(90, false), PU);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(180, false), LR);
-    EXPECT_EQ(PlatformRules::orientationFromRotation(270, false), P);
 }
 
 TEST(PlatformRules, DeviceOrientationWithHysteresis) {
@@ -302,6 +331,166 @@ TEST(PlatformRules, DeviceAndInterfaceOrientationAgree) {
                 << "rotation " << rotation << (naturalPortrait ? " phone" : " tablet");
         }
     }
+}
+
+// ---- the accelerometer (#967, docs/specs/input-device-motion.md) -----------------------------
+
+namespace {
+
+    void expectNearVector(const Vector3& actual, const Vector3& expected, const std::string& what) {
+        EXPECT_NEAR(actual.x, expected.x, 0.01f) << what;
+        EXPECT_NEAR(actual.y, expected.y, 0.01f) << what;
+        EXPECT_NEAR(actual.z, expected.z, 0.01f) << what;
+    }
+
+}
+
+// The Android emulator's `adb emu sensor set acceleration x:y:z` (m/s^2, the natural frame of a
+// natural-portrait phone, gravity included) and what Input.acceleration reads in each screen
+// orientation: upright and turned 30 degrees right as the player sees it, with compensateSensors
+// on (Unity's default: turned with the screen) and off (the device's frame)
+TEST(PlatformRules, AccelerationOfTheEmulatorRows) {
+    struct Row { ScreenOrientation orientation; Vector3 injected; Vector3 compensated; };
+    const Row rows[] = {
+        {P, Vector3(0.0f, 9.81f, 0.0f), Vector3(0.0f, -1.0f, 0.0f)},
+        {P, Vector3(-4.905f, 8.496f, 0.0f), Vector3(0.5f, -0.866f, 0.0f)},
+        {LL, Vector3(9.81f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f)},
+        {LL, Vector3(8.496f, 4.905f, 0.0f), Vector3(0.5f, -0.866f, 0.0f)},
+        {PU, Vector3(0.0f, -9.81f, 0.0f), Vector3(0.0f, -1.0f, 0.0f)},
+        {PU, Vector3(4.905f, -8.496f, 0.0f), Vector3(0.5f, -0.866f, 0.0f)},
+        {LR, Vector3(-9.81f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f)},
+        {LR, Vector3(-8.496f, -4.905f, 0.0f), Vector3(0.5f, -0.866f, 0.0f)},
+    };
+    for (const Row& row : rows) {
+        const Vector3 device = PlatformRules::accelerationFromReaction(row.injected);
+        const int rotation = PlatformRules::rotationOf(row.orientation);
+        const std::string what = std::string(PlatformRules::orientationName(row.orientation)) + " " + row.injected.toString();
+        expectNearVector(PlatformRules::compensateAcceleration(device, rotation, true), row.compensated, what + " compensated");
+        expectNearVector(PlatformRules::compensateAcceleration(device, rotation, false), row.injected * (-1.0f / 9.80665f), what + " device");
+    }
+    // face up reads the same in every orientation
+    for (ScreenOrientation orientation : {P, LL, PU, LR}) {
+        const Vector3 device = PlatformRules::accelerationFromReaction(Vector3(0.0f, 0.0f, 9.81f));
+        expectNearVector(PlatformRules::compensateAcceleration(device, PlatformRules::rotationOf(orientation), true),
+                         Vector3(0.0f, 0.0f, -1.0f), PlatformRules::orientationName(orientation));
+    }
+}
+
+TEST(PlatformRules, AccelerationTurnsByTheDisplayRotation) {
+    const Vector3 v(0.1f, 0.2f, 0.3f);
+    // a quarter turn counterclockwise: the screen's right is the device's up (Unity: (-y, x, z))
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, 90, true), Vector3(-0.2f, 0.1f, 0.3f));
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, 180, true), Vector3(-0.1f, -0.2f, 0.3f));
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, 270, true), Vector3(0.2f, -0.1f, 0.3f));
+    // the nearest quarter, and window.orientation's -90
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, 80, true), Vector3(-0.2f, 0.1f, 0.3f));
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, -90, true), Vector3(0.2f, -0.1f, 0.3f));
+    // a natural-landscape tablet shown in its natural landscape (Android rotation 0): its frame is
+    // the screen's already, whatever Screen.orientation calls it
+    EXPECT_EQ(PlatformRules::compensateAcceleration(v, 0, true), v);
+    for (int rotation : {0, 90, 180, 270}) EXPECT_EQ(PlatformRules::compensateAcceleration(v, rotation, false), v);
+    EXPECT_EQ(PlatformRules::rotationOf(AUTO), 0);
+    EXPECT_EQ(PlatformRules::accelerationFromReaction(Vector3(0.0f, 0.0f, PlatformRules::STANDARD_GRAVITY)), Vector3(0.0f, 0.0f, -1.0f));
+}
+
+// "A disabled feature costs nothing": no read, no sensor; the first read starts it, reads (0, 0, 0)
+// until its first sample, which the next latch takes; it stops after 3 s without a read
+TEST_F(PlatformServicesTest, AccelerometerRunsOnlyWhileTheGameReadsIt) {
+    Input::reset();
+    system.accelerometer = true;
+    auto frame = [](double unscaledSeconds) {
+        Input::beginFrame(unscaledSeconds);
+        Input::endFrame();
+    };
+    frame(0.1);
+    EXPECT_TRUE(Input::hasAccelerometer());
+    EXPECT_TRUE(system.accelerometerActive.empty()) << "asking hasAccelerometer starts nothing";
+    EXPECT_EQ(system.accelerometerPolls, 0);
+    EXPECT_FALSE(Input::isAccelerometerActive());
+
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, 0.0f, 0.0f));
+    ASSERT_EQ(system.accelerometerActive, std::vector<bool>{true});
+    EXPECT_EQ(Input::getAccelerationEventCount(), 0);
+    system.accelerometerSamples = {Vector3(0.2f, 0.0f, -0.9f), Vector3(0.5f, 0.0f, -0.866f)};
+    frame(1.0 / 60.0);
+    EXPECT_EQ(system.accelerometerPolls, 1);
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.5f, 0.0f, -0.866f));
+    EXPECT_EQ(Input::getAccelerationEventCount(), 2);
+    // a level: a frame without a sample keeps it
+    frame(1.0 / 60.0);
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.5f, 0.0f, -0.866f));
+    EXPECT_EQ(Input::getAccelerationEventCount(), 0);
+
+    // compensateSensors: turned with the interface (LandscapeLeft: 90), or the device's frame
+    system.displayRotation = 90;
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, 0.5f, -0.866f));
+    Input::setCompensateSensors(false);
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.5f, 0.0f, -0.866f));
+    EXPECT_EQ(Input::getDeviceAcceleration(), Vector3(0.5f, 0.0f, -0.866f));
+
+    // unread for 3 s: it stops; a read starts it again
+    const int polls = system.accelerometerPolls;
+    frame(2.99);
+    EXPECT_TRUE(Input::isAccelerometerActive());
+    EXPECT_EQ(system.accelerometerPolls, polls + 1);
+    frame(0.02);
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false}));
+    EXPECT_FALSE(Input::isAccelerometerActive());
+    frame(1.0 / 60.0);
+    EXPECT_EQ(system.accelerometerPolls, polls + 1) << "a stopped sensor is not polled";
+    Input::getAcceleration();
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false, true}));
+
+    // Play stop: stopped, compensateSensors back to its default
+    Input::reset();
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false, true, false}));
+    EXPECT_TRUE(Input::getCompensateSensors());
+    EXPECT_EQ(Input::getDeviceAcceleration(), Vector3(0.0f, 0.0f, 0.0f));
+}
+
+TEST_F(PlatformServicesTest, AccelerometerStopsWhileTheAppIsPaused) {
+    Input::reset();
+    system.accelerometer = true;
+    EXPECT_EQ(Input::getAccelerationEventCount(), 0);
+    ASSERT_EQ(system.accelerometerActive, std::vector<bool>{true});
+    Engine::systemPause();
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false}));
+    // a read while paused starts nothing
+    Input::getAcceleration();
+    EXPECT_EQ(system.accelerometerActive.size(), 2u);
+    Engine::systemResume();
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false, true}));
+    // A read while paused can itself request a restart. Resume must work without that read too.
+    Engine::systemPause();
+    Engine::systemResume();
+    EXPECT_EQ(system.accelerometerActive, (std::vector<bool>{true, false, true, false, true}));
+    Input::reset();
+
+    // a sensor that never ran stays off across a pause
+    system.accelerometerActive.clear();
+    Engine::systemPause();
+    Engine::systemResume();
+    EXPECT_TRUE(system.accelerometerActive.empty());
+    Input::reset();
+}
+
+TEST_F(PlatformServicesTest, AccelerometerOfDesktopsAndInjectedSamples) {
+    Input::reset();
+    // a desktop: none, (0, 0, 0)
+    EXPECT_FALSE(Input::hasAccelerometer());
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, 0.0f, 0.0f));
+    // a sample (an input script, the web's first devicemotion event) shows there is one
+    Engine::systemAcceleration(0.0f, -1.0f, 0.0f);
+    EXPECT_TRUE(Input::hasAccelerometer());
+    EXPECT_TRUE(Input::hasAccelerationSample());
+    Input::beginFrame();
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, -1.0f, 0.0f));
+    // not a number: dropped
+    Engine::systemAcceleration(std::nanf(""), 0.0f, 0.0f);
+    Input::beginFrame();
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, -1.0f, 0.0f));
+    Input::reset();
+    EXPECT_FALSE(Input::hasAccelerometer());
 }
 
 TEST(PlatformRules, IosMasks) {
@@ -415,9 +604,9 @@ TEST(FrameLimiter, PacesFramesAtTheRate) {
 
 TEST(FrameLimiter, IsDueSkipsFramesBetweenDeadlines) {
     FrameLimiter limiter;
-    EXPECT_TRUE(limiter.isDue(10.0));   // the first frame
-    EXPECT_FALSE(limiter.isDue(10.0));  // 100 ms not passed yet
-    EXPECT_TRUE(limiter.isDue(0.0));    // no limit: always
+    EXPECT_TRUE(limiter.isDueAt(10.0, 10.0));   // the first frame
+    EXPECT_FALSE(limiter.isDueAt(10.02, 10.0));
+    EXPECT_TRUE(limiter.isDueAt(10.02, 0.0));  // no limit: always
 }
 
 // ---- 6. lifecycle --------------------------------------------------------------------------------
@@ -540,10 +729,9 @@ TEST_F(PlatformServicesTest, QuarterTurnWaitsForTheCanvasAndHalfTurnDoesNot) {
     // a view that never changes shape (a fixed canvas in a page): after the timeout
     events.clear();
     system.orientation = P;
-    Engine::systemOrientationChanged();
+    EngineTestAccess::refreshOrientation([] { return 1.0; });
     EXPECT_TRUE(events.empty());
-    std::this_thread::sleep_for(std::chrono::duration<double>(Engine::ORIENTATION_SIZE_TIMEOUT + 0.1));
-    Engine::systemOrientationChanged();
+    EngineTestAccess::refreshOrientation([] { return 1.5; });
     EXPECT_EQ(events, (std::vector<std::string>{"orientation 1"}));
 }
 
@@ -593,39 +781,66 @@ TEST_F(PlatformServicesTest, OpenUrlRefusesUnsafeUrls) {
 
 TEST_F(PlatformServicesTest, ScreenAutorotateRules) {
     Screen::initialize(AUTO, platformServicesBits({P, LL, LR}), true);
-    ASSERT_FALSE(system.policies.empty());
+    ASSERT_EQ(system.policies.size(), 1u);
     EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, platformServicesBits({P, LL, LR})));
     // Keep Screen On is a phone and tablet setting (Unity): a desktop starts at the system's
     EXPECT_FALSE(Screen::isMobileSleepPolicy());
     EXPECT_EQ(system.keepScreenOn.back(), false);
     EXPECT_EQ(Screen::getSleepTimeout(), SleepTimeout::SystemSetting);
+    // the Player settings are applied at once: the first frame has nothing left to ask
+    Screen::applyPendingOrientation();
+    EXPECT_EQ(system.policies.size(), 1u);
 
-    // applied right away while auto-rotating
+    // recorded (the getter reads it at once), applied once by the frame
     system.policies.clear();
     Screen::setAutorotate(P, false);
+    EXPECT_FALSE(Screen::getAutorotate(P));
+    EXPECT_TRUE(system.policies.empty());
+    Screen::applyPendingOrientation();
     ASSERT_EQ(system.policies.size(), 1u);
     EXPECT_EQ(system.policies.back().second, platformServicesBits({LL, LR}));
-    EXPECT_FALSE(Screen::getAutorotate(P));
+    // nothing changed: nothing asked
+    Screen::applyPendingOrientation();
+    Screen::setAutorotate(LL, true);
+    Screen::setAutorotate(P, true);
+    Screen::setAutorotate(P, false);
+    Screen::applyPendingOrientation();
+    EXPECT_EQ(system.policies.size(), 1u);
 
-    // the last one cannot be turned off
+    // every one off: the getters read what was set until the frame ends; then the last applied
+    // set is kept, with a warning, and nothing is asked
+    system.policies.clear();
     Screen::setAutorotate(LL, false);
     Screen::setAutorotate(LR, false);
+    EXPECT_FALSE(Screen::getAutorotate(LR));
+    EXPECT_EQ(Screen::getAllowedMask(), 0);
+    Screen::applyPendingOrientation();
+    EXPECT_TRUE(system.policies.empty());
+    EXPECT_EQ(Screen::getAllowedMask(), platformServicesBits({LL, LR}));
     EXPECT_TRUE(Screen::getAutorotate(LR));
-    EXPECT_EQ(Screen::getAllowedMask(), platformServicesBits({LR}));
+    EXPECT_EQ(system.warningCount("every orientation was turned off; auto-rotation keeps LandscapeLeft and LandscapeRight"), 1u);
+    Screen::setAutorotate(LL, false);
+    Screen::applyPendingOrientation();
+    ASSERT_EQ(system.policies.size(), 1u);
+    EXPECT_EQ(system.policies.back().second, platformServicesBits({LR}));
 
     // a fixed request: autorotateTo* is stored, not applied (Unity)
     Screen::setOrientation(LL);
+    Screen::applyPendingOrientation();
     EXPECT_EQ(system.policies.back(), std::make_pair(LL, platformServicesBits({LR})));
     system.policies.clear();
     Screen::setAutorotate(P, true);
+    Screen::applyPendingOrientation();
     EXPECT_TRUE(system.policies.empty());
     EXPECT_EQ(Screen::getRequestedOrientation(), LL);
     // back to auto-rotation: the stored set
     Screen::setOrientation(AUTO);
+    Screen::applyPendingOrientation();
     EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, platformServicesBits({P, LR})));
     // outside the enum: ignored
     system.policies.clear();
     Screen::setOrientation((ScreenOrientation)9);
+    Screen::applyPendingOrientation();
     EXPECT_TRUE(system.policies.empty());
 
     // a fixed default is always allowed
@@ -636,6 +851,106 @@ TEST_F(PlatformServicesTest, ScreenAutorotateRules) {
     // a script keeps it on everywhere
     Screen::setSleepTimeout(SleepTimeout::NeverSleep);
     EXPECT_EQ(system.keepScreenOn.back(), true);
+}
+
+// #1103: the four setters are set one by one; the platform is asked once, with the final set, in
+// either order (each set in between is one Android cannot express, or none)
+TEST_F(PlatformServicesTest, ScreenAutorotateSwapAsksThePlatformOnce) {
+    const uint8_t portraits = platformServicesBits({P, PU});
+    const uint8_t landscapes = platformServicesBits({LL, LR});
+    struct Swap { const char* name; uint8_t from; uint8_t to; bool enableFirst; };
+    const Swap swaps[] = {
+        {"to portrait, enable first", landscapes, portraits, true},
+        {"to portrait, disable first", landscapes, portraits, false},
+        {"to landscape, enable first", portraits, landscapes, true},
+        {"to landscape, disable first", portraits, landscapes, false},
+    };
+    for (const Swap& swap : swaps) {
+        SCOPED_TRACE(swap.name);
+        Screen::initialize(AUTO, swap.from, false);
+        ::jasperengine::Logger::flush();
+        system.policies.clear();
+        system.warnings.clear();
+        for (int step = 0; step < 2; step++) {
+            const bool enable = (step == 0) == swap.enableFirst;
+            for (ScreenOrientation o : {P, PU, LL, LR}) {
+                const uint8_t bit = PlatformRules::orientationBit(o);
+                if (enable && (swap.to & bit)) Screen::setAutorotate(o, true);
+                if (!enable && (swap.from & bit)) Screen::setAutorotate(o, false);
+            }
+        }
+        EXPECT_EQ(Screen::getAllowedMask(), swap.to);
+        EXPECT_TRUE(system.policies.empty());
+        Screen::applyPendingOrientation();
+        ASSERT_EQ(system.policies.size(), 1u);
+        EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, swap.to));
+        EXPECT_EQ(Screen::getAllowedMask(), swap.to);
+        EXPECT_EQ(PlatformRules::androidOrientationWarning(AUTO, swap.to), "");
+        EXPECT_EQ(system.warningCount("Screen.autorotateTo"), 0u);
+        Screen::applyPendingOrientation();
+        EXPECT_EQ(system.policies.size(), 1u);
+    }
+
+    // a final set Android cannot express is asked once (the Android player warns once for it)
+    Screen::initialize(AUTO, landscapes, false);
+    system.policies.clear();
+    Screen::setAutorotate(P, true);
+    Screen::setAutorotate(PU, true);
+    Screen::setAutorotate(LL, false);
+    Screen::applyPendingOrientation();
+    ASSERT_EQ(system.policies.size(), 1u);
+    EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, platformServicesBits({P, PU, LR})));
+    EXPECT_FALSE(PlatformRules::androidOrientationWarning(AUTO, system.policies.back().second).empty());
+
+    // Screen.orientation in the same frame: the final values, whatever the order; a fixed
+    // orientation replaced by AutoRotation in the frame is never asked for
+    system.policies.clear();
+    Screen::setOrientation(LL);
+    Screen::setAutorotate(PU, false);
+    Screen::setOrientation(AUTO);
+    Screen::applyPendingOrientation();
+    ASSERT_EQ(system.policies.size(), 1u);
+    EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, platformServicesBits({P, LR})));
+}
+
+// #1103: what a script sets in a frame is applied at that frame's end; what is set between frames
+// (an input callback, the console) at the next frame's start, before its update
+TEST_F(PlatformServicesTest, ScreenOrientationIsAppliedAtTheFrameBoundaries) {
+    Screen::initialize(AUTO, platformServicesBits({LL, LR}), false);
+    system.policies.clear();
+    Engine::pauseGameEvents(false);
+    size_t askedAtUpdate = 99;
+    bool setInUpdate = true;
+    Engine::onUpdate.add("PlatformServicesTest", std::function<void()>([&]() {
+        if (setInUpdate) {
+            Screen::setAutorotate(P, true);
+            Screen::setAutorotate(PU, true);
+            Screen::setAutorotate(LL, false);
+            Screen::setAutorotate(LR, false);
+            setInUpdate = false;
+        }
+        askedAtUpdate = system.policies.size();
+    }));
+    Engine::systemUpdate();
+    EXPECT_EQ(askedAtUpdate, 0u) << "nothing is asked while the frame's scripts run";
+    EXPECT_EQ(system.policies.size(), 1u) << "the frame that set it applies it";
+    if (!system.policies.empty()) {
+        EXPECT_EQ(system.policies.back(), std::make_pair(AUTO, platformServicesBits({P, PU})));
+    }
+
+    // between frames
+    Screen::setOrientation(LL);
+    Engine::systemUpdate();
+    EXPECT_EQ(askedAtUpdate, 2u) << "applied before the next frame's update";
+    if (!system.policies.empty()) {
+        EXPECT_EQ(system.policies.back().first, LL);
+    }
+    // frames with nothing set ask nothing
+    Engine::systemUpdate();
+    Engine::systemUpdate();
+    EXPECT_EQ(system.policies.size(), 2u);
+    Engine::onUpdate.remove("PlatformServicesTest");
+    Engine::pauseGameEvents(true);
 }
 
 TEST_F(PlatformServicesTest, ScreenSleepTimeoutAndOrientationOfTheSize) {
@@ -695,14 +1010,14 @@ TEST(PresentationSettings, ProjectYamlRoundTripAndMigration) {
     {
         // an older project: the Android-only orientation and keepScreenOn
         Project project;
-        YAML::Node node = YAML::Load("android:\n  orientation: sensorLandscape\n  keepScreenOn: false\n  minSdk: 24\n");
+        YAML::Node node = YAML::Load("android:\n  orientation: sensorLandscape\n  keepScreenOn: false\n  minSdk: 26\n");
         Stream::decodeProject(&project, node, workspace);
-        const PresentationSettings& presentation = project.getPresentationSettings();
+        const PresentationSettings& presentation = project.settings().getPresentationSettings();
         EXPECT_EQ(presentation.defaultOrientation, AUTO);
         EXPECT_EQ(presentation.allowedOrientations, platformServicesBits({LL, LR}));
         // dropped: builds always kept the screen on
         EXPECT_TRUE(presentation.keepScreenOn);
-        EXPECT_EQ(project.getAndroidProjectSettings().minSdk, 24u);
+        EXPECT_EQ(project.settings().getAndroidProjectSettings().minSdk, 26u);
 
         const YAML::Node saved = Stream::encodeProject(&project);
         ASSERT_TRUE(saved["presentation"]);
@@ -720,7 +1035,7 @@ TEST(PresentationSettings, ProjectYamlRoundTripAndMigration) {
             "presentation:\n  defaultOrientation: landscape_right\n  keepScreenOn: false\n  targetFrameRate: 30\n"
             "android:\n  orientation: portrait\n");
         Stream::decodeProject(&project, node, workspace);
-        const PresentationSettings& presentation = project.getPresentationSettings();
+        const PresentationSettings& presentation = project.settings().getPresentationSettings();
         EXPECT_EQ(presentation.defaultOrientation, LR);
         EXPECT_EQ(presentation.allowedOrientations, PlatformRules::DEFAULT_ALLOWED_ORIENTATIONS);
         EXPECT_FALSE(presentation.keepScreenOn);
@@ -749,8 +1064,8 @@ TEST(PresentationSettings, PauseOnFocusLossAndGamepadCursorRoundTrip) {
     {
         Project project;
         Stream::decodeProject(&project, YAML::Load("canvasWidth: 1280\ncanvasHeight: 720\n"), workspace);
-        EXPECT_FALSE(project.getPresentationSettings().pauseOnFocusLoss);
-        EXPECT_EQ(project.getGamepadCursorSettings(), GamepadCursorSettings());
+        EXPECT_FALSE(project.settings().getPresentationSettings().pauseOnFocusLoss);
+        EXPECT_EQ(project.settings().getGamepadCursorSettings(), GamepadCursorSettings());
         const YAML::Node saved = Stream::encodeProject(&project);
         EXPECT_FALSE(saved["presentation"]);
         EXPECT_FALSE(saved["input"]);
@@ -761,8 +1076,8 @@ TEST(PresentationSettings, PauseOnFocusLossAndGamepadCursorRoundTrip) {
             "presentation:\n  pauseOnFocusLoss: true\n"
             "input:\n  gamepadCursor:\n    speed: 500\n    scrollSpeed: 10\n    graphic: ui/cursor.png\n    size: 48\n    hotSpot: [24, 24]\n"),
             workspace);
-        EXPECT_TRUE(project.getPresentationSettings().pauseOnFocusLoss);
-        const GamepadCursorSettings& cursor = project.getGamepadCursorSettings();
+        EXPECT_TRUE(project.settings().getPresentationSettings().pauseOnFocusLoss);
+        const GamepadCursorSettings& cursor = project.settings().getGamepadCursorSettings();
         EXPECT_EQ(cursor.speed, 500.0f);
         EXPECT_EQ(cursor.scrollSpeed, 10.0f);
         EXPECT_EQ(cursor.graphic, "ui/cursor.png");
@@ -776,7 +1091,7 @@ TEST(PresentationSettings, PauseOnFocusLossAndGamepadCursorRoundTrip) {
         EXPECT_EQ(saved["input"]["gamepadCursor"]["speed"].as<float>(), 500.0f);
         EXPECT_FALSE(saved["input"]["gamepadCursor"]["deadzone"]);
         EXPECT_EQ(saved["input"]["gamepadCursor"]["hotSpot"][1].as<float>(), 24.0f);
-        project.setGamepadCursorSettings(GamepadCursorSettings());
+        project.settings().setGamepadCursorSettings(GamepadCursorSettings());
     }
 }
 
@@ -862,18 +1177,54 @@ TEST(EditorPlatform, SimulatedDeviceTurnsForTheGamesRequests) {
     EXPECT_EQ(platform.getDeviceOrientation(), DeviceOrientation::Unknown);
 }
 
+// The Game view's Tilt: a simulated device has an accelerometer, lying face up until moved; the
+// game's first read gets it, a later Tilt goes to the game while it reads
+TEST(EditorPlatform, SimulatedDeviceHasAnAccelerometer) {
+    const DeviceProfile* pixel = findDeviceProfile("pixel_8");
+    ASSERT_NE(pixel, nullptr);
+    Project project;
+    editor::Platform platform(&project);
+    System* previous = SystemTestAccess::swap(&platform);
+    Input::reset();
+    EXPECT_FALSE(platform.hasAccelerometer());
+    EXPECT_EQ(platform.getDisplayRotation(), 0);
+    editor::Platform::setSimulatedDevice(pixel, P);
+    EXPECT_TRUE(Input::hasAccelerometer());
+    editor::Platform::setShownOrientation(LL);
+    EXPECT_EQ(platform.getDisplayRotation(), 90);
+    editor::Platform::setShownOrientation(P);
+
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, 0.0f, 0.0f));
+    Input::beginFrame();
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.0f, 0.0f, -1.0f));
+    editor::Platform::setSimulatedAcceleration(Vector3(0.5f, 0.0f, -0.866f));
+    Input::beginFrame();
+    EXPECT_EQ(Input::getAcceleration(), Vector3(0.5f, 0.0f, -0.866f));
+
+    Input::reset();
+    editor::Platform::setSimulatedAcceleration(Vector3(0.0f, 0.0f, -1.0f));
+    editor::Platform::setSimulatedDevice(nullptr, P);
+    SystemTestAccess::swap(previous);
+}
+
 // ---- the generated project's platform sources ------------------------------------------------
 
 TEST(GeneratedProject, PlatformSourcesListEveryBackendFile) {
     // a project built outside an export (Play with C++ scripts, `build_project` desktop) compiles
     // the desktop backends from this list: every source of platform/<os> must be in it (a missing
     // one, as HostServices*, fails at link time), but the entry points, D3D11 (not offered there)
-    // and the HTTP and video backends (the engine library compiles them: JASPERENGINE_HTTP_BACKEND,
+    // and the network and video backends (the engine library compiles them: JASPERENGINE_HTTP_BACKEND,
     // JASPERENGINE_VIDEO_BACKEND)
     Generator generator;
     const std::string cmake = GeneratorTestAccess::platformCMake(generator);
     const std::filesystem::path platform = std::filesystem::path(JASPER_EDITOR_TEST_FIXTURES) / ".." / ".." / ".." / "engine" / "platform";
     ASSERT_TRUE(std::filesystem::is_directory(platform)) << platform;
+    std::ifstream engineFile(platform.parent_path() / "CMakeLists.txt");
+    ASSERT_TRUE(engineFile);
+    const std::string engineCMake{std::istreambuf_iterator<char>(engineFile), std::istreambuf_iterator<char>()};
+    EXPECT_NE(engineCMake.find("platform/win/SocketTlsWin.cpp"), std::string::npos);
+    EXPECT_NE(cmake.find("ws2_32 secur32 crypt32 bcrypt"), std::string::npos);
+    EXPECT_NE(cmake.find("-framework Network"), std::string::npos);
     int checked = 0;
     for (const char* os : {"linux", "win", "mac"}) {
         for (const auto& entry : std::filesystem::directory_iterator(platform / os)) {
@@ -882,6 +1233,10 @@ TEST(GeneratedProject, PlatformSourcesListEveryBackendFile) {
             if (extension != ".cpp" && extension != ".mm") continue;
             if ((std::string(os) != "mac" && name == "main.cpp") || name == "D3D11Context.cpp" ||
                 name.rfind("HttpBackend", 0) == 0 || name.rfind("FFmpegBackend", 0) == 0 || name.rfind("MediaFoundationBackend", 0) == 0) continue;
+            if (name == "SocketTlsWin.cpp") {
+                EXPECT_EQ(cmake.find(name), std::string::npos) << "Schannel is already in the engine library";
+                continue;
+            }
             EXPECT_NE(cmake.find(std::string("${JASPERENGINE_PLATFORM_DIR}/") + os + "/" + name), std::string::npos)
                 << os << "/" << name << " is not in the generated platform sources";
             checked++;

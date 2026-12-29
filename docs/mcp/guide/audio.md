@@ -35,7 +35,7 @@ meters, `isPlaying`, events and fades are real. Lua reference: `jasper://docs/lu
    name; `""` is Master). Music files of 1 MiB and more stream by themselves (`loadType` Auto).
 3. Play, then check what is heard: `eval_lua "return AudioMixer.getMeter('Music')"` (dB; above -40
    is clearly audible, -80 is silence) or `get_play_state` (`audio.mixer_meters`: the groups above
-   -60 dB, `audio.voices`). `audio_mixer {action: "get"}` in Play adds `volume_now`, `meter_db`,
+   -60 dB, `audio.voices`; `audio.voice_tails`: echoes or reverbs of ended sounds still ringing). `audio_mixer {action: "get"}` in Play adds `volume_now`, `meter_db`,
    `value_now` and `set_by_script` per group and parameter.
 4. Every `audio_mixer edit` is one undo step (`undo`, scope project) and is heard at once, in Play
    too (Unity's Edit in Play Mode is always on).
@@ -96,6 +96,8 @@ Every effect also has `wet` (0..1, default 1; 0 = dry) and `bypass`. Values are 
 | `flanger` | `delay` s (0.005, 0.001..0.1), `frequency` Hz (10, 0.01..100) | |
 | `lofi` | `sampleRate` Hz (8000, 100..22000), `bitDepth` (8, 0.5..16) | |
 | `bassboost` | `boost` (4, 0..10) | |
+| `pitchshift` | `pitch` (1, 0.5..2) | Unity's Pitch Shifter: a deeper or higher voice at the same speed (an Audio Source's `pitch` changes both). Delays the group ~15-25 ms (`latency_ms`); at `pitch` 1 or `wet` 0 it is off: no cost, no delay. Clean on one voice; music and chords warble, most at 0.5 |
+| `chorus` | `dry` (0.7), `wet1`, `wet2`, `wet3` (0.1 each), all 0..1. `delayMs` (25, 1..100), `rate` Hz (0.8, 0.01..20), `depth` (0.25, 0..1), `feedback` (0, -0.95..0.95) | To double a voice, add after `pitchshift`. Three copies sweep around the delay in milliseconds, up to ±5 ms at full depth. Their levels add to the direct `dry` level before the common `wet` mix. Check the group and Master meters for clipping. Negative feedback inverts the repeats |
 | `duck` | `sidechainGroup` (a group name), `level` (0.5, 0..1), `attack` s (0.1), `release` s (0.5) | lowers this group while the side-chain group plays (dialogue over music) |
 | `limiter` | `threshold` dB (-1, -30..0), `release` s (0.1, 0.001..2), `lookahead` ms (0, 0..5), `truePeak` 0/1 (0) | peak limiter: a good last effect on Master. `lookahead` delays the group by that much so that the gain is down when a peak arrives; with `truePeak` 1 and at least 1.5 ms it holds `threshold` + 0.1 dB in true peak up to 24 dB over. Either one makes the file `version` 2. `audio_mixer get` gives `latency_ms` per group |
 
@@ -181,7 +183,7 @@ silent switch and stops the player's music), `ambient`, `solo_ambient`, `playbac
 | `spatialBlend` | 1 (a new Audio Source: 0) | Unity's Spatial Blend: 0 plays 2D (`pan`, no distance attenuation), 1 plays 3D from the GameObject's position, between them a mix of the two without Doppler. A source without a Transform plays 2D |
 | `slot` | 0 | 0: the GameObject's own Audio Source; 1, 2, ...: a further one, on a hidden child (below) |
 
-- **Effects on one source** (Unity's Audio Low Pass, High Pass, Echo, Distortion and Reverb
+- **Effects on one source** (Unity's Audio Low Pass, High Pass, Echo, Distortion, Chorus and Reverb
   Filter): to muffle, filter or echo one source (a radio, a voice behind a door), give that source
   `effects`; a group's effects are for every source routed through it. `add_component
   {"component": "Audio Low Pass Filter"}` adds one (and the Audio Source if missing), or
@@ -189,8 +191,12 @@ silent switch and stops the player's music), `ambient`, `solo_ambient`, `playbac
   500}}]}}}`. Types and parameters are those of 4 but `duck` and `limiter`. They run on the
   source's voices (its clip, one-shots, its event's voices) before its group. A change of the list
   (add, remove, reorder, type) is heard from the next `play()`, values (`params`, `wet`, `bypass`)
-  at once. With no effect on (none, all bypassed, a low-pass at 22000 Hz) the voice costs nothing
-  more. An echo's delay longer than the one its voice started with is cut to it.
+  at once. With no effect on (none, all bypassed, a low-pass at 22000 Hz, a pitch shifter at 1) the
+  voice costs nothing more. A Chorus at `wet` 0 or with `dry` 1 and all three taps at 0 is also off.
+  If every effect was off at the start, play again to hear an edit. An echo's delay longer than the one its voice started with is cut to it.
+  When the sound ends by itself, an echo, chorus or reverb rings out to its end (at most 10 s), and a pitch
+  shifter plays what it still holds, from where the sound ended; `isPlaying` is already false,
+  `stop()` cuts it.
 
 ```lua
 local src = AudioSource(self.scene, self.entity)
@@ -211,7 +217,10 @@ lowpass:setParameter("cutoff", 525, 0.9)
   one-shots, Sound Events and music hold it.
 - **Load state**: `src:getAudioSourceComponent().onLoad = function(ok) ... end` runs once for each
   `loadSound`, in a later audio update (never inside it), with false for a missing file. A
-  `fadeIn` of a clip still loading starts from silence with its voice.
+  `fadeIn` of a clip still loading starts from silence with its voice. A loading screen polls
+  `AudioSystem.getLoadState(path)` after `AudioSystem.preload(path)`: it turns Loaded or Failed by
+  itself. The editor's Play stop ends a game's preloads; the next Play may read Loaded from the
+  cache.
 - **One-shots**: `sound:playOneShot("sfx/coin.wav", 0.8)` adds a voice (the source's group,
   volume x scale, pitch, pan; 3D voices follow the source). Ten coins from one source overlap up
   to `maxVoices`; past it the oldest one-shot stops. `stop()` stops them too. A one-shot of a clip
@@ -267,7 +276,9 @@ lowpass:setParameter("cutoff", 525, 0.9)
   `reverb`, wet 0). While the listener is within `maxDistance` the zone sets that effect's `wet` (its `wet` x the
   fade-in weight, full within `minDistance`), `roomSize`, `damp` and `width`; leaving puts the mixer's values back. The
   strongest zone wins. `get_play_state` `audio.reverb_zone` shows it and its weight; `has_reverb: false` means the group
-  needs a Reverb effect.
+  needs a Reverb effect. Selected in the Scene view, it draws its two spheres with handles that set the distances.
+- **Ambience Zone** (a forest, a cave's drips): `add_component ambiencezone` plays its Sound Events and snapshot while the
+  listener is in it, crossfaded; scattered events fire round the listener. See `jasper://docs/sound` Ambience.
 - **Several Audio Sources on one GameObject** (an engine and a horn on a car): the first is the
   GameObject's own; `add_component AudioSource` on a GameObject that has one (Inspector: Add
   Component > Audio Source) adds a further one and returns its entity in `added[].audio_source`.
@@ -294,6 +305,22 @@ lowpass:setParameter("cutoff", 525, 0.9)
   with the same `--fixed-fps`.
 - The Web needs a user gesture before sound starts (browsers): the first key press, click or touch
   starts it (a key the browser does not count, Escape, waits for the next); mixing and meters run before it.
+
+### The microphone
+
+- `Microphone.permission` is `not_declared` until Project Settings > Player > Microphone Usage Description
+  (`player.microphone_usage_description`) is set: set it, then restart the Play. Exports then add Android's
+  RECORD_AUDIO, the iOS/macOS usage string and macOS's audio-input entitlement; without it they add none.
+- Ask first: `Microphone.requestPermission(cb)`, then `Microphone.start({seconds = 5})` in the callback when
+  `granted`. Recordings are mono, at most 60 s; a pause or the app going to the background stops them
+  (`onStopped("paused")`): start again on resume.
+- Voice activity: compare `Microphone.level` with a threshold each frame (silence reads near 0). Repeat it:
+  `Microphone.stop()`, `local clip = Microphone.createClip("take")`, `source:loadSound(clip)`, `source.pitch = 1.5`,
+  `source:play()`.
+- A Play on the deterministic driver (headless editors, audio captures) never opens a real microphone:
+  `audio_session` action `microphone` with `feed = {hz = 440, level = 0.5}` (or `{sound = "audio/voice.ogg"}`) gives
+  it a test source, `feed = {permission = "denied"}` what its prompt answers; the result reads levels and lengths, never samples.
+- The Web needs https (or localhost) and, inside an iframe, `allow="microphone"`; ask from a click or key handler.
 
 ## 9. Recipes
 

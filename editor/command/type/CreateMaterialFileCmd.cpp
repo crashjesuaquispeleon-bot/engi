@@ -5,12 +5,14 @@
 #include "DocumentFile.h"
 #include "Out.h"
 
+#include "command/MadeFiles.h"
 #include "command/type/LinkMaterialCmd.h"
 #include "command/type/PropertyCmd.h"
 #include "Stream.h"
 #include "util/FileUtils.h"
 
 #include "yaml-cpp/yaml.h"
+#include "util/AssetDatabase.h"
 
 #include <system_error>
 
@@ -71,6 +73,7 @@ editor::CreateMaterialFileCmd::CreateMaterialFileCmd(Project* project, const fs:
 }
 
 bool editor::CreateMaterialFileCmd::execute() {
+    if (leavingFiles()) return !materialCmd || materialCmd->execute();
     // the file's identity: a new GUID the first time, the same one again on redo
     std::string content = payload;
     try {
@@ -85,11 +88,13 @@ bool editor::CreateMaterialFileCmd::execute() {
         }
     } catch (const std::exception&) {
     }
-    const io::WriteResult written = DocumentFiles::write(targetFile, content);
-    if (!written.ok()) {
-        Out::error(DocumentFiles::saveFailureMessage(targetFile, written));
+    const io::WriteResult result = DocumentFiles::write(targetFile, content);
+    if (!result.ok()) {
+        Out::error(DocumentFiles::saveFailureMessage(targetFile, result));
         return false;
     }
+    written = std::move(content);
+    MadeDocuments::made(targetFile);
     project->getAssetDatabase().registerAsset(targetFile, guid.str());
 
     if (materialCmd && !materialCmd->execute()) {
@@ -105,6 +110,7 @@ void editor::CreateMaterialFileCmd::undo() {
     if (materialCmd) {
         materialCmd->undo();
     }
+    if (leavingFiles()) return;
 
     std::error_code ec;
     // the file it made, the entry itself (in a write scope: beneath its root)
@@ -115,4 +121,12 @@ void editor::CreateMaterialFileCmd::undo() {
 
 std::vector<editor::Command::Touched> editor::CreateMaterialFileCmd::touchedPaths(bool undo) const {
     return {{targetFile, undo}};
+}
+
+std::vector<editor::StepFile> editor::CreateMaterialFileCmd::stepFiles(bool undo) const {
+    // an edit in the Inspector saves the file: undone since, it left its own bytes there
+    StepFile file{targetFile, undo ? stepText(written) : std::nullopt, undo ? std::nullopt : stepText(written)};
+    if (undo && MadeDocuments::holds(targetFile)) file.changed = false;
+    file.made = undo;
+    return {file};
 }

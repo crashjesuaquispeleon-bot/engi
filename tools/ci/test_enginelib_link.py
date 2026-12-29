@@ -194,11 +194,20 @@ class Compare(unittest.TestCase):
             self.assertTrue(any(text in p for p in problems), (text, problems))
 
 
+    def test_a_small_section_may_differ_by_a_few_entries(self):
+        # (nightly-20261205's macOS AC6: __text within 0.28 %, __eh_frame's DWARF FDEs 3,020 bytes against 2,228)
+        a = {**self.base, "sections": {**self.base["sections"], "__TEXT,__eh_frame": 3020}}
+        b = {**self.base, "sections": {**self.base["sections"], "__TEXT,__eh_frame": 2228}}
+        self.assertEqual(el.compare(a, b), [])
+        b["sections"]["__TEXT,__eh_frame"] = 3020 + 4097
+        self.assertTrue(any("section __TEXT,__eh_frame" in p and "4,096 bytes" in p for p in el.compare(a, b)), el.compare(a, b))
+
     def test_the_relro_page_padding_is_not_compared(self):
         # (the run that found it: every section within 0.16 %, .relro_padding 3,488 against 2,992)
         a = {**self.base, "sections": {**self.base["sections"], ".relro_padding": 3488}}
         b = {**self.base, "sections": {**self.base["sections"], ".relro_padding": 2992}}
-        self.assertEqual(el.compare(a, b), [])
+        # A page of slack would hide this change even if the comparison counted padding.
+        self.assertEqual(el.compare(a, b, slack=0), [])
 
 
 class Units(unittest.TestCase):
@@ -305,6 +314,7 @@ class Routes(unittest.TestCase):
             d = Path(d)
             ns = self.ns(d, "android")
             ns.out = d / "build" / "enginelib-link"
+            ns.project = d / "project"
             build = el.Build(ns, "prebuilt")
             build.game_out.mkdir(parents=True)
             (build.game_out / "game.apk").write_bytes(b"apk")
@@ -319,7 +329,20 @@ class Routes(unittest.TestCase):
                     mock.patch.dict(el.os.environ, {"JASPER_DOCKER_IMAGE": "ghcr.io/x/jasperengine-android-build:0"}), \
                     mock.patch.object(Path, "exists", lambda p, *a, **k: str(p) == "/dev/kvm" or exists(p, *a, **k)):
                 el.run_game(build)
+                self.assertNotIn("--rotation-check", seen["args"])  # a different game
+                ns.project = d / "tools/fixtures/cpp-cube"
+                build.mode = "local"
+                el.run_game(build)
+                self.assertNotIn("--rotation-check", seen["args"])
+                build.mode = "prebuilt"
+                el.run_game(build)
             self.assertTrue(seen["args"][0].endswith("tools/android-emulator-test.sh"))
+            self.assertEqual(seen["args"].count("--rotation-check"), 1)
+            self.assertIn("--shaders-shipped", seen["args"])
+            # Only a final clear-task compares the survivor's screen with the cold start.
+            modes = [mode for flag, mode in zip(seen["args"], seen["args"][1:]) if flag == "--task-relaunch"]
+            self.assertEqual(modes, ["launcher", "stack", "clear-task"])
+            self.assertIn("--plain-start", seen["args"])
             self.assertIsNotNone(seen["env"])
             self.assertNotIn("JASPER_DOCKER_IMAGE", seen["env"])
             self.assertEqual(seen["env"]["PATH"], el.os.environ["PATH"])
@@ -353,6 +376,55 @@ class Routes(unittest.TestCase):
             again = el.Build(self.ns(d, "ios"), "local")
             again.load()
             self.assertEqual(again.game_out, export)
+
+
+class SizeCheck(unittest.TestCase):
+    """--size-check: the prebuilt-linked engine against the published player, within the recorded ratio (a ratchet)."""
+
+    budget = {"tolerance": 0.02, "android": {"arm64-v8a": 1.1118, "x86_64": 1.12}}
+
+    def test_within_over_unrecorded_and_lower(self):
+        failures, notes = el.size_problems({"arm64-v8a": 1.12}, self.budget)
+        self.assertEqual((failures, notes), ([], []))
+        failures, _ = el.size_problems({"arm64-v8a": 1.1118 * 1.021}, self.budget)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("over the recorded 1.1118 by more than 2%", failures[0])
+        failures, _ = el.size_problems({"armeabi-v7a": 1.1}, self.budget)
+        self.assertIn('add "armeabi-v7a": 1.1000 to tools/ci/enginelib-size-budget.json', failures[0])
+        failures, notes = el.size_problems({"x86_64": 1.05}, self.budget)
+        self.assertEqual(failures, [])
+        self.assertIn("under the recorded 1.1200: lower it", notes[0])
+
+    def test_the_recorded_budget_has_every_published_abi(self):
+        recorded = json.loads(el.SIZE_BUDGET.read_text())
+        self.assertEqual(recorded["tolerance"], 0.02)
+        self.assertEqual(sorted(recorded["android"]), ["arm64-v8a", "armeabi-v7a", "x86_64"])
+
+    def test_the_full_variant_against_its_player(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            ns = el.argparse.Namespace(players_dir=d / "players", libs=d / "libs", engine_tree=d / "engine", out=d / "out")
+            player = d / "players" / "android-universal-gles3-release" / "android" / "lib" / "arm64-v8a" / "libjasperengine-android.so"
+            player.parent.mkdir(parents=True)
+            player.write_bytes(b"x" * 1000)
+            linked = d / "linked.so"
+            linked.write_bytes(b"x" * 1111)
+            infos = [{"id": "android-arm64-gles3-release", "abi": "arm64-v8a", "variant": "full", "flavour": "release", "backend": "gles3"},
+                     {"id": "android-arm64-gles3-release-lite2d", "abi": "arm64-v8a", "variant": "lite2d", "flavour": "release"}]
+            seen = []
+            saved = el.android_engine_link
+            el.android_engine_link = lambda info, archive, engine, out: (seen.append(info["id"]), linked)[1]
+            try:
+                self.assertEqual(el.size_check(ns, infos), 0)
+                self.assertEqual(seen, ["android-arm64-gles3-release"], "the full variant only")
+                linked.write_bytes(b"x" * 1200)
+                with self.assertRaises(el.Failure):
+                    el.size_check(ns, infos)
+                player.unlink()
+                with self.assertRaisesRegex(el.Failure, "no published player library"):
+                    el.size_check(ns, infos)
+            finally:
+                el.android_engine_link = saved
 
 
 def enginelib_zip(directory: Path, archive_id: str, files: dict[str, bytes], tamper: bool = False, extra: dict | None = None) -> Path:
@@ -450,6 +522,24 @@ class Fetch(unittest.TestCase):
                 z.writestr("lib/arm64-v8a/libjasperengine-android.so", b"64")
             self.assertEqual(ef.game_binary(out, "android").read_bytes(), b"64")
             self.assertEqual(ef.sha256sums(self.sums(Path(d))), {"a.zip": "ab" * 32, "b.zip": "cd" * 32})
+
+    def test_the_macos_game_binary_outside_an_app(self):
+        # `build --platform macos` writes a bare executable, its dSYM under symbols/ (the 12-04 nightly's AC6 found none)
+        def macho(filetype: int, size: int = 64) -> bytes:
+            return b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + bytes(4) + filetype.to_bytes(4, "little") + bytes(size)
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "game-out"
+            (out / "symbols/Game.dSYM/Contents/Resources/DWARF").mkdir(parents=True)
+            (out / "symbols/Game.dSYM/Contents/Resources/DWARF/Game").write_bytes(macho(10, 4096))   # MH_DSYM
+            (out / "libextra.dylib").write_bytes(macho(6, 4096))                                     # MH_DYLIB
+            slice_ = macho(2)                                                                         # MH_EXECUTE
+            fat = b"\xca\xfe\xba\xbe" + (1).to_bytes(4, "big") + bytes(8) + (4096).to_bytes(4, "big") + bytes(4096 - 20) + slice_
+            (out / "Game").write_bytes(fat)
+            (out / "content-manifest.json").write_text("{}")
+            self.assertEqual(ef.game_binary(out, "macos"), out / "Game")
+            (out / "Game").write_bytes(slice_)
+            self.assertEqual(ef.game_binary(out, "macos"), out / "Game")
 
     def sums(self, d: Path) -> Path:
         p = d / "SHA256SUMS"

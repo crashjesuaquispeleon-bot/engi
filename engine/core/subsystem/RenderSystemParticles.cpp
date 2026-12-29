@@ -10,6 +10,7 @@
 // Sort Priority and distance, under a UI hierarchy right after it in the effect's order.
 
 #include "RenderSystem.h"
+#include "render/DrawSource.h"
 #include "component/Transform.h"
 
 #include "Engine.h"
@@ -273,7 +274,7 @@ bool RenderSystem::appendParticleStream(ParticleStream& stream, const void* data
 
 // ---------------------------------------------------------------- loading
 
-RenderSystem::ParticleVariantSet RenderSystem::getParticleVariants(const particles::CompiledEffect& effect, bool fog){
+RenderSystem::ParticleVariantSet RenderSystem::getParticleVariants(const particles::CompiledEffect& effect, bool fog, bool fogSlices){
     const particles::RendererModule& r = effect.document.renderer;
     const particles::RenderParams& rp = effect.program.render;
     ParticleVariantSet set;
@@ -292,6 +293,7 @@ RenderSystem::ParticleVariantSet RenderSystem::getParticleVariants(const particl
     flags.customData = rp.customData != 0;
     flags.receiveShadows = r.receiveShadows;
     flags.fog = fog;
+    flags.fogSlices = fogSlices;
     // S49: pixel boxes, shapes and dither ('Pxl'); each particle from its slot ('Ana')
     flags.pixel = rp.pixel.active != 0;
     flags.analytic = effect.program.analytic;
@@ -312,6 +314,7 @@ RenderSystem::ParticleVariantSet RenderSystem::getParticleVariants(const particl
     trailFlags.trail = true;
     trailFlags.texture = !r.trailTexture.empty() || !r.texture.empty();
     trailFlags.fog = fog;
+    trailFlags.fogSlices = fogSlices;
     set.trailProperties = ShaderPool::getParticlesProperties(trailFlags);
     return set;
 }
@@ -361,10 +364,10 @@ uint64_t RenderSystem::particleRenderKey(const particles::CompiledEffect& effect
                ((uint64_t)(effect.program.pathShape || effect.program.followPath) << 3));
     h = mix(h, effect.program.analytic ? (uint64_t)particleSlotCapacity : 0u);
     h = mix(h, (uint64_t)effect.program.trails.enabled);
-    h = mix(h, (uint64_t)hasFog);
+    h = mix(h, (uint64_t)hasFog | ((uint64_t)fogSliceVariants << 1));
     h = mix(h, (uint64_t)postColorProperty(ShaderType::PARTICLES));
     h = mix(h, (uint64_t)pixelSnapVariants);
-    h = mix(h, (uint64_t)getScenePipelines());
+    h = mix(h, (uint64_t)particlePipelines);
     h = mix(h, (uint64_t)msaaPipelineSamples);
     return h;
 }
@@ -465,6 +468,8 @@ bool RenderSystem::updateParticleChildren(Entity entity, const particles::Emitte
 }
 
 bool RenderSystem::loadParticleEmitter(Entity entity, const particles::EmitterRuntime& runtime, const particles::CompiledEffect& effect, particles::ParticleRenderData& rd, uint16_t pipelines){
+    ObjectRender::LoadOwner loadOwner = entityLoadOwner("particles", scene, entity);
+    const ObjectRender::LoadOwnerScope loadOwnerScope(loadOwner);
     if (!Engine::isViewLoaded())
         return false;
     if (!ensureParticleBuffers())
@@ -533,7 +538,7 @@ bool RenderSystem::loadParticleEmitter(Entity entity, const particles::EmitterRu
     // variant bits of the effect's modules and the BLEND_* define of its blend
     const std::string base = r.shader;
     const MaterialBlendMode blend = materialBlend(r.blend);
-    const ParticleVariantSet variants = getParticleVariants(effect, hasFog);
+    const ParticleVariantSet variants = getParticleVariants(effect, hasFog, fogSliceVariants);
     const std::string& reference = variants.reference;
     const uint16_t customId = reference.empty() ? 0 : ShaderPool::registerCustomShader(reference);
     std::shared_ptr<const ShaderManifest> manifest = manifestOf(base);
@@ -870,6 +875,8 @@ void RenderSystem::queueParticleTree(Entity entity, ParticleSystemComponent& par
 
 void RenderSystem::drawParticles(Entity entity, ParticleSystemComponent& particles, Transform& transform, CameraComponent& camera, Transform& camTransform, PipelineType pipType,
                                  const particles::EmitterRuntime* only, particles::ParticleRenderData* onlyRender){
+    // the draws below are this GameObject's in the draw list (docs/specs/profiler-attribution.md R5)
+    const DrawSourceScope drawSource(scene, entity);
     if (!particles.state || !particles.state->effect)
         return;
     particles::ParticleSystemState& state = *particles.state;
@@ -1186,9 +1193,13 @@ uint32_t RenderSystem::drawParticleEmitter(const particles::ParticleSystemState&
                 ObjectRender& render = rd.quads;
                 BufferRender* pixelBuffer = nullptr;
                 size_t pixelOffset = 0;
-                if (pack.pixel && !appendParticleStream(particlePixelStream, pack.pixel, sizeof(particles::ParticlePixelInstance) * pack.count, pixelBuffer, pixelOffset))
-                    pixelBuffer = nullptr;
-                if (render.beginDraw(pipType)){
+                // Render Mode Pixel reads its record per instance (loadParticleEmitter): without the
+                // stream it would read pack.count records past the 64-byte placeholder, so a refused
+                // one (the frame's stream budget, a buffer not made) draws nothing, as the instances'
+                const bool pixelStreamed = !rp.pixel.needsStream() ||
+                    (pack.pixel && appendParticleStream(particlePixelStream, pack.pixel, sizeof(particles::ParticlePixelInstance) * pack.count,
+                                                        pixelBuffer, pixelOffset));
+                if (pixelStreamed && render.beginDraw(pipType)){
                     render.replaceVertexBuffer(&particleInstancePlaceholder, instanceBuffer, instanceOffset);
                     if (customBuffer)
                         render.replaceVertexBuffer(&particleCustomPlaceholder, customBuffer, customOffset);

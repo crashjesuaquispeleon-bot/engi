@@ -13,6 +13,7 @@
 #include "component/AnimationPlayerComponent.h"
 #include "animation/AnimationPlayerRuntime.h"
 #include "animation/ModelSubClips.h"
+#include "animation/ModelWear.h"
 #include "animation/AnimatorInstance.h"
 #include "animation/CompiledController.h"
 #include "component/AnimatorComponent.h"
@@ -526,8 +527,35 @@ void Model::setPreserveHierarchy(bool preserve){
     getComponent<ModelComponent>().preserveHierarchy = preserve;
 }
 
+void Model::setRootBoneSource(Entity source){
+    const std::string error = anim::wearSourceError(scene, entity, source);
+    if (!error.empty()){
+        Log::error("Model '%s': rootBoneSource refused: %s", scene->getEntityName(entity).c_str(), error.c_str());
+        return;
+    }
+    getComponent<ModelComponent>().rootBoneSource = source;
+}
+
+Entity Model::getRootBoneSource() const{
+    return getComponent<ModelComponent>().rootBoneSource;
+}
+
+std::vector<std::string> Model::getUnmatchedBones() const{
+    const ModelComponent& model = getComponent<ModelComponent>();
+    if (model.rootBoneSource == NULL_ENTITY) return {};
+    return anim::matchWear(scene, entity, model.rootBoneSource).unmatched;
+}
+
 bool Model::isPreserveHierarchy() const{
     return getComponent<ModelComponent>().preserveHierarchy;
+}
+
+void Model::setRemovedParts(const std::vector<std::string>& parts){
+    getComponent<ModelComponent>().removedParts = parts;
+}
+
+std::vector<std::string> Model::getRemovedParts() const{
+    return getComponent<ModelComponent>().removedParts;
 }
 
 int Model::getAnimationCount() const{

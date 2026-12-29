@@ -11,11 +11,15 @@
 #include "command/CommandHandle.h"
 #include "texture/Material.h"
 
+#include "support/EditorTestSupport.h"
 #include "support/TestTempDir.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <memory>
 #include <sstream>
 
 namespace PortablePathsTest_cpp {
@@ -38,10 +42,10 @@ namespace {
 
 TEST(PortablePaths, ProjectYamlStoresForwardSlashes) {
     Project project;
-    project.setWindowIcon(fs::path("icons\\app.png"));
-    project.setLuaDir(fs::path("scripts\\lua"));
-    project.setAssetsDir(fs::path("content\\assets"));
-    AndroidProjectSettings& android = project.getAndroidProjectSettings();
+    project.settings().setWindowIcon(fs::path("icons\\app.png"));
+    project.settings().setLuaDir(fs::path("scripts\\lua"));
+    project.settings().setAssetsDir(fs::path("content\\assets"));
+    AndroidProjectSettings& android = project.settings().getAndroidProjectSettings();
     android.applicationName = "Game";
     android.launcherIcon = fs::path("icons\\launcher.png");
     android.adaptiveIconForeground = fs::path("icons\\front.png");
@@ -71,10 +75,10 @@ TEST(PortablePaths, BackslashPathsLoad) {
         "    alias: release\n");
     Project project;
     Stream::decodeProject(&project, yaml, Workspace());
-    EXPECT_EQ(project.getWindowIcon().generic_string(), "icons/app.png");
-    EXPECT_EQ(project.getLuaDir().generic_string(), "scripts/lua");
-    EXPECT_EQ(project.getAndroidProjectSettings().launcherIcon.generic_string(), "icons/launcher.png");
-    EXPECT_EQ(project.getAndroidProjectSettings().keystorePath.generic_string(), "keys/release.jks");
+    EXPECT_EQ(project.settings().getWindowIcon().generic_string(), "icons/app.png");
+    EXPECT_EQ(project.settings().getLuaDir().generic_string(), "scripts/lua");
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().launcherIcon.generic_string(), "icons/launcher.png");
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().keystorePath.generic_string(), "keys/release.jks");
 
     // a texture, a cube map's faces and asset references in a scene or material
     const Texture texture = Stream::decodeTexture(YAML::Load(
@@ -113,8 +117,8 @@ TEST(PortablePaths, MaterialFileStoresPicksWithSlashes) {
     TestTempDir dir("portable-material");
     Project project;
     project.setSkipProjectLock(true);
-    std::string error;
-    ASSERT_TRUE(project.createProjectAt(dir.path() / "Game", "Game", &error)) << error;
+    TestTempDir::write(dir.path() / "Game" / "project.yaml", "name: Game\nassetsDir: assets\nluaDir: scripts\n");
+    ASSERT_TRUE(project.loadProject(dir.path() / "Game", false));
     const fs::path assets = project.getAssetsPath();
     fs::create_directories(assets / "textures");
     std::ofstream(assets / "textures" / "wood.png", std::ios::binary) << "not decoded here";
@@ -123,7 +127,7 @@ TEST(PortablePaths, MaterialFileStoresPicksWithSlashes) {
     Material material;
     material.baseColorTexture = Texture("textures\\wood.png");
     const fs::path file = fs::path("Wood.material");
-    ASSERT_EQ(project.writeMaterialFile(file, material), SaveResult::Saved);
+    ASSERT_EQ(project.models().writeMaterialFile(file, material), SaveResult::Saved);
 
     const std::string text = portablePathsReadText(project.getProjectPath() / file);
     EXPECT_NE(text.find("textures/wood.png"), std::string::npos) << text;
@@ -135,6 +139,75 @@ TEST(PortablePaths, MaterialFileStoresPicksWithSlashes) {
 
     for (SceneProject& scene : project.getScenes()) CommandHandle::remove(scene.id);
     project.releaseScenes();
+}
+
+// The scene list and the scene tabs: a save writes '/' whatever separator the path was made with;
+// a list and a tab an older Windows editor wrote ('\', and no GUID to find the file by) open the
+// scene on every system; the save after a load writes the same bytes
+TEST(PortablePaths, SceneListAndTabsUseForwardSlashes) {
+    editor::test::ensureEngine();
+    TestTempDir dir("portable-scenes");
+    const fs::path root = dir.path() / "Game";
+    fs::create_directories(root / "assets");
+    std::ofstream(root / "project.yaml") << "name: Game\nassetsDir: assets\n";
+
+    static auto authoring = std::make_unique<Project>();
+    authoring->setSkipProjectLock(true);
+    editor::test::useProjectPaths(authoring.get());
+    ASSERT_TRUE(authoring->loadProject(root, false));
+    ASSERT_FALSE(authoring->getScenes().empty());
+    std::string error;
+    // made with the system's separator, as a Windows picker gives it
+    ASSERT_TRUE(authoring->saveSceneNow(authoring->getScenes().front().id, root / "scenes" / "Level.scene", &error)) << error;
+    // Feed the writer a Windows separator even on POSIX. The file on disk uses the native path.
+    authoring->getScenes().front().filepath = "scenes\\Level.scene";
+    ASSERT_TRUE(authoring->saveProjectFile());
+    editor::test::closeProject(*authoring);
+    const std::string saved = portablePathsReadText(root / "project.yaml");
+    EXPECT_NE(saved.find("filepath: scenes/Level.scene"), std::string::npos) << saved;
+    EXPECT_EQ(saved.find('\\'), std::string::npos) << saved;
+
+    // what an older Windows editor wrote
+    std::string old = saved;
+    const size_t at = old.find("scenes/Level.scene");
+    ASSERT_NE(at, std::string::npos) << old;
+    old[at + 6] = '\\';
+    const size_t guid = old.find("filepathGuid:");
+    if (guid != std::string::npos) {
+        old.erase(old.rfind('\n', guid) + 1, old.find('\n', guid) - old.rfind('\n', guid));
+    }
+    {
+        std::ofstream(root / "project.yaml", std::ios::binary | std::ios::trunc) << old;
+        fs::create_directories(Workspace::getUserDirectory(root));
+        std::ofstream(Workspace::getUserDirectory(root) / "workspace.yaml", std::ios::binary | std::ios::trunc)
+            << "tabs:\n  - type: scene\n    filepath: scenes\\Level.scene\n"
+               "  - type: codeeditor\n    filepath: assets\\scripts\\Player.lua\n";
+    }
+    static auto older = std::make_unique<Project>();
+    older->setSkipProjectLock(true);
+    editor::test::useProjectPaths(older.get());
+    ASSERT_TRUE(older->loadProject(root, false));
+    const SceneProject* level = nullptr;
+    for (const SceneProject& scene : older->getScenes()) {
+        if (scene.filepath.generic_string() == "scenes/Level.scene") level = &scene;
+    }
+    ASSERT_TRUE(level && level->scene) << "the tab opened the listed scene";
+    EXPECT_TRUE(older->hasTab(TabType::SCENE, "scenes/Level.scene"));
+    // the code editor names its buffers with '/' too: the stored tab is that buffer's, not a second one
+    older->addTab(TabType::CODE_EDITOR, "assets/scripts/Player.lua");
+    ASSERT_EQ(older->getTabs().size(), 2u);
+    EXPECT_EQ(older->getTabs()[1].filepath, "assets/scripts/Player.lua");
+    ASSERT_TRUE(older->saveProjectFile());
+    editor::test::closeProject(*older);
+    EXPECT_EQ(portablePathsReadText(root / "project.yaml"), saved) << "the first save rewrites it with '/'";
+
+    static auto reopened = std::make_unique<Project>();
+    reopened->setSkipProjectLock(true);
+    editor::test::useProjectPaths(reopened.get());
+    ASSERT_TRUE(reopened->loadProject(root, false));
+    ASSERT_TRUE(reopened->saveProjectFile());
+    editor::test::closeProject(*reopened);
+    EXPECT_EQ(portablePathsReadText(root / "project.yaml"), saved) << "save, load, save: the same bytes";
 }
 
 // A sub-asset's key names a node of the model: a backslash in it is part of the name, only the

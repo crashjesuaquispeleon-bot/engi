@@ -13,7 +13,7 @@
 // - State machine (D5): Any State transitions first, then the current state's, in order; at
 //   most one transition starts per layer and update; conditions ANDed; triggers stay set until
 //   a transition that tests them is taken (or resetTrigger, or the max age setTrigger gave them
-//   runs out); exit time below 1 is tested every
+//   runs out: 0 is the next update); exit time below 1 is tested every
 //   loop at that fraction, from 1 once; an interrupted transition freezes the layer's last pose
 //   as a snapshot it blends from; sub-state machines enter through their entries then their
 //   default; Exit continues with the parent's transitions out of that machine, else the
@@ -105,6 +105,11 @@ namespace jasperengine::anim{
         bool startPending = false;
         double start = 0.0;
         float length = 0.0f;                // seconds of one cycle at speed 1 (the motion's weighted length)
+        int variation = -1;                 // the state's Variations: the clip in play, -1 when none
+        // an Each Loop pick in this update: the clip played before it, up to the loop at `tailTo`
+        // (its tail plays out; the new clip starts there)
+        int tailVariation = -1;
+        double tailTo = 0.0;
     };
 
     struct JASPERENGINE_API AnimatorLayerRun{
@@ -299,8 +304,10 @@ namespace jasperengine::anim{
         // per parameter: a trigger a transition consumed this update (reset after every layer)
         std::vector<uint8_t> consumedTriggers;
         // per parameter: the seconds of Animator time a trigger set with a max age still waits
-        // for a transition before it is reset (0: it waits until one takes it, Unity's latch)
+        // for a transition before it is reset (0: it waits until one takes it, Unity's latch;
+        // TRIGGER_NEXT_UPDATE: only the next update's transitions may take it)
         std::vector<float> triggerAges;
+        static constexpr float TRIGGER_NEXT_UPDATE = -1.0f;
         // setLayerWeight before a controller loaded: applied by the next setController, by layer
         // index (fade < 0: none was queued for that layer)
         struct PendingLayerWeight{
@@ -324,6 +331,7 @@ namespace jasperengine::anim{
         std::vector<std::pair<Entity, std::string>> models;
         float rebindRetry = 0.0f;           // unresolved paths: retried at 4 Hz after hierarchy changes
         bool bindFailed = false;            // another Animator owns one of its entities
+        uint64_t binds = 0;                 // bind() calls: a reader holding rig indices sees a rebind
         std::vector<uint64_t> maskGenerations;  // per layer: the mask's pool generation at bind
         RetargetTarget humanoid;            // the rig's humanoid (retargeting, slot names, root motion)
         std::vector<bool> writeMask;        // per bone: written to its entity (writeBones)
@@ -337,6 +345,13 @@ namespace jasperengine::anim{
         // the bind (each delta turned by the yaw before it): debug readouts (S77 R36)
         Vector3 rootMotionTotal = Vector3(0, 0, 0);
         float rootMotionTotalYaw = 0.0f;                // radians
+        // the root motion of the last update that advanced time, for the debug rates (m/s, deg/s):
+        // an update with a zero step (a paused or held Play frame) keeps it, as it keeps the IK
+        // runs' footVelocity, so a paused Animator reads the rates it had, not zero
+        bool rateRootMotion = false;
+        Vector3 rateRootDelta = Vector3(0, 0, 0);       // rig space
+        float rateRootYaw = 0.0f;                       // radians
+        float rateDeltaTime = 0.0f;                     // seconds (unscaled)
         // the values of the property rows that wait for the main thread (RigProperty::inWave
         // false), by rig channel: sized at bind, filled by the wave, applied by AnimatorSystem
         std::vector<float> deferredProperties;
@@ -347,6 +362,19 @@ namespace jasperengine::anim{
         // a ragdoll gave the skins to the render system (AnimatorSystem::parkSkins)
         bool skinsParked = false;
         uint64_t evaluations = 0;
+        // culled this frame (Cull Update Transforms or Cull Completely while unseen, Simulation
+        // Culling): Spring Bones follow it
+        bool culled = false;
+        // Variations: the generator (splitmix64-seeded xorshift64*, as Sound Events'), its seed,
+        // whether a script or tool set it (a rebind keeps it then), and each state's last pick
+        // (sized only when the controller has variations)
+        uint64_t randomSeed = 0;
+        uint64_t randomState = 0;
+        bool randomSeedSet = false;
+        std::vector<int16_t> lastVariations;
+
+        // restarts the Variations generator; user: set by a script or tool (kept over rebinds)
+        void setRandomSeed(uint64_t seed, bool user = true);
 
         // ---- set up (main thread) ----
 
@@ -370,6 +398,10 @@ namespace jasperengine::anim{
         int resolveBone(const std::string& pathOrSlot) const;
         // the same, or the bone of a name no other bone of the rig has (the scripts' bone queries)
         int resolveBoneOrName(const std::string& bone) const;
+        // up to `count` names resolveBoneOrName takes on this rig, nearest to `bone` first (its
+        // spelling folded, a word of it, then the edit distance); the first names of the rig
+        // (humanoid slots first) when none is near. For the unknown-bone warning: not per frame
+        std::vector<std::string> nearestBoneNames(const std::string& bone, size_t count) const;
 
         // ---- control (main thread, between updates) ----
 
@@ -382,8 +414,10 @@ namespace jasperengine::anim{
         bool setInteger(const std::string& name, int value);
         bool setBool(const std::string& name, bool value);
         bool setTrigger(const std::string& name);
-        // a trigger no transition takes within `maxAge` seconds of Animator time is reset then
-        // (maxAge <= 0: kept until one takes it, as setTrigger(name))
+        // a trigger no transition takes within `maxAge` seconds of Animator time is reset then;
+        // maxAge 0: one the next update's transitions do not take is reset at its end (a one-frame
+        // intent never fires later; owner decision 2026-12-08, #556: 0 was no limit); maxAge < 0
+        // (or not finite): kept until one takes it, as setTrigger(name)
         bool setTrigger(const std::string& name, float maxAge);
         bool resetTrigger(const std::string& name);
         float getParameter(const std::string& name) const;     // 0 when unknown
@@ -469,14 +503,18 @@ namespace jasperengine::anim{
             float speed = 1.0f;             // the state's speed times its speed parameter
             bool mirror = false;            // the state's humanoid playback flags (§12)
             bool footIK = false;
+            int variation = -1;             // the Variations clip in play, -1 when none
+            int variationCount = 0;
+            std::string variationClip;      // its path
         };
         StateInfo currentState(int layer) const;
         StateInfo nextState(int layer) const;
         bool isInTransition(int layer) const;
         float transitionProgress(int layer) const;
 
-        // nothing solves this frame (disabled, culled): no constraint reports a stale outcome
-        void clearIKResults();
+        // nothing solves this frame (disabled, culled): no constraint reports a stale outcome;
+        // velocities false keeps the feet's velocities (a zero step measures none)
+        void clearIKResults(bool velocities = true);
 
         // true the first time a message is given (the caller logs it): one warning per name
         bool warnOnce(const std::string& message);
@@ -523,6 +561,14 @@ namespace jasperengine::anim{
         void advanceLayer(size_t layer, float dt);
         float stateSpeed(int state) const;
         float motionLength(const CompiledMotion& motion);
+        // the motion a run plays: its Variations clip, else the state's Motion
+        CompiledMotion runMotion(const AnimatorStateRun& run) const;
+        // its clip slot when it plays a clip, -1 otherwise (stateLoops' argument)
+        int runClipSlot(const AnimatorStateRun& run) const;
+        // a weighted pick of the run's state's Variations (none: -1), written to its parameter
+        void pickVariation(AnimatorStateRun& run);
+        double randomUniform();
+        StateInfo stateInfo(const AnimatorStateRun& run) const;
         bool stateLoops(int state, int clipSlot) const;
         // a looping state plays the clip back and forth (forced ping_pong, or a ping-pong clip
         // under inherit / loop)
@@ -568,6 +614,9 @@ namespace jasperengine::anim{
             int state = -1;
             bool next = false;              // a leaf of the layer's next state (else its current)
             double pendingStart = -1.0;     // clip seconds of a start its events did not fire at yet (-1: none)
+            // the new clip's part of a step that an Each Loop pick split: the index of the old
+            // clip's leaf it continues (events with it, root motion added, not averaged)
+            int continues = -1;
         };
         std::vector<LeafRun> leafRuns;
         std::vector<CrossedEvent> crossed;

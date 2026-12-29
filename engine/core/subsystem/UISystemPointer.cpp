@@ -14,6 +14,7 @@
 #include "component/OnScreenControlComponents.h"
 #include "component/PanelComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/TextComponent.h"
 #include "component/Transform.h"
 #include "component/UIComponent.h"
@@ -123,7 +124,9 @@ Entity UISystem::raycastHit(const Vector2& point, Entity* panelHit) const{
         const RectTransformComponent& layout = layouts->getComponentFromIndex(i);
         const Entity entity = layouts->getEntity(i);
         const Signature signature = scene->getSignature(entity);
-        if (!signature.test(scene->getComponentId<Transform>()) || !signature.test(scene->getComponentId<ImageComponent>()))
+        // what draws takes the pointer, and a Slider's own rect (its parts leave the events to it)
+        if (!signature.test(scene->getComponentId<Transform>()) ||
+            (!signature.test(scene->getComponentId<ImageComponent>()) && !signature.test(scene->getComponentId<SliderComponent>())))
             continue;
         const Transform& transform = scene->getComponent<Transform>(entity);
         if (!transform.visible || !isUIActive(entity, signature) || layout.ignoreEvents)
@@ -169,11 +172,13 @@ PointerEventData UISystem::makeEventData(const UIPointerState& state, Entity tar
     e.pointerId = state.pointerId;
     e.button = state.button;
     e.isTouch = state.touch;
-    e.position = state.position;
-    e.delta = state.delta;
-    e.pressPosition = state.pressPosition;
+    // the state is in UI units (the hit tests'); the event's position is in canvas px, the space
+    // of Input and Engine.canvasWidth (Unity's screen position), so a scaled canvas converts back
+    // (a scale without an offset: the deltas too)
+    e.position = scene->uiToCanvas(state.position);
+    e.delta = scene->uiToCanvas(state.delta);
+    e.pressPosition = scene->uiToCanvas(state.pressPosition);
     e.localPosition = toLocal(target, state.position);
-    // ui-scaling-text gives the scene's UI units; without a canvas scaler they are canvas px
     e.uiPosition = state.position;
     e.uiDelta = state.delta;
     e.clickCount = state.clickCount;
@@ -404,7 +409,7 @@ bool UISystem::isWidgetGestureOwned(Entity entity, int exceptPointer) const{
         if (pair.first == exceptPointer)
             continue;
         const UIPointerState& other = pair.second;
-        if (other.panelGesture == entity || other.scrollbar == entity || other.inputFieldSelecting == entity)
+        if (other.panelGesture == entity || other.trackDrag == entity || other.inputFieldSelecting == entity)
             return true;
     }
     return false;
@@ -535,7 +540,7 @@ void UISystem::legacyPointerDown(UIPointerState& state){
 
             if (isCoordInside(x, y, bartransform, barlayout)){
                 scrollbar.barPointerDown = true;
-                current->scrollbar = entity;
+                current->trackDrag = entity;
                 current->internalGesture = true;
                 if (scrollbar.type == ScrollbarType::VERTICAL){
                     scrollbar.barPointerPos = y - transform->worldPosition.y - (bartransform.position.y * bartransform.worldScale.y);
@@ -544,7 +549,7 @@ void UISystem::legacyPointerDown(UIPointerState& state){
                 }
             }else if (scrollbar.barSize < 1.0){
                 scrollbar.barPointerDown = true;
-                current->scrollbar = entity;
+                current->trackDrag = entity;
                 current->internalGesture = true;
                 if (scrollbar.type == ScrollbarType::VERTICAL){
                     float innerHeight = std::max(0.0f, (float)layout->height - scrollbar.barMarginTop - scrollbar.barMarginBottom);
@@ -556,6 +561,13 @@ void UISystem::legacyPointerDown(UIPointerState& state){
                 applyScrollbarPointerPosition(entity, x, y);
             }
         }
+    }
+
+    // a Slider: its value follows this pointer only, as a Scrollbar's bar
+    if (interactable && signature.test(scene->getComponentId<SliderComponent>()) && !isWidgetGestureOwned(entity, pointerId)){
+        current->trackDrag = entity;
+        current->internalGesture = true;
+        startSliderDrag(entity, x, y);
     }
 
     current = findPointer(pointerId);
@@ -694,8 +706,12 @@ void UISystem::legacyPointerMove(UIPointerState& state, CursorType& cursor){
     if (!isInteractable(entity))
         return;
 
-    if (current->scrollbar == entity)
-        applyScrollbarPointerPosition(entity, x, y);
+    if (current->trackDrag == entity){
+        if (scene->findComponent<SliderComponent>(entity))
+            applySliderPointerPosition(entity, x, y);
+        else
+            applyScrollbarPointerPosition(entity, x, y);
+    }
 
     current = findPointer(pointerId);
     transform = scene->findComponent<Transform>(entity);
@@ -773,10 +789,12 @@ void UISystem::legacyPointerUp(UIPointerState& state, bool released, bool overWi
     UIPointerState* current = findPointer(pointerId);
     if (!current)
         return;
-    if (current->scrollbar != NULL_ENTITY){
-        if (ScrollbarComponent* scrollbar = scene->findComponent<ScrollbarComponent>(current->scrollbar))
+    if (current->trackDrag != NULL_ENTITY){
+        if (ScrollbarComponent* scrollbar = scene->findComponent<ScrollbarComponent>(current->trackDrag))
             scrollbar->barPointerDown = false;
-        current->scrollbar = NULL_ENTITY;
+        if (SliderComponent* slider = scene->findComponent<SliderComponent>(current->trackDrag))
+            slider->pointerDown = false;
+        current->trackDrag = NULL_ENTITY;
     }
     if (current->panelGesture != NULL_ENTITY){
         if (PanelComponent* panel = scene->findComponent<PanelComponent>(current->panelGesture)){
@@ -894,7 +912,104 @@ void UISystem::applyScrollbarPointerPosition(Entity entity, float x, float y){
     }
 }
 
+// The rect the value maps to: the Handle's parent (Handle Slide Area), else the Fill's (Fill
+// Area), else the Slider's own; in UI units, x and y from the top left
+static bool sliderTrackRect(Scene* scene, Entity entity, const SliderComponent& slider, Rect& rect){
+    Entity track = entity;
+    for (Entity part : {slider.handleRect, slider.fillRect}){
+        const Transform* transform = part != NULL_ENTITY ? scene->findComponent<Transform>(part) : nullptr;
+        if (transform && transform->parent != NULL_ENTITY && scene->findComponent<RectTransformComponent>(transform->parent)){
+            track = transform->parent;
+            break;
+        }
+    }
+    const Transform* transform = scene->findComponent<Transform>(track);
+    const RectTransformComponent* layout = scene->findComponent<RectTransformComponent>(track);
+    if (!transform || !layout)
+        return false;
+    rect = Rect(transform->worldPosition.x, transform->worldPosition.y,
+                layout->width * std::abs(transform->worldScale.x), layout->height * std::abs(transform->worldScale.y));
+    return true;
+}
+
+static bool sliderVertical(const SliderComponent& slider){
+    return slider.direction == SliderDirection::BOTTOM_TO_TOP || slider.direction == SliderDirection::TOP_TO_BOTTOM;
+}
+
+void UISystem::startSliderDrag(Entity entity, float x, float y){
+    SliderComponent* slider = scene->findComponent<SliderComponent>(entity);
+    if (!slider)
+        return;
+    slider->pointerDown = true;
+    slider->grabOffset = 0.0f;
+    // a press on the Handle keeps the point it took (Unity's m_Offset); elsewhere the value jumps there
+    Transform* handleTransform = slider->handleRect != NULL_ENTITY ? scene->findComponent<Transform>(slider->handleRect) : nullptr;
+    RectTransformComponent* handleLayout = slider->handleRect != NULL_ENTITY ? scene->findComponent<RectTransformComponent>(slider->handleRect) : nullptr;
+    if (handleTransform && handleLayout && isCoordInside(x, y, *handleTransform, *handleLayout)){
+        const bool vertical = sliderVertical(*slider);
+        const float centre = vertical ? handleTransform->worldPosition.y + handleLayout->height * std::abs(handleTransform->worldScale.y) / 2.0f
+                                      : handleTransform->worldPosition.x + handleLayout->width * std::abs(handleTransform->worldScale.x) / 2.0f;
+        slider->grabOffset = (vertical ? y : x) - centre;
+        return;
+    }
+    applySliderPointerPosition(entity, x, y);
+}
+
+void UISystem::applySliderPointerPosition(Entity entity, float x, float y){
+    SliderComponent* slider = scene->findComponent<SliderComponent>(entity);
+    Rect track;
+    if (!slider || !slider->pointerDown || !sliderTrackRect(scene, entity, *slider, track))
+        return;
+    const bool vertical = sliderVertical(*slider);
+    const float length = vertical ? track.getHeight() : track.getWidth();
+    if (length <= 0.0f)
+        return;
+    // from the top left; Unity's axes grow right and up
+    const float along = ((vertical ? y : x) - slider->grabOffset - (vertical ? track.getY() : track.getX())) / length;
+    float normalized = std::clamp(along, 0.0f, 1.0f);
+    if (slider->direction == SliderDirection::RIGHT_TO_LEFT || slider->direction == SliderDirection::BOTTOM_TO_TOP)
+        normalized = 1.0f - normalized;
+    setSliderValue(entity, slider->minValue + (slider->maxValue - slider->minValue) * normalized, true);
+}
+
+void UISystem::pressElsewhereTakesFocus(Entity hit){
+    auto layouts = scene->getComponentArray<RectTransformComponent>();
+    std::vector<Entity> focused;
+    for (int i = 0; i < layouts->size(); i++){
+        const Entity entity = layouts->getEntity(i);
+        if (UIComponent* ui = scene->findComponent<UIComponent>(entity)){
+            if (ui->focused && entity != hit)
+                focused.push_back(entity);
+        }
+    }
+    for (Entity entity : focused){
+        UIComponent* ui = scene->findComponent<UIComponent>(entity);
+        if (!ui || !ui->focused)
+            continue;
+        ui->focused = false;
+        ui->onLostFocus.call();
+        if (InputFieldComponent* inputfield = scene->findComponent<InputFieldComponent>(entity))
+            inputfield->needUpdateInputField = true;
+    }
+}
+
 // ---- the entry points
+
+void UISystem::eventOnPointerDownCovered(int pointerId, int button, bool touch){
+    syncCanvasGroups();
+    validatePointers();
+    // a down without an up (a lost release): that press ends first, as for any down
+    if (UIPointerState* old = findPointer(pointerId)){
+        if (old->down)
+            endPress(pointerId, false);
+    }
+    // a press elsewhere for this scene's UI: no element is hit, nothing is pressed, and the
+    // soft keyboard stays (the UI above may just have shown it)
+    if (touch || button == D_MOUSE_BUTTON_LEFT){
+        pressElsewhereTakesFocus(NULL_ENTITY);
+        pointerSelects(NULL_ENTITY);
+    }
+}
 
 bool UISystem::eventOnPointerDown(int pointerId, int button, float x, float y, bool touch){
     // canvas pixels to UI units (the scene's Canvas Scaler; the same point without one)
@@ -935,24 +1050,7 @@ bool UISystem::eventOnPointerDown(int pointerId, int button, float x, float y, b
 
     // a press elsewhere takes the keyboard focus from the focused element (left button, a finger)
     if (primary){
-        auto layouts = scene->getComponentArray<RectTransformComponent>();
-        std::vector<Entity> focused;
-        for (int i = 0; i < layouts->size(); i++){
-            const Entity entity = layouts->getEntity(i);
-            if (UIComponent* ui = scene->findComponent<UIComponent>(entity)){
-                if (ui->focused && entity != hit)
-                    focused.push_back(entity);
-            }
-        }
-        for (Entity entity : focused){
-            UIComponent* ui = scene->findComponent<UIComponent>(entity);
-            if (!ui || !ui->focused)
-                continue;
-            ui->focused = false;
-            ui->onLostFocus.call();
-            if (InputFieldComponent* inputfield = scene->findComponent<InputFieldComponent>(entity))
-                inputfield->needUpdateInputField = true;
-        }
+        pressElsewhereTakesFocus(hit);
         // with a selection (a keyboard or gamepad menu), the press moves it or lets it go
         pointerSelects(hit);
     }
@@ -1044,7 +1142,7 @@ bool UISystem::eventOnPointerDown(int pointerId, int button, float x, float y, b
     return captured;
 }
 
-bool UISystem::eventOnPointerMove(int pointerId, float x, float y, bool touch){
+bool UISystem::eventOnPointerMove(int pointerId, float x, float y, bool touch, bool covered){
     toUISpace(x, y);
     syncCanvasGroups();
     validatePointers();
@@ -1075,7 +1173,8 @@ bool UISystem::eventOnPointerMove(int pointerId, float x, float y, bool touch){
 
     CursorType cursor = CursorType::ARROW;
     Entity panelHit = NULL_ENTITY;
-    const Entity hit = raycastHit(point, &panelHit);
+    // under the UI of a scene drawn above, nothing here is under the pointer (its hover leaves)
+    const Entity hit = covered ? NULL_ENTITY : raycastHit(point, &panelHit);
     bool consumed = false;
 
     for (size_t m = 0; m < movedCount; m++){
@@ -1201,7 +1300,8 @@ bool UISystem::eventOnPointerMove(int pointerId, float x, float y, bool touch){
             }
         }
     }
-    if (!touch)
+    // the cursor is the one of the UI the pointer is over
+    if (!touch && !covered)
         Engine::setMouseCursor(cursor);
 
     return consumed;
@@ -1291,7 +1391,7 @@ void UISystem::endPress(int pointerId, bool released){
 
     // the legacy callbacks and the widgets of the element it pressed
     if (state->widget != NULL_ENTITY || state->buttonPressed != NULL_ENTITY ||
-        state->scrollbar != NULL_ENTITY || state->panelGesture != NULL_ENTITY){
+        state->trackDrag != NULL_ENTITY || state->panelGesture != NULL_ENTITY){
         const bool overWidget = released && hit == state->widget;
         legacyPointerUp(*state, released, overWidget);
         state = findPointer(pointerId);

@@ -25,7 +25,8 @@ reasoning.
   position by half the added height to keep the bottom in place.
 - 2D primitives and polygon/chain points are in GameObject-local 2D units (points).
 - To switch a level section on or off in Play, call `setActive(false)` / `setActive(true)` on its
-  root: the bodies under it leave the world and come back, joints to them are removed and remade.
+  root, from any script or callback: the bodies under it leave the world in the next physics step,
+  in one batch, and come back the same way; joints to them are removed and remade.
 
 ### `edit_colliders`
 
@@ -86,18 +87,19 @@ any field.
 There is NO `applyForceToCenter` on the 3D `Rigidbody`. `wake` defaults to true (a sleeping body
 wakes, as Unity's `AddForce`); pass `false` to leave a sleeping body asleep.
 
-- Never move a body by writing its GameObject's transform from `onFixedUpdate`
+- Never move a dynamic or static body by writing its GameObject's transform from `onFixedUpdate`
   (`object.position = ...`, `setPosition`): the body is synced from the transform before the
   step and written back after it, so the write is silently discarded. Teleport through the body.
-  GameObjects without a body have no such restriction.
+  A kinematic body follows its transform written from any callback, `onFixedUpdate` and
+  coroutines included. GameObjects without a body have no such restriction.
 - A transform moved outside the fixed step (`onUpdate`, an animation, a Tween, the editor)
   moves its body at the next step by as much as it was moved, position and rotation each on
   its own: setting only the rotation leaves the body's motion alone. A dynamic or static body
   jumps; a **kinematic** body is moved with a velocity spread over the fixed steps of the
   frame, so it pushes and carries the bodies it touches (a platform carries what stands on
   it), and a part not animated keeps the velocity a script gave it. A kinematic body that a
-  fixed step would move further than its own size, or turn more than a quarter turn, is
-  teleported instead (a respawn, a reset); one without colliders (a joint anchor) is always
+  fixed step would move further than its own size, or turn more than a quarter turn (2D: more
+  than `physics2DMaxRotation` without `allowFastRotation`), is teleported instead (a respawn, a reset); one without colliders (a joint anchor) is always
   moved with a velocity. Setting the body's position, rotation, velocity or type from a
   script takes that part over from the transform.
 - Never describe transform-only movement as physics.
@@ -122,6 +124,7 @@ what bodies did before these fields, so old scenes move as they did):
 | `automaticCenterOfMass`, `centerOfMass` | true, (0,0,0) | body-local, world units; a low one makes a box self-right |
 | `automaticInertiaTensor`, `inertiaTensor`, `inertiaTensorRotation` | true, (1,1,1), identity | principal moments, kg m^2 (auto: from the colliders, scaled with an explicit mass) |
 | `allowSleeping` | true | false: never sleeps |
+| `constraints` | [] | Unity Freeze Position / Rotation: the frozen axes, `freeze_position_x`..`freeze_rotation_z` (one stays free: freeze all with a static or kinematic type; Lua `setAllowedDOFs`) |
 | `collideKinematicVsNonDynamic` | false | a kinematic body also touches static and kinematic ones (always with a trigger collider) |
 | `interpolation` | `scene` | `none`, `interpolate`, `extrapolate` (Interpolation below) |
 | `material` | "" | default `.physicsmaterial` of the colliders without one |
@@ -241,7 +244,12 @@ true`) draws every collider while playing (green awake, dark green asleep, blue 
 static, yellow triggers), joints in magenta and, with `physics_debug_contacts`, contact points in
 red; 2D too. A screenshot then shows them. `physics_debug_queries` (toolbar Queries, Lua
 `Physics.debugDrawQueries`) draws the queries scripts run for 1 s: shape, sweep, hits as crosses,
-green with hits, red without.
+green with hits, red without. `physics_debug_color: "physics_material"` (right-click the Physics
+toggle: Color By > Physics Material; Lua `Physics.debugDrawColor = PhysicsDebugColor.PHYSICS_MATERIAL`)
+colours each collider by its material instead (a colour per `.physicsmaterial`, grey without one, a
+Mesh Collider's slots and a heightfield's squares each in theirs) with a legend; Ctrl+click in the
+Game view reads the collider under the cursor (GameObject, collider, part, material, friction,
+bounciness).
 
 Each scene's 3D world holds at most Project Settings > Physics > 3D World Capacity: Max Bodies,
 Max Body Pairs, Max Contact Constraints (8192 each, about 3.6 MB per world; `set_project_settings`
@@ -267,7 +275,7 @@ applies before the next step.
 | World > Joint Hertz, Joint Damping Ratio (2D) | `physics_2d_joint_hertz` (60), `physics_2d_joint_damping_ratio` (2) | | joint stiffness |
 | World > Bounce Threshold (2D) | `physics_2d_bounce_threshold` / `physics2DBounceThreshold` | 1 m/s | slower collisions do not bounce (Unity Velocity Threshold) |
 | World > Max Linear Speed, Warm Starting, Continuous, Sleeping (2D) | `physics_2d_max_linear_speed` (400 m/s), `physics_2d_warm_starting`, `physics_2d_continuous`, `physics_2d_sleep` (true) | | |
-| World > Continuous Chains, Continuous Pairs (2D) | `physics_2d_continuous_chains` / `physics2DContinuousChains`, `physics_2d_continuous_pairs` / `physics2DContinuousPairs` | false | on: a fast body landing on an Edge, Chain or Tilemap Collider 2D outline stops at its surface, and two `continuous` bodies are swept against each other; off, each sinks in for a step. Off keeps a scene's recorded runs and tuned levels as they were: turn them on in a new scene |
+| World > Continuous Chains, Continuous Pairs (2D) | `physics_2d_continuous_chains` / `physics2DContinuousChains`, `physics_2d_continuous_pairs` / `physics2DContinuousPairs` | a new scene: its project's New Scenes value; a scene saved without them: false | on: a fast body landing on an Edge, Chain or Tilemap Collider 2D outline stops at its surface, and two `continuous` bodies are swept against each other; off, each sinks in for a step. A scene created in a project starts with Project Settings > Physics 2D > New Scenes (`set_project_settings` `physics2d.new_scene_continuous_chains` / `_pairs`): on in projects created since, off in older projects so their new levels play as their old ones. A scene a script makes at runtime (Lua `Scene()`) starts with them too, in Play and in builds |
 | World > Velocity Iterations, Position Iterations (3D) | `physics_3d_velocity_iterations` (10, 1-64), `physics_3d_position_iterations` (2) | | Jolt's solver iterations (Unity Default Solver Velocity Iterations / Solver Iterations) |
 | World > Bounce Threshold, Sleep Threshold, Speculative Distance (3D) | `physics_3d_bounce_threshold` (1 m/s), `physics_3d_sleep_threshold` (0.03 m/s), `physics_3d_speculative_distance` (0.02 m) | | |
 | World > Collision Steps (3D) | `physics_3d_collision_steps` / `physics3DCollisionSteps` | 1 | collision passes per fixed step, 1-4: more for very fast bodies |
@@ -321,7 +329,9 @@ crosses itself is an error and its convex hull is used instead. `edit_colliders`
 wheels roll over (a hill-climb terrain) use a `chain` (one-sided, no seams; counter-clockwise
 collides outside). A `chain` of 4 or more points is a Box2D chain (an open chain does not collide
 on its first and last edges); of 2 or 3 points (not a loop of 4+) it is two-sided segments, Unity's
-EdgeCollider2D.
+EdgeCollider2D. A chain collides only on the right of the direction its points run in (walking from
+one point to the next, the solid side is on the left); the engine keeps your order, reversing it only
+under a mirrored scale. A body that collides on the wrong side of a chain means its points run the other way.
 
 **One-way surfaces.** A one-sided chain decides the side per segment from the other shape's centre
 (Box2D), so a body whose centre is in front of a segment's line is held by it even when it comes
@@ -665,7 +675,7 @@ Unity's queries, on the playing scene's colliders (bodies exist only in Play), a
   at distance 0 with `point` = the start and `normal` = -direction.
 - A hit (`RayReturn`, Unity's `RaycastHit`) has `hit`, `distance`, `point`, `normal`, `body`,
   `colliderIndex`, and `collider` (`Collider` / `Collider2D`), `gameObject`, `rigidbody`, `transform`
-  (the GameObject); a CharacterController is hit as its GameObject with `rigidbody` nil (2D
+  (the GameObject), `physicsMaterial` and `part` (Per-part physics materials); a CharacterController is hit as its GameObject with `rigidbody` nil (2D
   controllers have no body and are never hit).
 - Zero, negative or non-finite sizes, distances and directions raise an error naming the argument.
 - An agent asks the same of a running game with `query_physics` (`physics` group; `draw: true` shows
@@ -702,9 +712,11 @@ fixed step there), never from a contact callback.
 - `onControllerColliderHit(hit)` in its Lua scripts (and `PhysicsSystem.onControllerColliderHit`)
   gets each body or controller a move touched: `hit.entity`, `point`, `normal`, `moveDirection`,
   `moveLength`.
-- A scripted climb or mantle: `cc:move` the path's step each frame (it adds no gravity) with
-  `stepOffset = 0` for the climb, so geometry stops it instead of the Transform teleporting
-  through. Check the path first with `Physics.capsuleCast` (the capsule's sphere centres).
+- A scripted path (a climb, a mantle, a ladder, an elevator, a cutscene): `cc:moveKinematic` the
+  path's step each frame, not the Transform (a teleport through geometry) nor `cc:move` (it steps
+  up, sticks to floors and stops at steep slopes). It has no gravity, step-up, floor stick, slope
+  stop or `minMoveDistance`, collides and slides, pushes and reports hits as `move`; both return
+  the flags and the part of the step a wall or ceiling blocked. 3D only.
 - Write its Transform to teleport it. A new `height`/`radius`/`center` while playing is tried
   at once (`cc:trySetSize(h, r, c)` returns false and keeps the old one when it would not fit).
 - `PhysicsSystem:setRootMotion(entity, worldVelocity, yawRate)` (S21's Animator) moves and turns
@@ -728,6 +740,82 @@ a turning platform's arc too) and pushes dynamic bodies it walks into
   one loaded with both does nothing and logs once.
 - Its layer, the 2D Layer Collision Matrix and `categoryBits`/`maskBits` filter what it hits.
 - `get_runtime_entity` shows `isGrounded`, `collisionFlags`, `velocity`, `groundEntity`, ...
+
+## Launch Pads, effectors and surfaces
+
+These act through their GameObject's own Rigidbody (2D) colliders, trigger or solid (`edit_colliders`
+first). Add them with `add_component` (`LaunchPad`, `AreaEffector`, `SurfaceEffector`, and the `...2D`
+twins), edit with `set_properties` (one undo step each). They act on dynamic bodies touching those
+colliders (the contact pairs of the last step) before each fixed step; a disabled or absent one costs
+nothing.
+
+**Launch Pad** (`launchpad`): throws what touches it onto a point: `target` (a GameObject; its
+position plus `targetOffset`, world axes) or, without one, `targetOffset` in the pad's own space.
+`mode`: `fixed_flight_time` (`flightTime` s, always reaches), `fixed_speed_low_arc` /
+`fixed_speed_high_arc` (`speed`). The solve uses the body's gravity factor, its linear damping and the
+world's fixed step, so the centre of mass lands on the point. Out of reach at that speed, it throws at
+`speed` along the arc that gets nearest and logs `the target is out of reach ..., needs at least M`
+once. `refireDelay` s before the same body is thrown again; `layers` the GameObject layers it throws;
+Character Controllers (2D) on those layers are thrown too (their capsule's centre aims at the point).
+`onLaunched(entity, velocity)` (Lua `pad.onLaunched = function(e, v) ... end`) after each launch.
+
+**Check an arc** with `query_physics {mode: "trajectory", entity: <pad>}`, or `origin` + `to` + `speed`
+(+ `arc: low|high`) or `flight_time`; `radius` sweeps a sphere (an explicit velocity: Lua `Physics.predictTrajectory`). It works in
+Edit mode too (the scene's bodies are made for the query and released). It returns `reachable`,
+`velocity`, `flight_time`, `min_speed`, `apex`, up to 32 `points` and the first `hit` (with its
+`time` and `physics_material`); out of reach, `next` names the least speed. Lua:
+`Physics.solveLaunch([scene,] from, to, {flightTime | speed, arc, gravity, drag, timeStep, rigidbody})`
+returns `velocity, flightTime` or `nil, minSpeed`; `Physics.predictTrajectory([scene,] position,
+velocity, {radius, gravity, drag, timeStep, maxTime, maxPoints, layerMask, ignore, triggers})` returns
+`points, hit, time` (triggers ignored unless asked); `Physics2D.*` the same in points.
+
+**Area Effector** (`areaeffector`; 2D `areaeffector2d`, Unity's Area Effector 2D): a force
+`forceMagnitude` (N, plus up to `forceVariation` either way at random each step) along
+`forceDirection` (2D `forceAngle` degrees from +X), in the effector's axes unless `useGlobalDirection`
+(2D `useGlobalAngle`); `drag` and `angularDrag` (1/s) slow what is inside; `forceTarget`
+`rigidbody` (at the centre of mass) or `collider` (at the touching collider's centre: it can turn);
+`useColliderMask` + `colliderMask` (layers). Wind, fans, low-gravity rooms (a force up against
+gravity). Not the particle Force Field: that moves particles only.
+
+**Surface Effector** (`surfaceeffector`; 2D `surfaceeffector2d`): a conveyor. On solid contact it moves
+a body's velocity along the surface toward `speed` (+- `speedVariation`), `forceScale` (0-1) of the
+gap each step. 3D: along `direction` (the effector's axes) laid on the contact; 2D: along the surface,
+positive to the right along a floor (points per second).
+
+**Character controllers** take effectors only with `affectedByEffectors` on (Character Controller 2D
+also has `mass`, 70 kg). The rule: the push is a velocity of its own, `externalVelocity` (Lua, read
+and write), moved by after each physics step with collide-and-slide, beside the script's
+`move` / `simpleMove`, which add on top. An Area Effector adds force / mass x dt (and its drag); a
+Surface Effector it stands on moves the part along the belt toward its speed; a Launch Pad sets it and
+`isLaunched` (gravity then acts on it, and `simpleMove` adds none until it lands). What it runs into
+takes the part going into it; landing ends `isLaunched`; on the ground outside effectors the push
+stops; in the air an upward push dies under gravity and a downward one is the script's.
+
+**Readouts** (`get_runtime_entity`): a pad's `launch_pad` (`target_point`, `reachable`, `velocity`,
+`flight_time`, `min_speed`, `launches`, `last_launched`), an effector's `effector.bodies`, and on a
+body or controller `physics.effectors` (what acted on it last step). Lua: `pad.launches`,
+`pad.lastLaunched`, `effector.bodies`.
+
+### Per-part physics materials
+
+A Mesh Collider's `physicsMaterials` (`edit_colliders` `physics_materials: [path or null, ...]`, one
+per submesh slot in the source's mesh order; Inspector rows "Physics Materials" named by the slot's
+render material) gives each slot's triangles their own `.physicsmaterial`; an empty entry or one past
+the list is the collider's `material`. A terrain layer's `physicsMaterial` (`set_properties`
+`surfaceLayers[i].physicsMaterial`, the Terrain window's layer "Physics Material") is the material of
+the heightfield squares where that layer is the strongest (at the square's centre; the base where the
+layers' sum is weaker); painting changes them in place in Play, and a layer's material changed
+rebuilds the collider. A Terrain World's streamed collision takes the same layers per tile (the
+coarse stand-in under a tile still loading has the World's own material). Their friction and
+bounciness apply to contacts there. 2D tiles have none: put such tiles on another Tilemap Layer with
+its own Tilemap Collider 2D and material.
+
+Hits report the material where they land: Lua `hit.physicsMaterial` (a `PhysicsMaterial`, nil without
+one) and `hit.part` (the slot or layer, -1 the collider's own), `query_physics` hits `physics_material`
+(project path, `"(script)"`, null) and `submesh` / `terrain_layer`. Contacts: `ContactPoint`
+`thisMaterial` / `otherMaterial` / `thisPart` / `otherPart`, `Collision.otherMaterial` (also 2D, without
+parts), `Contact3D:getMaterial1()` / `getMaterial2()`. Footsteps: raycast down and read
+`hit.physicsMaterial.path`.
 
 ## Vehicles (Wheel Collider)
 

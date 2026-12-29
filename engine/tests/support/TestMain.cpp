@@ -6,9 +6,15 @@
 // suites run without a display; GPU suites call GpuEnvironment::ensure() (JASPER_REQUIRE_GPU)
 // and run under Xvfb (tools/build.sh unit-tests, htmlui-tests).
 
+#include "CrashStack.h"
 #include "GpuEnvironment.h"
+#include "HeapTrimWait.h"
 #include "LogCapture.h"
+#include "LuaStackCheck.h"
+#include "PhysicsJobsWait.h"
+#include "PoolLeftovers.h"
 #include "TestPaths.h"
+#include "TestSystem.h"
 #if defined(JASPER_HTMLUI_TEST_SOURCE_DIR)
 #include "HtmlUI.h"
 #include "HtmlUIImageCache.h"
@@ -18,10 +24,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstdlib>
-#if defined(__linux__) && defined(__SANITIZE_ADDRESS__)
-#include <dlfcn.h>
-#endif
 
 #if !defined(JASPER_TEST_SOURCE_DIR) || !defined(JASPER_TEST_BINARY_DIR) || !defined(JASPER_TEST_ASSET_DIR) || !defined(JASPER_TEST_OUTPUT_DIR)
 #error "TestMain.cpp is compiled by jasperengine_add_test_target, which defines the JASPER_TEST_* directories"
@@ -29,11 +33,15 @@
 
 namespace {
 
-    // the start of each test, for EXPECT_NO_ENGINE_ERRORS
+    // the start of each test, for EXPECT_NO_ENGINE_ERRORS; and an empty TestSystem log, so a
+    // test's countLogs and getLogs see its own lines only, whichever tests ran before it (a
+    // shard's filter changes which those are). After the mark: the summaries it flushes are
+    // the earlier test's
     class LogMarker : public ::testing::EmptyTestEventListener {
     public:
         void OnTestStart(const ::testing::TestInfo&) override{
             jasperengine::test::LogCapture::markTestStart();
+            jasperengine::test::TestSystem::get().clearLogs();
         }
     };
 
@@ -63,14 +71,12 @@ namespace {
 }
 
 int main(int argc, char** argv){
-#if defined(__linux__) && defined(__SANITIZE_ADDRESS__)
-    // LeakSanitizer: miniaudio's device probe (SoLoud's backend) unloads libjack when no JACK
-    // server runs, and the globals holding what libjack's static initialiser allocated go with it.
-    // LeakSanitizer then reports those allocations from "<unknown module>", which no lsan.supp entry
-    // can match. Kept loaded, the globals stay reachable. Test-only: players still unload it
-    dlopen("libjack.so.0", RTLD_LAZY | RTLD_NODELETE);
-#endif
+    // the log (TestSystem prints it to stdout) by lines: a crash loses no more than the line it cut,
+    // where a full buffer lost the last kilobytes before it
+    std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
     ::testing::InitGoogleTest(&argc, argv);
+    // (after the flags: the report goes beside --gtest_output's XML)
+    jasperengine::test::installCrashStack();
 
     jasperengine::test::TestPaths paths;
     paths.sourceDir = JASPER_TEST_SOURCE_DIR;
@@ -99,7 +105,13 @@ int main(int argc, char** argv){
     jasperengine::VideoSourceFactory::setPlatformDecodersEnabledForTesting(false);
 #endif
     ::testing::AddGlobalTestEnvironment(new jasperengine::test::GpuTestEnvironment());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::CrashStackTestName());
     ::testing::UnitTest::GetInstance()->listeners().Append(new LogMarker());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::PoolLeftoversCheck());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::LuaStackCheck());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::PhysicsJobsWait());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::HeapTrimWait());
+    ::testing::UnitTest::GetInstance()->listeners().Append(new jasperengine::test::GpuViewReset());
 #if defined(JASPER_HTMLUI_TEST_SOURCE_DIR)
     ::testing::UnitTest::GetInstance()->listeners().Append(new FontCacheReset());
 #endif

@@ -730,6 +730,20 @@ Avoiding conflicts:
 
 ## Deviations
 
+- **REQ-2, a save from the editor (issue 1431).** A background save (Ctrl+S, File > Save) no longer
+  cooks its scene and the build's prefabs as it ends: that was one frame of up to 1.3 s. It removes
+  the scene's cooked file and the editor's cook pass makes it again over the next frames, a few
+  top-level GameObjects a step, with the same bytes. The scene cooks from the file the save wrote,
+  read on a job as a closed one's, whether or not it was edited since: an unsaved edit is never in
+  that cook, and the scene's text is not made again on the main thread. A loaded scene without
+  unsaved changes cooks from its file in any pass. Until the pass ends the scene can be missing from
+  the project's own build: the pass waits while Play runs or an export is in progress, holds a scene
+  while a prefab it uses keeps changing, and a cancel leaves the scene to the next pass.
+  The save's worker also reads the file's references for the asset index after its write. A quit
+  or a project switch before the pass cooked the scene cooks it then, open or closed, from its file
+  (`endProjectSession`).
+  `save_scene` and the command line still cook at once. The first save of a project without its
+  `CMakeLists.txt` writes the build's files at once, since the pass runs only once they exist.
 - **REQ-28, the build list and the editor's scenes (issues 575, 602).** `create_scene` takes
   `in_build` (default true, so a new scene still joins the build as REQ-28 decided): false keeps a
   dev or test scene out of `scenes:` from the start, as a file opened without being listed.
@@ -739,6 +753,18 @@ Avoiding conflicts:
   editor until it is opened again. Before, remove took the scene out of the editor and was refused
   while it had unsaved changes, and Build Settings locked an open scene. Removing the build's last
   scene and a child scene of a scene in the build are refused.
+- **Owner decision 2026-12-08 (issue 575): `create_scene` defaults `in_build` to false.** A scene an
+  agent makes is out of the build, as Unity's New Scene stays out of Build Settings, unless
+  `in_build: true` (or `edit_build_scenes add` later); `create_scene overwrite` of a file the project
+  does not list follows that default, and one replacing a project scene keeps its place. The result's
+  `next` says the scene is not in the build and how to add it, and `build_project` with no scene in the
+  build names `edit_build_scenes add` and the open scenes out of it. File > New Scene is unchanged: its
+  untitled scene joins the build when saved (`SceneProject::inBuild`'s default, which the tool's
+  default does not use). With more scenes out of the build, two things such a scene lost now stay:
+  closing one that is a child scene of a scene still in the editor keeps it there, closed, so the
+  parent plays with it; and the workspace reopening it with the project brings back its Scene view
+  state (camera, display, bookmarks), as for a listed scene. One closed in a session still leaves the
+  editor with that state.
 - **F1 brought into scope (WP-7, E1): the `.mesh` asset.** The coordinator moved F1 out of the
   follow-ups. Decisions, each Unity's behaviour unless noted:
   - **Format.** A binary file (`engine/core/model/MeshAsset.h`): magic `JMSH`, u16 major and minor
@@ -796,6 +822,9 @@ Avoiding conflicts:
   the scene; a call's time is its wait for the editor's next frame, which grows with the scene for
   every tool (`editor_status` alike). The frame is WP-5's (REQ-41). `test_particles_perf.py` guards
   REQ-42; it passes on the code before WP-3 too (no red run exists).
+- **REQ-42, AC23:** the fixture's 300 calls are the benchmark run's (`JASPER_MCP_PERF_SLACK`), the
+  only one that enforces the ratio. A functional run makes 40 calls into the same 1,000 GameObjects,
+  enough to see `create_particles` fail or hang there.
 - **WP-3, REQ-35:** Material Creation Mode applies to FBX models. A glTF carries the materials it
   draws with and its cook keeps them (S53 R9), so `set_model_import_settings` refuses the key for a
   glTF naming why, and the Inspector row is disabled for one.
@@ -957,7 +986,7 @@ Avoiding conflicts:
   thread libraries and adds `-pthread` for C only (`engine/libs/dav1d/CMakeLists.txt`, its
   README.jasper.md). Needed to build REQ-1's Android source export for the integration check.
 - **Integration, REQ-11 (a fork named relative to the assets directory):** the editor finds a
-  `customShader` relative to the project root, else to the assets directory (`Project::findShaderFile`).
+  `customShader` relative to the project root, else to the assets directory (`ProjectShaders::findShaderFile`).
   REQ-11 shipped each source once, at its project-relative path, so a fork named the second way
   (`shaders/globals_color` for `assets/shaders/globals_color.frag`) had no manifest in a build and
   drew with zero-initialised parameters (`test_shader_globals.py::test_desktop_export_declares_the_globals`,
@@ -971,7 +1000,7 @@ Avoiding conflicts:
   `smoke-*` lanes). An export's `game.json` now carries the assets directory
   (`shaderForkAssetsDir`, written only when it is not the project root), and the game reads a fork
   file it does not find at its path below it (`ShaderManifests::setForkAssetsDir`, set by
-  `player::applySettings`), as the editor does (`Project::findShaderFile`). The second copy above
+  `player::applySettings`), as the editor does (`ProjectShaders::findShaderFile`). The second copy above
   stays for a game that reads a manifest before its settings apply.
 - **Integration, Android emulator (open):** `tools/ci/android_packaging.sh` on the merged tree passes
   every packaging, signing, bundletool and content check, and the source export (cooked content under

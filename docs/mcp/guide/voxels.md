@@ -81,7 +81,7 @@ in the undo history, and Stop restores the volume. `create` and `generate_voxels
 | `box` | `min`, `max` | `samples`, `min_distance`, `max_distance`, `solid_fraction`, `air_fraction`, `surface_samples`, `slots` |
 | `box` with `stride` | `min`, `max`, `stride` (voxels) | every value in metres, x fastest, up to 64³ |
 | `bounds` | | `volume`, `solid` and `surface` boxes, `voxels` and `world` |
-| `stats` | | `blocks`, `memory`, `budgets` per target, `triangles`, `chunks`, `draws`, `jobs_pending`, `collision_bodies`, `base_stale` |
+| `stats` | | `blocks`, `memory`, `budgets` per target, `triangles`, `chunks`, `draws`, `jobs_pending`, `settled`, `collision_bodies`, `base_stale` |
 | `hash` | `per_block` | `content_hash`: the same content gives the same hash however it is held |
 | `connectivity` | `from`, `to` | `connected`, `air_components` (`voxels`, `volume`, `bounds`, `open_to_sky`), `open_to_sky` |
 
@@ -146,6 +146,7 @@ A failed call changes nothing. `structuredContent` has `error`, `message` and, w
 | `budget_exceeded` | over the memory budget or a Play call's budget | smaller shapes, or free undo steps |
 | `not_loaded` | disabled, hidden, or its file did not load | the message gives the reason; do not overwrite the file |
 | `volume_busy` | a job is working on this volume | `next` gives the `get_job` call; call again when it ends |
+| `volume_changed` | a job's volume was read again from its file, or got another voxel size, before it ended | nothing was applied; call `generate_voxels` again |
 | `invalid_arguments` | `create` or a call's fields | the message names the field |
 
 ## Lua

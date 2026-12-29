@@ -76,9 +76,9 @@ bool editor::EditBuildProfileCmd::mergeWith(Command* previousCommand){
     if (!previous || mergeKey.empty() || previous->mergeKey != mergeKey || previous->changes.size() != changes.size()) return false;
     for (size_t i = 0; i < changes.size(); i++)
         if (previous->changes[i].path != changes[i].path) return false;
-    // the merged step undoes to what the files held before the first edit
-    for (size_t i = 0; i < changes.size(); i++) previous->changes[i].after = changes[i].after;
-    previous->stepName = stepName;
+    // the merged step undoes to what the files held before the first edit (the history keeps this
+    // command and drops the older one)
+    for (size_t i = 0; i < changes.size(); i++) changes[i].before = previous->changes[i].before;
     return true;
 }
 
@@ -103,4 +103,14 @@ std::vector<editor::Command::Touched> editor::EditBuildProfileCmd::touchedPaths(
         touched.push_back({change.path, !wanted.has_value()});
     }
     return touched;
+}
+
+std::vector<editor::StepFile> editor::EditBuildProfileCmd::stepFiles(bool undo) const{
+    std::vector<StepFile> files;
+    for (size_t i = 0; i < changes.size(); i++){
+        // (an undo goes through them in reverse, as apply does)
+        const FileChange& change = changes[undo ? changes.size() - 1 - i : i];
+        files.push_back({change.path, stepText(undo ? change.after : change.before), stepText(undo ? change.before : change.after)});
+    }
+    return files;
 }

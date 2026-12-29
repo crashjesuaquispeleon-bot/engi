@@ -17,9 +17,12 @@
 #include "toolchains/Toolchains.h"
 #include "util/Sha256.h"
 #include "util/ZipArchive.h"
+#include "command/CommandHistory.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -35,7 +38,7 @@ namespace {
 
     const char* const VERSION = "v1.2.3";
     const std::vector<std::string> ALL = {"htmlui", "video", "runtimeshaders", "physics3d", "physics2d", "navigation", "soundlayer",
-                                          "noise", "voxel", "terrainworld", "terrainedit", "titleart", "dialogue", "inputscripts", "vfx"};
+                                          "noise", "voxel", "terrainworld", "terrainedit", "titleart", "dialogue", "inputscripts", "vfx", "bundles"};
 
     toolchains::Probe readyProbe(const std::string& tool) {
         toolchains::Probe probe;
@@ -181,6 +184,47 @@ TEST(EngineLibrary, AGoodArchiveSelectsTheSmallestCoveringVariant) {
     development.development = true;
     selection = EngineLibrary::select(development, environment);
     EXPECT_EQ(selection.id, "linux-x64-glcore-development");
+}
+
+// A release build that linked a prebuilt engine library says what that costs: the archive's modules the game does not
+// use, by name, the missing optimisation across the engine, and Compile Locally with its cost. A game of all the
+// variant's modules gets no list; a Development build and a locally compiled engine get no note (red before: no note,
+// though a game port's APK carried 9.25 MB more per ABI than its Compile Locally build)
+TEST(EngineLibrary, AReleaseBuildSaysWhatThePrebuiltLibraryCosts) {
+    TestTempDir dir("engine-library-cost-note");
+    fs::create_directories(dir / "game" / "assets");
+    std::ofstream(dir / "game" / "project.yaml") << "name: CostNote\nassetsDir: assets\n";
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir / "game", false));
+    // the archive holds every module this project's settings allow, so a game of all of them uses all of the variant
+    const std::vector<std::string> full = ExporterTestAccess::settingsModules(project);
+    ASSERT_NE(std::find(full.begin(), full.end(), "titleart"), full.end());
+    ASSERT_NE(std::find(full.begin(), full.end(), "bundles"), full.end());
+    std::vector<std::string> fewer = full;
+    fewer.erase(std::remove(fewer.begin(), fewer.end(), "titleart"), fewer.end());
+    fewer.erase(std::remove(fewer.begin(), fewer.end(), "bundles"), fewer.end());
+    const std::string id = "android-arm64-gles3-release";
+    auto notes = [&](const std::string& library, const std::vector<std::string>& game, bool development, const char* name) {
+        Exporter exporter;
+        return ExporterTestAccess::buildReportNotes(exporter, &project, dir / name, library, id, full, game, development);
+    };
+    const std::vector<std::string> all = notes("prebuilt", full, false, "all");
+    ASSERT_EQ(all.size(), 1u);
+    EXPECT_NE(all[0].find("The prebuilt engine library android-arm64-gles3-release is linked without optimisation across the engine"),
+              std::string::npos) << all[0];
+    EXPECT_NE(all[0].find("Build Settings > Engine Library: Compile Locally (build.engineLibrary: local"), std::string::npos) << all[0];
+    EXPECT_NE(all[0].find("--engine-library local"), std::string::npos) << all[0];
+    EXPECT_NE(all[0].find("compiles the whole engine"), std::string::npos) << all[0];
+    EXPECT_EQ(all[0].find("does not use"), std::string::npos) << "every module of the variant is the game's: " << all[0];
+
+    const std::vector<std::string> some = notes("prebuilt", fewer, false, "fewer");
+    ASSERT_EQ(some.size(), 1u);
+    EXPECT_NE(some[0].find("holds modules this game does not use: Title Art (Realtime and Glyph Atlas), content bundles"), std::string::npos)
+        << some[0];
+
+    EXPECT_TRUE(notes("prebuilt", fewer, true, "development").empty()) << "a Development build is the fast path's own";
+    EXPECT_TRUE(notes("local", fewer, false, "local").empty()) << "a locally compiled engine is the small build";
 }
 
 TEST(EngineLibrary, AnInstalledArchiveIsUsedWithoutDownload) {
@@ -426,6 +470,37 @@ TEST(EngineLibrary, AFingerprintRefusalFailsAForcedPrebuiltBuildAndFallsBackInAu
     EXPECT_EQ(automatic.getResult().fallbacks[0].reason, reason);
 }
 
+TEST(EngineLibrary, AForcedPrebuiltBindsTheIosAppOnlyInAnExportForIos) {
+    TestTempDir dir("enginelib");
+    fs::create_directories(dir / "assets");
+    fs::create_directories(dir / "libs");
+    TestTempDir::write(dir / "project.yaml", "name: enginelib\nassetsDir: assets\n");
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir.path(), false));
+
+    // a Linux source export (the nightly's MCP shards force prebuilt and bring no iOS archive): its iOS app compiles
+    Exporter forLinux;
+    EXPECT_TRUE(ExporterTestAccess::applyIosEngineLibrary(forLinux, &project, EngineLibraryMode::Prebuilt, {ShaderBackend::GLCore},
+                                                          dir / "libs", dir / "xcode"))
+        << forLinux.getProgress().errorMessage;
+    EXPECT_FALSE(forLinux.getProgress().failed);
+    EXPECT_EQ(forLinux.getResult().engineLibrary, "local");
+    ASSERT_FALSE(forLinux.getResult().engineLibraryReasons.empty());
+    EXPECT_NE(forLinux.getResult().engineLibraryReasons.front().find("no prebuilt engine library ios-arm64-metal-release"), std::string::npos)
+        << forLinux.getResult().engineLibraryReasons.front();
+
+    // an export for iOS still fails with the reasons (R12)
+    Exporter forIos;
+    EXPECT_FALSE(ExporterTestAccess::applyIosEngineLibrary(forIos, &project, EngineLibraryMode::Prebuilt, {ShaderBackend::MetalIOS},
+                                                           dir / "libs", dir / "xcode"));
+    EXPECT_TRUE(forIos.getProgress().failed);
+    EXPECT_NE(forIos.getProgress().errorMessage.find("the iOS Xcode project cannot link a prebuilt engine library:\n  - no prebuilt engine "
+                                                     "library ios-arm64-metal-release"),
+              std::string::npos)
+        << forIos.getProgress().errorMessage;
+}
+
 // ---------------------------------------------------------------- libs dir and the R17 flag
 
 TEST(EngineLibrary, ALibsDirServesADevelopmentEditorOfItsVersion) {
@@ -555,15 +630,15 @@ TEST(EngineLibrary, TheProjectSettingIsOptionalAndUndoable) {
     Project project;
     project.setSkipProjectLock(true);
     ASSERT_TRUE(project.loadProject(root, false));
-    EXPECT_EQ(project.getEngineLibrary(), "auto");
+    EXPECT_EQ(project.settings().getEngineLibrary(), "auto");
 
     auto* command = new ProjectSettingsValuesCmd(&project, {{"player.engine_library", "local"}}, "Set Engine Library");
     command->setNoMerge();
     ASSERT_TRUE(project.getProjectCommandHistory()->addCommand(command));
-    EXPECT_EQ(project.getEngineLibrary(), "local");
+    EXPECT_EQ(project.settings().getEngineLibrary(), "local");
     EXPECT_NE(engineLibraryReadText(root / "project.yaml").find("engineLibrary: local"), std::string::npos);
     ASSERT_TRUE(project.getProjectCommandHistory()->undo());
-    EXPECT_EQ(project.getEngineLibrary(), "auto");
+    EXPECT_EQ(project.settings().getEngineLibrary(), "auto");
     // auto, the default, is not written: an old project.yaml stays as it was
     EXPECT_EQ(engineLibraryReadText(root / "project.yaml").find("engineLibrary"), std::string::npos);
     ProjectSettingsValuesCmd wrong(&project, {{"player.engine_library", "fast"}}, "Set Engine Library");
@@ -574,7 +649,7 @@ TEST(EngineLibrary, TheProjectSettingIsOptionalAndUndoable) {
     Project reloaded;
     reloaded.setSkipProjectLock(true);
     ASSERT_TRUE(reloaded.loadProject(root, false));
-    EXPECT_EQ(reloaded.getEngineLibrary(), "prebuilt");
+    EXPECT_EQ(reloaded.settings().getEngineLibrary(), "prebuilt");
 }
 
 TEST(EngineLibrary, TheSharedTreeKeyHoldsTheModules) {

@@ -11,6 +11,9 @@
 #                                                  the same tree, configured with its tests so every object is
 #                                                  the one the cache holds, without building them: the merge
 #                                                  queue, where their run is advisory)
+#   tools/ci/windows.sh editor-ahead               compiles the same tree's objects from the last to the first and
+#                                                  builds nothing else: beside `editor` on another machine, which
+#                                                  finds them in the shared ccache (tools/ci/unit_split.py ahead)
 #   tools/ci/windows.sh engine [d3d11|glcore|vulkan]  the engine sample project and jasperengine-core-tests
 #                                                  of that backend (default glcore, engine/CMakeLists.txt's
 #                                                  for Windows; vulkan needs the Vulkan SDK, VULKAN_SDK);
@@ -46,6 +49,24 @@ check_backend() {
     [[ "$1" =~ ^(d3d11|glcore|vulkan)$ ]] || ci_usage "backend: d3d11, glcore or vulkan (got $1)"
 }
 
+# (the editor and editor-ahead: the same command, or no object of one is the other's)
+configure_editor() {
+    cmake --preset windows-msvc-release -B "$EDITOR_TREE" -DCMAKE_BUILD_TYPE=Release \
+        -DJASPERENGINE_TESTS:BOOL="$1" -DJASPERENGINE_WERROR="$WERROR_VALUE" \
+        "-DCMAKE_INSTALL_PREFIX:PATH=$(ci_native "$INSTALL")" "${MSVC_LINKER_ARGS[@]}" \
+        ${EDITOR_VERSION_ARGS[@]+"${EDITOR_VERSION_ARGS[@]}"} ${LAUNCHERS[@]+"${LAUNCHERS[@]}"}
+}
+
+step_editor_ahead() {
+    ci_msvc
+    configure_editor ON
+    local status=0
+    "$PY" -I tools/ci/unit_split.py ahead --build-dir "$EDITOR_TREE" --first jasperengine-editor \
+        --target jasperengine-editor-tests --jobs "$("$PY" -I tools/ci/build_jobs.py || echo 0)" || status=$?
+    ccache --show-stats 2>/dev/null | grep -E 'Hits|Misses' || true
+    return "$status"
+}
+
 step_editor() {
     ci_msvc
     local targets=(jasperengine-editor jasperengine-editor-cmd) tests=ON
@@ -54,15 +75,15 @@ step_editor() {
     elif [[ "${EDITOR_TESTS_BUILD:-1}" != 0 ]]; then
         targets+=(jasperengine-editor-tests)
     fi
-    cmake --preset windows-msvc-release -B "$EDITOR_TREE" -DCMAKE_BUILD_TYPE=Release \
-        -DJASPERENGINE_TESTS:BOOL="$tests" -DJASPERENGINE_WERROR="$WERROR_VALUE" \
-        "-DCMAKE_INSTALL_PREFIX:PATH=$(ci_native "$INSTALL")" "${MSVC_LINKER_ARGS[@]}" \
-        ${EDITOR_VERSION_ARGS[@]+"${EDITOR_VERSION_ARGS[@]}"} ${LAUNCHERS[@]+"${LAUNCHERS[@]}"}
+    configure_editor "$tests"
     cmake --build "$EDITOR_TREE" --target "${targets[@]}" ${JOBS_ARGS[@]+"${JOBS_ARGS[@]}"}
     # (jasperengine-editor-cmd is EXCLUDE_FROM_ALL: installed because it was built above)
     rm -rf "$INSTALL"
     cmake --install "$EDITOR_TREE" --strip
     "$PY" tools/ci/check-notices.py --installed "$(ci_native "$INSTALL/bin")"
+    # every DLL the binaries import ships beside them or is Windows' own: a runner has the Visual C++
+    # runtime installed, so running the editor here cannot tell
+    "$PY" -I tools/ci/check-windows-imports.py "$(ci_native "$INSTALL/bin")"
     [[ -f "$INSTALL/bin/jasperengine-editor-cmd.exe" ]] || { echo "no jasperengine-editor-cmd.exe in $INSTALL/bin" >&2; exit 1; }
     ccache --show-stats 2>/dev/null | grep -E 'Hits|Misses' || true
 }
@@ -113,9 +134,26 @@ step_tests() {
     mkdir -p "$RESULTS"
     # the GPU suites need a device (Linux runs them on llvmpipe/lavapipe, docs/testing.md); the
     # minimum counts are tools/build.sh's (AC7 of S02), the skip limit its 0
+    local parallel="${TEST_PARALLEL:-1}"
+    [[ "$parallel" =~ ^[1-9][0-9]*$ ]] || ci_usage "TEST_PARALLEL must be a positive number (got '$parallel')"
     for suite in $suites; do
         local binary="$core" minimum=CORE_MIN_TESTS
         [[ "$suite" == editor ]] && binary="$editor" minimum=EDITOR_MIN_TESTS
+        if [[ "$parallel" -gt 1 ]]; then
+            local timeout_args=()
+            [[ -n "${TEST_TIMEOUT:-}" ]] && timeout_args=(--timeout "$TEST_TIMEOUT")
+            "$PY" -I tools/ci/unit_split.py run \
+                --binary "$binary" \
+                --result-prefix "$RESULTS/$suite-windows" \
+                --parallel "$parallel" \
+                --timings tools/ci/unit-timings.json \
+                --min-tests "$(ci_min_tests "$minimum")" \
+                --max-skipped 0 \
+                --allow-skip-reason 'count(s)? allocations|allocation counter' \
+                ${timeout_args[@]+"${timeout_args[@]}"} \
+                -- --gtest_filter="$(ci_gtest_filter)" || status=1
+            continue
+        fi
         rm -f "$RESULTS/$suite-windows.xml"
         local run=("$binary" --gtest_filter="$(ci_gtest_filter)" --gtest_output=xml:"$RESULTS/$suite-windows.xml")
         if [[ -n "${TEST_TIMEOUT:-}" ]]; then
@@ -164,6 +202,7 @@ STEP="$1"
 shift
 case "$STEP" in
     editor) [[ $# == 0 ]] || usage; ci_logged windows-editor step_editor ;;
+    editor-ahead) [[ $# == 0 ]] || usage; ci_logged windows-editor-ahead step_editor_ahead ;;
     engine)
         [[ $# -le 1 ]] || usage
         backend="${1:-glcore}"; check_backend "$backend"

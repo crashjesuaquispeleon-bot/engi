@@ -7,13 +7,17 @@
 #include "Exporter.h"
 #include "ScenesWindow.h"
 #include "BuildProfilesPane.h"
+#include "BundlesPane.h"
+#include "project/ShaderListTypes.h"
 #include "export/EngineLibrary.h"
 #include "players/PlayerRuntimes.h"
 #include "platform/DeviceList.h"
 #include "publish/Publishing.h"
 #include "toolchains/Toolchains.h"
 #include "imgui.h"
+#include "mcp/McpJson.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -82,6 +86,22 @@ namespace jasperengine::editor {
         // Build Profiles: the list under the platforms and the selected profile's pane; a build of
         // the selected profile (Build and Build And Run) instead of the platform's
         BuildProfilesPane m_profiles;
+        // Build Settings > Bundles (content-bundles R38): the list beside Build Profiles and the selected
+        // bundle's pane; Build exports the selected bundle for the selected platform
+        BundlesPane m_bundles;
+        std::string m_bundleWhy;   // why Build cannot export the selected bundle now ("" it can)
+        void startBundleExport();
+        std::string m_buildProblem;   // why Build is greyed out ("" it is not): a line over the footer
+        // the platforms' player runtimes, for their rows' icons: read when the window opens
+        std::map<BuildPlatform, bool> m_platformRuntimes;
+        bool m_platformRuntimesRead = false;
+        BuildPlatform m_shownPlatform = BuildPlatform::Count;   // the list last scrolled to it
+        bool m_showSettingsPane = false;   // a short window's tab: something was chosen
+        static float platformRowHeight();
+        void drawPlatformStatus(BuildPlatform platform, const ImVec2& rowPos, float rowHeight);
+        void platformField();
+        void drawPlatformPane(float height);
+        bool drawSettingsPane(bool& targetNotEmpty);
 
         // UI state
         fs::path m_targetDir;
@@ -257,6 +277,27 @@ namespace jasperengine::editor {
         char m_keyPassword[256] = {};
         void drawKeystorePasswordDialog();
 
+        // Build Settings > Windows > Code Signing (ExportWindowShipping.cpp): each edit one undo step of the
+        // project (windows.signing.* through ProjectSettingsValuesCmd); the certificate's password is asked
+        // when a build starts and its variable is not set, and never saved
+        bool showsWindowsSigning() const;
+        void drawWindowsSigningSection();
+        void drawSigningTextRow(const char* label, const char* key, const char* field, const std::string& value, const char* hint,
+                                const char* tooltip);
+        bool setSigningValue(const char* key, const std::string& value);
+        bool setSigningValue(const char* key, bool value);
+        bool setSigningValue(const char* key, const mcp::Json& value);
+        bool takeSigningPassword(ExportConfig& config, bool overwriteTarget);
+        void drawSigningPasswordDialog();
+        std::map<std::string, std::array<char, 1024>> m_signingText;   // the text rows' buffers
+        std::string m_signingEditing;                                    // the row being typed into
+        std::string m_signingError;                                      // why the last edit was refused
+        std::string m_signingStatus;                                     // signingBlocker, refreshed now and then
+        double m_signingStatusTime = -1.0;
+        bool m_askSigningPassword = false;
+        bool m_signingPasswordEntered = false;
+        char m_signingPassword[256] = {};
+
         // ---- the Publish tab (publishing.json, releases, Steam, the Deck) ----
         struct PublishJob {
             std::thread thread;
@@ -284,6 +325,7 @@ namespace jasperengine::editor {
         void loadPublishing();
         bool savePublishing();
         void drawPublishTab();
+        void drawPublishTabContents();
         void drawPublishTargets();
         void drawPublishActions();
         void startPublishJob(const std::string& title, std::function<bool(const publish::PublishTools&, std::string&)> work);

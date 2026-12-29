@@ -18,7 +18,9 @@
 #include "media/VideoFormats.h"
 #include "component/Transform.h"
 #include "util/NativePlugins.h"
+#include "InspectorRows.h"
 #include "InspectorWindow.h"
+#include "util/Responsive.h"
 #include "window/HumanoidConvertDialog.h"
 #include "window/ModelClipSettingsView.h"
 #include "window/ReduceKeysDialog.h"
@@ -64,6 +66,8 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cctype>
@@ -189,7 +193,7 @@ inspectorclips::RootTransformEdit inspectorclips::drawRootTransformRows(const an
                               "Feet need a humanoid rig; without one they act as Original";
         label("Based Upon", tooltip);
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo(("##" + prefix + id).c_str(), isMixed ? "\xE2\x80\x94" : name(current))){
+        if (inspectorrow::beginCombo(("##" + prefix + id).c_str(), isMixed ? "\xE2\x80\x94" : name(current))){
             for (int i = 0; i < count; i++){
                 if (ImGui::Selectable(name(i), !isMixed && i == current) && (isMixed || i != current)){
                     set(i);
@@ -975,10 +979,8 @@ void editor::InspectorWindow::drawAnimationPlayerComponent(ComponentType cpType,
     RowSettings autoSettings;
     autoSettings.help = "The default clip plays when the game starts (or the GameObject is instantiated).";
     RowSettings speedSettings;
-    speedSettings.secondColSize = 6 * ImGui::GetFontSize();
     speedSettings.help = "Multiplies the speed of every state; negative plays backwards.";
     RowSettings fadeSettings;
-    fadeSettings.secondColSize = 6 * ImGui::GetFontSize();
     fadeSettings.help = "Seconds of the crossfade when play(name, fade), crossFade(name) or Model:playAnimation give none.";
 
     // the Animator Controller row: create one from the clips (an Animator plays it), or what a
@@ -997,7 +999,7 @@ void editor::InspectorWindow::drawAnimationPlayerComponent(ComponentType cpType,
         drawAnimationPlayerClips(cpType, sceneProject, entities[0]);
     }else{
         beginTable(cpType, getLabelSize("Play Automatically"), "player_clips_multi");
-        propertyHeader("Clips");
+        propertyHeader("Clips", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
         ImGui::TextDisabled("Select a single GameObject to edit the clips");
         endTable();
     }
@@ -1042,7 +1044,7 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
     // count, + Add Clip (a drop target too: dropped clips are appended), Create New Clip...
     beginTable(cpType, labelWidth, "player_clips_header");
     prefabRowProperty = "clips";
-    propertyHeader("Clips", -1, false, false);
+    propertyHeader("Clips", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
     ImGui::AlignTextToFramePadding();
     ImGui::Text("%zu", clips.size());
     if (drawSummaryAddButton(ICON_FA_PLUS " Add Clip##player_clip_add")){
@@ -1061,7 +1063,7 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
     }
     if (hooks.createNewClip){
         // its own row: the Inspector is often too narrow for both buttons on one line
-        propertyHeader("");
+        propertyHeader("", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
         ImGui::BeginDisabled(!stopped);
         if (textfit::button("Create New Clip...##player_clip_create", ImVec2(ImGui::GetContentRegionAvail().x, 0))){
             hooks.createNewClip(project, sceneProject->id, entity);
@@ -1071,7 +1073,7 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
     }
     // Bake ▾ › Vertex Animation… (the baker window prefilled with this GameObject)
     if (vatbakeentry::available()){
-        propertyHeader("");
+        propertyHeader("", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
         VatBakeEntry entry;
         entry.kind = VatBakeEntry::Kind::AnimationPlayer;
         entry.sceneId = sceneProject->id;
@@ -1092,7 +1094,7 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
             // state name | file field, picker, clear (open, extract, show, remove: the row menu).
             // The row's Apply/Revert is the whole entry: clip and guid go together (R8)
             prefabRowProperty = "clips[" + std::to_string(i) + "]";
-            propertyHeader(states[i].empty() ? "Clip " + std::to_string(i) : states[i], -1, false, false);
+            propertyHeader(states[i].empty() ? "Clip " + std::to_string(i) : states[i], -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
 
             const float buttons = iconButtonWidth(ICON_FA_FOLDER_OPEN) + iconButtonWidth(ICON_FA_XMARK) + ImGui::GetStyle().ItemSpacing.x * 2;
             const float fieldWidth = ImGui::GetContentRegionAvail().x - buttons;
@@ -1192,12 +1194,12 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
             const std::string prefix = "clips[" + std::to_string(i) + "]";
             const std::string defaultLabel = clipWrapKnown ? std::string("Default (") + inspectorclips::wrapLabel(clipWrap) + ")" : std::string("Default");
             prefabRowProperty = prefix + ".wrap";
-            if (propertyHeader("Wrap", -1, entry.wrap != ClipWrapMode::Default, false, true)){
+            if (propertyHeader("Wrap", -1, entry.wrap != ClipWrapMode::Default, false, true, inspectorrow::need(inspectorrow::Field::Object))){
                 CommandHandle::get(project->getSelectedSceneId())->addCommandNoMerge(
                     new PropertyCmd<ClipWrapMode>(project, sceneProject->id, entity, cpType, prefix + ".wrap", ClipWrapMode::Default));
             }
             const std::string current = entry.wrap == ClipWrapMode::Default ? defaultLabel : inspectorclips::wrapLabel(entry.wrap);
-            if (ImGui::BeginCombo("##clip_wrap", current.c_str())){
+            if (inspectorrow::beginCombo("##clip_wrap", current)){
                 for (ClipWrapMode wrap : {ClipWrapMode::Default, ClipWrapMode::Once, ClipWrapMode::Loop, ClipWrapMode::PingPong, ClipWrapMode::ClampForever}){
                     const std::string label = wrap == ClipWrapMode::Default ? defaultLabel : inspectorclips::wrapLabel(wrap);
                     if (ImGui::Selectable(label.c_str(), wrap == entry.wrap) && wrap != entry.wrap){
@@ -1218,12 +1220,12 @@ void editor::InspectorWindow::drawAnimationPlayerClips(ComponentType cpType, Sce
                 }
                 anim::SubClipReference reference;
                 if (!humanoidClip && anim::parseSubClipReference(entry.clip, reference)){
-                    humanoidClip = PoseRigProvider::forModelFile(project, project->resolveAssetPath(fs::u8path(reference.model)).lexically_normal())->overrides.isHumanoid();
+                    humanoidClip = PoseRigProvider::forModelFile(project, project->resolveAssetPath(jasperengine::editor::FileUtils::pathFromUtf8(reference.model)).lexically_normal())->overrides.isHumanoid();
                 }
             }
             auto flagRow = [&](const char* label, const char* field, bool value, const char* tooltip){
                 prefabRowProperty = prefix + field;
-                if (propertyHeader(label, -1, value, false, true)){
+                if (propertyHeader(label, -1, value, false, true, inspectorrow::need(inspectorrow::Field::Object))){
                     CommandHandle::get(project->getSelectedSceneId())->addCommandNoMerge(
                         new PropertyCmd<bool>(project, sceneProject->id, entity, cpType, prefix + field, false));
                 }
@@ -1316,7 +1318,7 @@ void editor::InspectorWindow::drawPlayerClipNameRow(ComponentType cpType, SceneP
     };
 
     prefabRowProperty = prefix + ".name";
-    if (propertyHeader("Name", -1, !entry.name.empty(), false, true)){
+    if (propertyHeader("Name", -1, !entry.name.empty(), false, true, inspectorrow::need(inspectorrow::Field::Object))){
         MultiPropertyCmd* multiCmd = nameCommand("");
         multiCmd->setNoMerge();
         CommandHandle::get(project->getSelectedSceneId())->addCommand(multiCmd);
@@ -1382,7 +1384,7 @@ void editor::InspectorWindow::drawPlayerDefaultClipRow(ComponentType cpType, Sce
     };
 
     prefabRowProperty = "defaultClip";
-    if (propertyHeader("Default Clip", -1, !defaultClip.empty() || mixedDefault)){
+    if (propertyHeader("Default Clip", -1, !defaultClip.empty() || mixedDefault, false, false, inspectorrow::need(inspectorrow::Field::Object))){
         setDefault("");
     }
 
@@ -1391,7 +1393,7 @@ void editor::InspectorWindow::drawPlayerDefaultClipRow(ComponentType cpType, Sce
     const std::string preview = mixedDefault ? std::string("---") :
                                 (defaultClip.empty() ? firstLabel : (known ? defaultClip : defaultClip + " (not in the list)"));
     if (!known && !mixedDefault) ImGui::PushStyleColor(ImGuiCol_Text, Theme::Colors::WarningText);
-    const bool open = ImGui::BeginCombo("##player_default_clip", preview.c_str());
+    const bool open = inspectorrow::beginCombo("##player_default_clip", preview);
     if (!known && !mixedDefault) ImGui::PopStyleColor();
     UIProbe::item("player.defaultClip");
     if (open){
@@ -1567,7 +1569,7 @@ void editor::InspectorWindow::drawAnimationPlayerBindings(SceneProject* scenePro
                     retargetError = conversion.error;
                 }
             }
-            if (!retargetError.empty()) ImGui::TextColored(warning, ICON_FA_TRIANGLE_EXCLAMATION " %s", retargetError.c_str());
+            if (!retargetError.empty()) inspectorrow::noteColored(warning, ICON_FA_TRIANGLE_EXCLAMATION " %s", retargetError.c_str());
             if (humanoidClip && (humanoidClip->isHumanoid() || retargetSource)){
                 if (!state.humanoidRig || state.humanoidRoot != entity || state.humanoidRevision != sceneProject->scene->hierarchyRevision() ||
                     state.humanoidPool != AnimationClipPool::revision()){
@@ -1577,7 +1579,7 @@ void editor::InspectorWindow::drawAnimationPlayerBindings(SceneProject* scenePro
                     state.humanoidPool = AnimationClipPool::revision();
                 }
                 if (!state.humanoidRig->target){
-                    ImGui::TextColored(warning, ICON_FA_TRIANGLE_EXCLAMATION " Humanoid clip, but not a humanoid: %s", state.humanoidRig->error.c_str());
+                    inspectorrow::noteColored(warning, ICON_FA_TRIANGLE_EXCLAMATION " Humanoid clip, but not a humanoid: %s", state.humanoidRig->error.c_str());
                     // the skinned model under the player (it may be a child of the player's GameObject)
                     const Entity model = state.humanoidRig->model;
                     ImGui::BeginDisabled(model == NULL_ENTITY);
@@ -1592,7 +1594,7 @@ void editor::InspectorWindow::drawAnimationPlayerBindings(SceneProject* scenePro
                     ImGui::TextColored(Theme::Colors::SubtleText, ICON_FA_PERSON " Humanoid on %s (human scale %.3f%s)",
                                        FileUtils::pathToUtf8(FileUtils::pathFromUtf8(state.humanoidRig->target->modelPath).filename()).c_str(), scale,
                                        source > 0.0f ? (", " + inspectorclips::formatRatio(scale / source) + "x the source's").c_str() : "");
-                    for (const std::string& line : binding.folded) ImGui::TextColored(Theme::Colors::SubtleText, "%s", line.c_str());
+                    for (const std::string& line : binding.folded) inspectorrow::noteColored(Theme::Colors::SubtleText, "%s", line.c_str());
                     if (!binding.missingOnTarget.empty()){
                         std::string list;
                         for (const std::string& bone : binding.missingOnTarget) list += (list.empty() ? "" : ", ") + bone;
@@ -1714,11 +1716,25 @@ bool editor::InspectorWindow::drawInspectedAsset(){
         vfxedit::drawVfxAssetPage(project, asset);
         return true;
     }
+    // a .preset: its component and properties (InspectorPresets.cpp)
+    if (Util::isPresetFile(file)){
+        std::error_code ec;
+        if (!fs::is_regular_file(asset, ec)) return false;
+        drawPresetAsset(asset);
+        return true;
+    }
     // a .fogprofile: its fields and users (InspectorFogProfiles.cpp)
     if (Util::isFogProfileFile(file)){
         std::error_code ec;
         if (!fs::is_regular_file(asset, ec)) return false;
         drawFogProfileAsset(asset);
+        return true;
+    }
+    // a .postprofile: its fields and users (InspectorPostProcessingVolumes.cpp)
+    if (Util::isPostProcessingProfileFile(file)){
+        std::error_code ec;
+        if (!fs::is_regular_file(asset, ec)) return false;
+        drawPostProcessingProfileAsset(asset);
         return true;
     }
     // a .shake: its own view (InspectorWindowCamera.cpp)
@@ -1785,7 +1801,7 @@ bool editor::InspectorWindow::drawInspectedAsset(){
             ? "Compiled into the Play library and every export. Lua calls its JASPERENGINE_NATIVE_PLUGIN by name: Native.call(\"Name\", \"method\", ...)."
             : "Built into that platform's export only (editor Play answers with the plugin's Lua mock in native_mocks). "
               "Lua calls it by class or object name: Native.call(\"Name\", \"method\", ...).");
-        ImGui::TextDisabled("Edit it in the code editor or your IDE; Project Settings > Native Plugins lists the SDK settings. "
+        inspectorrow::noteDisabled("Edit it in the code editor or your IDE; Project Settings > Native Plugins lists the SDK settings. "
                             "Guide: jasper://docs/native-bridge.");
         ImGui::PopTextWrapPos();
         return true;
@@ -1819,6 +1835,8 @@ bool editor::InspectorWindow::drawInspectedAsset(){
         return true;
     }
     if (!modelClipsOf(project, state, state.relative).empty()){
+        // (the importer's page names the file in its own title)
+        drawAssetHeader(ICON_FA_CUBE, asset, "Model");
         drawModelClipsAsset(asset, state.relative);
         return true;
     }
@@ -1834,13 +1852,13 @@ void editor::InspectorWindow::drawAudioMixerAsset(const fs::path& asset){
         ImGui::TextWrapped("Does not read: %s", error.c_str());
         return;
     }
-    const bool projectMixer = project->getAudioMixerFile() == asset.lexically_normal();
+    const bool projectMixer = project->settings().getAudioMixerFile() == asset.lexically_normal();
     if (projectMixer){
         textfit::wrappedDisabled("The project's mixer (Project Settings > Audio)");
     } else if (ImGui::Button("Use as Project Mixer")){
-        AudioSettings after = project->getAudioSettings();
+        AudioSettings after = project->settings().getAudioSettings();
         after.mixer = project->normalizeToAssetsRelative(asset).generic_string();
-        auto* command = new AudioSettingsCmd(project, project->getAudioSettings(), after);
+        auto* command = new AudioSettingsCmd(project, project->settings().getAudioSettings(), after);
         command->setNoMerge();
         project->getProjectCommandHistory()->addCommand(command);
     }
@@ -1913,7 +1931,6 @@ void editor::InspectorWindow::drawClipAsset(const fs::path& asset, const std::st
 
 void editor::InspectorWindow::drawModelClipsAsset(const fs::path& asset, const std::string& model){
     InspectorClipState& state = clipState();
-    drawAssetHeader(ICON_FA_CUBE, asset, "Model");
     const std::vector<anim::ModelClipInfo> clips = modelClipsOf(project, state, model);
 
     // the clip list with its import settings (S77 R48); the first selected clip shows below
@@ -2023,7 +2040,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
         ImGui::SetItemTooltip("A humanoid clip (rotations relative to the neutral pose) that plays on any humanoid character");
         ImGui::EndDisabled();
     }else{
-        ImGui::TextColored(Theme::Colors::PrefabText, ICON_FA_PERSON " Humanoid clip%s%s", data.humanoid.sourceModel.empty() ? "" : " (made on ",
+        inspectorrow::noteColored(Theme::Colors::PrefabText, ICON_FA_PERSON " Humanoid clip%s%s", data.humanoid.sourceModel.empty() ? "" : " (made on ",
                            data.humanoid.sourceModel.empty() ? "" : (data.humanoid.sourceModel + ")").c_str());
     }
     // Reduce Keys...: the dialog measures; nothing changes until it writes
@@ -2037,7 +2054,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     ImGui::SetItemTooltip("Remove keys a skeleton does not need, with the error it causes measured. The preview writes nothing");
     ImGui::EndDisabled();
     if (readOnly){
-        ImGui::TextDisabled(ICON_FA_LOCK " Read-only: a clip of %s", data.source.path.empty() ? "a model" : data.source.path.c_str());
+        inspectorrow::noteDisabled(ICON_FA_LOCK " Read-only: a clip of %s", data.source.path.empty() ? "a model" : data.source.path.c_str());
     }
 
     ImGui::SeparatorText("Settings");
@@ -2047,7 +2064,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
 
     // Frame Rate (Unity's Sample Rate, whole frames): the window's frame grid; key times stay in
     // seconds. Committed once when the drag or the typed value ends.
-    propertyHeader("Frame Rate");
+    propertyHeader("Frame Rate", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Slider));
     int frameRate = state.editingFrameRate ? state.pendingFrameRate : (int)std::lround(data.frameRate);
     if (ImGui::DragInt("##clip_frame_rate", &frameRate, 0.2f, 1, 240, "%d fps", ImGuiSliderFlags_AlwaysClamp)){
         state.editingFrameRate = true;
@@ -2064,8 +2081,8 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     UIProbe::item("clipAsset.frameRate");
     ImGui::SetItemTooltip("Samples per second of the Animation window's frame grid (key times are kept in seconds)");
 
-    propertyHeader("Wrap Mode");
-    if (ImGui::BeginCombo("##clip_wrap_mode", inspectorclips::wrapLabel(data.wrap))){
+    propertyHeader("Wrap Mode", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
+    if (inspectorrow::beginCombo("##clip_wrap_mode", inspectorclips::wrapLabel(data.wrap))){
         for (ClipWrapMode wrap : {ClipWrapMode::Once, ClipWrapMode::Loop, ClipWrapMode::PingPong, ClipWrapMode::ClampForever}){
             if (ImGui::Selectable(inspectorclips::wrapLabel(wrap), wrap == data.wrap) && wrap != data.wrap){
                 ClipData newData = data;
@@ -2078,7 +2095,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     ImGui::SetItemTooltip("How the clip wraps when a player entry's wrap is Default");
 
     // Length: automatic (the last key or event) or explicit (at least one frame)
-    propertyHeader("Length");
+    propertyHeader("Length", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
     bool automatic = !data.hasExplicitLength();
     if (ImGui::Checkbox("Auto##clip_length_auto", &automatic)){
         ClipData newData = data;
@@ -2110,7 +2127,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     }
 
     // Preview Model: what a target-less Animation window previews the clip on (a model or prefab)
-    propertyHeader("Preview Model");
+    propertyHeader("Preview Model", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
     {
         const float clearWidth = iconButtonWidth(ICON_FA_XMARK);
         const float pickWidth = iconButtonWidth(ICON_FA_FOLDER_OPEN);
@@ -2160,7 +2177,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     // Root Motion (Unity's clip import names): the block a .anim keeps for the Animator and the
     // Animation Player. Each edit is one project undo step through document.commit; a model's
     // clip reads as it is
-    if (ImGui::CollapsingHeader("Root Motion##clip_asset_root_motion")){
+    if (Theme::foldoutHeader("Root Motion##clip_asset_root_motion")){
         const anim::ClipRootMotion rootMotion = anim::readClipRootMotion(data.unknownKeys);
         auto commitRootMotion = [&](const anim::ClipRootMotion& changed, const std::string& undoName){
             ClipData newData = data;
@@ -2174,7 +2191,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
         ImGui::BeginDisabled(readOnly);
         // a humanoid clip's root is its hips
         if (!data.isHumanoid()){
-            propertyHeader("Root Motion Node");
+            propertyHeader("Root Motion Node", -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
             char bone[256];
             std::snprintf(bone, sizeof(bone), "%s", rootMotion.bone.c_str());
             ImGui::SetNextItemWidth(-1);
@@ -2187,7 +2204,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
         }
         const inspectorclips::RootTransformEdit edit = inspectorclips::drawRootTransformRows(
             rootMotion, inspectorclips::RootTransformMixed(), "clip_root", [&](const char* label, const char* tooltip){
-                propertyHeader(label);
+                propertyHeader(label, -1, false, false, false, inspectorrow::need(inspectorrow::Field::Object));
                 (void)tooltip;
             });
         if (edit.changed()) commitRootMotion(edit.value, edit.undoName);
@@ -2244,7 +2261,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(inspectorclips::formatSeconds(event.time).c_str());
             ImGui::TableNextColumn();
-            ImGui::Text("%s(%s)", event.function.c_str(), inspectorclips::eventArgsText(event.args).c_str());
+            textfit::text((event.function + "(" + inspectorclips::eventArgsText(event.args) + ")").c_str());
         }
         ImGui::EndTable();
     }
@@ -2255,7 +2272,7 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
     size_t prefabUsers = 0;
     for (const ClipUser& user : users) prefabUsers += user.prefabAsset ? 1 : 0;
     ImGui::SeparatorText("Users");
-    ImGui::TextUnformatted(inspectorclips::usersText(users.size() - prefabUsers, prefabUsers).c_str());
+    textfit::wrappedColored(ImGui::GetStyleColorVec4(ImGuiCol_Text), inspectorclips::usersText(users.size() - prefabUsers, prefabUsers).c_str());
     ImGui::Indent();
     size_t listed = 0;
     for (const ClipUser& user : users){
@@ -2265,7 +2282,8 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
         }
         ImGui::PushID((int)listed);
         if (user.prefabAsset){
-            ImGui::BulletText("%s (prefab asset), clip %zu", fs::path(user.prefabPath).filename().string().c_str(), user.entry);
+            ImGui::Bullet();
+            textfit::text((fs::path(user.prefabPath).filename().string() + " (prefab asset), clip " + std::to_string(user.entry)).c_str());
             ImGui::PopID();
             continue;
         }
@@ -2283,14 +2301,16 @@ void editor::InspectorWindow::drawClipDocument(AnimationClipDocument& document, 
                                  (stateName.empty() ? std::string() : " (" + stateName + ")");
         ImGui::Bullet();
         if (userScene && userScene->id == project->getSelectedSceneId() && userScene->scene->isEntityCreated(user.entity)){
-            if (ImGui::Selectable(text.c_str())){
+            // cut to the panel, the whole of it in the tooltip
+            const std::string shownText = textfit::line(text, ImGui::GetContentRegionAvail().x) + "##clip_user";
+            if (ImGui::Selectable(shownText.c_str())){
                 project->replaceSelectedEntities(user.sceneId, {user.entity});
                 project->setSelectedSceneForProperties(user.sceneId);
                 project->clearInspectedAsset();
             }
-            ImGui::SetItemTooltip("Select the GameObject");
+            ImGui::SetItemTooltip("%s\nSelect the GameObject", text.c_str());
         }else{
-            ImGui::TextUnformatted(text.c_str());
+            textfit::text(text.c_str());
         }
         ImGui::PopID();
     }
@@ -2406,7 +2426,7 @@ void editor::InspectorWindow::drawModelClipRows(ComponentType cpType, SceneProje
     beginTable(cpType, getLabelSize("Animation 00"), "model_clips");
     for (const anim::ModelClipInfo& info : rest){
         ImGui::PushID(info.index);
-        propertyHeader(info.name, -1, false, false);
+        propertyHeader(info.name, -1, false, false, false, responsive::em(4.0f) + buttons);
         // the value cell: the length, the buttons right-aligned
         const float cellStartX = ImGui::GetCursorPosX();
         const float cellWidth = ImGui::GetContentRegionAvail().x;

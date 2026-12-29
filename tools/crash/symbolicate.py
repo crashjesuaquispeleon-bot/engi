@@ -48,6 +48,8 @@ from pathlib import Path
 
 FRAME = re.compile(r"^#(?P<index>\d+)\s+(?P<module>\S+?)\+0x(?P<offset>[0-9a-fA-F]+)(?:\s+\[(?P<symbol>.*)\])?\s*$")
 WASM_FRAME = re.compile(r"wasm-function\[(?P<index>\d+)\]")
+# "--- thread <tid> <name> (state <S>)[: <why it has no frames>]" (the name may hold spaces)
+THREAD_HEADER = re.compile(r"^--- thread (?P<tid>\d+) (?P<name>.*?) \(state (?P<state>\S+)\)(?:: (?P<note>.*))?$")
 # /proc/self/maps: start-end perms offset dev inode path
 MAPS_LINE = re.compile(r"^[0-9a-fA-F]+-[0-9a-fA-F]+\s+\S+\s+[0-9a-fA-F]+\s+\S+\s+\d+\s+(?P<path>/.+)$")
 
@@ -368,6 +370,9 @@ def main_module(text: str) -> str:
 def report_frames(text: str) -> list[dict]:
     frames = []
     for line in text.splitlines():
+        # the other threads' stacks after "threads:" are not the crash's (CrashGroups stops there too)
+        if line.startswith("threads:"):
+            break
         match = FRAME.match(line.strip())
         if match:
             frames.append({"index": int(match.group("index")), "module": match.group("module"),
@@ -835,11 +840,24 @@ def main() -> int:
     symbol_map = read_symbol_map(args.symbol_map) if args.symbol_map else {}
     known = module_paths(text)
     frames = []
+    # the other threads (Linux reports, after "threads:"): a header line each, its frames, and a
+    # "syscall:" line for a thread that was not asked
+    threads: list[dict] = []
     for line in text.splitlines():
+        if line.startswith("--- thread "):
+            header = THREAD_HEADER.match(line)
+            threads.append({"header": line.strip(), "tid": int(header.group("tid")) if header else 0,
+                            "name": header.group("name") if header else "", "note": (header.group("note") or "") if header else "",
+                            "syscall": "", "frames": []})
+            continue
+        if threads and line.startswith("syscall: "):
+            threads[-1]["syscall"] = line[len("syscall: "):].strip()
+            continue
         match = FRAME.match(line.strip())
         if match:
-            frames.append({"index": int(match.group("index")), "module": match.group("module"),
-                           "offset": int(match.group("offset"), 16), "symbol": match.group("symbol") or "", "line": line.strip()})
+            frame = {"index": int(match.group("index")), "module": match.group("module"),
+                     "offset": int(match.group("offset"), 16), "symbol": match.group("symbol") or "", "line": line.strip()}
+            (threads[-1]["frames"] if threads else frames).append(frame)
             continue
         wasm = WASM_FRAME.search(line)
         if wasm and symbol_map:
@@ -848,16 +866,20 @@ def main() -> int:
                            "line": line.strip(), "resolved": symbol_map.get(index, "")})
 
     maps = mappings(text)
-    for frame in frames:
+    every = frames + [frame for thread in threads for frame in thread["frames"]]
+    for frame in every:
         if frame["module"] == "module?":
             found = resolve_unknown(frame["offset"], maps)
             if found:
                 path, offset = found
                 known.setdefault(os.path.basename(path), path)
                 frame["module"], frame["offset"] = os.path.basename(path), offset
+                # shown even when the module is not here to name the frame (a driver of the
+                # machine the report came from): where the frame is, not "module?"
+                frame["line"] += f"  ({frame['module']}+0x{offset:x})"
 
     by_module: dict[str, list[dict]] = {}
-    for frame in frames:
+    for frame in every:
         if frame["module"] not in ("wasm", "module?"):
             by_module.setdefault(frame["module"], []).append(frame)
     for name, group in by_module.items():
@@ -868,17 +890,31 @@ def main() -> int:
             continue
         # a return address points after its call: one byte back is inside it
         addresses = [f["offset"] - (1 if f["index"] > 0 and f["offset"] > 0 else 0) for f in group]
+        # the path the report lists, found on this machine (not given by --binary-dir or --symbols):
+        # a system library there may be another build than the report's, its names then wrong
+        unverified = name in known and module == Path(known[name]) and not any(
+            module.parent == Path(d) for d in args.binary_dir)
         for frame, resolved in zip(group, symbolize(module, addresses)):
-            frame["resolved"] = resolved
+            frame["resolved"] = resolved + (f"  [this machine's {module}: maybe not the report's]" if resolved and unverified else "")
 
     named = sum(1 for f in frames if f.get("resolved"))
     if args.json:
-        print(json.dumps({"report": str(report_file), "platform": platform, "build_id": build_id, "frames": frames}, indent=2))
+        print(json.dumps({"report": str(report_file), "platform": platform, "build_id": build_id, "frames": frames,
+                          "threads": threads}, indent=2))
     else:
         print(f"{report_file} ({platform}, build {build_id or 'none'}): {named} of {len(frames)} frames named")
         for frame in frames:
             resolved = frame.get("resolved") or frame["symbol"] or "?"
             print(f"  {frame['line']}  =>  {resolved}")
+        if threads:
+            print(f"the other threads ({len(threads)}):")
+        for thread in threads:
+            print(f"  {thread['header']}")
+            if thread["syscall"]:
+                print(f"    syscall: {thread['syscall']}")
+            for frame in thread["frames"]:
+                resolved = frame.get("resolved") or frame["symbol"] or "?"
+                print(f"    {frame['line']}  =>  {resolved}")
     return 0 if named > 0 else 1
 
 

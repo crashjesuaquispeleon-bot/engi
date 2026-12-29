@@ -91,13 +91,18 @@ namespace jasperengine{
         // the capsule of a size at a scale; null when the size is not valid
         JPH::RefConst<JPH::Shape> makeShape(float height, float radius, const Vector3& scale) const;
         Vector3 worldScale(Entity entity) const;
-        // a move of a displacement over dt, with the stairs and the floor; the move's flags
-        int moveBy(Runtime& runtime, CharacterControllerComponent& controller, const Vector3& motion, float dt, bool reportHits);
+        // a move of a displacement over dt, with the stairs and the floor (kinematic: along it
+        // only, sliding on what it touches); the move's flags
+        int moveBy(Runtime& runtime, CharacterControllerComponent& controller, const Vector3& motion, float dt, bool reportHits,
+                   bool kinematic = false);
+        int moveScripted(Entity entity, const Vector3& motion, Vector3* remaining, bool kinematic);
         void readGroundState(Runtime& runtime, CharacterControllerComponent& controller);
         // after the step: out of the way of the kinematic bodies that moved into it (pushedByKinematics)
         void pushOutOfKinematics(Runtime& runtime, CharacterControllerComponent& controller, float dt);
         void writeTransform(Runtime& runtime, const Vector3& worldPosition, float yawDelta);
         void deliverHits(Entity entity, const Vector3& motion);
+        // R17: the move by externalVelocity after the world step
+        void moveExternal(Runtime& runtime, CharacterControllerComponent& controller, float dt);
         float moveDelta() const;
 
     public:
@@ -115,7 +120,11 @@ namespace jasperengine{
         void postStep(float dt);
         size_t count() const { return runtimes.size(); }
 
-        int move(Entity entity, const Vector3& motion);
+        // remaining: the part of motion the move did not make (what blocked it)
+        int move(Entity entity, const Vector3& motion, Vector3* remaining = nullptr);
+        // a scripted path (a mantle, a ladder, a cutscene): no step-up, floor stick, steep-slope
+        // stop, gravity or minMoveDistance; it still collides, slides, pushes and reports hits
+        int moveKinematic(Entity entity, const Vector3& motion, Vector3* remaining = nullptr);
         bool simpleMove(Entity entity, const Vector3& speed);
         bool trySetSize(Entity entity, float height, float radius, const Vector3& center);
         void setRootMotion(Entity entity, const Vector3& worldVelocity, float yawRate);
@@ -128,6 +137,10 @@ namespace jasperengine{
         void clear();
 
         bool isInnerBody(const JPH::BodyID& body) const;
+        // The colliders the controller's capsule touches or comes within `grow` of, triggers
+        // included, as (body GameObject, combined collider index) (docs/specs/physics-gameplay-volumes.md
+        // R7, R16); false without a character
+        bool overlaps(Entity entity, float grow, std::vector<std::pair<Entity, int>>& out);
         // the controller entity of a character (the CharacterVsCharacter contacts)
         static Entity entityOf(const JPH::CharacterVirtual* character);
     };

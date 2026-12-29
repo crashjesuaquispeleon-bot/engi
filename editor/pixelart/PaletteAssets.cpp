@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "PaletteAssets.h"
+#include "io/watch/FileWatcher.h"
 
 #include "Project.h"
 #include "pixelart/BuiltinPalettes.h"
 #include "util/FileUtils.h"
 #include "asset/ExcludedFolders.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <fstream>
@@ -57,8 +59,8 @@ std::vector<ProjectPalette> listProjectPalettes(const Project& project) {
     for (fs::recursive_directory_iterator it(assets, fs::directory_options::skip_permission_denied, error), end; it != end; it.increment(error)) {
         if (error) break;
         const fs::path& file = it->path();
-        // hidden folders (.git, editor caches) hold no project palettes
-        if (it->is_directory(error) && ((!file.filename().empty() && file.filename().string()[0] == '.') || ExcludedFolders::isExcluded(file))) {
+        // hidden folders (.git, editor caches), build trees and node_modules hold no project palettes
+        if (it->is_directory(error) && (watch::isExcludedName(FileUtils::pathToUtf8(file.filename())) || ExcludedFolders::isExcluded(file))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -89,7 +91,7 @@ std::string builtinCopyPath(const Project& project, const std::string& id) {
 }
 
 std::string defaultPalettePath(const Project& project) {
-    return FileUtils::pathToGenericUtf8(project.getDefaultPalette());
+    return FileUtils::pathToGenericUtf8(project.settings().getDefaultPalette());
 }
 
 ResolvedPalette resolvePaletteName(const Project& project, const std::string& given, bool allowBareBuiltin) {

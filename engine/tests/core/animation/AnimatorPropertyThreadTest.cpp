@@ -18,7 +18,9 @@
 #include "component/MeshComponent.h"
 #include "component/ScriptComponent.h"
 #include "component/SpriteComponent.h"
+#include "component/TextMeshComponent.h"
 #include "jobs/JobSystem.h"
+#include "jobs/detail/Scheduler.h"
 #include "script/LuaBinding.h"
 #include "script/ScriptRuntime.h"
 
@@ -26,6 +28,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -64,7 +67,19 @@ namespace {
         size_t main(WriteKind kind) const{ return onMain[kind].load(std::memory_order_relaxed); }
         size_t workers(WriteKind kind) const{ return onWorkers[kind].load(std::memory_order_relaxed); }
 
+        // While held, the main thread's write of `kind` waits until a worker made one: the wave's
+        // other chunks stay open for a helper however late its worker wakes. Polled, not a
+        // condition variable, for the same reason as the record.
+        void holdMainUntilAWorker(WriteKind kind){ held.store((int)kind, std::memory_order_relaxed); }
+        void release(){ held.store(-1, std::memory_order_relaxed); }
+        void waitIfHeld(WriteKind kind){
+            if (held.load(std::memory_order_relaxed) != (int)kind || std::this_thread::get_id() != mainThread) return;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (workers(kind) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        }
+
     private:
+        std::atomic<int> held{-1};
         std::thread::id mainThread;
         std::array<std::atomic<size_t>, WriteKindCount> onMain{};
         std::array<std::atomic<size_t>, WriteKindCount> onWorkers{};
@@ -79,11 +94,14 @@ namespace {
         static inline bool (*original)(Scene*, Entity, const PropertyParams&, const float*) = nullptr;
         static bool write(Scene* scene, Entity entity, const PropertyParams& params, const float* in){
             threadLog.record(Kind);
+            threadLog.waitIfHeld(Kind);
             return original(scene, entity, params, in);
         }
-        static void install(AnimatorInstance& instance, const char* component){
+        // every row of `component`, or only its `name` row
+        static void install(AnimatorInstance& instance, const char* component, const char* name = nullptr){
             for (RigProperty& property : instance.rig.properties){
                 if (!property.binding.entry || std::strcmp(property.binding.entry->component, component) != 0) continue;
+                if (name && std::strcmp(property.binding.entry->property, name) != 0) continue;
                 if (property.binding.entry != &row){
                     row = *property.binding.entry;
                     original = row.write;
@@ -241,11 +259,20 @@ namespace {
             }
         }
 
-        // frames until a worker wrote a plain row: proves the wave was parallel (a busy host may
-        // leave the first frames' chunks to the main thread)
+        // One frame with a worker in the wave: proves the wave was parallel. Counting frames does
+        // not: a frame takes microseconds, the main thread claims every chunk while a worker of a
+        // busy host still sleeps, and once a lane holds its cap of helpers no worker started, the
+        // wave publishes none and runs serial. So the frame starts once every helper published
+        // earlier has started, and the main thread's plain rows hold until a worker wrote one.
         void stepUntilAWorkerRan(){
-            for (int frame = 0; frame < 6000 && threadLog.workers(PlainRow) == 0; frame++) step(kAnimatorPropertyThreadDt);
-            ASSERT_GT(threadLog.workers(PlainRow), 0u) << "no plain row ran on a worker: this run says nothing about threads";
+            const std::atomic<uint32_t>& unstarted = jobs::system().getScheduler()->unstartedHelpers[(size_t)jobs::Lane::Normal];
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (unstarted.load(std::memory_order_relaxed) != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            ASSERT_EQ(unstarted.load(std::memory_order_relaxed), 0u) << "the wave's helpers of earlier frames did not start in 30 s";
+            threadLog.holdMainUntilAWorker(PlainRow);
+            step(kAnimatorPropertyThreadDt);
+            threadLog.release();
+            ASSERT_GT(threadLog.workers(PlainRow), 0u) << "no plain row ran on a worker in 30 s: this run says nothing about threads";
         }
     };
 
@@ -354,6 +381,35 @@ TEST_F(AnimatorPropertyThread, SpriteFramesAreWrittenOnTheMainThread){
     stepUntilAWorkerRan();
     EXPECT_GT(threadLog.main(WatchedRow), 0u);
     EXPECT_EQ(threadLog.workers(WatchedRow), 0u) << "a sprite frame written from a worker";
+}
+
+// S107 R23: a Text Mesh's Receive Fog picks a shader variant, so it waits for the main thread;
+// its Pixels Per Unit only stores a value UISystem reads, so it stays in the wave
+TEST_F(AnimatorPropertyThread, TextMeshReceiveFogIsWrittenOnTheMainThread){
+    if (jobs::system().getWorkerCount() == 0) GTEST_SKIP() << "no workers on this machine: the wave is serial";
+    ClipData data = slide("Hips", 1.0f);
+    data.tracks.push_back(animatorPropertyThreadPropertyTrack("Lamp", "light", "intensity", {key(0, {1}), key(1, {3})}));
+    data.tracks.push_back(animatorPropertyThreadPropertyTrack("Lamp", "textmesh", "receiveFog", toggling()));
+    data.tracks.push_back(animatorPropertyThreadPropertyTrack("Lamp", "textmesh", "pixelsPerUnit", {key(0, {100}), key(1, {50})}));
+    buildCharacters(controllerFile("c", animatorPropertyThreadOneState(clip("rows", data))));
+    std::vector<Entity> signs;
+    for (Entity character : characters){
+        for (Entity child : getChildren(&scene, character)){
+            if (scene.getEntityName(child) != "Lamp") continue;
+            scene.addComponent<TextMeshComponent>(child, TextMeshComponent());
+            signs.push_back(child);
+        }
+    }
+    step(0.0);
+    recordRows();
+    for (Entity character : characters) RecordedRow<WatchedRow>::install(instance(character), "textmesh", "receiveFog");
+    threadLog.reset();
+    step(kAnimatorPropertyThreadDt, 240);
+    stepUntilAWorkerRan();
+    EXPECT_GE(threadLog.main(WatchedRow), (size_t)(12 * kAnimatorPropertyThreadCharacters)) << "the toggles were written";
+    EXPECT_EQ(threadLog.workers(WatchedRow), 0u) << "a Text Mesh's Receive Fog written from a worker";
+    ASSERT_EQ(signs.size(), characters.size());
+    EXPECT_LT(scene.getComponent<TextMeshComponent>(signs.front()).pixelsPerUnit, 100.0f) << "Pixels Per Unit played too";
 }
 
 // The values do not depend on the workers, the shared row included
@@ -583,6 +639,10 @@ TEST(AnimatorPropertyThreadRows, RowsThatReachSharedStateAreNotWorkerSafe){
     EXPECT_TRUE(workerSafe("mesh", "submeshes[0].material.baseColorFactor"));
     EXPECT_TRUE(workerSafe("canvasgroup", "alpha"));
     EXPECT_TRUE(workerSafe("rigidbody", "enabled")) << "the flag only: physics applies it on its step";
+    EXPECT_FALSE(workerSafe("textmesh", "receiveFog")) << "a shader variant";
+    EXPECT_TRUE(workerSafe("textmesh", "pixelsPerUnit")) << "UISystem reads it on the main thread";
+    EXPECT_TRUE(workerSafe("textmesh", "width"));
+    EXPECT_TRUE(workerSafe("textmesh", "sortPriority"));
     PropertyRef ref;
     ASSERT_TRUE(parsePropertyRef("script:Torch", "glow", ref));
     EXPECT_FALSE(ref.deferred) << "a field runs no callback, and still has no row to run on a worker";
@@ -623,7 +683,7 @@ TEST_F(AnimatorPropertyThread, WaitingRowsAllocateNothing){
     // job system's slab pool, whose worker caches fill over a varying number of frames (traced:
     // jobs::detail::acquireSlab in runParallelFor, 1 or 20 allocations in 6 of 100 runs). R9's parallel
     // zero is Crowd200's (je-bench-anim --count-allocs)
-    testsupport::AllocationCountScope scope;
+    testsupport::ThreadAllocationCount scope;
     step(kAnimatorPropertyThreadDt, 600);
     EXPECT_EQ(scope.count(), 0u);
 }

@@ -357,6 +357,31 @@ void Mesh::setTexture(Framebuffer* framebuffer){
     writeMainTexture(scene, getTargetMeshes(), [framebuffer](Texture& texture) { texture.setFramebuffer(framebuffer); });
 }
 
+void Mesh::setTexture(const Texture& texture){
+    writeMainTexture(scene, getTargetMeshes(), [&texture](Texture& shown) {
+        shown = texture;
+        // a Sprite fixes the alpha border of a file it shows (AUTO), which is another pool entry
+        // of the file. A texture whose pixels a script writes (loaded Read/Write) is pinned, so it
+        // shows those pixels; any other file goes to the fixed entry as before (old content draws
+        // the same, and nothing is loaded here)
+        if (shown.getAlphaBorder() == TextureAlphaBorder::AUTO && texture.hasWritablePixels())
+            shown.setAlphaBorder(texture.isAlphaBorderFixed() ? TextureAlphaBorder::FIX : TextureAlphaBorder::KEEP);
+    });
+}
+
+Texture Mesh::getTexture() const{
+    const MeshTarget target = getFirstMesh();
+    const Submesh& submesh = target.mesh->submeshes[0];
+    const std::string main = mainTextureOf(scene, *target.mesh, submesh);
+    if (main.empty())
+        return submesh.material.baseColorTexture;
+    for (const auto& entry : submesh.material.shaderTextures){
+        if (entry.first == main)
+            return entry.second;
+    }
+    return Texture();
+}
+
 namespace {
     // as the editor's change of material.normalTexture (needUpdateTexture), and a reload when the
     // submesh gains or loses its normal map: the shader variant samples one or not (HAS_NORMAL_MAP)
@@ -391,7 +416,10 @@ namespace {
 
     // the editor's material comparison: the shader, its features, its render state and which
     // custom textures it has are baked when the mesh loads; parameters only rewrite the uniform blocks
-    void applySubmeshMaterial(Scene* scene, Entity entity, MeshComponent& mesh, unsigned int submesh, const Material& material){
+    void applySubmeshMaterial(Scene* scene, Entity entity, MeshComponent& mesh, unsigned int submesh, const Material& given){
+        // a .material asset's (Material.load) on a Sprite or Tilemap keeps the renderer's texture (#978)
+        Material material = given;
+        MeshSystem::keepRendererTexture(scene, entity, submeshAt(mesh, submesh).material, material);
         if (submeshAt(mesh, submesh).material == material)
             return;
         const Material& current = submeshAt(mesh, submesh).material;
@@ -749,9 +777,10 @@ unsigned int Mesh::getNumSubmeshes() const{
 }
 
 bool Mesh::setGeometry(const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, const std::vector<Vector2>& uvs,
-                       const std::vector<Vector4>& colors, const std::vector<uint32_t>& indices, bool dynamic, std::string& error){
+                       const std::vector<Vector4>& colors, const std::vector<uint32_t>& indices, bool dynamic, std::string& error,
+                       unsigned int reserveVertices, unsigned int reserveIndices){
     MeshComponent& mesh = getComponent<MeshComponent>();
-    if (!scene->getSystem<MeshSystem>()->createMesh(mesh, positions, normals, uvs, colors, indices, dynamic, error))
+    if (!scene->getSystem<MeshSystem>()->createMesh(mesh, positions, normals, uvs, colors, indices, dynamic, error, reserveVertices, reserveIndices))
         return false;
     scene->markChanged<MeshComponent>(entity);
     return true;
@@ -890,6 +919,17 @@ bool Mesh::isContributeBakedLighting() const{
 
 float Mesh::getLightmapScale() const{
     return getFirstMesh().mesh->lightmapScale;
+}
+
+void Mesh::setLightProbeUsage(LightProbeUsage usage){
+    for (const MeshTarget& target : getTargetMeshes()){
+        // (RenderSystem picks its lights and ambient again when it sees the change)
+        target.mesh->lightProbeUsage = usage;
+    }
+}
+
+LightProbeUsage Mesh::getLightProbeUsage() const{
+    return getFirstMesh().mesh->lightProbeUsage;
 }
 
 void Mesh::setRenderInReflectionProbes(bool renderInReflectionProbes){

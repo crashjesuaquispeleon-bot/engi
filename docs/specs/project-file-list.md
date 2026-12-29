@@ -26,9 +26,9 @@ It walks again, as before, whenever nothing vouches for the journal: no native w
 the project (off, polling, another root), a flush that timed out, a Rescan in the journal (an
 overflow, a restart), a `project.yaml` or `tests.yaml` below the root added or removed (they decide
 which folders the walk enters), the Excluded Folders changed, or a link met by the walk (its
-events come under another path). Folders the watcher leaves out by name that the walk enters
-(`node_modules`, `Trash`, a `Build`) are walked on every call. A thread other than the main one
-walks, as before.
+events come under another path). The walk leaves out what the watcher does (`watch::isExcludedName`:
+hidden names, `build` and `node_modules` as written, at any depth), so the journal covers every
+folder it lists. A thread other than the main one walks, as before.
 
 Each file has a serial, changed by every event about it: what reads a file keeps what it read
 while the serial is the same.
@@ -56,6 +56,13 @@ auto-sync reads (the watcher's journal, behind the same barrier); the auto-sync 
   scripts' prefab properties and C++ scripts) is kept by the file's size and time; the registry
   the keys read of it (linked `.material` files applied) by its serial and the serials of every
   `.material` file.
+- The instances the keys read of the build's Prefab Variants and prefabs holding others are kept
+  between saves (`Project::ShaderKeyPreviews`, #1456). All are made again when a file changed (scenes,
+  C++ sources and `project.yaml` aside: a preview reads the settings in memory, which count), a GUID
+  leads elsewhere (`AssetDatabase::getPlacesVersion`), or a prefab in memory changed, was undone, read
+  again or unloaded; one goes at once with its prefab, all with the project. None is kept where the
+  list cannot vouch for a file. A save asks the watcher once for all its shader keys
+  (`ProjectFileList::Hold`).
 
 ## 3. The cooked scenes
 
@@ -108,6 +115,8 @@ about a millisecond each. The asset database's walks run on workers.
   (the watcher stopped, a new index), and no walk was made.
 - `ProjectFileListShaderKeys.ClosedScenesReadTogetherAsOneByOne`: the closed scenes' keys read in
   one pass equal those read a scene per call.
+- `ShaderKeyPreviews.EachChangeOfWhatTheyAreMadeFromGivesTheListAFreshSaveDoes`: after each such
+  change the keys equal those of previews made afresh.
 - `ProjectCookPassTest.AScenePerFrameWritesWhatOneFrameDid`: the pass writes the files the script
   build's cook writes, the selected scene first; a cancelled pass's rest is cooked by the script
   build.

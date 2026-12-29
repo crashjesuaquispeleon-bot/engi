@@ -16,6 +16,7 @@
 #include "Engine.h"
 #include "Log.h"
 #include "component/ImageComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/Transform.h"
 #include "component/TerrainComponent.h"
 #include "pool/ShaderPool.h"
@@ -282,9 +283,10 @@ BatchBreak RenderSystem::meshBatchForm(Entity entity, Signature signature, MeshC
 #ifdef JE_VIEW_DRAW_MODES
     // the Scene view's LOD Level and Overdraw Draw Modes tint each object's material colour, which
     // a batch's vertex colours already carry (each drawn alone takes the tint); Vertex Color draws
-    // the mesh's own vertex colours, which a batch's replace
-    if ((rv().drawMode == ViewDrawMode::LOD_LEVEL || rv().drawMode == ViewDrawMode::OVERDRAW || rv().drawMode == ViewDrawMode::VERTEX_COLOR) &&
-            !isDrawModeExempt(entity))
+    // the mesh's own vertex colours, which a batch's replace; the material channel modes read each
+    // object's own material block
+    if ((rv().drawMode == ViewDrawMode::LOD_LEVEL || rv().drawMode == ViewDrawMode::OVERDRAW || rv().drawMode == ViewDrawMode::VERTEX_COLOR ||
+         isMaterialChannelDrawMode(rv().drawMode) || rv().drawMode == ViewDrawMode::RENDER_COST) && !isDrawModeExempt(entity))
         return BatchBreak::DISABLED;
 #endif
     if (signature.test(scene->getComponentId<InstancedMeshComponent>()) || mesh.spriteInstanced)
@@ -299,11 +301,12 @@ BatchBreak RenderSystem::meshBatchForm(Entity entity, Signature signature, MeshC
     Submesh& submesh = mesh.submeshes[0];
     if (submesh.vertexCount == 0 || !submesh.shader)
         return BatchBreak::INELIGIBLE_NOT_READY;
-    // the built-in Lit with only the scene's High Lit Quality (a "builtin:lit" reference of its
-    // own, the same per-object inputs) batches as the plain built-in shader does
-    static const uint32_t litQualityBit = MaterialPbr::getDefineBit(MaterialPbr::LIT_QUALITY_DEFINE);
+    // the built-in Lit with only what the scene gives it (its High Lit Quality, the volumetric fog's
+    // slices: a "builtin:lit" reference of its own, the same per-object inputs) batches as the plain
+    // built-in shader does
+    static const uint64_t sceneBits = MaterialPbr::getDefineBit(MaterialPbr::LIT_QUALITY_DEFINE) | MaterialPbr::getDefineBit(MaterialPbr::FOG_SLICES_DEFINE);
     const bool builtinLit = submesh.customShaderId == 0 ||
-        (submesh.litDefineBits == litQualityBit && submesh.material.shader.empty() && scene->getDefaultCustomShader(ShaderType::MESH).empty());
+        (submesh.litDefineBits != 0 && (submesh.litDefineBits & ~sceneBits) == 0 && submesh.material.shader.empty() && scene->getDefaultCustomShader(ShaderType::MESH).empty());
     // a @batchable library shader (S52 R20): its textures and custom values are in the key, its
     // instance= amounts and frame rect per vertex; one reading per-object engine data is not
     const ShaderManifest* manifest = submesh.manifest.get();
@@ -431,6 +434,8 @@ BatchBreak RenderSystem::getBatchEligibility(Entity entity){
         return BatchBreak::INELIGIBLE_GEOMETRY;
     if (signature.test(scene->getComponentId<MeshComponent>()))
         return meshBatchForm(entity, signature, scene->getComponent<MeshComponent>(entity), *transform, PIP_DEFAULT, false);
+    if (signature.test(scene->getComponentId<TextMeshComponent>()))
+        return BatchBreak::INELIGIBLE_TEXT_MESH;
     if (signature.test(scene->getComponentId<UIComponent>()))
         return uiBatchForm(scene->getComponent<UIComponent>(entity), nullptr, transform);
     return BatchBreak::INELIGIBLE_GEOMETRY;
@@ -977,6 +982,10 @@ bool RenderSystem::submitMesh(Entity entity, MeshComponent& mesh, Transform& tra
     if (!passPreCulled && batchPass.culls && mesh.worldAABB != AABB::ZERO && cullBatchRecord(*record))
         return true;
 
+    // the key names the textures bound now, so another palette is bound before it, as drawMesh does
+    // (a run's other items never reach drawMesh)
+    if (!submesh.libraryBindings.palettes.empty())
+        updateShaderPalettes(submesh.libraryBindings, submesh.render, &submesh.material.shaderPalettes.get());
     refreshSubmeshTextures(submesh, mesh.receiveLights, checkPBRFrabebufferUpdate(submesh.material));
 
     BatchKey key;
@@ -1434,7 +1443,7 @@ void RenderSystem::refreshSubmeshTextures(Submesh& submesh, bool receiveLights, 
         ShaderData& shaderData = submesh.shader.get()->shaderData;
         const TextureBindMark bindMark = markTextureBinding();
         if (loadPBRTextures(submesh.material, shaderData, submesh.render, receiveLights, drawnBaseColor(submesh)) &&
-                loadPbrExtTextures(submesh, shaderData, submesh.render) &&
+                loadPbrExtTextures(submesh, submesh.pbrMaps, shaderData, submesh.render) &&
                 bindShaderTextures(libraryBindings, submesh.render, drawnShaderTextures(submesh))){
             submesh.needUpdateTexture = false;
             submesh.needRebindTexture = false;

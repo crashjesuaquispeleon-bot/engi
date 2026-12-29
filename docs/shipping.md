@@ -2,6 +2,7 @@
 
 How a JasperEngine project becomes a game on every platform, and how a build becomes a release
 (docs/specs/S30-shipping.md). Agents: `jasper://docs/shipping` (docs/mcp/guide/shipping.md).
+Splitting a game into parts players download later: [content-bundles.md](content-bundles.md).
 
 ## Two ways to build
 
@@ -38,6 +39,18 @@ scripts (Player.cpp)"); its combo forces Auto, Prebuilt or Compile (`export.meth
 project.yaml). Both methods write the same `content-manifest.json` and `licenses/`, so releases
 treat them alike.
 
+A build holds the cooked scenes and prefabs, `game.json`, `content-manifest.json`, the assets and
+Lua that ship ([Asset Stripping](#what-ships-asset-stripping) decides), the shaders and
+`licenses/`: loose files beside the player, or one `content.jpak` with Project Settings > Player >
+Build > Pack Content (the web always packs). On Android they are the APK's assets, or the App
+Bundle's install-time `game_content` pack. A project with a bundle signing key ships its
+**content bundles** ([content-bundles.md](content-bundles.md)): the build holds `base` and the
+Include In Build bundles, each file once, with `bundles/index.json` and one `bundles/<name>.json`
+manifest per bundle; the files only a download-only bundle holds stay out, and the game mounts
+those bundles from files it downloads. Without a signing key, bundle definitions change nothing
+and every scene of Scenes In Build ships. With Protect Content the build's content is encrypted
+([Content protection](#content-protection)).
+
 A build replaces its output folder only once it is complete, by either method: it is made in
 `<folder>.staging-<pid>` and swapped in at the end, so a failed or cancelled build leaves the
 previous one as it was, and a file the new build does not write is gone.
@@ -50,6 +63,13 @@ unchanged project give the same bytes.
 
 The project's own CMake build (its `CMakeLists.txt` opened in an IDE) reads what the editor cooks
 into `.jasperengine/cooked/` whenever a scene is saved: `game.json`, `scenes/` and `prefabs/`.
+`save_scene` and the command line cook the scene as they save it. A save from the editor (Ctrl+S,
+File > Save) leaves the cook to the pass the editor runs over the next frames (the `cook_scenes`
+job), from the file the save wrote. Until the pass ends, a build started from the IDE can miss that
+scene. The pass waits while Play runs or an export is in progress, and holds a scene while a prefab
+it uses keeps changing; cancelling it leaves the scene out until the next pass or the session's end.
+A quit or a project switch cooks what is left, from the saved files, and a script build cooks what
+it needs itself.
 
 ## What a build checks
 
@@ -73,7 +93,16 @@ something missing.
   save; one that only Build Settings or the warm-up list still names is
   left out with `W-SHADER-FORK-MISSING`. Stop adds the variants of what scripts made during Play
   (also in scenes a load replaced) to the warm-up list (`ShaderWarmup.json`), so the build ships
-  them; it writes no scene file.
+  them; it writes no scene file. With **Runtime Shader Compilation** off, a Compile build or a source
+  export whose scripts can make or change what an object draws with (the Strip Engine Code reasons
+  below) warns `W-SCRIPT-SHADER-VARIANTS`, naming up to three places: such an object's variant ships
+  only when its scenes, Build Settings > Shaders or the warm-up list name it, else the game logs
+  "Missing shader" and does not draw it. Turn the setting on, add the variant under Shaders, or play
+  the scene that makes it and stop. The build cannot tell which variant a script makes, so the warning
+  stays while such scripts ship with the setting off. A prebuilt build keeps the compiler for them. In the editor a build first waits, up to 60 s, for the scenes it
+  draws to load (their objects name the variants they load with), then warns naming what is still
+  loading. The command line's `build` and `export` draw nothing and do not wait: an open scene's
+  variants come from its content, as a closed scene's do, which names the same set.
 - **A scene never saved**, or one with unsaved changes, ships as the editor holds it (`W-SCENE-UNSAVED`;
   Build Settings lists a never-saved one with a **Save...** button). A never-saved scene that is not
   open fails the build.
@@ -134,7 +163,8 @@ temporary folder and renamed into place whole, so a refused, failed or cancelled
 
 Visual Studio and Xcode are not installed by the editor; it checks them against a floor: an MSVC toolset of 14.44
 or newer (Visual Studio 2022 17.14), with Update Visual Studio or Install Visual Studio, and Xcode 26.1.1 or newer
-(a macOS game also takes the Command Line Tools of that version, Install Command Line Tools).
+for macOS (a macOS game also takes the Command Line Tools of that version, Install Command Line Tools) and Xcode 27.0
+or newer for iOS (the iOS 27 SDK App Store Connect requires from April 2027).
 
 Preferences > External Tools > Toolchains lists each with its state and Install. From a shell:
 
@@ -160,7 +190,7 @@ the installed ones, with Remove and Install from file.
 
 | Platform | Backends | Arch | What the build makes |
 |---|---|---|---|
-| Windows | d3d11, glcore, vulkan | x64 | `<Game>.exe` (its icon and version resource patched in), `content/` |
+| Windows | d3d11, glcore, vulkan | x64 | `<Game>.exe` (its icon and version resource patched in; signed with your certificate when [Code Signing](#signing-windows-builds) is on), `content/` |
 | Linux | glcore, gles3, vulkan | x64 | `<Game>` (executable), `<Game>.desktop`, the content |
 | macOS | metal, glcore | universal | `<Game>.app` (Info.plist, icon, signed when `codesign` or `rcodesign` is set up; warning `W-MAC-UNSIGNED` otherwise) |
 | Android | gles3 | universal (arm64-v8a, armeabi-v7a, x86_64; no 32-bit x86: an old project's x86 is dropped with a warning) | `<Game>.aab`, `<Game>-<abi>.apk` or `<Game>.apk`, signed |
@@ -179,7 +209,10 @@ jasperengine-editor players remove <id>
 An engine checkout builds its own runtimes: `tools/build.sh players` (Linux; `PLAYER_PLATFORM=web`
 and `PLAYER_PLATFORM=android` for those), into `build/players/`, or into the directory
 `PLAYERS_OUT` names (inside the checkout or outside it); point the editor at them with
-`JASPER_PLAYERS_DIR=build/players` or `--players-dir`. Windows runtimes are built on Windows with
+`JASPER_PLAYERS_DIR=build/players` or `--players-dir`. Such a directory holds each runtime as `<dir>/<id>/`
+(not the cache's `<version>/<id>/`): a `--players-dir` without the build's runtime fails the build, naming what it
+holds; a `JASPER_PLAYERS_DIR` without it is one place among the others, and the build warns `W-PLAYERS-DIR` with
+the runtime it used. Windows runtimes are built on Windows with
 Visual Studio (`tools/ci/players-windows.sh <backend> development`), macOS and iOS ones on a Mac with
 Xcode (`tools/ci/players-apple.sh <macos-metal|macos-glcore|ios> development`); a computer that cannot
 build a platform's runtime still writes its source project (`jasperengine-editor export --platform
@@ -190,9 +223,10 @@ format of that version (`contentFormatVersion`,
 major.minor). A newer minor only adds what an older player skips: the editor does not use a
 runtime of an older minor than it cooks ("reads content format ..., older than the ... this
 editor writes: update the player runtime") unless the player-mismatch option asks for it (warning
-W-PLAYER-MISMATCH, and publish verify refuses the build). A build's minor is what its content uses:
-a build without a Build Profile is 1.5, which every 1.5 runtime serves; a profile's build is 1.6,
-and an older runtime is refused for it even with the player-mismatch option. A player runs content of a newer minor
+W-PLAYER-MISMATCH, and publish verify refuses the build). Every build of this editor is content
+format 1.15, with or without a Build Profile: prefabs are known by their GUID (`prefabs/<guid>.jpfb`,
+`game.json` schema 2 lists them by GUID), which a runtime of 1.14 or older cannot read, so the editor
+never pairs a build with one, even with the player-mismatch option. A player runs content of a newer minor
 without what is newer, with one warning ("content ... was made by a newer editor; features newer
 than ... are skipped"), and refuses another major at start (exit 5).
 
@@ -214,7 +248,7 @@ variant holds its modules, or the archive's fingerprint is not this engine's.
 
 A toolchain that cannot link the library stops the build instead: Android needs NDK r28c, the web the
 editor's emsdk 6.0.10, Linux the pinned Clang toolchain, Windows Visual Studio 2022 17.14 or newer,
-macOS and iOS Xcode 26.1.1 or newer (a macOS game: or its Command Line Tools). The row offers the fix
+macOS Xcode 26.1.1 or newer (or its Command Line Tools), iOS Xcode 27.0 or newer. The row offers the fix
 (Install, Update Visual Studio, Install Command Line Tools) beside **Compile Locally**, the explicit
 choice to compile the engine with the tools you have.
 
@@ -247,14 +281,23 @@ navigation meshes. The build finds what the project reaches:
 - the runtime shader compiler: a script that can change what an object draws with (makes a mesh,
   a material or a light, changes a camera's target, the post-processing...), beyond what the
   build already cooks (moving, spawning prefabs, playing sounds and animations, physics, the
-  light capacity, shadow and lit quality are all cooked);
+  light capacity, shadow and lit quality are all cooked). HTTP requests and downloads, `Bundles`
+  and `SaveGame` are neutral; `Http.getTexture` and a response's `textureData` are not (a texture
+  put on a material can select another variant);
 - a dynamic access that can reach anything (`_G`, `_ENV`, `load`, `debug`, `package`, a
   `require` of a computed name), or C++ scripts: every module. Such a name as a table key or in
   its declaration (`{ load = true }`, `local debug = ...`) is no access; its later uses are.
+- content bundles (the `bundles` module: the bundle runtime, the protected content pack's reader,
+  signatures and the cipher): a bundle signing key or Protect Content. `full`, `ui`, `core`,
+  `lite3d-bundles` and `lite2d-bundles` carry it, `lite3d` and `lite2d` do not; without it every
+  `Bundles` call answers `not_available`.
 
 A prebuilt build then uses the smallest player variant with those modules: `full`, `ui` (no
-video), `core` (no HTML UI), `lite3d` (3D physics and navigation only) or `lite2d` (2D physics and
+video), `core` (no HTML UI), `lite3d-bundles` and `lite2d-bundles` (as the next two, with the
+`bundles` module), `lite3d` (3D physics and navigation only) or `lite2d` (2D physics and
 navigation only); a release runtime's id ends with the variant (`linux-x64-glcore-release-lite3d`).
+Measured (Linux glcore release, stripped): `core` 50,873,224 bytes, `lite3d-bundles` 38,722,456,
+`lite2d-bundles` 37,258,584, `lite3d` 38,020,584, `lite2d` 36,556,792.
 When a variant of fewer modules than the one it uses would fit but is not installed, the build
 warns `W-PLAYER-VARIANT` with the id to download. A Compile build leaves the same modules out of
 what it compiles (a source export and a project with C++ scripts keep every module their settings
@@ -263,9 +306,13 @@ missing), and so does the build before it ships.
 
 The Console, the CLI (`modules:`, `left_out:`, `module:` lines) and `build_project`
 (`modules`, `module_reasons`) say what was kept and why. A script that builds an engine name at
-runtime from pieces (`obj["get" .. "Rigidbody"]`) is the one use the build cannot see: turn
-**Project Settings > Player > Strip Engine Code** off for such a project (every module its
-settings allow ships).
+runtime from pieces (`obj["get" .. "Rigidbody"]`) is the one use the build cannot see: list the
+module it needs in **Project Settings > Player > Always Include Modules**
+(`player.always_include_modules`; the reason then reads "always included by the project's
+settings"), or turn **Strip Engine Code** off (every module its settings allow ships). A listed
+module that its own setting turns off (3D or 2D Physics, Runtime Shader Compilation, Navigation's
+Include in Builds) stays off, and the build warns `W-ALWAYS-INCLUDE-MODULE`, as it does for an id
+that names no module.
 
 ## The Build Report
 
@@ -335,9 +382,13 @@ jasperengine-editor build --project MyGame --platform web --json   # build_repor
   shipped before.
 - **Referenced Only** (new projects): what the build's scenes reference, followed through the
   prefabs, materials, shaders, models, UI documents and stylesheets, animation, particle and
-  sound assets they use; what project settings name (the window icon, the audio mixer); every
+  sound assets they use, and the files a component names by path (a Video Player's clip, or a URL
+  that is a file of the project; an Animator's replacement clips; the image or font of a Title Art
+  override), the voices of a Dialogue's lines and the textures of an OBJ model's `.mtl`; what a Data
+  Asset or a Dialogue names (they always ship); what project settings name (the window icon, the audio mixer); every
   file a string literal in a Lua or C++ source, or a JSON data file, names by path
-  (`Texture("ui/logo.png")` keeps `ui/logo.png`); and **Always Include**. An FBX ships its
+  (`Texture("ui/logo.png")` keeps `ui/logo.png`), and one in the Lua of a UI document
+  (`<script type="text/lua">`) that ships; and **Always Include**. An FBX ships its
   import only when something reaches it, and Play and the export import only those.
 
 A folder in Project Settings > Editor > **Excluded Folders** never ships either, under any mode: the
@@ -350,8 +401,51 @@ folders; a plain folder path names everything below it). Exclude From Build appl
 modes and wins over Always Include. The Project window's context menu adds or removes the
 selection with **Exclude From Build** and **Always Include in Build** (each one undo step).
 
-A path a script builds at runtime (`"level" .. n .. ".png"`) is the one reference the build
-cannot see: put those files in Always Include. The Build Report (Window > Analysis > Build Report,
+A font only Realtime Title Art documents use ships as a subset, under both modes, and the whole
+font stays out. It ships whole too when a component names it (a Title Art override included), when
+a shipped document no scene places reads it, when a path a script builds may name it (see below),
+or when Always Include names it: add it there if only C++, a data file or a path joined across
+functions names it. The export log says when a whole font is left out.
+
+**What ships and names a file left out** is a build warning, `W-LEFT-OUT-REFERENCE`, in the export's
+result and the Console: "`Main.scene > Screen > videoplayer.clip` names `assets/video/intro.webm`, which
+Asset Stripping leaves out of this build". The build reads the strings of the scenes and prefabs as it
+cooked them and the text documents it ships (every JSON file, whatever its extension, and HTML, RML, CSS,
+RCSS, CSV, TSV, XML, SVG and MTL), so in those it needs no list of the fields that hold a path. Add the file
+to Always Include, or clear the reference. It does not see:
+
+- a path a script puts together while the game runs (below), nor a string of a script itself: that one keeps
+  its file;
+- what a shipped `.material` names (YAML), nor a text file of another kind (`.obj`, `.fnt`, `.tmx`, `.txt`,
+  a shader);
+- what a binary file names (`.glb`, `.fbx`, `.mesh`, `.navmesh`, `.navgrid`, `.voxelvolume`, `.vcolors`,
+  `.lightbake`);
+- a path with a space in HTML, CSS, CSV, XML or MTL, which it reads as two words. In JSON, scenes and prefabs
+  it sees one.
+
+Under Exclude From Build nothing warns: leaving the file out was asked for.
+
+A path a Lua script builds at runtime names no file the build can follow, so Referenced Only
+keeps every asset it may name (more ships, never less):
+
+- a concatenation that starts with a literal from the assets root (`"/ui/icons/" .. name ..
+  ".png"`, `"asset://sfx/" .. id`), the same rule `find_references` lists as `runtime_paths`;
+- an assets-relative one (`"levels/level" .. n .. ".png"`) when it is handed to a loader
+  (`Texture`, `loadTextureFromFile`, `loadSound`, `loadModel`, `loadGLTF`, `loadOBJ`, the
+  `set...Texture` setters, `DataAsset.load`), directly or through a local assigned it once, or
+  when its literal end is an asset's extension. Text such as `"score: " .. n` is never a path;
+- a literal that a local assigned once holds counts as written (`local DIR = "/ui/"` then
+  `DIR .. "icons/" .. name`).
+
+The pattern must name a folder below the assets folder and a folder or a name start in it. A
+shorter one (`"/" .. name`, `"/ui/" .. name`, `name .. ".png"`) is too broad to tell: the build
+keeps everything it may name and warns `W-RUNTIME-PATH-BROAD` with the script, line, count and
+size; name the folder in the script, or leave out what the game never loads with Exclude From
+Build. The Build Report lists every pattern under "Kept: possibly loaded by a path built at
+runtime" (`runtime_paths_kept` in `build-report.json`). What the index cannot see still needs
+Always Include: scene names (`SceneManager.loadScene(name .. n)`; the build's scene list
+decides), `require` (Lua sources ship whole), paths C++ or a data file builds, and paths put
+together across files or functions. The Build Report (Window > Analysis > Build Report,
 `build-report.json` next to the build) lists every asset left out with its size and its reason
 (`unreferenced`, or `excluded: <glob>`), and `build_project` gives `stripped_count` and
 `stripped_bytes`. A **Development Build** also lists them in `content-manifest.json`: when the
@@ -361,6 +455,13 @@ no list.
 
 A custom shader's `.vert`/`.frag` (and its `.glsl` includes with runtime shaders on) ships once,
 at the project-relative path a fork's `customShader` names.
+
+With [content bundles](content-bundles.md), each bundle holds what its scenes reach; Asset
+Stripping decides only the files no bundle reaches: Ship All Assets puts them in `base`, Referenced
+Only ships them nowhere (but Lua and data files, which stay in `base`). Exclude From Build applies
+to every bundle, and a file a bundle needs that it names stops that bundle's export. A path a
+script builds at run time goes in that bundle's Extra Paths, not in Always Include (which is
+`base`'s).
 
 ## The shaders a build ships
 
@@ -406,6 +507,11 @@ Project Settings > Player > Target Platforms records where the game ships; Build
   SDK below the level Play requires for new apps and updates (36 since 31 August 2026,
   `W-ANDROID-TARGET-SDK`), and armeabi-v7a without arm64-v8a under Architectures
   (`W-ANDROID-64-BIT`). The build goes on, for stores and sites outside Play.
+
+  Android builds declare API level 24 (Android 7.0) or higher: Project Settings > Android > Min SDK
+  starts at 24 and takes nothing lower, and the prebuilt engine libraries are built for 24. A
+  project from an older editor that stores a lower Min SDK loads it unchanged; each Android build
+  and source export declares 24 and says so (`W-ANDROID-MIN-SDK`) until Min SDK is raised.
 
   A source export is an Android Studio project (`workspaces/androidstudio`, `./gradlew assembleDebug`,
   `./gradlew bundleRelease`):
@@ -454,6 +560,17 @@ Project Settings > Player > Target Platforms records where the game ships; Build
   Unselect the ABIs a game does not need under Architectures (arm64-v8a covers nearly every
   device sold since 2017).
 
+  Project Settings > Android > Debug Symbols picks what a compiled release App Bundle carries for
+  Google Play's crash reports. Players never download them, but every upload carries them.
+  - **Debugging** (`full`, the default): function names, files and lines. The largest upload.
+  - **Public** (`symbol_table`): function names only.
+  - **Disabled** (`none`): no symbols; Play shows addresses.
+
+  Whatever the level, the build keeps the full symbols of each ABI in `.jasperengine/symbols`,
+  and `publish prepare` copies them into the release. A prebuilt player's bundle carries none at
+  any level. A bundle whose symbols are over 800 MB compressed or 1.6 GB uncompressed gets
+  `W-ANDROID-SYMBOLS-SIZE`, which quotes both limits Google documents.
+
   Both routes declare the app a game (`android:appCategory="game"`): an app targeting API 36 or
   later that is not a game loses its orientation lock and fixed size on large screens (600 dp and
   wider: tablets, foldables), while a game keeps the orientation Player settings give it.
@@ -497,7 +614,69 @@ Project Settings > Player > Target Platforms records where the game ships; Build
 - **Windows**: the editor and `jasperengine-editor` (CLI exports included) need Windows 10
   version 1903 or later, which runs them in the UTF-8 code page so file names in any language
   work; on older Windows (Server 2019 too) they stop with a message. Windows games run on older
-  Windows as well. See [editor/text-and-languages.md](editor/text-and-languages.md).
+  Windows as well. See [editor/text-and-languages.md](editor/text-and-languages.md). The editor's
+  zip carries the Visual C++ runtime beside the executables (no redistributable to install;
+  `tools/ci/check-windows-imports.py` fails a package that imports a DLL it does not ship), and the
+  editor needs an OpenGL 4.1 driver: when it cannot get one it says so in a message box and
+  `editor.log`.
+
+## Signing Windows builds
+
+A Windows game downloaded from a web page (itch.io, your own site) carries Windows' "mark of the web",
+and an unsigned executable then meets SmartScreen's "Windows protected your PC" with an *unknown
+publisher*. Signing it with your own code-signing certificate names you as the publisher, and
+SmartScreen's warning goes once the certificate has earned reputation (at once for some certificate
+types, after downloads for others). A game installed by Steam is not marked from the web and needs no
+signature for this. The editor signs with your certificate; it never ships one of its own.
+
+**Build Settings > Windows > Code Signing** (`windows.signing.*` in project.yaml; every edit is one undo
+step), off by default:
+
+| Row | Key | What |
+|---|---|---|
+| Sign Build | `windows.signing.enabled` | sign every `.exe` and `.dll` of the build |
+| Method | `windows.signing.method` | `pfx` (Certificate file (.pfx)) or `artifact_signing` (Azure Artifact Signing) |
+| Certificate | `windows.signing.certificate` | the `.pfx`/`.p12` with its private key, **outside the project folder** (refused inside it: it would be committed with the project, or shipped) |
+| Password Variable | `windows.signing.password_env` | the environment variable that holds the certificate's password (default `JASPER_SIGN_PFX_PASSWORD`) |
+| Endpoint, Account Name, Certificate Profile | `windows.signing.endpoint`, `.account_name`, `.certificate_profile` | Azure Artifact Signing: the account's regional endpoint (`https://eus.codesigning.azure.net`...), the account and its certificate profile |
+| Timestamp Server | `windows.signing.timestamp_url` | an RFC 3161 server; empty: `http://timestamp.digicert.com` (Artifact Signing: `http://timestamp.acs.microsoft.com`); `none`: no timestamp, and the signature then lapses with the certificate |
+| Description, Description URL | `windows.signing.description`, `.description_url` | optional: the program's name and web page in the signature |
+
+**Secrets are never saved.** No row holds a password: project.yaml names the variable only. A build from
+the command line (`jasperengine-editor build`, `call build_project`) or MCP reads the password from that
+variable in its environment, and fails, naming the variable, when it is not set; a build from Build
+Settings asks for it when the variable is not set, and keeps it for that build only. The build log shows
+each signing command with `<$JASPER_SIGN_PFX_PASSWORD>` where the password goes. osslsigncode reads it
+from an owner-only file removed after the signing; signtool takes it on its command line only, which
+other programs of the same Windows user can read while it runs. Azure Artifact Signing stores nothing:
+Microsoft's dlib signs in with Azure's own credential chain (`az login`, or `AZURE_CLIENT_ID`,
+`AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET` in the environment; `DefaultAzureCredential`), and your account
+needs the *Artifact Signing Certificate Profile Signer* role.
+
+**Tools, per computer.** Each is found in Preferences > External Tools first, then on `PATH`; a missing
+one fails the build at its start with what to install.
+
+| Building on | Certificate file (.pfx) | Azure Artifact Signing |
+|---|---|---|
+| Windows | `signtool.exe` (Preferences > External Tools > SignTool, `PATH`, else the newest Windows SDK's `Windows Kits\10\bin\<version>\x64`) | `signtool.exe` with Microsoft's dlib (`signtool sign /dlib Azure.CodeSigning.Dlib.dll /dmdf <metadata.json>`, the route Microsoft documents): install the Artifact Signing Client Tools (`winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`), or set `JASPER_ARTIFACT_SIGNING_DLIB` to its x64 `Azure.CodeSigning.Dlib.dll`; the build writes the metadata JSON (endpoint, account, profile) and deletes it after |
+| Linux, macOS | `osslsigncode` (`apt install osslsigncode`, `brew install osslsigncode`) | refused: Microsoft documents its dlib for Windows only. Build on Windows, or sign with a certificate file |
+
+**What is signed.** Every `.exe` and `.dll` the build ships, a prebuilt player's and a Compile build's
+(a Compile build of a Windows game is made on Windows), after the last change to it (the icon and
+version resources), each signature then verified: `signtool verify /pa` on Windows, `osslsigncode verify`
+elsewhere, against the system's CA certificates (`JASPER_SIGN_VERIFY_CAFILE` names another PEM of roots,
+for a certificate your company's own CA issued). A signature that does not verify fails the build, naming
+the file and the tool's words. A DLL already signed (a vendor's) keeps its own signature. The build lists
+what it signed: `signed` in `build_project`'s result, `signed:` lines of `jasperengine-editor build`, and
+`signed` in `build-report.json` (`tool`, `method`, `timestamp`, `files`, `kept`); a prebuilt build's
+`content-manifest.json` takes the signed files' hashes. With Sign Build off nothing of this runs, and the
+build's files are what they were before Code Signing existed.
+
+**Check a signed build.** On Windows: the file's Properties > Digital Signatures, or
+`signtool verify /pa /v <Game>.exe`, or PowerShell's `Get-AuthenticodeSignature <Game>.exe` (`Valid`).
+Elsewhere: `osslsigncode verify -in <Game>.exe`. A self-signed certificate (for trying the setting out)
+verifies only where its root is trusted: `JASPER_SIGN_VERIFY_CAFILE=<its PEM>` for osslsigncode, the
+Trusted Root store on Windows. It never helps with SmartScreen.
 
 ## Native plugins in prebuilt builds
 
@@ -561,6 +740,32 @@ visionOS and watchOS for the required-reason rule; macOS builds ship the manifes
 Ads and in-app purchases go through the native bridge: docs/mcp/guide/native-bridge.md, section
 10, has a complete ads example.
 
+## Microphone
+
+A game uses the microphone (Lua `Microphone`, docs/specs/microphone-capture.md) only when Project
+Settings > Player > Other Settings > Microphone Usage Description is set; the text is what iOS and
+macOS show in their prompt, and setting it is also what turns the microphone on for Android,
+Windows, Linux and the Web, which show no text. A build then declares it, and only then:
+
+| Platform | What the build adds |
+| --- | --- |
+| Android | `<uses-permission android:name="android.permission.RECORD_AUDIO" />`; Android asks at `Microphone.requestPermission` |
+| iOS | `NSMicrophoneUsageDescription`, and the session bridge (`plugins/native/ios/JasperEngineMicrophone.m` in the Xcode project): the player links no microphone API of its own |
+| macOS | `NSMicrophoneUsageDescription`, and `com.apple.security.device.audio-input` in the signature's entitlements (the hardened runtime and the App Sandbox give a notarized app silence without it) |
+| Windows, Linux | nothing (Windows' privacy switch can still deny the device: `permission` turns `denied`) |
+| Web | nothing (the browser asks; it needs https or localhost, and `allow="microphone"` on an iframe) |
+
+Without the description a build adds none of these and `Microphone` answers `not_declared`; an
+Android permission list naming `record_audio` without it warns `W-MICROPHONE-UNDECLARED`. A game
+built on a player runtime from before the Microphone builds through Compile.
+
+Store submission: Google Play's Data safety form asks about audio; the engine sends nothing
+anywhere and writes nothing it recorded to disk (what a game does with a clip is its own code), so
+declare what your game does with it. App Store Connect flags an iOS app whose binary references the
+microphone API without `NSMicrophoneUsageDescription`: an undeclared game has neither. The privacy
+manifest needs no microphone entry (not a required-reason API; add Audio Data under Collected
+Data only if your game sends recordings off the device).
+
 ## Running a player from scripts and CI
 
 Every player takes the same options (the web from its URL query, `?quit-after=30&fixed-fps=60`):
@@ -569,11 +774,13 @@ Every player takes the same options (the web from its URL query, `?quit-after=30
 |---|---|
 | `--headless` | no window (Linux still needs an X server: Xvfb in CI) |
 | `--quit-after N` | quit after N drawn frames (a minimized or hidden window updates without drawing: use `--headless` in automation) |
-| `--after-ready` | count the frames from "Engine ready:" (every scene loaded, no shader being made, no texture loading) |
+| `--after-ready` | count the frames from "Engine ready:" (every scene loaded, no shader being made, no texture loading); with `--fixed-fps` the game holds until then (its scripts, time, particles, animation, physics and UI clock start at the ready frame), so every run shows the same frames |
 | `--fixed-fps F` | a fixed time step of 1/F seconds |
-| `--screenshot file.png` / `--screenshot-frame N` | write that frame (the last one by default); a frame drawn with shaders still being made or textures still loading waits for them (the game held), up to 120 s, then exits 4 naming them |
+| `--screenshot file.png` / `--screenshot-frame N` | write that frame (the last one by default); a frame drawn with shaders still being made or textures still loading waits for them (the game held, as before the ready frame), up to 120 s, then exits 4 naming them |
+| `--screenshot-at 2,4.5 --screenshot-dir shots` | write the first frame drawn at or after each time (wall-clock seconds since launch) as `shots/at-0.png`, `at-1.png`... in time order, headless or windowed; the run goes on (a missing shot logs an error, no exit code) |
 | `--fail-on-error` | exit 3 when an error is logged |
 | `--command "<line>"` | run a console command after "Engine ready:" (repeatable, one a frame; `?command=...` on the web); each result is logged (`[command] give gold 10: ok`) and one that is not ok logs an error; development players, or Project Settings > Debug > Console Commands: Always, else exit 2; `--quit-after` counts from the last command |
+| `--remote-console TOKEN` | a development player listens on 127.0.0.1 for console lines from the editor holding TOKEN (Build And Run passes it in the environment variable `JASPERENGINE_REMOTE_CONSOLE` instead, which the player reads when the option is absent); a release player ignores it and logs that it has none |
 | `--ready-timeout S` | exit 6 when not ready after S seconds |
 | `--resolution WxH`, `--scene <name\|id>`, `--content <dir>`, `--verify-content`, `--silent-audio`, `--log-level` | |
 | `--audio-capture <dir>` | A desktop development player writes one audio capture session into `<dir>/<id>/`, on the deterministic driver; any other player exits 2. |
@@ -677,8 +884,8 @@ in `EditorSettings/BuildProfiles/<Name>.buildprofile` (committed, never shipped,
 A build resolves the profile once into a copy of the project's settings; the project and
 `project.yaml` never change. A build without a profile writes what it wrote before. `game.json`
 gains `buildProfile` and `defines`, `content-manifest.json` and `build-report.json` gain
-`buildProfile` (content format 1.6, for a profile's build only: an older runtime would ignore the
-defines, so the editor does not use one).
+`buildProfile` (a runtime older than content format 1.11 would ignore the defines; every build of
+this editor is 1.15, see [Player runtimes](#player-runtimes)).
 
 Build Settings lists the profiles under the platforms: Add Build Profile, and on a row Duplicate,
 Rename, Delete and Switch Profile. Every edit is one undo step. The active profile (per user, in
@@ -739,6 +946,11 @@ jasperengine-editor publish deck-rollback
   Release builds of either method already ship stripped. A prebuilt player's symbols come from
   its runtime (`symbols/<target>/player`). A compiled build's link splits its own off; the build
   keeps them under `.jasperengine/symbols/` and prepare copies them to `symbols/<target>/game`.
+  A release build fails when a binary it ships has a symbol table, debug sections or exports beyond
+  what its platform's loader looks up (`engine/platform/release-exports.txt`: on Android the JNI
+  entry points), naming the file and what it found; `build` prints `symbols: <n> binaries without
+  symbols`. A Development Build is not checked. CI runs the same check,
+  `tools/ci/check_stripped.py`, on the player archives and packages it builds.
 - **verify** repeats the checks and compares every file with `release.json`.
 - **steam-upload** verifies, writes the SteamPipe scripts and runs
   `steamcmd +login <user> +run_app_build <script> +quit`. SteamCMD keeps its own login session
@@ -751,12 +963,115 @@ jasperengine-editor publish deck-rollback
   its exit code and log tail. Verify prints the newest `GLIBC_x.y` the build needs
   (`glibc_floor`), which the Deck's runtime must provide.
 
+## Content protection
+
+An unprotected build is readable: an APK is a zip with the game's images, models and Lua source,
+and a desktop build's `content.jpak` lists every path. **Project Settings > Player > Build >
+Protect Content** (off by default; a Build Profile can override it) changes that for every release
+build and every exported [content bundle](content-bundles.md) of the project:
+
+- The build's content is one encrypted `content.jpak`, as Pack Content packs it: assets, Lua,
+  cooked scenes and prefabs, shaders, indexes, `game.json`, `content-manifest.json` and the bundle
+  manifests. The paths, the number of files and the list of scenes are not readable without the
+  key. The pack travels where the build's content goes (beside the executable, at the root of the
+  APK's assets, in the web build's data) and carries in its clear part the block the player
+  rebuilds the key from. `licenses/` and `THIRD-PARTY-NOTICES.txt` stay readable, as the licences
+  require. `tools/jpak.py` reports such a pack as encrypted and lists nothing. The build's
+  `build-report.json`, which names every shipped file, is written to the build cache
+  (`.jasperengine/export/...`) and the Build Report history instead of the build folder.
+- The game needs the `bundles` player module for it, which the `lite2d` and `lite3d` players lack:
+  a protected prebuilt build takes `lite2d-bundles`, `lite3d-bundles` or a larger player
+  ([Player size](#player-size-strip-engine-code)).
+- Exported bundles and their catalog are encrypted too.
+- Lua ships as bytecode: no comments, no names of local variables. Errors and crash reports still
+  name `path:line`; **Strip Lua Line Numbers** (off by default) removes the line numbers too, and
+  then an error names no line of the script.
+- In a release player `load`, `loadfile` and `dofile` called by a script take Lua text only, so no
+  bytecode from the network or a save file runs ("binary chunks are loaded only from the game's
+  content"). The editor and Development Builds accept both.
+
+What it does, in the words Build Settings and Project Settings show:
+
+> Protect Content encrypts what release builds and bundles ship and turns their Lua into bytecode, so taking the content needs reverse engineering instead of an unzip. It does not make taking it impossible: the key ships inside the game, so someone able to analyse the binary or to copy the game's memory while it runs can still take it. A Compile build hides the key better than a prebuilt one, and a bundle with its own key from your server better than both.
+
+Build Settings' **Content Protection** row shows the level the selected build gets, and
+`build_project` returns it as `protection`:
+
+- **None**: Protect Content is off, or the build is a Development Build. A Development Build is
+  never protected, so you can read what you ship and attach tools to it.
+- **Basic**: a prebuilt player. The player rebuilds the key with a routine every game shares: it
+  stops tools that do not know the engine, and someone who reads the engine's source can rebuild
+  the key.
+- **Stronger**: a Compile build (Build Method Compile) for desktop, Android or the web. The key
+  is rebuilt by a routine generated for this build alone, with no constant in the binary equal to
+  the key or a part of it, so it has to be analysed in that binary itself; two builds get two
+  routines. A protected Linux Compile build has been built and run end to end in the tests; the
+  Android and web Compile routes are implemented, but no protected Android or web Compile package
+  has been built yet. The Export window's older Desktop and Web exports, which are not player
+  builds, refuse a project with Protect Content and name the player build that protects it.
+
+Neither level leaves the key in a file or a log. A bundle with its own key (Build Settings >
+Bundles > Key: Own) is opened by a key your server gives the game at run time, so it is in no build
+at all ([content-bundles.md](content-bundles.md#content-protection)). The project's content keys
+are kept in the bundle secret key file (Build Settings > Bundles > Signing): back it up. A build
+carries every listed content key and encrypts with the current one, so a new content key goes the
+way a new signing key does: **Create Content Key...** lists it without making it current, ship an
+app update, then make it current ([content-bundles.md, Signing](content-bundles.md#signing)).
+Without Protect Content a build and a bundle are byte for byte what they were, and the player takes
+no decryption path.
+
+**Release binaries carry no symbols**, protected or not: see [Releases](#releases) for the check
+that fails a build when a binary it ships has a symbol table, debug sections or extra exports.
+
+**A repackaged APK does not run.** A protected Android build can rebuild its key only with the
+certificate of the APK it was installed from, read from the installed APK file itself. An APK that
+was unpacked, changed and signed again with another key stops at start with "This copy of the game
+has been modified" (exit code 5). There is no check that compares and can be patched out: a wrong
+certificate gives a wrong key. **Project Settings > Android > Allowed Signing Certificates** lists
+the SHA-256 digests of the certificates the build accepts; the editor adds the certificate of the
+keystore it signs with. A build signed with the debug keystore is not bound
+(`W-ANDROID-DEBUG-KEY` already says it is not for release). The certificate reading is covered by
+unit tests on sample APKs; a repackaged APK stopping on a device has not been run in any test yet.
+
+Release checklist for Google Play (Play App Signing re-signs every app with Google's key, so the
+certificate on players' phones is not your upload keystore's):
+
+1. Open Play Console > Test and release > App integrity > App signing key certificate and copy
+   its SHA-256 certificate fingerprint.
+2. Add it to Project Settings > Android > Allowed Signing Certificates (the colons are removed for
+   you). The certificate of the keystore the editor signs with is added at each build: you do not
+   list it.
+3. Build the `.aab`. A build whose list holds only the upload keystore's certificate warns
+   `W-ANDROID-PLAY-SIGNING-CERT`: without Google's certificate, the game stops at start on every
+   device that installed it from Play.
+4. Before the release, install the build from an internal testing track and start it.
+
+Other stores and sideloaded APKs need the certificate of the key that signs what players install,
+in the same list.
+
+**Not covered.** iOS installs only apps Apple signed for the device, so nothing is added there. A
+desktop build and a web build have no platform signature to bind to: they are protected by the
+encryption, the bytecode, the hidden key and the stripped binaries only. Debugger, root, jailbreak
+and emulator detection, attestation services (Play Integrity), general obfuscation of the engine's
+C++ and Lua obfuscators are not part of Protect Content. Patch And Run and `--verify-content` are
+Development Build tools: Patch And Run refuses a protected release build ("turn on Development Build
+to patch, or make a full build"), and a player started with `--verify-content` on protected content
+stops and says so.
+
 ## Notices
 
 Every build has `licenses/<library>-LICENSE` for each library its player links and
 `THIRD-PARTY-NOTICES.txt` with their NOTICE.md entries. `engine/notices.json` says which games
 link each library (always, or with a player feature such as physics3d); `tools/ci/check-notices.py`
 keeps it complete.
+
+Every player links the CORTAO lookup table, even when the game uses only Classic or
+turns screen space ambient occlusion off. Keep `licenses/CORTAO-LICENSE.txt` with the game.
+Source exports include a copy under `project/content/licenses/` so builds from the
+exported workspace package it too. Reserve that file name when flattening assets,
+Lua and cooked content into one directory. If you package the SDK yourself, copy
+[`engine/shaderlib/LICENSE.CORTAO.txt`](../engine/shaderlib/LICENSE.CORTAO.txt)
+to the same location in the game.
 
 ## What is tested where
 

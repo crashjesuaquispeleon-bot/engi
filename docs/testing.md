@@ -21,7 +21,7 @@ The design and acceptance record is `docs/specs/S02-build-ci-tests.md`.
 | Upgrade from origin/main | a game an origin/main editor made (`tools/test-projects/upgrade-from-main`) opened, migrated, played, exported for Linux and the web in this editor, against the old editor's transcripts ([upgrading-from-main.md](upgrading-from-main.md)) | `tools/build.sh linux`, then `tools/ci/upgrade_from_main/check.sh` (the editor part also in the MCP suite: `test_upgrade_from_main.py`) | `build/upgrade-from-main/check/report.md` |
 | Web gate | the web build in headless Chrome (WebGL2 on SwiftShader) | `tools/build.sh web`, then `tools/build.sh web-gate` | `build/test-results/web/` |
 | Android render gate | an APK on the Android emulator: logcat, GLES errors, and the screen against goldens (a lit 3D scene, 2D/UI, HTML UI) | `ANDROID_PROJECT=render-gate ANDROID_ABIS=x86_64 tools/build.sh android`, then `tools/android-emulator-test.sh` (below; KVM servers A and C) | `build/android-emulator/<scene>/` |
-| Crash diagnostics | the crash handler's report folders, sessions, hook and ring, the hang watchdog (`HangWatchdog.*`, `Crash*` in `jasperengine-core-tests`, which start `jasperengine-crash-test`, `engine/tests/crash/CrashTestMain.cpp`), the symbolication tool, the web crash hooks | `tools/build.sh unit-tests`; `python3 -I tools/crash/test_symbolicate.py <jasperengine-crash-test>`; `WEB_PROJECT=crash-diagnostics tools/build.sh web`, then `GATE=crash-diagnostics tools/build.sh web-gate` | as above |
+| Crash diagnostics | the crash handler's report folders, sessions, hook and ring, the hang watchdog (`HangWatchdog.*`, `Crash*` in `jasperengine-core-tests`, which start `jasperengine-crash-test`, `engine/tests/crash/CrashTestMain.cpp`), the symbolication tool, the web crash hooks | `tools/build.sh unit-tests`; `UNIT_CTEST=crash UNIT_SUITE=core tools/build.sh unit-tests` (the child-process ctests, below); `WEB_PROJECT=crash-diagnostics tools/build.sh web`, then `GATE=crash-diagnostics tools/build.sh web-gate` | as above |
 | Android packaging | what Build makes for Android, run for real: APK and App Bundle from the prebuilt player, the bundletool download (real URL), the debug and release keys, wrong passwords, `publish prepare`, then both installed on the emulator and their screens compared with the golden | `tools/ci/android_packaging.sh` (needs `tools/build.sh linux`, the Android player; KVM: server A) | `build/android-packaging/` |
 | iOS packaging | what Build makes for iOS on a Mac: the Xcode project through `xcodebuild`, installed and launched on a simulator device of its own (no window), a device build as far as signing, the IPA path without a developer account, `publish prepare` | `tools/ci/ios_packaging.sh` (needs the editor on a Mac with Xcode, `tools/players/ios_player.sh`; `IOS_PACKAGING_GOLDEN=1` compares the screen with `tools/fixtures/unified-lighting/golden/ios/screen.png`, from an iPhone 17 simulator) | `build/ios-packaging/` |
 | Tool checks | the shader lint, the CI scripts' own tests, the presets, the HTML UI golden ledger, the exported projects' `jasperengine.py`, C++ scripts linking Box2D and Jolt (run it on Windows and macOS by hand: nothing else checks those), the Android Gradle files | `python3 tools/ci/test_check_shader_lod.py` (with `python3 tools/check_shader_lod.py`: no implicit derivatives in a shader loop with a per-fragment exit or branch), `python3 tools/ci/test_gtest_gate.py`, `python3 -I tools/ci/test_pr_evidence.py`, `python3 tools/ci/test_smoke_jit_hangs.py`, `python3 tools/ci/test_android_screen_check.py`, `python3 tools/ci/test_check_notices.py`, `python3 tools/ci/test_jasperengine_py.py`, `python3 tools/ci/check-script-physics-link.py <editor>`, `python3 tools/ci/test_check_gradle_warnings.py` (and `tools/build.sh android` runs `check_gradle_warnings.py` on its Gradle log: a deprecation in our Gradle files fails the build), `python3 tools/ci/test_check_golden_ledger.py`, `python3 tools/htmlui/check_golden_ledger.py`, `python3 tools/check-editor-modals.py` (`--self-test`), `tools/build.sh exec linux tools/ci/check-presets.sh`, `python3 tools/procmat/test_import_mm_nodes.py` (S90's node importer: licences, the deny-list, what is data) | stdout |
@@ -56,6 +56,7 @@ RUN=0 tools/build.sh unit-tests                             # build only
 UNIT_SHARD=1/2 UNIT_SUITE=editor tools/build.sh unit-tests  # shard 1 of 2 of the selected tests
 UNIT_PROCESSES=6 tools/build.sh unit-tests                  # each binary in 6 processes, one after another
 UNIT_BUILD_PART=1/2 UNIT_SUITE=editor tools/build.sh unit-tests  # compile part 1 of 2 of the objects, then stop
+UNIT_CTEST=crash UNIT_SUITE=core tools/build.sh unit-tests  # then the core tree's ctests labelled crash (below)
 ```
 
 `UNIT_SHARD=K/N` runs whole suites, balanced by test count, out of what the filter selects (the filter
@@ -64,7 +65,16 @@ every shard when there are fewer tests), so no shard runs nothing; an unfiltered
 share of the counts above. `UNIT_PROCESSES=N` runs each binary's tests as N such shards, one process
 after another, each with its own `<result>-<k>.xml` (the nightly's TSan lane: its runtime keeps
 everything a process ever allocated and every stack it recorded, so one process over the whole editor
-suite reached 15 GB where none of the suite needs more than 1.7 GB without TSan).
+suite reached 15 GB where none of the suite needs more than 1.7 GB without TSan; and CI's ASan job of the
+editor's tests, which grew from 3 to 16.5 GB in one process, no suite adding over 0.7 GB, on a 16 GB machine).
+With `SANITIZE`, `tools/ci/memory_watch.py` runs each test process: its peak and the suites after which it
+had grown most end its output, `<result>-memory.tsv` has the memory after each test, and a process the kernel
+killed for lack of memory says so (the report's "out of memory", not a crash of the test it was in).
+With `UNIT_PROCESSES` or `UNIT_PARALLEL` (and `HTMLUI_PARALLEL`), each process's output prints when that
+process ends, and a process still running after `UNIT_TIMEOUT` seconds (`HTMLUI_TIMEOUT`; default 3600,
+7200 with `SANITIZE`, over three times the longest CI ran; `0`: no limit) is stopped and fails the run:
+`unit_split: shard <k>/<n> stopped after <s> s in <test>` names the test it was in, after its threads'
+stacks (gdb's; where there is no gdb, as in the Linux image, each thread's name, state and kernel wait).
 `UNIT_BUILD_PART=K/N` compiles every Nth object of the binary's compile
 steps (`ninja -t commands`, sorted), the same part in every tree of one configure, through
 `unit-part.ninja`: `build.ninja` without the libraries and executables CMake makes compiles and code
@@ -78,10 +88,19 @@ The binaries also register with CTest (`ctest --preset linux-ci` in an IDE build
 Picking (S26): `JASPER_PICK_SIMD=scalar|avx2|neon` forces the mesh BVH's slab test path; `MeshPose.MatchesGpuSkinning` is a GPU suite (the
 CPU pose against the skinned shaders, glcore and Vulkan). `JASPER_PICK_BUILD_DELAY_MS=<ms>` holds
 every background mesh BVH build pending that long (the wait runs on a blocking thread, so it holds no
-Background gate slot other loads queue for): the MCP tests use it to see the Scene view's
-waiting click and refused drop (`tools/mcp/tests/test_scene_view*.py`).
+Background gate slot other loads queue for). With `JASPER_PICK_BUILD_DELAY_MS=until-wait`, only
+a blocking ray can claim the queued build. The MCP tests use this for the Scene view's waiting
+click and refused drop (`tools/mcp/tests/test_scene_view*.py`).
 `JASPER_TEXTURE_LOAD_DELAY_MS=<ms>` holds every async texture decode that long: a screenshot must
 then wait for the texture, never show its stand-in (`tools/mcp/tests/test_screenshot_waits.py`).
+`JASPER_TEST_CAPTURE_LOAD_LIMIT_MS=<ms>` replaces the 30 s a contact sheet capture waits for its target's
+sprites and models to load before it fails naming them (same test).
+`JASPER_COVERED_FRAMES=none|fixed` turns the creation budget of frames under a held screen transition cover off, or
+keeps its 50 ms floor alone (the adaptive budget by default; spec S32 deviation 8), for
+`ScreenTransitionGpu.DISABLED_BenchAHiddenLoadOfManyPrograms` (with `JASPER_ASYNC_SHADERS=deferred MESA_SHADER_CACHE_DISABLE=true`,
+`JASPER_COVER_BENCH_PROGRAMS=<n>`, 300 by default, and `JASPER_COVER_BENCH_LAYERS=<n>` screen-filling transparent layers at
+1920x1080 for a slow raster); `JASPER_ASYNC_SHADERS_PUBLISH_MS=<ms>` makes each publish of a deferred program take that
+long, as a driver that compiles when the link status is read.
 `JASPER_SHADER_LIST_SYNC_MS=<ms>` is the time `get_build_info` may read closed scenes before it hands
 the rest to a job; 0 always hands them over (`tools/mcp/tests/test_shader_lists.py`).
 `JASPER_SHADER_LIST_WRITE_HOLD_FILE=<path>` holds the write of that cache while the file exists, up to 20 s (same test).
@@ -95,22 +114,29 @@ loaded a model in the background while that file exists, so what else loads the 
 (a Project window thumbnail's preview) comes first (`tools/mcp/tests/test_model_texture_bind.py`).
 `JASPER_TEST_MCP_LOG_MAX_BYTES=<bytes>` lowers the MCP call log's 16 MB rotation size (`test_call_log` in `tools/mcp/tests/test_protocol.py`).
 `JASPER_TEST_MATERIAL_THUMBNAIL_STUCK=<project-relative file>` keeps a material thumbnail loading while that file exists (`test_material_thumbnail.py`).
+`JASPER_TEST_THUMBNAIL_COMMIT_HOLD_FILE=<path>` holds a model thumbnail's worker with its preview's GPU objects queued and not
+committed while that file exists, up to 60 s, after removing `<path>.armed`; with `<path>.cancel` it holds until a cancel of the
+thumbnail work begins, then commits twice, as a step whose warmup committed first does (`test_model_texture_bind.py`).
 `JASPER_TEST_JOB_HOLD=<project-relative file>` keeps a VAT bake, a texture synthesis and a sprite atlas build from finishing while that file exists, so a test cancels one or outlasts a timeout on any machine (`test_bake_vertex_animation.py`, `test_synthesize_texture_tool.py`, `test_sprite_atlas.py`).
+`JASPER_TEST_TEXTURE_COOK_HOLD=<project-relative file>` keeps the editor's texture cooks at work while that file exists (`test_recorder_integrity.py`).
 `JASPER_TEST_TRANSITION_TWIN_SKEW=<coverage>` shifts the CPU evaluation a transition capture's `transition_edges` compares the frames with, for the lint's red path (`tools/mcp/tests/test_contact_sheet.py`).
 `JASPER_TEST_STAGING_HOLD=<path>` holds a Project Hub import or template copy with part of its files in
 its staging folder while that file exists, after creating `<path>.held`: the tests kill the editor
 there (`CrashLeftovers.*` in `editor/tests/hub/HubTest.cpp`, `tools/mcp/tests/test_crash_leftovers.py`).
 `JASPER_UI_LAYOUT_AUDIT=<file>` has the editor write, each time they change, the layout findings of its last frame
-(`editor/util/UiLayoutAudit.h`): text drawn over other text, text cut off by its box and labels wider than their
-widget, read from the frame's glyphs and ImGui's label hooks; a UI sweep opens each surface at several UI scales and
+(`editor/util/UiLayoutAudit.h`): text drawn over other text, text cut off by its box, labels wider than their
+widget, values cut to their field, widgets past their panel's or column's edge and windows off the screen, read from the
+frame's glyphs and ImGui's hooks (the first report is written even when it is clean: no file means it did not run); a UI sweep opens each surface at several UI scales and
 window sizes and reads them (`UiLayoutAudit.*` in `editor/tests/util/UiLayoutAuditTest.cpp`).
 
 ### HTML UI, MCP, smoke, web
 
 - `tools/build.sh htmlui-tests`: about 3,300 tests, 74 of them skipped on purpose (the gate allows
   exactly those). `HTMLUI_TEST_ARGS` filters, `JASPER_HTMLUI_PERF_SLACK` relaxes the performance
-  targets on a loaded host; `MarkdownHtml.Perf20KB` is enforced only when it is set
-  (below, Writing load-robust tests).
+  targets on a loaded host; `MarkdownHtml.Perf20KB` and the CPU budgets of `HtmlUIRenderPerf.B1Examples`
+  and `GatherCost` are enforced only when it is set (below, Writing load-robust tests). CI's htmlui
+  lanes set it to 3 and build with `WERROR=1`: run `JASPER_HTMLUI_PERF_SLACK=3 WERROR=1 tools/build.sh htmlui-tests`
+  to see what they see.
 - The HTML UI rendering suites of S16 (`docs/specs/S16-ui-render-text.md`): `RenderBatch.*`,
   `RenderClip.*`, `RenderPrimitive.*`, `TextSharpness.*`, `TestFontEngine.AtlasBudget*` and, in
   Release builds, the benchmark `HtmlUIRenderPerf.*` (`fixtures/bench/`; results in
@@ -135,6 +161,9 @@ window sizes and reads them (`UiLayoutAudit.*` in `editor/tests/util/UiLayoutAud
   scripts at its root: the harness sets `JASPER_TEST_FLAT_NEW_PROJECT=1` unless the test passes
   `env={"JASPER_TEST_FLAT_NEW_PROJECT": "0"}`, which gives a new project's real layout (`assets/`,
   `scripts/`, `test_asset_stripping.py`).
+  No test editor asks GitHub for a newer nightly: the harness sets `JASPER_NO_UPDATE_CHECK=1`, and
+  `tools/build.sh` sets it in every container (and a CI runner's `CI` stops it too);
+  `test_update_notice.py` turns the check on with a recorded answer (`JASPER_UPDATE_CHECK_RESPONSE`).
 - `test_audio_meter.py` takes no editor: it compiles `engine/tests/core/audio/AudioMeterProbe.cpp` with
   `AudioMeter.cpp` and `TruePeak.cpp` alone (so it needs a C++ compiler; FFmpeg decodes the fixtures)
   and compares the meter with pyloudnorm (`uv run --with`, pinned in the test).
@@ -217,7 +246,11 @@ takes about a second. So an MCP test compiles only when the compile path is what
   `test_navigation_export.py::test_desktop_export_ships_navmesh` (a baked `.navmesh` in the
   build's `content.jpak`, an agent of the headless player reaching its destination from Lua, and
   the preflight's stale-navmesh warning after static geometry moved; S19 AC27, S74 AC29) and
-  `test_call_cli.py::test_wait_job_build` (the CLI's `--wait-job` on a build job). The runtime is
+  `test_call_cli.py::test_wait_job_build` (the CLI's `--wait-job` on a build job) and
+  `test_bundles_runtime.py::test_bundles_in_a_real_player` (content bundles in the release player:
+  a downloaded bundle mounted and played, newest wins in either order, a module's own copy and a
+  single-copy refusal, an unsigned bundle refused, a base that fails twice disabled;
+  docs/content-bundles.md). The runtime is
   the one `tools/build.sh players` builds, from the same engine sources as the editor under
   test.
 
@@ -226,7 +259,12 @@ takes about a second. So an MCP test compiles only when the compile path is what
   its tests use (`PREBUILT_PLAYERS = ["glcore-release"]`). With `JASPER_SLOW_BUILD=1` and no
   `-k`, the runner starts building them as the run starts. It starts a file that needs one only
 once that runtime is built, and runs the other files meanwhile; when only such files are left, the workers wait
-  for it outside them, so no test's time or `TIMEOUT` holds the wait. A file whose tests name a runtime its
+  for it outside them, so no test's time or `TIMEOUT` holds the wait. A file whose own tests compile (C++
+  scripts or plugins built for Play, the shader library's compile matrix) declares
+  `AFTER_PLAYER_BUILDS = "why"`: it starts only while no runtime is being built or still to come, so its
+  compiles do not share the CPUs with that build (in the nightly's shards they took up to 4.6 times as long
+  beside it). A runtime that only waits for the release's archive builds nothing and holds nothing back;
+  a run without the builds (PR and merge-queue shards, `-k`) holds no file. A file whose tests name a runtime its
   `PREBUILT_PLAYERS` leaves out stops the CI suite. A test gets one
   with `await build_cache.player_runtime(ed, "glcore", "release")` (it waits under `ed.busy()`
   while another worker builds it) and points its editor at it with
@@ -294,7 +332,7 @@ The cache cannot hide a bug:
   link without LTO (`JASPERENGINE_RELEASE_LTO=OFF` in the editor's environment, which an exported
   game's first configure takes as the option's default) except `test_build.py`'s (`lto=True`).
 - **The engine library** (S102 AC8): the files that check the compile path itself (`test_build.py`,
-  `test_compile_without_modules.py`, `test_build_parity.py`, `test_audio_module_compile.py`:
+  `test_compile_without_modules.py`, `test_build_parity.py`:
   `compile_env(..., local=True)`) always compile the
   engine (`JASPER_ENGINE_LIBRARY=local`). The other compile tests link the run's engine library archives when it
   names them in `JASPER_ENGINE_LIBS_DIR`, strictly (`prebuilt`: a fallback fails the build with its reasons), or
@@ -363,6 +401,48 @@ tools/android-emulator-test.sh build/android/app-debug.apk --seconds 30 --forbid
   fails on a second line containing TEXT. `tools/test-projects/app-lifecycle` uses both (S95 AC-17:
   an HTML UI document keeps its DOM through the loss); its `main.cpp` says how to lose and restore
   the WebGL context of its web build by hand.
+- `--task-relaunch clear-task|stack|launcher` (repeatable) starts the activity again while it lives:
+  `am start -W -f 0x10008000` (NEW_TASK | CLEAR_TASK: the old instance finishes; the new one waits
+  with no native side and recreates, so the engine run ends and starts again), `-f 0x18000000 -d
+  jasperengine-test://relaunch` (NEW_TASK | MULTIPLE_TASK) or, after `--plain-start` (a start without
+  the launcher intent), Home and the launcher's `-a MAIN -c LAUNCHER -f 0x10200000`: a second instance
+  over a running one, which yields, so the running game goes on with one engine run and gets the
+  stacked start's intent. `--task-relaunch-at TEXT` waits for a game state first (a focused field the
+  keyboard then types into). The run needs one MainActivity left, the same process, the cold start's
+  rotation turns reporting a rotation on the survivor too and its screen (after clear-task, the cold
+  start's first scene, and its audio not paused by the old run's pause: the last `[android] lifecycle`
+  line); the nightly's
+  Android emulator check (tools/ci/enginelib_link.py) runs all three.
+- `--rotation-check` on `tools/fixtures/cpp-cube` turns the emulator to 90°, 270° and back to 0°.
+  After each turn it waits for Android (`dumpsys window displays`), the engine and the game's
+  `Screen.orientation` and view dimensions to agree. `rotation-check.txt` records each reading.
+  The nightly runs this on the prebuilt APK after the task relaunches.
+- `--quit-relaunch new-process|same-process` presses Back once the game is ready (the
+  `tools/test-projects/app-quit` fixture quits on it: `Engine.quit`), waits for its engine run to end,
+  then starts it from the launcher. new-process (Player > Android > End Process On Quit, the
+  default) needs the process gone within 10 s and not started again by itself in the next 10 s,
+  `dumpsys activity exit-info` recording `reason=1 (EXIT_SELF)` with `status=0`, no crash or ANR dialog
+  in the window focus, and the relaunch in a new process drawing what the first run drew;
+  same-process (the setting off: `ANDROID_END_PROCESS_ON_QUIT=false tools/build.sh android`) needs
+  the relaunch in the old process. Both need one engine run at a time and a new view.
+  `--process-stays config|dont-keep` destroys the activity the ways that must keep the process: a
+  configuration change the manifest does not handle (bold text) and "Don't keep activities" with Home
+  and the launcher.
+
+  ```sh
+  ANDROID_PROJECT=app-quit ANDROID_ABIS=x86_64 tools/build.sh android
+  tools/android-emulator-test.sh build/android-app-quit/app-debug.apk --quit-relaunch new-process --ordered \
+      --expect-file tools/test-projects/app-quit/android-expect.txt \
+      --forbid '[quit] init 2' --forbid 'Component added to same entity more than once'
+  ```
+- `--notify-leave` leaves the game by a tap on another app's notification (its own opening Settings,
+  else the system's keyboard-layout one, which opens Settings: shade pulled, the notification found
+  with `uiautomator dump`; when no tap opens it, a simulated notification click: the shade down, `am
+  start` of the other app, the shade collapsed, SystemUI's order, said in the result) and back through the launcher: while the other app is in
+  front the engine's last `[android] lifecycle` line must say it is paused with its audio and the
+  scripts must hear no resume; back, one resume. The round trip's lifecycle lines go in
+  notify-leave.txt, the system's activity and focus events in notify-events.txt. It needs a system image
+  with SystemUI: `EMULATOR_TAG=default` (the Automated Test Device the other checks use has no shade).
 - `--expect` matches a `logcat -v tag` line: `W/JasperEngine: [render] text` checks the priority,
   the tag and the text. `--ordered` requires the order given, `--forbid` fails on a line,
   `--expect-file` reads expectations one per line. A `FATAL EXCEPTION`, a native crash of the
@@ -477,12 +557,24 @@ frame timing (SwiftShader draws a frame in tens to hundreds of milliseconds).
 
 ### Native crash diagnostics
 
-`jasperengine-crash-test` is built with core tests. `ctest --test-dir build/linux/core-tests
--R 'native-crash|posix-crash' --output-on-failure` runs each deliberate fatal mode in a child,
+`jasperengine-crash-test` is built with core tests. The ctests labelled `crash`
+(`native-crash-reports`, `native-crash-journal`, `posix-crash-signal-safety`, `crash.symbolicate`)
+run each deliberate fatal mode in a child,
 checks registers, frames, log tail, the Gameplay Journal's `journal.txt`, signal chaining and overflow reporting, and checks the POSIX
-object for allocation/stdio/mutex imports. It also verifies a main-thread hang frame. These
-checks work in the ASan/UBSan tree too (`core-tests-address-undefined`). Windows/macOS desktop
-CTest builds register the same child-process checks; Windows additionally requires a minidump.
+object for allocation/stdio/mutex imports. It also verifies a main-thread hang frame, and
+`tools/crash/symbolicate.py` against the binary. `UNIT_CTEST=crash UNIT_SUITE=core tools/build.sh
+unit-tests` runs them after the core gtests (`ctest -L '^crash$'`, CTest's JUnit in
+`build/test-results/core-ctest.xml`, through the gtest gate: a failed, skipped or missing one fails);
+alone, in a built tree: `tools/build.sh exec linux ctest --test-dir build/linux/core-tests -L '^crash$'
+--output-on-failure`. These checks work in the ASan/UBSan tree too (`core-tests-address-undefined`).
+Windows/macOS desktop CTest builds register the child-process checks (`crash.symbolicate` not on
+Windows, `posix-crash-signal-safety` on Linux only); Windows additionally requires a minidump. CI runs
+them on Linux only: in the `unit (core-1)` job whenever it runs every core test (the merge queue
+without a selection, the advisory run, `full=true` runs, a change that selects everything),
+and on a pull request or a selecting queue when `tools/check-changed` selects them
+(`CRASH_CTEST_PATHS`: `engine/core/diag/`, `engine/tests/crash/`, `tools/crash/`; or a change a source
+of `jasperengine-crash-test` includes), with the gtest suites of `engine/tests/core/diag/` so the job
+runs. A failed one is in the lane's report with its own repro command.
 
 For Android, build `ANDROID_PROJECT=crash-diagnostics tools/build.sh android`,
 then `tools/android-emulator-test.sh build/android-crash-diagnostics/app-debug.apk
@@ -497,7 +589,7 @@ also holds `journal.txt` with it (`native-crash-journal` checks the same on the 
 ## Gates: per commit, then CI
 
 - **Per commit of a stream: `tools/check-changed`**. It builds and runs what the change can affect: the Linux editor and the
-  unit test binaries for C++ under `engine/` or `editor/` (web for the engine, Android for its own
+  unit and HTML UI test binaries for C++ under `engine/` or `editor/` (web for the engine, Android for its own
   code), the gtest suites whose test units include a changed file (Ninja's dependency database:
   a changed `Foo.cpp` counts through `Foo.h` and everything that includes it), and the MCP test
   files the coverage map ties to the change (below). Everything for the root CMake, `docker/`,
@@ -513,10 +605,14 @@ also holds `journal.txt` with it (`native-crash-journal` checks the same on the 
   a selection and says so in every summary. The MCP files outside the CI suite (`MCP_SUITE=all`)
   run only where someone runs them.
 - **check-changed runs the area lints** by the paths they read (`AREA_LINTS`): `tools/check_raw_writes.py` and
-  `tools/check_stream_keys.py` (file writes, decoders), `tools/check_event_clears.py` (engine events),
+  `tools/check_stream_keys.py` (file writes, decoders), `tools/check_content_reads.py` (content reads
+  around `ContentFiles`, `Data` and `File`), `tools/check_event_clears.py` (engine events),
+  `tools/check_job_names.py` (every engine and editor job is named, so a job left in flight names its owner),
   `tools/check_text_encoding.py` (code-page conversions, Win32 `-A` calls, Apple string encodings, vswhere)
   and `tools/ci/check-hardcoded-shortcuts.py` (editor keys). `tools/ci/check-notices.py` (vendored
-  libraries and `NOTICE.md`) runs in the lint lane.
+  libraries and `NOTICE.md`) runs in the lint lane. `tools/ci/check_stripped.py` checks built binaries,
+  so only its `--self-test` runs here, when it, `engine/platform/release-exports.txt`, the Android
+  `exports.map` or `editor/tests/fixtures/binary-symbols/` change (and in the lint lane).
 
 ### `tools/check-changed`
 
@@ -548,25 +644,39 @@ tools/build.sh exec linux tools/check-changed # inside the Linux image (no web o
   diff that does not match the files is refused).
 - Unit tests: the gtest suites (`TEST`, `TEST_F`, `TEST_P`, typed) of the test units that see the
   change, in `jasperengine-core-tests` and `jasperengine-editor-tests` (`--gtest_filter`, through
-  `tools/build.sh unit-tests` and its no-silent-green gate); a changed test file always runs; a
-  CMake change, or test trees not built yet, run them all. A changed source the tree links but no test
+  `tools/build.sh unit-tests` and its no-silent-green gate), and in `jasperengine-htmlui-tests` by
+  its own tree's database, for any C++ change, not only the HTML UI's: it links the whole engine, and
+  its tests run Lua, scenes and the renderer (PR #891 changed `Scene.h` and the Lua runtime, which
+  no HTML UI path rule named, and broke `IntegrationTest`); a changed test file always runs; a
+  CMake change (the engine's, for the HTML UI tests), a test's data, or test trees not built yet,
+  run them all. The crash ctests run with the core tests
+  (`UNIT_CTEST=crash`) when every unit test runs or a crash path selects them ("Native crash diagnostics"). A changed source the tree links but no test
   unit includes (a `.cpp` whose functions only other sources call) runs the units that include its
   nearest consumers: the sources that include it, through their own headers, a step at a time until a
   test unit includes one (`nearest_consumers`; on `main`'s dumps of 2026-11-20 it takes the core
   tree's sources that selected nothing from 620 of 2,175 to 240, the editor tree's from 1,659 of
   4,333 to 600; what is left registers itself, as the Lua bindings do, and no include reaches it).
+  A change inside a vendored library (`libs/<lib>/`, `engine/libs/<lib>/`, `editor/libs/<lib>/`) is
+  not walked through the library: the sources outside it that include any of its files stand for it,
+  and their units run as above (PR #1257's `libs/vorbis` patch had selected nothing).
+  What `tools/lua_api` reads (the bindings, their stub fragments, the `engine/core` headers, its
+  scripts) also runs the units that read the Lua API data it generates: those that include
+  `lua_api_data.h` or `engine_api_suggestions.h`, or the header of a source that does
+  (`LUA_API_DATA_HEADERS`: `ShaderNeutralApi` hashes the bound classes' members, the completion).
 - MCP tests: the files that executed the functions the diff's hunks touch (coverage map: the whole
   file when a changed line is outside every function, a declaration or a type; a header then also
-  through its `.cpp`; only new lines outside the functions touch nothing old, a new function counts
-  through its callers' changes; the lines reach the map's through the diff from its commit; a
-  function nearly every editor runs selects the 10 quickest files that run it), the changed test files, the files that call a
+  through its `.cpp`; only new lines outside the functions touch nothing old: a new function counts
+  through its callers' changes and selects the files that run the rest of its file; the lines reach
+  the map's through the diff from its commit; a function nearly every editor runs selects the 10
+  quickest files that run it of those a PR shard runs a test of: in the CI suite, not only tests that
+  build a game with `JASPER_SLOW_BUILD`, whose recorded seconds are their skips'), the changed test files, the files that call a
   changed MCP tool (by its tool names), that load a changed fixture, test project, Lua script,
   shader, HTML, scene or material (by path), and, for an engine change, the files that run a prebuilt
   game (`GAME_BUILD_FILES`: it runs engine code no editor coverage sees), those that compile a
   game when what the compile path reads changes (`COMPILE_PATHS`), and the guard of what a save
   writes (`test_saved_output_determinism.py`, spec S63) when serialization or code generation
   changes (`SAVED_OUTPUT_PATHS`).
-  No map, a map older than 14 days or 400 commits, or a changed source the map does not know (new
+  No map, a map older than 3 days or 60 merges on `main`, or a changed source the map does not know (new
   code), or a file no test names adds the CI suite; code the map knows that no test executes
   selects nothing, and the summary says so. A selected test that skips
   could not run: that fails the check.
@@ -686,6 +796,17 @@ its tests plus 2 to 3 s for its editor inside its first test, not the 20 s of `s
   keep that cache (`MESA_SHADER_CACHE_DIR`) in the server's shared MCP cache (or the checkout's
   `build/.cache/mesa-shader-cache`) instead of a fresh one in every scratch HOME. It is Mesa's own
   cache, keyed by the shader and the driver build, on by default for every Mesa user.
+- **The llvmpipe guard** (#1634): Mesa's llvmpipe and lavapipe can free a scene's fence while one of their
+  drawing threads is still releasing its mutex. The thread then writes into freed memory, and the program
+  dies later, anywhere: a `malloc` abort, a segfault. Mesa 23.2.1 to 26.0.0 have it. The linux and runtime
+  images carry a small library (`docker/llvmpipe-guard/guard.c`, `JASPER_LLVMPIPE_GUARD`) that makes the
+  driver wait for that thread. `tools/llvmpipe-guard.sh` preloads it, for what draws in them
+  (`tools/with-xvfb.sh`, the MCP tests, the smoke tests, the upgrade check, the player CLI test);
+  nothing of it ships. It is not in sanitizer runs, whose runtime must load first, so one of those can
+  still die of the race. Each wait prints `[llvmpipe guard] waited ...` to stderr, and the MCP harness a count per
+  test. It catches no crash and leaves the engine's own mutexes alone. The image's build runs
+  `docker/llvmpipe-guard/install.sh`, which fails when the guard does not work with that image's Mesa, or when a
+  Mesa no longer has the race and the guard can go.
 - **`LP_NUM_THREADS`**: Mesa's llvmpipe gives every editor a rasterizer thread per CPU of the host,
   not of the container's quota; at `-j N` that is N times the host's CPUs inside the quota, which
   throttles them all at once, main threads included (the 3-13 s stalls on A). The harness gives
@@ -769,8 +890,34 @@ shared `main()` (`TestMain.cpp`) that initialises the engine without a GPU:
 - `TestSystem::get()`: the engine's `System` for tests; every log line is recorded.
 - `LogCapture` and `EXPECT_NO_ENGINE_ERRORS()`: assert on what the engine logged since the test
   (or the capture) started: `LogCapture log; ...; EXPECT_EQ(log.count(D_LOG_WARN, "missing"), 1u);`.
-- `TempDir`: a fresh directory per test (`<build>/test-tmp/<Suite>.<Test>-...`), removed at the
-  end of its scope; `JASPER_TEST_KEEP_TEMP=1` keeps them.
+- `PhysicsJobsWait` (installed by `TestMain.cpp`): each test ends with the Jolt job envelopes its 3D
+  worlds' steps left queued (`PhysicsSystem::waitForPhysicsJobs`; nothing before a world made the shared
+  job system); one left after 10 s fails the test.
+- `HeapTrimWait` (installed by `TestMain.cpp`): each test ends with the heap trim its scene loads asked
+  for (`test::waitForHeapTrim`, unit-test trees); one pending after 10 s fails the test. In the editor
+  suite, `editor::test::waitForBackgroundReleases` does the same for what the test handed to
+  `BackgroundRelease`.
+- `editor::test::HostScope` and `useEditorHost` (`editor/tests/support/QueuedEditorHost.h`): how a test
+  sets its own `EditorHost`. Both end the Background and channel jobs before the host changes, since a
+  worker's last act can be to wake the editor's loop through `getEditorHost()`; a test never calls
+  `setEditorHost` itself.
+- `PoolLeftoversCheck` (installed by `TestMain.cpp`): a test that ends with loads it added to
+  `TextureDataPool` (first loads, a finished one nobody claimed too, replacements, stopped loads,
+  Basis transcodes) or `SoundPool` fails, with what it left: a later test would count them as its
+  own. Wait for them and claim or remove them.
+- `LuaStackCheck` (installed by `TestMain.cpp`): a test that ends with another number of values on the
+  engine's Lua stack than it started with fails, with their types; the next test starts from the old
+  height. Pop what a C++ helper of the test pushed, also on its early returns.
+- `CrashStack` (installed by `TestMain.cpp`, Linux): a fatal signal (SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+  SIGABRT) prints `[ CRASH    ] <signal> ... in <Suite.Test>` and the crashing thread's stack, named by
+  `addr2line`, to stderr and to `<xml>.crash.txt` beside `--gtest_output`'s XML (CI keeps
+  `build/test-results` as the lane's `test-results-<lane>` artifact), then the process dies of that signal.
+  Not under a sanitizer, which reports these signals itself, nor in a death test's child. The engine's
+  crash handler (`diag/CrashHandler.h`) stays out of the test binaries: the `Crash*` tests check its
+  report folders. stdout is line-buffered, so a crash loses at most the line it cut.
+- `TempDir`: a fresh directory under `<build>/test-tmp` for each test. The name ends in
+  `<pid>-<n>` and includes `<Suite>.<Test>-` outside Windows. Set `JASPER_TEST_KEEP_TEMP=1` to
+  keep the directory after it goes out of scope.
 - `GpuEnvironment::ensure()` / `JASPER_REQUIRE_GPU()`: the headless device (Xvfb with GLX, or
   lavapipe for Vulkan), frames rendered into `GpuEnvironment::target()`.
 - `ImageCompare`: `EXPECT_GOLDEN("name")` compares the target with `golden/name.png`; on a
@@ -779,8 +926,9 @@ shared `main()` (`TestMain.cpp`) that initialises the engine without a GPU:
 - `engine/tests/core/support/AllocationCounter.h` (core tests and the S06 benches): counts heap
   allocations at `malloc` (wrapped by GNU ld, so on Linux; elsewhere `countsAllocations()` is
   false and the counts stay 0). `AllocationCountScope` counts the whole process,
-  `ThreadAllocationCount` only the calling thread (for code that must not allocate while the
-  logger's drain thread or the workers may); `perfSlack()` is the factor wall-clock budgets are
+  `ThreadAllocationCount` only the calling thread: a zero-allocation test counts the threads its
+  work runs on, since others may allocate meanwhile (the logger's drain thread, the workers, the scan of
+  the compiled-shader cache that an earlier GPU test started); `perfSlack()` is the factor wall-clock budgets are
   enforced with: `JASPER_TEST_PERF_SLACK`, unset (0) by default and under a sanitizer, where the
   budgets are only printed. `*Bench` suites (`LoggerBench`, `SchedulerBench`, `SignalBench`, S10's
   `ShadowBench`, S03's `AtomicFileBench` Document write), `SchedulerTest.Process10kUnder2ms`, `JobsPriority.BackgroundProgressGuarantee`'s latency and S12's `AtmosphereNoise` bake budgets check
@@ -1002,10 +1150,11 @@ SANITIZE=address,undefined HTMLUI_TEST_ARGS='--gtest_filter=-*Golden*' tools/bui
 
 `engine/cmake/JasperSanitizers.cmake` adds `-fsanitize=<list> -fno-omit-frame-pointer` to every
 target of the tree, vendored libraries included (uninstrumented code gives TSan false positives),
-plus `-fno-sanitize-recover=undefined -fno-sanitize=vptr` with `undefined` (`function` too on
+plus `-fno-sanitize-recover=undefined -fno-sanitize=vptr,pointer-overflow` with `undefined` (`function` too on
 Clang), `-O1` in Debug (at `-O0` the editor test binary's instrumentation data alone passed the
-2 GB that x86-64's small code model reaches, and it did not link), and defines
-`JASPERENGINE_SANITIZE_ADDRESS`, `_UNDEFINED` and `_THREAD` so tests can relax time budgets.
+2 GB that x86-64's small code model reaches, and it did not link; GCC's ASan pads and describes
+every UBSan check's record, and the pointer-overflow checks, about a third of them, took it past again
+at `-O1`), and defines `JASPERENGINE_SANITIZE_ADDRESS`, `_UNDEFINED` and `_THREAD` so tests can relax time budgets.
 `thread` with `address` is a configure error, as are `thread` and `undefined` on MSVC and any
 sanitizer on Emscripten, Android or iOS. On MSVC, `address` switches to the DLL runtime, drops `/RTC1`,
 links with `/INCREMENTAL:NO`, defines `_DISABLE_STL_ANNOTATION`, and copies
@@ -1156,11 +1305,29 @@ edit rebuilds of one tree, with the host's load recorded) and `tools/perf/build_
   (`component/Transform.h`, `object/Mesh.h`), and a header that only names them takes
   `ecs/ComponentFwd.h` or a forward declaration. A game's code, the exported template and the core
   tests build without it and see everything as before. `tools/check_fanout.py` (run by
-  `tools/check-changed`; `--table` prints the numbers) fails when a component header rebuilds more
-  than 150 editor units, or the median one more than 80, from the tree's `ninja -t deps`.
+  `tools/check-changed` and CI's `linux` lane; `--table` prints the numbers) fails when a component
+  header rebuilds more than 150 editor units, or the median one more than 80, from the tree's
+  `ninja -t deps`. Its `HEADER_LIMITS` gives a limit of its own to each header a wide one used to
+  bring everywhere (`pool/TextureDataPool.h` through `texture/Texture.h`, `terrain/TerrainMapStore.h`
+  through `editor/terrain/TerrainOverlay.h`).
   `tools/check_headers.py` compiles each header alone, without the precompiled header; `tools/check-changed`
   runs it on the headers a change edits. "Incomplete type" in a new source of `editor/` or `engine/core/`
   means an include this file used to get by accident: add it there, not to a hub.
+  `Project`'s private part is `editor/project/ProjectImpl.h`, which only the sources that define `Project`
+  read: a new private field, type or method goes there, never to `editor/Project.h` (about 800 readers).
+  `editor/Project.h` includes only the types it holds by value or takes a default argument from, and
+  `SceneProject`, which most of its readers use; one it names in a signature gets a forward declaration,
+  and a nested type it names lives outside its class with an alias there (`PrefabInstance`,
+  `Prefab::Instance`). The structs of its interface are in `editor/project/`: a Project Settings page or
+  platform in `ProjectSettingsTypes.h`, a prefab record in `PrefabRecords.h`, an open scene in
+  `SceneProject.h`. The topic headers there follow the same rule: a source that reads a settings struct
+  includes the struct's own header (`titleart/TitleArtSettings.h`). A topic with a class of its own
+  there takes its new public methods, not `class Project`: models and linked materials in
+  `ProjectModels.h` (`project->models()`), prefabs in `ProjectPrefabs.h` (`project->prefabs()`),
+  Project Settings' values and limits in `ProjectSettings.h` (`project->settings()`), cooking and
+  generated sources in `ProjectCook.h` (`project->cook()`), scripts in `ProjectScripts.h` (`project->scripts()`),
+  custom shaders, the shader list and the shader settings (Shader Globals, Shader Creation, Runtime Shader
+  Compilation) in `ProjectShaders.h` (`project->shaders()`).
 
 - **C++-script games** (S30's Compile builds) build in a compile tree per kit in the user cache
   (`<cache>/jasperengine/compile-builds/<key>/`), shared by every project of that kit: the engine
@@ -1183,27 +1350,36 @@ Jobs of `ci.yml`; a lane's command is also its repro.
 |---|---|
 | `changes` | `tools/ci/plan_lanes.py`: `tools/check-changed`'s plan for the diff, widened by CI's rules below; uploads it as the artifact `plan` |
 | `lint` | the repository's and the workflows' lints |
-| `linux` | `WERROR=1 tools/build.sh linux`; its editor install feeds `mcp` and `smoke` |
-| `unit` (one job per test binary: `core`; `editor-1`, `editor-2`) | `UNIT_SUITE=<suite> UNIT_TEST_ARGS='--gtest_filter=<f>' WERROR=1 tools/build.sh unit-tests`, plus the scalar picking rerun (core); each editor part with `UNIT_SHARD=<k>/2`, after compiling half the objects (`UNIT_BUILD_PART=<k>/2`) and taking the other half from the other part (below) |
-| `asan` (one job per test binary: `core`, `editor`) | `SANITIZE=address,undefined UNIT_SUITE=<suite> UNIT_TEST_ARGS='--gtest_filter=<f>-*GpuSlow*' tools/build.sh unit-tests`, the unit lane's filter (on a PR: below) without the `*GpuSlow*` suites (the nightly runs them under ASan); the editor job prints how much of x86-64's 2 GiB relocation reach its test binary uses (`tools/ci/reloc_reach.py`) |
-| `htmlui` | `JASPER_HTMLUI_PERF_SLACK=3 tools/build.sh htmlui-tests` |
-| `mcp` (one job per shard) | `tools/ci/mcp_shard.sh <k> build/ci-plan`: the CI suite's planned files, `-j 2`, without the fixture project |
+| `linux` | `SKIP_ENGINE=1 WERROR=1 tools/build.sh linux`; its editor install feeds `mcp` and `smoke` |
+| `linux-project` | `SKIP_EDITOR=1 WERROR=1 tools/build.sh linux`: the engine sample project (`engine/project`) and its cooked-texture size check, beside `linux` so nothing that takes the editor install waits for its link |
+| `unit` (two jobs per test binary: `core-1`, `core-2`; `editor-1`, `editor-2`) | `UNIT_SHARD=<k>/2 UNIT_SUITE=<suite> UNIT_TEST_ARGS='--gtest_filter=<f>' WERROR=1 tools/build.sh unit-tests`, plus in `core-1` the scalar picking rerun and, when planned, the crash ctests (`UNIT_CTEST=crash`: "Native crash diagnostics"); each part after compiling half the objects (`UNIT_BUILD_PART=<k>/2`) and taking the other half from the other part (below); in the advisory run with `--gtest_shuffle --gtest_random_seed=<seed>` added (below) |
+| `asan` (one job per test binary: `core`, `editor`) | `SANITIZE=address,undefined UNIT_SUITE=<suite> UNIT_TEST_ARGS='--gtest_filter=<f>-*GpuSlow*' tools/build.sh unit-tests` (`editor` with `UNIT_PROCESSES=2`), the unit lane's filter (on a PR: below) without the `*GpuSlow*` suites (the nightly runs them under ASan); the editor job prints how much of x86-64's 2 GiB relocation reach its test binary uses (`tools/ci/reloc_reach.py`), with a warning annotation past 90 % |
+| `htmlui` | `HTMLUI_PARALLEL=4 JASPER_HTMLUI_PERF_SLACK=3 WERROR=1 tools/build.sh htmlui-tests`: runs 4 balanced shards in parallel on one VM, the performance tests afterwards, one at a time. When the planned tests hold both big performance suites (`plan_lanes.py` `HTMLUI_PERF_SUITES`), three jobs side by side: `htmlui-1` (`HTMLUI_SHARD=tests`) runs all but the performance tests, `htmlui-2` and `htmlui-3` (`perf-1/2`, `perf-2/2`) those, still one at a time on a machine of their own; a plan of performance tests alone has just those two |
+| `mcp` (one job per shard) | `tools/ci/mcp_shard.sh <k> build/ci-plan`: the CI suite's planned files (hybrid pool on PRs/`merge_group`/`full`: shards `1..4` with `-j 2` on Namespace 8x16 + up to 20 overflow shards with `-j 2` on free `ubuntu-latest`; `advisory` up to 20 shards on `ubuntu-latest`), without the fixture project |
 | `smoke` | `SMOKE_METHOD=compile tools/smoke-test.sh tools/fixtures/post-processing`, the prebuilt `tools/fixtures/unified-lighting` and a project from each template |
-| `web` | `tools/build.sh web && tools/build.sh web-gate`; the queue and full runs also the `core-utilities` and `texture-formats` gate projects, which a push builds without their gates |
-| `android` | `tools/build.sh android` (`ANDROID_ABIS=arm64-v8a` on a PR; every ABI on a push, in the queue and full runs) |
-| `windows` (parallel jobs: `windows-editor`, `windows-engine-glcore`, `-d3d11`, `-vulkan`, `windows-compile`) | `tools/ci/windows.sh <step>` on `windows-latest` with MSVC: the editor with its CPU unit tests (`TEST_SUITES=editor`, reported as `windows-editor-tests`, stopped after `TEST_TIMEOUT`) and the call CLI; the engine on each backend, OpenGL's with the core tests (`TEST_SUITES=core`), the D3D11 and Vulkan legs on a PR and in the queue only for their inputs (below); then a Compile build of a fixture with the editor job's install. Each job keeps its own ccache entry |
+| `web` | `tools/build.sh web && tools/build.sh web-gate`; the queue and full runs also the `core-utilities` and `texture-formats` gate projects, which a push builds without their gates; path-gated to `WEB_LANE_INPUTS` |
+| `android` | `tools/build.sh android` (`ANDROID_ABIS=arm64-v8a` on a PR; every ABI on a push, in the queue and full runs); path-gated to `ANDROID_LANE_INPUTS` |
+| `windows` (parallel jobs: `windows-editor`, `windows-engine-glcore`, `-d3d11`, `-vulkan`) | `tools/ci/windows.sh <step>` on `windows-latest` with MSVC: the editor with its CPU unit tests (`TEST_SUITES=editor`, `TEST_PARALLEL=4`, reported as `windows-editor-tests`, stopped after `TEST_TIMEOUT`), the call CLI, and the Compile build of `tools/fixtures/post-processing`; the engine on each backend, OpenGL's with the core tests (`TEST_SUITES=core`, `TEST_PARALLEL=4`), each engine leg on a PR and in the queue only for its inputs (below). Each job keeps its own ccache entry |
 | `macos`, `ios` | `tools/ci/macos.sh <step>` on `macos-latest`: the editor (arm64), the engine, the CPU unit tests, a Compile build of a fixture; `XCODE_CAS=build/.cache/xcode-cas tools/ci/macos.sh xcode ios` (and `macos`) for the Xcode project, through Xcode's compilation cache |
-| `linux-clang` | `WERROR=1 tools/ci/linux_clang.sh`: the Linux players' configuration (the full variant, every module, release) with the pinned Clang toolchain (S102 R18, R20), warnings as errors, and the player's `.comment` must name Clang and LLD; blocking, for an engine or Linux toolchain change (below) |
+| `linux-clang` | `WERROR=1 tools/ci/linux_clang.sh`: `tools/toolchains/test_linux_toolchain.py` `NinjaRebuildTest` in the image (a second Ninja build of a C and C++ probe with nothing changed does no work, a touched source rebuilds its unit alone; skipped on a host without the toolchain, a failure here), then the Linux players' configuration (the full variant, every module, release) with the pinned Clang toolchain (S102 R18, R20), warnings as errors, and the player's `.comment` must name Clang and LLD; blocking, for an engine or Linux toolchain change (below) |
 | `prebuilt-enginelib-linux` | S102 R16: the Linux full-variant engine library archive (`PLAYER_VARIANTS=full PLAYER_ZIP=1 tools/build.sh players`), its checks (`tools/ci/check_enginelib.py`: R14's size, no per-game unit, its toolchain record), then `tools/ci/enginelib_link.py --platform linux --compare-local` (AC3, AC6) with the `linux` lane's editor; for an archive-path change (below); advisory until it has been green on `main` for a week |
+| `website` | `cd website && npm ci && npm run check && npm run build` (the site's lint, type check, tests and build), Node from `website/.nvmrc`; only for the site and the lane's own definition (below) |
 | `report` | writes the PR comment (below) |
 | `check` | the one required status, `Check` (`tools/ci/check_gate.py`): green only when every lane that had to run passed |
 
 `Check` treats a skipped lane as passed only when `changes` said the lane was not needed. A test lane
-that ran no test, an MCP shard that ran no file, a unit job (`unit-core`, `unit-editor-<k>`) or an
-ASan job (`asan-core`, `asan-editor`) without a report or that ran no test, or a merge-queue or full
-run that skipped a lane turns it red. The skips the queue may make are of an advisory lane or test
+that ran no test, an MCP shard that ran no file, a unit job (`unit-core-<k>`, `unit-editor-<k>`), an
+HTML UI job (`htmlui-<k>`) or an ASan job (`asan-core`, `asan-editor`) without a report or that ran no
+test, or a merge-queue or full run that skipped a lane turns it red. The skips the queue may make are of an advisory lane or test
 run that `changes` planned off for being advisory (`lanes.json` `advisory_off`), and the planned ones
 (`queue_off`): an affected-test lane whose selection is empty, `ios`, `macos` and the path lanes by their rules (below).
+
+**The halves.** The core tests' run is most of their lane (48 of 64 min, run 48820313378), as are the
+HTML UI tests' (58 of 69 min): each job runs half the suites a filter selects (`tools/ci/unit_split.py
+args`), balanced by the suites' seconds in `tools/ci/unit-timings.json` (the mean of whole runs' XML,
+`unit_split.py timings`; a suite it does not hold weighs its tests at the recorded mean; the editor's
+halves by test count). Every selected test runs in exactly one half; a selection of one test runs in
+both, so no half runs nothing. A push builds each tree in one job.
 
 **The editor parts.** The editor tests' build is most of their lane (runs 43737549764 and 43773511699:
 the build 110 and 137 min, the 5,268 tests 7 min). Each part (`tools/ci/plan_lanes.py` `UNIT_PARTS`)
@@ -1214,7 +1390,8 @@ when its own part compiled under a tenth of its objects (a warm cache: the other
 then builds the binary from the cache, compiling whatever it did not get, and runs its shard. A push
 runs no test and builds the editor tests in one job (`unit-editor`), which makes the deps dump and
 keeps the cache: a second part there compiled up to 2,083 objects (10 min) into a volume it never
-committed while the first went on without them (push runs 46205691910, 46210728723). The hits need a configure whose objects do not depend on a precompiled header built in
+committed while the first went on without them (push runs 46205691910, 46210728723). The core parts
+do the same. The hits need a configure whose objects do not depend on a precompiled header built in
 the job: a GCC `.gch` is not the same bytes twice, so a unit built on the other part's misses. A skipped MCP test fails its shard unless `tools/ci/mcp-allowed-skips.txt` lists it
 with the reason and the lane where it does run; a new entry is reviewed like any change.
 PR and merge-queue shards run without `JASPER_SLOW_BUILD`: the tests that build a real game (an hour
@@ -1240,19 +1417,23 @@ pull request and in the queue though the list names them, so they are in `check`
 
 `changes` plans the `mcp` lane's shards (`tools/ci/plan_lanes.py`, `tools/mcp/shard.py plan`): each
 file is one chunk (one editor, its tests in order), a `TESTS_INDEPENDENT` file's tests are cut into
-chunks of about 10 min, and the chunks go longest first to whichever of a shard's two workers ends
-first. The lane ends with its slowest shard, so the times have to be right:
+chunks of about 5 min, and the chunks go longest first to whichever of a shard's workers ends first
+(its plan file's `workers`, 2 on every kind of runner). The lane ends with its slowest shard,
+so the times have to be right:
 
 - **Committed timings first**: `tools/mcp/ci-timings.json` holds each CI-suite file's seconds (its
-  tests summed) and each test of a `TESTS_INDEPENDENT` file, medians of PR and merge-queue shards. A
+  tests summed) and each test of a `TESTS_INDEPENDENT` file, medians of PR and merge-queue shards, all in
+  `ubuntu-latest` seconds: a Namespace 8x16 shard takes 0.4x as long (`shard.py` `NAMESPACE_SPEED`), so the
+  plan gives shards `1..4` that speed and the longest files go to them. A
   file's tests without a time of their own share what its seconds leave (a test split since the
   refit keeps the file's total), at least the file's default when some are timed. Then the nightly's
   per-test seconds (the `mcp-timings` cache) for the files it lacks, then its default a test (the
   suite's mean). The nightly plans by its own seconds alone: its shards build the games a PR's skip.
   An unreadable file is left out, and the report's fallbacks say so.
 - **The refit**: `mcp-timings-refit.yml`, daily and on demand, runs `tools/ci/mcp_timings.py fetch`
-  (the `mcp.json` of the newest 20 ci.yml runs of this repository's own branches) and `refit`: one
-  sample per run of each file, the median after dropping samples over 3 times or under a third of it,
+  (the `mcp.json` of the newest 20 ci.yml runs of this repository's own branches, and which shards ran on
+  Namespace) and `refit`: one sample per run of each file, `ubuntu-latest` shards' before Namespace shards'
+  scaled to them, the median after dropping samples over 3 times or under a third of it,
   nothing from a single sample, and a new value only outside 25 % (at least 15 s) of the committed one.
   When an entry moved, it force-pushes `ci/mcp-timings-refit` and opens or updates its pull request
   (`tools/mcp/ci-timings.json` is on `CI_NOTHING_READS`: its PR runs only `changes` and `Check`).
@@ -1260,11 +1441,13 @@ first. The lane ends with its slowest shard, so the times have to be right:
   the PR and turns on auto-merge: the workflow token may not open pull requests here, its push starts
   no pull_request run (whose `Check` the ruleset requires) and its auto-merge does not enqueue. The
   App's push runs CI as any PR's, and the merge queue lands the PR once `Check` is green.
-- **The shard count**: the fewest shards that no larger count (up to 8 on a PR and in the queue) beats
-  by more than the 4 min of setup each added shard costs (checkout, image, editor install: median
-  236 s over 46 shards). Once the longest chunk sets the length, more shards save nothing.
+- **The shard count**: the fewest shards that no larger count (up to `MAX_PLANNED_SHARDS` on a PR and in the
+  queue) beats by more than the added shards cost: 35 s each on Namespace, all it adds from queued to
+  finished, and 15 s on free
+  `ubuntu-latest` (`hybrid_shard_cost`); the nightly counts 4 min. Once the longest chunk sets the length,
+  more shards save nothing.
 - **A long test** is a piece no plan splits: the Title Art library's gate (52 to 103 min as one test)
-  runs as `test_gate_<k>_of_8`. The longest chunk now is `test_voxels.py` (38 min).
+  runs as `test_gate_<k>_of_8`.
 
 From the PR and merge-queue runs of 2026-11-19/20 (`tools/ci/mcp_timings.py fetch`, then each plan
 replayed on the measured medians): planned without timings (15 of 20 runs: the cache was gone) the 8
@@ -1277,22 +1460,45 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
 |---|---|---|---|---|---|
 | `changes`, `Check` | yes | yes | yes | yes | yes |
 | `lint` | unless every path is one nothing reads | same | no | no | yes |
-| `linux`, `web`, `android`, `windows` | when anything that builds changed | yes | yes, to warm the caches (`windows`: the editor leg's build only) | `linux` when `mcp` or `smoke` runs (their editor install); `windows` for `windows-editor-tests` (the editor leg only) | yes |
+| `linux`, `web`, `android`, `windows` (`linux-project`: whenever `linux` runs, but not in the advisory run) | when anything that builds changed | yes | yes, to warm the caches (`windows`: the editor leg's build only) | `linux` when `mcp` or `smoke` runs (their editor install); `windows` for `windows-editor-tests` (the editor leg only) | yes |
 | `windows (engine-d3d11)`, `windows (engine-vulkan)` | with `windows`, when one of their inputs changed (below) | the same; the nightly builds both every night | yes (no build; `engine-vulkan` saves the Vulkan SDK's cache) | the same as the queue | yes |
 | `macos` | when an Apple-only input changed (below) | when the macOS build compiles or links the change (below) | yes, to warm its cache | no | yes |
 | `ios` | when an Apple-only input changed (below) | the same; the nightly builds it every night | no (no cache) | no | yes |
-| `unit`, `htmlui` | the suites the plan selects, blocking (affected tests, below) | the same | build only (the caches, the deps dumps) | while advisory all, unfiltered | all |
+| `unit`, `htmlui` | the suites the plan selects, blocking (affected tests, below) | the same | build only (the caches, the deps dumps) | while advisory all, unfiltered; `unit` shuffled (below) | all |
 | `asan` | the unit lane's suites when a path the sanitizers see changed; every test when the lane's settings did; else no (below) | all, unfiltered; not while advisory | build only (each binary's cache) | while advisory all | all |
 | `mcp` | the planned CI-suite files, blocking (affected tests, below) | the planned files, over the group's diff against `main`, blocking | no | while advisory the planned files, over the diff since the last advisory run | the whole CI suite |
 | `smoke` | when a game-building path changed | yes; not while advisory | when a game-building path changed (its cache) | while advisory yes | yes |
 | `windows-editor-tests` | with the Windows editor leg | the same; not while advisory | no | while advisory yes | yes |
 | `linux-clang`, `prebuilt-enginelib-linux` | for their inputs (below) | the same | for their inputs (their volumes) | no | yes |
+| `website` | for the site or the lane's definition (below) | the same | no (`website.yml` deploys) | no | yes |
 
 - **Nothing reads it**: a change only under `docs/specs/`, `docs/superpowers/`, `docs/engine-gaps/`,
   `docs/openengine-analysis/`, `docs/test-cleanup/`, `.claude/`, a root `*-LEDGER.md`, `README.md` or
   `tools/mcp/ci-timings.json` runs only `changes` and `Check`, on a PR and in the queue. The rest of `docs/` counts as building:
   the editor embeds the MCP guide, and tests read other docs.
 - **Ledgers** ride in the PR of the work they record, so they cost no run of their own.
+- **A merge-only update** of a pull request runs only `changes`, `lint` and `Check`
+  (`tools/ci/merge_only.py`, `lanes.json` `merge_only`, the report's "Light run" line): when the new head
+  only merges `main` into an earlier head whose `Check` passed in a pull_request run, optionally followed by
+  commits that change only regenerated files. Each such merge must be git's own merge of its parents
+  (`git merge-tree --write-tree`) but on regenerated paths, and conflict only on those. Regenerated
+  (`merge_only.py` `REGENERATED`): the outputs of `AGENTS.md`'s "Generated files", `tools/mcp/budget.json`,
+  the Xcode project's `project.pbxproj` and `docs/**/*.md`. Any other change, an API or git error, or no
+  earlier green head runs the full plan, and the plan's output says why. The merge queue runs the full plan
+  before the change lands. To run a PR's full plan anyway, push an empty commit; the repository variable
+  `PR_MERGE_ONLY=off` turns the light runs off.
+- **Shuffled unit tests**: the advisory run's `unit` jobs and the nightly's TSan suite add
+  `--gtest_shuffle --gtest_random_seed=<seed>` to `UNIT_TEST_ARGS`, the seed fixed by the tested commit
+  (`python3 -I tools/ci/unit_split.py order --sha <sha>`; an editor part shuffles its own shard). The job's
+  summary and each failure's Reproduce give the command that runs that order again. Every other run keeps
+  googletest's order, as does `htmlui` (`InputTest.PointersOutsideTheCanvasFocusLossAndPauseReleaseControls`
+  fails with seed 13).
+- **The website** (`tools/ci/plan_lanes.py` `WEBSITE_PATHS`): a change under `website/` runs only the
+  `website` lane, which nothing else plans but its own definition (its job in `ci.yml`, its rule in
+  `plan_lanes.py`); in the queue every other lane is a planned skip (`queue_off`). A change to
+  `.github/workflows/website.yml`, which builds the site and deploys it to GitHub Pages when it changes on
+  `main`, runs only `lint` (actionlint). A push of those paths alone starts no `ci.yml` run (`paths-ignore`);
+  the nightly and the advisory run leave the site out.
 - **Affected tests block** (`tools/ci/plan_lanes.py` `AFFECTED_LANES`): a change must not land with the
   tests it affects red. On a pull request and in the merge queue, `unit`, `htmlui` and `mcp` run
   `tools/check-changed`'s selection (the unit and HTML UI suites it names, as `--gtest_filter`; the MCP
@@ -1302,8 +1508,7 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   (tools/check-changed selects none)"; in the queue a planned skip, `queue_off`). A selection that is
   everything (a `.github/` change, `CMakeLists.txt`, `tools/build.sh`, the MCP harness, a header half the
   tree includes, a missing deps dump) runs the three suites whole, still blocking: the unit editor
-  tests in their two parts, the MCP CI suite in at most `MAX_PLANNED_SHARDS` shards (the shard planner
-  stops at 5: `test_voxels.py`, about 38 min in one editor, is the floor). Splitting core or HTML UI
+  tests in their two parts, the MCP CI suite in at most `MAX_PLANNED_SHARDS` shards. Splitting core or HTML UI
   into more jobs would not shorten such a run, as `mcp` starts after `linux` and ends about as late.
   ASan and smoke stay advisory, deferred to the advisory run: ASan takes 63-133 min a job, and smoke is
   one job that builds every game for any engine change (no per-change selection) and ended 50-61 min
@@ -1346,7 +1551,7 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
 - **macOS and iOS on a PR** build only when an Apple-only input changed (`tools/ci/plan_lanes.py`
   `APPLE_INPUTS`): the Apple and Mac platform code (`engine/platform/apple/`, `engine/platform/mac/`),
   the Xcode project (`engine/workspaces/xcode/`) and the scripts that sync its source lists
-  (`tools/xcode_sync_*`, `tools/test_xcode_sync_sources.py`), the Metal shader stubs it compiles
+  (`tools/xcode_sync_*`, `tools/*/xcode_sync_*`, `tools/test_xcode_sync_sources.py`), the Metal shader stubs it compiles
   (`engine/shaders/msl21*`), and what the lanes run (`tools/ci/macos.sh`, `platform-common.sh`,
   `retry.sh`, the report action). A `ci.yml` change alone does not count, even one to their own jobs.
   The reason is capacity: the organization has 5 macOS runners, and on 2026-11-23 macOS jobs waited a
@@ -1373,6 +1578,13 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   558 of the step's 3,957 build steps, about a quarter of its 110 min (run 45291112468). A pull
   request, a push to `main`, the advisory run and full runs build it. An MSVC-only compile error in an
   editor test therefore shows on `main` after the merge, in the advisory run, not in the queue.
+- **A second machine for a cold Windows editor** (`windows-editor-ahead`, pull requests only): when the change
+  reaches 700 or more of the editor tree's objects (`WINDOWS_AHEAD_OBJECTS`, counted in main's deps dump),
+  `tools/ci/windows.sh editor-ahead` compiles the tree from its last object to its first, the tests' own
+  before the editor's, while `windows (editor)` compiles from the first. Both write to the shared ccache, so
+  they meet in the middle and each finds the rest there. The editor job is unchanged and still builds
+  everything. No job needs the second one and `Check` does not know it: late, failed or cancelled, it only
+  leaves the editor job as slow as it was.
 - **macOS in the merge queue** builds and tests for any change the macOS build compiles or links
   (`tools/ci/plan_lanes.py` `macos_inputs`), and the lane's reason names the first such path:
   - `MACOS_PATHS`, what an Apple build alone reads: `APPLE_INPUTS`, Objective-C sources (`*.mm`, `*.m`),
@@ -1399,6 +1611,9 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   there within a day; the nightly's report opens or updates its issue. Full runs build it, a push
   does not (it keeps no cache). There are no iOS
   CMake toolchain files: `ios` builds the Xcode project, not CMake.
+- **A merge-queue entry plans the whole group**: its diff is `git merge-base origin/main <group head>`..head,
+  every PR ahead of it plus its own, not `merge_group.base_sha` (the previous entry), so the run of the
+  group's last entry covers everything the queue lands with it.
 - **MCP in the merge queue** is planned from the coverage map, not the whole suite: a regression the
   map misses is the nightly's to find. A planned file outside the CI suite (it needs the fixture
   project, or is `CI_EXCLUDED`) is listed under "not run in CI"; `MCP_SUITE=all` locally covers it.
@@ -1447,7 +1662,7 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   "Advisory tests of the changes since <sha>". With no earlier run, it runs every advisory lane and
   the whole MCP CI suite. `Check` stays green on an advisory failure, so the run keeps one issue,
   labelled `advisory-red`: opened or commented on by each run with a failing, cancelled or missing job,
-  closed by the first green one. A run takes about 4.5 h (ASan). Over the pushes of 2026-11-15 to 20,
+  closed by the first green one that ran tests. A run takes about 4.5 h (ASan). Over the pushes of 2026-11-15 to 20,
   a model with 270 min runs gives each merged change its results 5.7 h after it lands on average (at
   most 8.8 h), in 15 runs instead of 21, never two at once. Running them in every push run took 4.5 h
   but up to three runs at a time (five or six at two to four times the pushes); an hourly schedule
@@ -1535,6 +1750,7 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   | Windows editor | | 0.92 (cold, PR 176's run 45274919394) | 0.95G | 1.4G | |
   | Windows OpenGL | 2,703 | 1.50 (cold, same run) | 1.6G | 2.3G | 100 % (PR 621) |
   | Windows D3D11, Vulkan | | 0.35 each (cold, same run) | 0.4G | 0.55G | |
+  | project-linux (`linux-project`) | 2,300 | not measured (part of linux's before) | 0.4G | 2.0G | |
   | linux-clang | about 2,200 (one player) | not measured (Clang's objects are no GCC lane's) | 0.6G | 1.0G | |
   | prebuilt-enginelib-linux | the player and a game's shared tree | not measured | 0.8G | 1.4G | |
 
@@ -1554,16 +1770,21 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   working set lacks what the build did not reach, all of it when a step before the build failed, and
   Namespace commits a job whose runner exits cleanly, a failed one too. Concurrent committers do not
   shrink a volume: Namespace keeps the last commit, which holds one whole build's working set. A push
-  only, not the queue nor the nightly, refreshes a seed (an entry of the queue's branch reaches no other
-  run).
+  and the advisory run on `main`, not the queue nor the nightly, refresh a seed (an entry of the queue's
+  branch reaches no other run).
 - **Seeds**: an empty volume (6 of 105 restores of main's runs on 2026-11-28, each a cold build:
-  asan-editor 75-102 min) starts from the lane's Actions-cache entry. A push refreshes that entry from
-  the volume when it is missing or a day old (`ccache-save`: one upload a day per lane), and when the
-  volume's cache fits the lane's `max-size`, which smoke's does not; the Namespace Macs' Xcode 26.1.1
+  asan-editor 75-102 min) starts from the lane's Actions-cache entry, and so does a job on GitHub's
+  runners, which has no volume and no shared remote cache: a rerun, a fork's pull request. A push, and the
+  advisory run on `main` for linux (`advisory-seed`), which a push does not build, refresh that entry from
+  the volume when it is missing or a day old (`ccache-save`: one upload a day per lane): the volume's most
+  recently used files up to the lane's `max-size` (`seed.py`), as a volume holds several commits' objects.
+  asan and smoke, which a pull request does not run while `PR_ADVISORY_LANES` is off, and web, android, linux-project and the Windows engine
+  legs, which no run on `main` builds regularly, refresh none on Namespace. The lane's older entry goes once
+  the new one is there (`prune.sh`): over the repository's cache budget (reached at 11 GB on 2026-12-27,
+  below `max_cache_size_gb`) GitHub refuses a save with a warning only. The `caches` job deletes the entries
+  no run has read for 7 days. The Namespace Macs' Xcode 26.1.1
   had no entry before (the hosted runners' 26.6 one never matched). What main keeps carries
   `saved-by.txt` (run, commit, time), which `ccache-restore` prints: `restored <size>, saved by run ...`.
-  Every lane's entry (and Gradle, the Vulkan SDK, `xcode-cas`) comes to about 11.5 GB of the
-  repository's 20.
 - **ccache in the nightly** (`nightly.yml`): its `env` sets ci.yml's `JASPERENGINE_PCH=OFF`,
   `JASPERENGINE_DEBUG_INFO=lines` and `KEEP_GOING=1`, which go into ccache's key or keep a failed build's
   working set whole; the release it calls (`build-release.yml`) inherits none and keeps full debug
@@ -1586,6 +1807,8 @@ shards took 23 to 99 min; by the nightly's seconds (its game builds an hour each
   | nightly-htmlui-asan | HTML UI tests, ASan and UBSan (Debug) | htmlui, twice as asan-core is unit-core (1.7) | 2.7G |
   | nightly-tsan | both unit-test trees under TSan (Debug) | asan-core and asan-editor (2.69) | 4G |
   | nightly-texture-formats-vulkan | the core tests on Vulkan | unit-core (0.43) | 0.7G |
+  | nightly-core-gpu-vulkan | the core tests on Vulkan, run in the runtime image | unit-core (0.43) | 0.7G |
+  | nightly-draw-range-check | the core tests with `JASPERENGINE_DRAW_RANGE_CHECK=ON` | unit-core (0.43) | 0.7G |
   | nightly-unity | unity build of the editor and the engine | linux (0.95) | 1.6G |
   | nightly-unity-core-tests | unity build of the core tests | unit-core (0.43) | 0.7G |
   | nightly-unity-editor-tests | unity build of the editor tests | unit-editor (0.89) | 1.4G |
@@ -1635,8 +1858,12 @@ none), and each missing input widened its lane to everything. `tools/ci/plan_inp
   branch or no input fetches nothing, and the plan widens as before. Locally:
   `python3 tools/ci/plan_inputs.py fetch --out /tmp/inputs`, then `tools/check-changed --deps-from
   /tmp/inputs/deps` with `JASPER_MCP_COVERAGE_MAP=/tmp/inputs/coverage-map.json`.
-- Freshness: the map is remade every night and a map older than 14 days or 400 commits still widens
-  (`MAP_MAX_AGE_DAYS`, `MAP_MAX_COMMITS`); the deps dumps on every push to `main`.
+- Freshness: the map is remade every night and a map older than 3 days or 60 merges still widens
+  (`MAP_MAX_AGE_DAYS`, `MAP_MAX_MERGES`): at today's rate one missed nightly stays inside both.
+  The merges are `git rev-list --first-parent --count <map commit>..HEAD`: `main` gets about 25
+  merges and 230 commits a day, so a count of commits passed its limit after one missed nightly. A
+  branch that merged `main` in has `main`'s merges off its first-parent line; the age limit covers
+  it. The deps dumps are remade on every push to `main`.
 
 ### Why a test runs
 
@@ -1650,7 +1877,7 @@ what widened the plan and the plan inputs' commits and when they were published)
 | `owner` | its own source changed (a test unit, an MCP test file) |
 | `dependency` | it includes what changed (Ninja's deps), or runs, calls or loads it (the coverage map, a tool's name, a path) |
 | `policy` | a rule watches the changed path: a shader's `*Gpu` suites, the compile and game-build files, the save guard, the agent-docs and guide checks |
-| `smoke` | it is one of the 10 quickest files that run code nearly every editor runs |
+| `smoke` | it is one of the 10 quickest files that run code nearly every editor runs, of those a PR shard runs a test of |
 | `full` | the event runs the whole suite (merge queue and advisory run units, a full run, the nightly) |
 | `fallback` | a widening ran the whole suite, and says which (no map, a stale map, a new source, CMake, a test's data, `.github/`) |
 
@@ -1701,11 +1928,15 @@ it; the next run's `changes` reads it.
 ### The nightly and releases
 
 - **Nightly** (`nightly.yml`, 03:17 UTC, or dispatched): the slow configurations (HTML UI on Vulkan
-  and under ASan, TSan, texture formats on lavapipe, the unity builds of the editor, the engine and
+  and under ASan, TSan, texture formats on lavapipe, the core GPU suites on Vulkan in the runtime image, whose Mesa is
+  the players' and newer than the build image's (`tools/ci/core_gpu_vulkan.sh`), the core GPU tests with the draw range check
+  (`docs/crash-diagnostics.md`), the unity builds of the editor, the engine and
   both unit-test trees, the pthreads web gate, prebuilt player parity, the Windows engine and its core tests built on
   D3D11 and Vulkan, `windows-engine`) and the whole MCP CI suite, which also refreshes the coverage map (below, "Plan
-  inputs") and the nightly's own shard timings (the `mcp-timings` cache). A failure opens or updates the issue
-  labelled `nightly`. When `main` moved, it publishes the prerelease `nightly-YYYYMMDD` (the newest 5
+  inputs") and the nightly's own shard timings (the `mcp-timings` cache). Its MCP shards' editors run with glibc's heap
+  checks (`JASPER_MCP_HEAP_CHECK=1`: the `glibc.malloc.check=3` and `perturb` tunables, `libc_malloc_debug.so`
+  preloaded; `tools/mcp/harness.py` `heap_check_env`), so heap damage aborts where it happens; no other run has them. A failure opens or updates the issue
+  labelled `nightly`, and the first green run of `main` closes it. When `main` moved, it publishes the prerelease `nightly-YYYYMMDD` (the newest 5
   are kept); the slow lanes do not hold it back.
 - **Who starts the scheduled workflows**: GitHub's `schedule` is best effort (a 03:17 nightly fired 10 h late,
   the next not at all), so a cron job on the CI host (`trigger-scheduled.sh`, outside the repository) dispatches
@@ -1729,9 +1960,10 @@ it; the next run's `changes` reads it.
   `enginelib-floors-macos` links the Apple archive with a newer Xcode (Namespace's image has 26.2 and 26.3 beside
   26.1.1) and with the Command Line Tools alone; `android-compile` and `android-template` are S103's routes, `export-parity` its
   old projects' exports; `enginelib-gate` counts R17's clean nightlies. The Apple jobs run after the release's
-  Apple jobs, so the nightly queues behind itself within the 48-vCPU macOS quota. **Xcode 26.1.1** (S102 R19):
-  every Apple job that builds a player or an archive, or links AC3's game, sets
-  `DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer` and runs `tools/ci/xcode_pin.sh` first,
+  Apple jobs, so the nightly queues behind itself within the 48-vCPU macOS quota. **Xcode 26.1.1 for macOS, 27.0 for
+  iOS** (S102 R19, deviation (w)): every Apple job that builds a player or an archive, or links AC3's game, sets
+  `DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer` (iOS: `Xcode_27.app`, with `XCODE_PIN_FOR=ios`) and
+  runs `tools/ci/xcode_pin.sh` first,
   which fails when the image no longer has it or its `xcodebuild -version` reads another
   (`tools/ci/test_xcode_pin.py`).
 - **Nightly smoke**: every fixture's smoke on OpenGL, GLES3 and Vulkan (`tools/ci/nightly-smoke.sh`), each game built
@@ -1747,7 +1979,9 @@ it; the next run's `changes` reads it.
 - Both build through `build-release.yml`: every player variant of `engine/player/variants.json`, each with
   its engine library archives (`ENGINELIB=1`, S102 R1, R2: Android one per ABI, Windows a second compile
   without `/Z7`), checked in its job (`tools/ci/enginelib_check.sh`, AC2) and uploaded apart
-  (`enginelib-archives-*`); `player-hashes` checks that every release player has its archive
+  (`enginelib-archives-*`); each job also checks that its release runtimes' binaries have no symbols
+  (`tools/ci/check_stripped.py`, content-bundles R60; macOS, not the iOS static libraries), as do the
+  smoke lane for its Linux player and AC7 for the Android packages; `player-hashes` checks that every release player has its archive
   (`tools/ci/check_enginelib.py`) and hashes both kinds; then the editors embedding their hashes, launch checks,
   `SHA256SUMS`, and a draft release that is published once every asset is attached.
 - **Signing**: `tools/ci/macos.sh package` signs the macOS editor's `.app` (in the zip and the dmg)
@@ -1775,11 +2009,51 @@ it; the next run's `changes` reads it.
 - **Merge queue**: a group that fails removes the PR and posts the same report on it, prefixed
   "Removed from the merge queue". The commit it names is the queue's merge commit.
 - **Advisory run**: its report heads the job summary; a failing, cancelled or missing job opens or
-  comments on the issue labelled `advisory-red`, and the first green run closes it (above).
+  comments on the issue labelled `advisory-red`, and the first green run that ran tests closes it (above).
 - **`main`**: a failed push opens or updates the issue labelled `ci-red`, and comments on the PR that
-  made the commit.
+  made the commit; the first green push closes it with a link to its run (not a push a newer one
+  superseded, which built nothing).
 - **Each run**: the same text in the job summaries; per lane the artifacts `ci-report-<lane>` (JSON:
   failures, test counts, commands, timings, disk) and `test-results-<lane>`, kept 14 days.
+- **A crashed editor** (MCP shards): its report folder (`<scratch>/reports/<session>/`: `crash.txt` with
+  every frame and the faulting address, `log-tail.txt`, `journal.txt`) would die with the shard's
+  container, so the harness copies it as the editor closes into `mcp-crash-reports/` of
+  `test-results-mcp-<k>` (`JASPER_MCP_CRASH_DIR`, `tools/mcp/harness.py` `save_crash_reports`): every
+  report of an editor that failed, and a crash of one that passed unless `debug_crash` made it; text
+  files only, 512 KiB each, 10 folders a shard. `mcp-build-ids.txt` beside it holds the GNU build IDs
+  of the editor and `libjasperengine.so` that ran, then what the editors render with (the Mesa package, glxinfo's
+  renderer and version, `LP_NUM_THREADS`, `GALLIUM_DRIVER`, the CPUs, the heap checks: `harness.graphics_record`),
+  which the comment shows after the build IDs. The comment lists the reports and how to symbolize
+  them: the install is stripped (frames read `<module>+0x<offset>`), so the `linux` job uploads
+  `editor-symbols` (4.3 MB, 14 days): the build tree's symbol tables of both (`objcopy --only-keep-debug`,
+  `tools/ci/editor_install.sh symbols`; function names, no file:line, as a Release build has no DWARF),
+  and `addr2line -f -C -e <module> 0x<offset>` on its file names the frame. A report's `time_utc` and `frame`, when it has them,
+  follow its name. A `crash.txt` with no signal (`stack: none (no signal: ...)`, or no `signal:` line)
+  that says the X display was lost, written after the harness began closing that editor, is no crash:
+  the harness marks it (`harness.txt`) and the comment lists it apart, as "display lost at shutdown".
+  (The harness stops an editor that outlives its client's grace with SIGTERM, then SIGKILL, to the
+  editor alone, and its process group, which holds the Xvfb it forked, only once it has exited.)
+- **An editor that crashes as it exits** (SIGSEGV, SIGABRT, SIGBUS, SIGILL or SIGFPE once its client has
+  closed, after its tests passed) fails: the file's editor adds the result `<file>::(editor exit)`, with the
+  head of its `crash.txt` (`run_tests.py`; its crash report and logs are saved under that name, and its
+  Reproduce runs the whole file), and a test's own editor fails its test (`harness.exit_crash`). The
+  SIGTERM and SIGKILL of a slow exit, a `debug_crash`'s report and a display lost at shutdown are none.
+- **A test's own output** in an MCP shard's log (what it prints before its `PASS`/`FAIL`/`SKIP` line)
+  is never read as a build error: a passing test that prints an expected `error: ...` is no failure.
+- **A failed MCP test**: the last 256 KiB of its editor's `editor.log` and `editor.stderr.log` go to
+  `mcp-failed-logs/<test>/` of `test-results-mcp-<k>` (`editor-log.txt`, `editor-stderr.txt`, and
+  `test.txt` naming the test; `JASPER_MCP_LOG_DIR`, `save_failed_logs`), with the `*_diff.png` and
+  `*_actual.png` the test wrote to its scratch directory when an image comparison failed, saved when the test fails on the
+  file's editor or as the test's own editor closes; at most 16 MiB a shard. A passing test keeps nothing.
+  The comment names them under the failure. Its excerpt leaves out the lines the audio backends print on a
+  runner with no sound card (ALSA, JACK: `tools/ci/report.py` `AUDIO_NOISE_RE`, one line counts them) and,
+  when still long, keeps the traceback's last frame and the exception line, then the end of the editor's
+  stderr tail.
+- **An MCP test's Reproduce** runs it as it ran: after the tests of its file before it (one `-k` each, in
+  source order; they share its editor), unless the file's `TESTS_INDEPENDENT` covers it; with no `-k` when
+  that is the whole file; and with each of `JASPER_SLOW_BUILD`, `JASPER_SLOW_TESTS` the file reads that the
+  lane ran with (`tools/ci/mcp_shard.sh` sets `JASPER_SLOW_TESTS=1`, and `JASPER_SLOW_BUILD=1` in the
+  nightly).
 
 ```sh
 gh pr checks <N> --watch                       # wait for Check
@@ -1795,6 +2069,11 @@ gh run download <run> -p 'ci-report-*'         # its JSON, per lane
 files above a cap are listed with their measured seconds and a reason. `report.py collect` measures
 each lane's tests against it and the PR comment lists what is over, marked advisory: `Check` does not
 count it. A listed test may grow by `tolerance` (2: one runner measured the same tests 1.4 to 1.7 times another), a total by `total_tolerance` (1.5).
+The MCP tests PR and merge-queue shards never run (a file without `CI = True`, a test that reads
+`JASPER_SLOW_BUILD`: the nightly's long-running ones) take no cap: only an entry of their own budgets one,
+and the report counts them in one line. A shard that ran them (the nightly's) is loaded by their builds,
+so its other tests may take their cap times `tolerance` too.
+A shard whose `mcp-build-ids.txt` has a `heap check:` line (`JASPER_MCP_HEAP_CHECK=1`, the nightly's) judges a test only where its timing is representative: a test PR and merge-queue shards run is not judged there (glibc's heap checks cost per allocation, so no factor fits; those shards judge it at normal speed); a nightly-only test is judged against its own entry alone (the entries were measured in the nightly, with heap checks), and without one it is not judged; no file is judged there; the line counts what was not.
 What is over gets cheaper (above, "Writing load-robust tests"; one owner per contract, a smaller check
 where it covers the same contract) or its budget raised in the PR, with the reason a reviewer reads:
 
@@ -1858,8 +2137,11 @@ PR or in the queue, about 100 in the nightly).
   builder), which the run's jobs share; elsewhere on a `docker-container` builder of the job's own
   (the `docker` driver cannot read a registry cache).
   `images.yml` pushes zstd layers, which unpack about 4 times as fast as gzip (Docker 23 or later
-  pulls them; `JASPER_DOCKER_IMAGE=<ref>` needs one locally); tags pushed before that stay gzip until
-  the weekly rebuild.
+  pulls them; `JASPER_DOCKER_IMAGE=<ref>` needs one locally).
+  A published tag is never replaced: the weekly rebuild shows base image and apt drift and goes to
+  `:latest` only. One tag with two compiler packages made every ccache entry miss on the machines that
+  pulled the newer one. The next change of `docker/` takes the updates in, under a new tag; for an
+  urgent one, run `images.yml` by hand with `replace`.
 - **Editor install** (artifact `editor-install`, from `linux` to `mcp` and `smoke`; the nightly's
   `nightly-editor-install`): `tools/ci/editor_install.sh pack` leaves out the folders the install copies
   unchanged from the checkout (the Title Art HDRIs, fonts and thumbnails, the sound library: half the
@@ -1869,6 +2151,9 @@ PR or in the queue, about 100 in the nightly).
   title golden ledger compares the merge commit with its base) and the nightly's and the release's
   build jobs (every commit and tag for `git describe`, `filter: blob:none`: the history without the
   old file contents).
+  A whole-tree checkout of `ci.yml` gives up on a download under 1 MB/s for 30 s and fetches again
+  (`checkout-guard`): GitHub now and then sends one over 9 to 26 min instead of 10 s. After three slow tries
+  a second checkout step (`checkout-last`) fetches without the limit; if it fails, the job does.
 
 ### Overflow runners
 
@@ -1999,8 +2284,12 @@ unless the repository variable `NAMESPACE_RUNNERS` says otherwise:
   16 GB, the memory of GitHub's hosted runner where every lane passed, and no macOS job more than 14, since
   memory is what the plan's concurrency limit (Linux 160 vCPU and 320 GB, Windows 80 and 160, macOS 48 and
   112) runs out of first. So 8x16 for every build and test lane (`linux`, `unit`, `asan`, `htmlui`,
-  `smoke`, `web`, `android`, every Windows leg), 4x8 for each MCP shard, `lint` and `changes`, and 8x14
-  for `macos` and `ios`. The disk comes with the shape (32 GB plus 8 GB per vCPU or per 2 GB of memory,
+  `smoke`, `web`, `android`, MCP shards `1..4` with `-j 2`, every Windows leg), and 8x14
+  for `macos` and `ios`. `changes`, `lint`, `website`, `advisory` MCP shards, and MCP overflow shards
+  `5..24` (`-j 2`; the plan weighs the Namespace shards as the faster, `shard.py` `NAMESPACE_SPEED`, and a hosted one as 1.3 times slower than its timings, as its machine may be a slow one, `HOSTED_MACHINE_MARGIN`) run on GitHub's free
+  `ubuntu-latest` pool so PRs and `merge_group` combine both pools for maximum parallelism while keeping
+  Namespace Linux vCPU free.
+  The disk comes with the shape (32 GB plus 8 GB per vCPU or per 2 GB of memory,
   whichever is more: 96 GB at 8x16), and `free-disk` does nothing there, so each Linux shape holds its
   job's measured use (Job setup). A build without `JOBS` runs as many compiles as the memory holds, 4 GB
   a unity or sanitizer unit and 2 another (`tools/ci/build_jobs.py`, read by `tools/build.sh` and
@@ -2017,22 +2306,23 @@ unless the repository variable `NAMESPACE_RUNNERS` says otherwise:
   without committing it, or commit one of their own ("ccache in CI", "ccache in the nightly"). Their
   Linux and Windows jobs get 8x16 and their Apple ones 8x14, under the same caps. The nightly's MCP and
   coverage shards (about 40 jobs) and the housekeeping jobs stay on GitHub's runners.
-- **Caches**: each Linux lane, `macos` and each Windows leg but `windows-compile` has its own cache
-  volume (tag `jasperengine-<lane>`, 20 GB; Windows mounts it at `K:\cache`).
-  Namespace forks it for each job and commits it from the jobs of a push
-  (`nscloud-cache-allow-commit-from-main`) and of the merge queue (no branch label: "ccache in CI"), with
-  `nscloud-cache-exp-do-not-commit` on every other event: pull requests and the advisory run read it, as
-  with the Actions cache. Each Namespace node keeps the last commit it saw, and a job on a node that has
-  not received the newest one forks an older one (Namespace's cache-volume docs), so a restore can be
-  hours older than the newest commit (`ccache-restore` prints which run saved it). ccache lives there
-  (`ccache-restore`: Linux binds `build/.cache/ccache` onto it with `namespacelabs/nscloud-cache-action`,
-  macOS and Windows point `CCACHE_DIR` into it), and `ccache-save` trims it and cuts it to the lane's
-  volume cap (`volume-max-size`, "ccache in CI"). A volume with no cache of its lane yet is seeded from
-  the lane's Actions-cache entry, which a push refreshes ("Seeds" above), so a new volume does not start
+- **Caches**: each Linux lane, `macos` and each Windows leg has its own cache
+  volume (tag `jasperengine-<lane>`, 20 GB; `nightly-prebuilt-enginelib-android` 30 GB; Windows mounts it at `K:\cache`),
+  backed by Namespace's shared remote build cache (`nsc cache sccache` via `tools/ci/ccache_remote_proxy.py` and
+  ccache 4.14.3's `CCACHE_REMOTE_STORAGE`), so any runner sees objects compiled by any other runner even across
+  cold volumes or stale nodes.
+  Namespace forks the volume for each job and commits it from the jobs of a push
+  (`nscloud-cache-allow-commit-from-main`), the merge queue (no branch label: "ccache in CI"), and `advisory`
+  on `main` for `asan-*`/`smoke`, with
+  `nscloud-cache-exp-do-not-commit` on every other event: pull requests read it, as
+  with the Actions cache. On Namespace volumes `ccache-save` does not run `--evict-older-than` or `--recompress 9`
+  (only `--cleanup` when above `volume-max-size`, which is sized to 3.0G-6.5G inside the 20 GB volume). A volume
+  with no cache of its lane yet is seeded from
+  the lane's Actions-cache entry, so a new volume does not start
   cold. The Linux volumes also hold the Docker images (`nscloud-container-image-cache`), and `android`'s
   holds the Gradle caches. A nightly job that reads a CI lane's volume commits nothing either
   (`nscloud-cache-exp-do-not-commit`).
-  `windows-compile`, `ios` (the nightly's Xcode cache entry) and `lint` keep the Actions cache.
+  `ios` (the nightly's Xcode cache entry) and `lint` keep the Actions cache.
   Namespace's docs show cache volumes on Ubuntu only; PR 621 probed Windows: the volume mounts at
   `K:\cache` (`NSC_CACHE_PATH`), and a rerun of `windows-engine-glcore` started from what the first run
   committed.

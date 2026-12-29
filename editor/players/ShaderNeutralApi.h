@@ -13,12 +13,13 @@
 //   FNV-1a 32 of its member names (sorted, one per line), which ShaderNeutralApi.* holds against
 //   the Lua API description: a member added to one of them fails the test until it is reviewed
 //   and the hash updated.
-// - mixed classes (Engine, Scene, GameObject, Camera): the members listed; the class names
-//   themselves are not relevant (a script holds them through `self.scene` and the like), their
-//   other members are.
+// - mixed classes (Engine, Scene, GameObject, Camera, Physics, Http and its request and response):
+//   the members listed; the class names themselves are not relevant (a script holds them through
+//   `self.scene` and the like, or calls Http.download), their other members are, and so is a member
+//   bound later until it is reviewed and listed.
 //
 // The export's collectors already cook what the scenes, the prefabs a script can spawn into them,
-// and the scripts' light-capacity, shadow-quality and lit-quality switches reach
+// and the scripts' light-capacity, shadow-quality, lit-quality and AO switches reach
 // (ShaderVariantCollector), so those Scene members are neutral too.
 
 #include <cstdint>
@@ -35,6 +36,9 @@ namespace jasperengine::editor {
         // class name -> its neutral members
         static const std::map<std::string, std::set<std::string>>& mixedClasses();
         static bool isNeutralClass(const std::string& name);
+        // Debug's drawing functions (Debug.drawLine ...): shader-relevant only where the build has
+        // Debug Draw on (ModuleScan::debugDrawInBuilds)
+        static bool isDebugDrawName(const std::string& name);
         // FNV-1a 32 of the names, each followed by '\n', in set order
         static uint32_t memberHash(const std::set<std::string>& names);
     };

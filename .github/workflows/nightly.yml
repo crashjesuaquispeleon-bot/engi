@@ -3,9 +3,9 @@ name: Nightly
 # Once a day on main (or on demand for the chosen branch), docs/superpowers/specs/2026-11-12-ci-design.md
 # §7.2, §10.2, §12.1:
 # - the suites too slow or too heavy for every PR (docs/testing.md): the HTML UI suite on Vulkan and
-#   under ASan + UBSan, the unit tests under TSan, the cooked texture formats on lavapipe, the unity
-#   builds, the threaded web build through the browser gate, and the prebuilt player's parity with the
-#   Compile path;
+#   under ASan + UBSan, the unit tests under TSan (shuffled, seeded by the commit), the cooked texture
+#   formats on lavapipe, the core GPU suites on Vulkan with the players' Mesa, the core GPU tests built
+#   with the draw range check, the unity builds, the threaded web build through the browser gate, and the prebuilt player's parity with the Compile path;
 # - the whole MCP suite CI can run (tools/ci/plan_lanes.py --event nightly), sharded, with the slow
 #   opt-ins, and the two export comparisons that need a smoke run first; its per-test seconds become the `mcp-timings` cache PRs plan shards with;
 # - the coverage map, recorded by a coverage-instrumented editor over the same shards and merged,
@@ -15,7 +15,7 @@ name: Nightly
 # A build that is a CI lane's, with CI's flags (env), reads that lane's Namespace cache volume and never
 # writes it; one no CI lane makes has a volume of its own, which this run commits on main for the next
 # night (tools/ci/plan_lanes.py NIGHTLY_CI_CACHE, NIGHTLY_OWN_CACHE; docs/testing.md "ccache in CI").
-# A failure opens (or comments on) the issue labelled "nightly".
+# A failure opens (or comments on) the issue labelled "nightly"; a green run of main closes it.
 # Where each job runs: `runners` routes the long ones as ci.yml's (NAMESPACE_RUNNERS: Namespace's machines,
 # else GitHub's; .github/actions/runners, tools/ci/plan_lanes.py WORKFLOW_JOBS); the rest stay on GitHub's.
 # dry_run (a dispatch, any branch): only the release of the branch's head, left a complete draft of its
@@ -59,6 +59,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       runs_on: ${{ steps.runners.outputs.runs_on }}
+      gtest_order: ${{ steps.order.outputs.gtest_order }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/runners
@@ -66,6 +67,12 @@ jobs:
         with:
           workflow: nightly
           namespace: ${{ vars.NAMESPACE_RUNNERS }}
+      # the TSan suite's shuffled order, seeded by the commit, as ci.yml's advisory run's (tools/ci/unit_split.py order)
+      - name: Unit test order
+        id: order
+        run: |
+          order="$(python3 -I tools/ci/unit_split.py order --sha "$GITHUB_SHA")"
+          echo "gtest_order=$order" >> "$GITHUB_OUTPUT"
 
   # ------------------------------------------------------------- slow suites ---
   slow:
@@ -73,7 +80,8 @@ jobs:
     needs: runners
     if: ${{ !inputs.dry_run }}
     runs-on: ${{ fromJSON(needs.runners.outputs.runs_on)[format('nightly-{0}', matrix.suite.id)] || 'ubuntu-latest' }}
-    timeout-minutes: 300
+    # a suite's own, shorter (timeout, its step's under it: step-timeout), else 300
+    timeout-minutes: ${{ matrix.suite.timeout || 300 }}
     # each suite's cache (ccache): a CI lane's it builds the same (read-only), else its own volume, nightly-<id>,
     # capped (cap) at its whole build's working set and half again (docs/testing.md "ccache in CI")
     strategy:
@@ -85,7 +93,7 @@ jobs:
             image: linux
             ccache: nightly-htmlui-vulkan
             cap: 1.4G
-            run: HTMLUI_BACKEND=vulkan JASPER_HTMLUI_PERF_SLACK=3 tools/build.sh htmlui-tests
+            run: HTMLUI_PARALLEL=4 HTMLUI_BACKEND=vulkan JASPER_HTMLUI_PERF_SLACK=3 tools/build.sh htmlui-tests
           - name: HTML UI tests (ASan + UBSan)
             id: htmlui-asan
             image: linux
@@ -105,13 +113,24 @@ jobs:
             image: linux
             ccache: nightly-tsan
             cap: 4G
-            run: SANITIZE=thread UNIT_PROCESSES=6 UNIT_TEST_ARGS='--gtest_filter=-*Gpu*' tools/build.sh unit-tests
-          - name: Cooked texture formats (Vulkan, lavapipe)
+            # shuffled: 6 processes (shadow memory cap), 2 at a time on 8x16
+            run: SANITIZE=thread UNIT_PROCESSES=6 UNIT_PARALLEL=2 UNIT_TEST_ARGS='--gtest_filter=-*Gpu* ${{ needs.runners.outputs.gtest_order }}' tools/build.sh unit-tests
+          - name: Cooked texture formats and sokol barriers (Vulkan, lavapipe)
             id: texture-formats-vulkan
             image: linux
             ccache: nightly-texture-formats-vulkan
             cap: 0.7G
-            run: GRAPHIC_BACKEND=vulkan UNIT_SUITE=core UNIT_TEST_ARGS='--gtest_filter=TextureFormatsGpu*:TextureFallback*:TextureBudget*' tools/build.sh unit-tests
+            run: GRAPHIC_BACKEND=vulkan UNIT_SUITE=core UNIT_TEST_ARGS='--gtest_filter=TextureFormatsGpu*:TextureFallback*:TextureBudget*:SokolVulkanBarriersGpu*' tools/build.sh unit-tests
+          # the draw range diagnostic (JASPERENGINE_DRAW_RANGE_CHECK, docs/crash-diagnostics.md), which no CI lane
+          # builds: its own tests and two GPU suites that draw with it on
+          - name: Draw range check (core GPU tests)
+            id: draw-range-check
+            image: linux
+            ccache: nightly-draw-range-check
+            cap: 0.7G
+            timeout: 90
+            step-timeout: 75
+            run: JASPERENGINE_DRAW_RANGE_CHECK=ON UNIT_SUITE=core UNIT_TEST_ARGS='--gtest_filter=DrawRangeCheck*:VertexColorRenderGpu.*:ParticlesGpu.*' WERROR=1 tools/build.sh unit-tests
           - name: Unity builds (editor and engine)
             id: unity
             image: linux
@@ -163,12 +182,18 @@ jobs:
           read-only: ${{ matrix.suite.read-only == true }}
           toolchain: ${{ steps.linux-tag.outputs.tag }}
       - name: ${{ matrix.suite.name }}
-        # under the job's 300: a step past its own timeout fails, where the job's timeout cancels it
-        timeout-minutes: 270
+        # under the job's: a step past its own timeout fails, where the job's timeout cancels it
+        timeout-minutes: ${{ matrix.suite.step-timeout || 270 }}
+        # not RUN: tools/build.sh reads RUN as its own option (RUN=0 builds only) and pastes it into its script, so a
+        # command with a quoted, spaced argument there broke the TSan suite's parse (nightly 48219691706: 0 tests ran)
         env:
-          RUN: ${{ matrix.suite.run }}
+          SUITE_COMMAND: ${{ matrix.suite.run }}
           ID: ${{ matrix.suite.id }}
-        run: tools/ci/logged.sh "$ID" "$RUN"
+        run: |
+          if [[ "$SUITE_COMMAND" == *--gtest_shuffle* ]]; then
+              printf "Test order: shuffled; the same order again: \`%s\`\n\n" "$SUITE_COMMAND" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tools/ci/logged.sh "$ID" "$SUITE_COMMAND"
       # a CI lane's cache: its statistics only; the suite's own: trimmed and cut on its volume, which Namespace
       # commits from main. Never an Actions-cache entry off the volume: that budget is CI's
       - uses: ./.github/actions/ccache-save
@@ -229,15 +254,75 @@ jobs:
           lane: web-threads
           status: ${{ job.status }}
 
-  # S30 AC5: every Lua-only fixture looks the same built from source and with the prebuilt player
-  parity:
-    name: Prebuilt player parity
+  # the core tests' GPU suites on Vulkan with the players' Mesa, which is newer than the build image's (#1619).
+  # No job waits for it but the report: a failure opens the nightly issue and does not hold the release back
+  core-gpu-vulkan:
+    name: Core GPU suites (Vulkan, the players' Mesa)
     needs: runners
     if: ${{ !inputs.dry_run }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.runs_on)['nightly-parity'] || 'ubuntu-latest' }}
-    timeout-minutes: 300
+    runs-on: ${{ fromJSON(needs.runners.outputs.runs_on)['nightly-core-gpu-vulkan'] || 'ubuntu-latest' }}
+    timeout-minutes: 180
     env:
-      JASPER_CI_REPRO: WERROR=1 SKIP_ENGINE=1 tools/build.sh linux && PLAYER_FLAVOURS=release PLAYER_BACKENDS="glcore vulkan" tools/build.sh players && tools/ci/parity.sh
+      JASPER_CI_REPRO: GRAPHIC_BACKEND=vulkan UNIT_SUITE=core RUN=0 tools/build.sh unit-tests && tools/build.sh exec runtime tools/ci/core_gpu_vulkan.sh
+    steps:
+      - name: Start
+        run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/free-disk
+        with:
+          need: 40
+      - uses: ./.github/actions/image
+        id: image
+        with:
+          target: linux
+      - uses: ./.github/actions/ccache-restore
+        with:
+          lane: nightly-core-gpu-vulkan
+          max-size: 0.7G
+          toolchain: ${{ steps.image.outputs.tag }}
+      - name: Build the core tests on Vulkan
+        run: tools/ci/logged.sh core-gpu-vulkan-build 'GRAPHIC_BACKEND=vulkan UNIT_SUITE=core RUN=0 tools/build.sh unit-tests'
+      # (before the no-compiler image, whose ccache it runs)
+      - uses: ./.github/actions/ccache-save
+        if: ${{ !cancelled() && env.JASPER_CCACHE_VOLUME == '1' }}
+        with:
+          lane: nightly-core-gpu-vulkan
+          status: ${{ job.status }}
+      # (the no-compiler image from here on)
+      - uses: ./.github/actions/image
+        with:
+          target: runtime
+      - name: The GPU suites in the runtime image
+        timeout-minutes: 90
+        run: tools/ci/logged.sh core-gpu-vulkan 'tools/build.sh exec runtime tools/ci/core_gpu_vulkan.sh'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: nightly-evidence-core-gpu-vulkan
+          path: |
+            build/linux/core-tests-vulkan/tests/core/test-output/**
+            build/linux/core-tests-vulkan/tests/core/**/crash/**
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: ./.github/actions/report
+        if: always()
+        with:
+          lane: core-gpu-vulkan
+          status: ${{ job.status }}
+
+  # S30 AC5: every Lua-only fixture looks the same built from source and with the prebuilt player (sharded in 2)
+  parity:
+    name: Prebuilt player parity (${{ matrix.shard }}/2)
+    needs: runners
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.runs_on)[format('nightly-parity-{0}', matrix.shard)] || 'ubuntu-latest' }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      JASPER_CI_REPRO: WERROR=1 SKIP_ENGINE=1 tools/build.sh linux && PLAYER_FLAVOURS=release PLAYER_BACKENDS="glcore vulkan" tools/build.sh players && tools/ci/parity.sh --shard ${{ matrix.shard }}/2
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -268,28 +353,33 @@ jobs:
         with:
           lane: linux
           status: ${{ job.status }}
-      - name: Compile and prebuilt frames of every Lua-only fixture
-        run: tools/ci/logged.sh parity tools/ci/parity.sh
+      - name: Compile and prebuilt frames of shard ${{ matrix.shard }}/2 Lua-only fixtures
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: tools/ci/logged.sh "parity-$SHARD" "tools/ci/parity.sh --shard $SHARD/2"
       # (the no-compiler image from here on)
       - uses: ./.github/actions/image
+        if: matrix.shard == 1
         with:
           target: runtime
       - name: The player CLI on Vulkan (lavapipe)
+        if: matrix.shard == 1
         run: tools/ci/logged.sh player-cli-vulkan 'tools/build.sh exec runtime python3 tools/ci/test_player_cli.py --only linux --backends vulkan'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: nightly-evidence-parity
+          name: nightly-evidence-parity-${{ matrix.shard }}
           path: |
             build/parity/**
             build/player-cli/**/*.png
             build/player-cli/**/*.log
+            build/player-cli/**/crash/**
           if-no-files-found: ignore
           retention-days: 14
       - uses: ./.github/actions/report
         if: always()
         with:
-          lane: parity
+          lane: parity-${{ matrix.shard }}
           status: ${{ job.status }}
 
   # The engine and its core tests on D3D11 and Vulkan, whatever changed: a pull request and the merge queue
@@ -317,7 +407,7 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # a second try when the first fails (ci.yml's windows job)
-      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+      - uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         id: vulkan-sdk
         if: matrix.backend == 'vulkan'
         continue-on-error: true
@@ -326,7 +416,7 @@ jobs:
           install_runtime: false
           cache: true
           cache_save_if: false
-      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+      - uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         if: steps.vulkan-sdk.outcome == 'failure'
         with:
           vulkan_version: 1.3.296.0
@@ -378,7 +468,7 @@ jobs:
           key: mcp-timings-${{ github.run_id }}
           restore-keys: mcp-timings-
       # plan_lanes.py lists the suite with run_tests.py --list, which runs under uv
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # shadow mode: what a PR's selection would run for the diff since the last map (the last nightly),
       # planned with the inputs a PR plans with (tools/ci/plan_inputs.py); the shadow job judges it
       - name: Plan
@@ -442,6 +532,7 @@ jobs:
         run: |
           tools/ci/logged.sh linux-build 'WERROR=1 SKIP_ENGINE=1 tools/build.sh linux'
           tools/ci/editor_install.sh pack build/linux/editor-install build/editor-install.tar.zst
+          tools/build.sh exec linux tools/ci/editor_install.sh symbols build/linux/editor-install build/linux/editor build/editor-symbols.tar.zst
       - uses: ./.github/actions/ccache-save
         if: always()
         with:
@@ -454,6 +545,14 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
+      # (ci.yml's linux job: what names a crash report's frames, tools/ci/report.py)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: editor-symbols
+          path: build/editor-symbols.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
       - uses: ./.github/actions/report
         if: always()
         with:
@@ -487,9 +586,12 @@ jobs:
       # list says run in the nightly must run (mcp_shard.sh turns the slow opt-ins on itself)
       MCP_WEB_BUILD: '1'
       MCP_RELEASE_PLAYERS: ${{ needs.decide.outputs.players }}
+      # glibc's heap checks in the editors (tools/mcp/harness.py heap_check_env), the nightly's alone: a heap
+      # overrun or bad free aborts where it happens instead of in a later Mesa draw
+      JASPER_MCP_HEAP_CHECK: '1'
       JASPER_CI_REPRO: >-
         ${{ needs.decide.outputs.players && format('MCP_RELEASE_PLAYERS=''{0}'' ', needs.decide.outputs.players) || ''
-        }}MCP_WEB_BUILD=1 tools/ci/mcp_shard.sh ${{ matrix.shard }} build/ci-plan
+        }}JASPER_MCP_HEAP_CHECK=1 MCP_WEB_BUILD=1 tools/ci/mcp_shard.sh ${{ matrix.shard }} build/ci-plan
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -1277,9 +1379,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Xcode 26.1.1 (R19)
         run: tools/ci/xcode_pin.sh
+      # (after a `brew update`, as ci.yml's macos)
       - name: Install Ninja, ccache and NASM
         run: |
-          for tool in ninja ccache nasm; do command -v "$tool" > /dev/null || tools/ci/retry.sh brew install "$tool"; done
+          missing=()
+          for tool in ninja ccache nasm; do command -v "$tool" > /dev/null || missing+=("$tool"); done
+          if (( ${#missing[@]} )); then tools/ci/retry.sh brew update; tools/ci/retry.sh brew install "${missing[@]}"; fi
       - uses: ./.github/actions/ccache-restore
         with:
           lane: nightly-prebuilt-enginelib-macos
@@ -1330,9 +1435,12 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # (after a `brew update`, as ci.yml's macos)
       - name: Install Ninja, ccache and NASM
         run: |
-          for tool in ninja ccache nasm; do command -v "$tool" > /dev/null || tools/ci/retry.sh brew install "$tool"; done
+          missing=()
+          for tool in ninja ccache nasm; do command -v "$tool" > /dev/null || missing+=("$tool"); done
+          if (( ${#missing[@]} )); then tools/ci/retry.sh brew update; tools/ci/retry.sh brew install "${missing[@]}"; fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets-macos
@@ -1350,7 +1458,7 @@ jobs:
           lane: enginelib-floors-macos
           status: ${{ job.status }}
 
-  # AC3 (and AC6's frames) on the iOS simulator: the exported Xcode project linking the xcframework, Xcode 26.1.1
+  # AC3 (and AC6's frames) on the iOS simulator: the exported Xcode project linking the xcframework, Xcode 27.0 (R19)
   prebuilt-enginelib-ios:
     name: Prebuilt engine library (iOS simulator)
     needs: [runners, decide, release]
@@ -1358,13 +1466,14 @@ jobs:
     runs-on: ${{ fromJSON(needs.runners.outputs.runs_on)['nightly-prebuilt-enginelib-ios'] || 'macos-latest' }}
     timeout-minutes: 150
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+      XCODE_PIN_FOR: ios
       JASPER_CI_REPRO: tools/ci/enginelib_apple.sh ios build/release-macos build/enginelib-archives --compare-local
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Xcode 26.1.1 (R19)
+      - name: Xcode 27.0 (R19)
         run: tools/ci/xcode_pin.sh
       - name: NASM
         run: command -v nasm > /dev/null || tools/ci/retry.sh brew install nasm
@@ -1508,6 +1617,12 @@ jobs:
           --archives build/enginelib-archives --players-dir build/players --compare-local --no-run' &&
           tools/ci/logged.sh enginelib-android-emulator 'python3 tools/ci/enginelib_link.py --platform android
           --archives build/enginelib-archives --run-only'
+      # the prebuilt-linked engine within its recorded size of the same commit's from-source player (a ratchet:
+      # tools/ci/enginelib-size-budget.json)
+      - name: The prebuilt-linked engine against the from-source player, size
+        run: >-
+          tools/ci/logged.sh enginelib-android-size 'tools/build.sh exec android python3 tools/ci/enginelib_link.py --platform android
+          --archives build/enginelib-archives --players-dir build/players --size-check'
       - uses: ./.github/actions/ccache-save
         if: ${{ !cancelled() && env.JASPER_CCACHE_VOLUME == '1' }}
         with:
@@ -1732,12 +1847,16 @@ jobs:
           python3 tools/ci/plan_inputs.py publish --commit "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --set enginelib-gate=build/enginelib-gate.json
 
   # ----------------------------------------------------------------- report ---
+  # a failure opens or comments on the nightly issue; a green run of main that ran (not skipped by decide)
+  # closes it
   report:
     name: Report failures
-    needs: [runners, slow, web-threads, parity, windows-engine, plan, mcp-editor, mcp, export-checks, ios, mcp-timings, coverage-editor, coverage, coverage-map, decide, release, prune,
+    needs: [runners, slow, web-threads, core-gpu-vulkan, parity, windows-engine, plan, mcp-editor, mcp, export-checks, ios, mcp-timings, coverage-editor, coverage, coverage-map, decide, release, prune,
             prebuilt-enginelib-linux, enginelib-linux-toolchain, prebuilt-enginelib-windows, prebuilt-enginelib-macos, enginelib-floors-macos,
             prebuilt-enginelib-ios, prebuilt-enginelib-web, prebuilt-enginelib-android, android-compile, android-template, export-parity, enginelib-gate, smoke]
-    if: ${{ always() && !inputs.dry_run && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    if: >-
+      ${{ always() && !inputs.dry_run && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      || github.ref == 'refs/heads/main' && needs.decide.outputs.skip != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1760,7 +1879,7 @@ jobs:
           # reusable ones, whose suites, shards and release jobs report under their own names
           jq . <<< "$NEEDS" > build/nightly-needs.json
           jq --arg sha "$GITHUB_SHA" '{event: "nightly", full: true, base: $sha, head: $sha,
-              lanes: (del(.slow, .mcp, .release, ."windows-engine", .smoke) | with_entries(select(.value.result != "skipped"))
+              lanes: (del(.slow, .mcp, .release, ."windows-engine", .smoke, .parity) | with_entries(select(.value.result != "skipped"))
                       | map_values({run: true, why: "nightly"}))}' \
             build/nightly-needs.json > build/nightly-lanes.json
           if ! python3 tools/ci/report.py render --reports build/ci-reports --lanes build/nightly-lanes.json \
@@ -1771,7 +1890,15 @@ jobs:
                 build/nightly-needs.json
             } > build/comment.md
           fi
-      - name: Open or update the nightly issue
+      - name: Open, update or close the nightly issue
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/ci/report.py issue --label nightly --title "Nightly failures" --body build/comment.md
+          GREEN: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ "$GREEN" == true ]]; then
+              printf "The nightly of %s on \`%s\` is green: %s\n" "$(date -u +%Y-%m-%d)" "${GITHUB_SHA::7}" "$RUN_URL" > build/green.md
+              python3 tools/ci/report.py issue --label nightly --close --body build/green.md
+          else
+              python3 tools/ci/report.py issue --label nightly --title "Nightly failures" --body build/comment.md
+          fi

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "Logger.h"
+#ifdef JASPERENGINE_TEST_CLOCKS
+    #include "../../tests/core/support/ManualClock.h"
+#endif
 #include "profiler/Profile.h"
 #include "Backtrace.h"
 // timed waits TSan can see (GCC 11 misses libstdc++'s steady-clock wait)
@@ -67,6 +70,8 @@ namespace je_logger {
         LogCategory category{};
         char name[32] = {0};
         std::atomic<uint8_t> level{static_cast<uint8_t>(LogLevel::Info)};
+        // a level for every category (setDefaultLevel) leaves it alone (Logger::registerCategory)
+        std::atomic<bool> optIn{false};
     };
 
     // ------------------------------------------------------------ sinks
@@ -857,9 +862,19 @@ namespace je_logger {
 #endif
 
     JE_LOGGER_NOINLINE bool captureBacktrace(LoggerState& s, LogRecord& record, ThreadState& thread) {
-        const int64_t now = logMonotonicMs();
+        int64_t now = logMonotonicMs();
         {
             std::lock_guard<std::mutex> lock(s.backtraceMutex);
+#ifdef JASPERENGINE_TEST_CLOCKS
+            // End the preceding test's window before measuring this caller's first burst.
+            if (auto* clock = test::ManualClock::active) {
+                now = clock->windowMs(now);
+                if (clock->firstBacktrace) {
+                    s.backtraceWindowMs = now - 1000;
+                    clock->firstBacktrace = false;
+                }
+            }
+#endif
             if (now - s.backtraceWindowMs >= 1000) {
                 s.backtraceWindowMs = now;
                 s.backtraceCount = 0;
@@ -981,7 +996,10 @@ namespace je_logger {
             return;
         }
 
-        const int64_t nowMs = logMonotonicMs();
+        int64_t nowMs = logMonotonicMs();
+#ifdef JASPERENGINE_TEST_CLOCKS
+        if (auto* clock = test::ManualClock::active) nowMs = clock->windowMs(nowMs);
+#endif
         ValveSummary summaries[2];
         size_t summaryCount = 0;
         bool pass = true;
@@ -1139,6 +1157,8 @@ LogCategory& jasperengine::logCategoryAsset() { static LogCategory& c = je_logge
 LogCategory& jasperengine::logCategoryHtmlUI() { static LogCategory& c = je_logger::logBuiltIn("htmlui"); return c; }
 LogCategory& jasperengine::logCategoryIO() { static LogCategory& c = je_logger::logBuiltIn("io"); return c; }
 LogCategory& jasperengine::logCategoryMcp() { static LogCategory& c = je_logger::logBuiltIn("mcp"); return c; }
+// opt-in at Warn: a dispatch line is Info (debug/EventTrace.h)
+LogCategory& jasperengine::logCategoryEvents() { static LogCategory& c = Logger::registerCategory("events", LogLevel::Warn, true); return c; }
 
 namespace je_logger {
     // the built-ins in their documented order, before any other category
@@ -1146,14 +1166,14 @@ namespace je_logger {
         static const bool registered = []() {
             logCategoryEngine(); logCategoryEditor(); logCategoryBuild(); logCategoryLua(); logCategoryScript();
             logCategoryRender(); logCategoryShader(); logCategoryPhysics(); logCategoryAudio(); logCategoryAsset();
-            logCategoryHtmlUI(); logCategoryIO(); logCategoryMcp();
+            logCategoryHtmlUI(); logCategoryIO(); logCategoryMcp(); logCategoryEvents();
             return true;
         }();
         (void)registered;
     }
 }
 
-LogCategory& Logger::registerCategory(std::string_view name, LogLevel defaultLevel) {
+LogCategory& Logger::registerCategory(std::string_view name, LogLevel defaultLevel, bool optIn) {
     je_logger::LoggerState& s = je_logger::logState();
     LogCategory* found = nullptr;
     bool full = false;
@@ -1170,9 +1190,12 @@ LogCategory& Logger::registerCategory(std::string_view name, LogLevel defaultLev
             slot.name[length] = '\0';
             slot.category.name = slot.name;
             slot.category.index = static_cast<uint8_t>(count);
-            // a level set for everything (--log-level) applies to categories made later
-            const uint8_t level = std::max(static_cast<uint8_t>(defaultLevel), s.defaultLevel.load(std::memory_order_relaxed));
+            // a level set for everything (--log-level) applies to categories made later, but to
+            // an opt-in one
+            const uint8_t level = optIn ? static_cast<uint8_t>(defaultLevel)
+                                        : std::max(static_cast<uint8_t>(defaultLevel), s.defaultLevel.load(std::memory_order_relaxed));
             slot.level.store(level, std::memory_order_relaxed);
+            slot.optIn.store(optIn, std::memory_order_relaxed);
             slot.category.effective.store(level, std::memory_order_relaxed);
             s.categoryCount.store(count + 1, std::memory_order_release);
             found = &slot.category;
@@ -1222,6 +1245,10 @@ void Logger::setCategoryLevel(LogCategory& category, LogLevel level) {
     je_logger::logRecomputeGates();
 }
 
+bool Logger::isOptIn(const LogCategory& category) {
+    return je_logger::logState().categories[category.index].optIn.load(std::memory_order_relaxed);
+}
+
 LogLevel Logger::categoryLevel(const LogCategory& category) {
     return static_cast<LogLevel>(je_logger::logState().categories[category.index].level.load(std::memory_order_relaxed));
 }
@@ -1232,6 +1259,7 @@ void Logger::setDefaultLevel(LogLevel level) {
     s.defaultLevel.store(static_cast<uint8_t>(level), std::memory_order_relaxed);
     const size_t count = s.categoryCount.load(std::memory_order_acquire);
     for (size_t i = 0; i < count; i++) {
+        if (s.categories[i].optIn.load(std::memory_order_relaxed)) continue;
         s.categories[i].level.store(static_cast<uint8_t>(level), std::memory_order_relaxed);
     }
     je_logger::logRecomputeGates();

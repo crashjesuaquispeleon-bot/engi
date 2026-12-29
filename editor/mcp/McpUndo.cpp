@@ -4,6 +4,7 @@
 #include "McpUndo.h"
 
 #include "McpCall.h"
+#include "McpServer.h"
 #include "command/CommandGroup.h"
 #include "command/CommandNames.h"
 #include "command/EntityEdit.h"
@@ -119,6 +120,22 @@ Json McpUndo::endGroup(Group& group, Project* project, const std::string& label)
     return data;
 }
 
+McpUndo::CallClient McpUndo::callClient(const McpCall& call) {
+    // (clientName names an empty one "Agent")
+    if (const std::string raw = call.declaredClient(); !raw.empty()) {
+        const std::string declared = clientName(raw);
+        return {"client:" + declared, declared};
+    }
+    const SessionPtr session = call.session();
+    if (!session) return {};
+    // McpClient's clientInfo.name: each `call` is a process and a session of its own, so its
+    // sessions are one client, as stateless requests are
+    if (session->stateless || call.client() == "jasperengine-editor-call") {
+        return {"cli", "jasperengine-editor call / stateless requests (no --client name)"};
+    }
+    return {"session:" + session->id, (call.client().empty() ? std::string("Agent") : call.client()) + " (session " + session->id + ")"};
+}
+
 Json McpUndo::foldCall(const McpCall& call, const std::string& toolTitle) {
     const uint64_t serial = call.serial();
     std::vector<CommandHistory*> touched;
@@ -151,7 +168,7 @@ Json McpUndo::foldCall(const McpCall& call, const std::string& toolTitle) {
             if (!edited.empty()) {
                 label += " (" + CommandNames::entities(project, sceneId, edited) + ")";
             }
-            if (!history->groupSince(history->position() - run, label)) {
+            if (!history->groupSince(history->markBefore(run), label)) {
                 continue;
             }
         }

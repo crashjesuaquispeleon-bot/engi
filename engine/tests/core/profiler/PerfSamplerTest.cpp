@@ -6,6 +6,7 @@
 // thread's CPU from its thread clock, windows handed to the game, and its cost on and off. The
 // timelines run on the sampler's own clock (tickForTest), so no test waits for wall seconds.
 
+#include "Engine.h"
 #include "profiler/FrameTimes.h"
 #include "profiler/PerfSampler.h"
 #include "profiler/ThreadCpuClock.h"
@@ -227,7 +228,9 @@ TEST_F(PerfSamplerTest, ThreadCpuSeparatesWaitingFromWork){
 TEST_F(PerfSamplerTest, WallClockRolloverKeepsTheClosedSecondsCpu){
     ASSERT_TRUE(ThreadCpuClock::isAvailable());
     PerfSampler::setSampling(true);
-    const auto start = Clock::now();
+    // a whole-second origin: the sampler reads a time as double seconds, and from some of the real
+    // clock's readings the frame 1000 ms later lands one ulp short of the second it should close
+    const Clock::time_point start{std::chrono::seconds(1000)};
     for (int i = 0; i <= 10; i++){
         FrameTimeSample sample;
         sample.frameMs = 100.0f;
@@ -238,6 +241,22 @@ TEST_F(PerfSamplerTest, WallClockRolloverKeepsTheClosedSecondsCpu){
         }
     }
     EXPECT_GE(PerfSampler::mainThreadCpuMsLastSecond(), 0.0) << "the frame at 1 s closed the second it is counted in";
+}
+
+// A game's frame can land one ulp short of the second (the steady_clock reading below does): that
+// second closes on the next frame, which it counts, so the last-second reading is still never -1
+TEST_F(PerfSamplerTest, AFrameAnUlpShortOfTheSecondClosesItOnTheNextFrame){
+    ASSERT_TRUE(ThreadCpuClock::isAvailable());
+    PerfSampler::setSampling(true);
+    const Clock::time_point start{std::chrono::nanoseconds(511891380317)};
+    FrameTimeSample sample;
+    sample.frameMs = 100.0f;
+    sample.cpuMs = 2.0f;
+    for (int i = 0; i <= 10; i++)
+        PerfSampler::onFrame(sample, start + std::chrono::milliseconds(100 * i));
+    EXPECT_LT(PerfSampler::mainThreadCpuMsLastSecond(), 0.0) << "this origin no longer puts the frame at 1 s short of the second";
+    PerfSampler::onFrame(sample, start + std::chrono::milliseconds(1016));
+    EXPECT_GE(PerfSampler::mainThreadCpuMsLastSecond(), 0.0) << "the frame after the boundary closed the second";
 }
 
 // R5: the thread clock resolves one frame's work: a 3 ms spin reads more than nothing and no more
@@ -276,6 +295,13 @@ TEST_F(PerfSamplerTest, WindowCallbackFiresAndRestarts){
     EXPECT_DOUBLE_EQ(PerfSampler::summary().seconds, 1.0);
     PerfSampler::setWindowSeconds(5);
     EXPECT_EQ(PerfSampler::getWindowSeconds(), 30) << "clamped to 30..3600";
+
+    // Stop drops the subscriber. Cross its boundary before the next Play resets the window to 300 s.
+    Engine::clearAllSubscriptions(false);
+    for (int i = 0; i < 30; i++)
+        second();
+    EXPECT_EQ(calls, 1);
+    EXPECT_DOUBLE_EQ(PerfSampler::summary().seconds, 31.0);
 }
 
 // AC7: off, frames allocate nothing and read no clock
@@ -283,7 +309,7 @@ TEST_F(PerfSamplerTest, OffAllocatesNothingAndReadsNoClock){
     PerfSampler::resetSession();
     ASSERT_FALSE(PerfSampler::isActive());
     const uint64_t reads = ThreadCpuClock::readCount();
-    testsupport::AllocationCountScope allocations;
+    testsupport::ThreadAllocationCount allocations;
     for (int i = 0; i < 10000; i++)
         FrameTimes::beginFrame();
     EXPECT_EQ(allocations.count(), 0u);

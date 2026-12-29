@@ -18,6 +18,7 @@
 #include "util/ZipArchive.h"
 #include "io/AtomicFile.h"
 #include "util/SafeWrite.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -141,12 +142,12 @@ namespace {
 std::shared_ptr<builddevice::BuildDeploy> builddevice::prepare(Project* project, const ExportConfig& config, const RunDevice& device,
                                                                 std::optional<bool> patch, std::string& error) {
     const BuildPlatform platform = config.platform;
-    const bool development = config.developmentBuild || project->isDevelopmentBuild();
+    const bool development = config.developmentBuild || project->settings().isDevelopmentBuild();
     auto deploy = std::make_shared<BuildDeploy>();
     deploy->device = device;
     deploy->headless = runHeadless();
     if (platform == BuildPlatform::Android) {
-        deploy->androidAbi = chooseAbi(device, project->getAndroidProjectSettings(), error);
+        deploy->androidAbi = chooseAbi(device, project->settings().getAndroidProjectSettings(), error);
         if (deploy->androidAbi.empty()) return nullptr;
     }
     const PlayerIdentity identity = identityOf(config, development);
@@ -174,7 +175,7 @@ void builddevice::resolve(const CallPtr& call, Project* project, const ExportCon
                    buildPlatformName(hostBuildPlatform()) + ", android, ios or web.");
         return;
     }
-    const unsigned int minSdk = project->getAndroidProjectSettings().minSdk;
+    const unsigned int minSdk = std::max(project->settings().getAndroidProjectSettings().minSdk, AndroidProjectSettings::MIN_SDK_FLOOR);
     struct Probe {
         std::atomic<bool> done{false};
         std::vector<RunDevice> devices;
@@ -261,9 +262,9 @@ std::string builddevice::nextHint(const BuildDeploy& deploy) {
 }
 
 void builddevice::replyWithDevices(const CallPtr& call, Project* project, const std::string& text, Json data) {
-    const unsigned int minSdk = project->getAndroidProjectSettings().minSdk;
+    const unsigned int minSdk = std::max(project->settings().getAndroidProjectSettings().minSdk, AndroidProjectSettings::MIN_SDK_FLOOR);
     const fs::path internalDir = project->getProjectInternalPath();
-    const bool development = project->isDevelopmentBuild();
+    const bool development = project->settings().isDevelopmentBuild();
     struct Probe {
         std::atomic<bool> done{false};
         std::vector<RunDevice> devices;
@@ -316,7 +317,7 @@ void builddevice::runBuildOnDevice(const CallPtr& call) {
     }
     const std::string deviceId = args["device"].get<std::string>();
     const fs::path internalDir = project->getProjectInternalPath();
-    const unsigned int minSdk = project->getAndroidProjectSettings().minSdk;
+    const unsigned int minSdk = std::max(project->settings().getAndroidProjectSettings().minSdk, AndroidProjectSettings::MIN_SDK_FLOOR);
     fs::path path;
     if (args.contains("path") && args["path"].is_string() && !args["path"].get<std::string>().empty()) {
         path = FileUtils::pathFromUtf8(args["path"].get<std::string>());
@@ -371,8 +372,11 @@ void builddevice::runBuildOnDevice(const CallPtr& call) {
         BuildPlatform platform = BuildPlatform::Android;
         std::vector<RunDevice> devices;
         std::error_code ec;
-        if (deviceId == "web" || (!path.empty() && (fs::is_directory(path, ec) ? fs::exists(path / "index.html", ec) && path.extension() != ".app"
-                                                                                : path.extension() == ".html"))) {
+        if (deviceId == "host") {
+            // this computer's player, through the host runner (its log in the Console, keep_running)
+            platform = hostBuildPlatform();
+        } else if (deviceId == "web" || (!path.empty() && (fs::is_directory(path, ec) ? fs::exists(path / "index.html", ec) && path.extension() != ".app"
+                                                                                       : path.extension() == ".html"))) {
             platform = BuildPlatform::Web;
         } else if (!path.empty() && path.extension() == ".app") {
             platform = BuildPlatform::IOS;
@@ -393,7 +397,9 @@ void builddevice::runBuildOnDevice(const CallPtr& call) {
         const RunDevice device = *picked;
         // R15: only the package this project built, unchanged
         fs::path package = path;
-        const fs::path recorded = builtplayers::recordedPath(internalDir, packageMode(platform));
+        fs::path recorded = builtplayers::recordedPath(internalDir, packageMode(platform));
+        // this computer: Build And Run's package, else the last desktop build's player
+        if (recorded.empty() && deviceId == "host") recorded = builtplayers::recordedPath(internalDir, "desktop");
         if (package.empty()) package = recorded;
         if (platform == BuildPlatform::Web && fs::is_directory(package, ec)) package /= "index.html";
         if (package.empty()) {

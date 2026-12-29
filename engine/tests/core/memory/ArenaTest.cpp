@@ -188,7 +188,7 @@ TEST(ArenaTests, ResetCoalescesThenAllocatesNothingPerFrame){
     EXPECT_EQ(blockCount("Tests.Arena.Coalesce"), 1u);
     if (!testsupport::countsAllocations())
         GTEST_SKIP() << "this platform's test binary cannot count allocations";
-    const testsupport::AllocationCountScope frames;
+    const testsupport::ThreadAllocationCount frames;
     for (int frame = 0; frame < 8; frame++){
         fillOneFrame(arena);
         arena.reset();
@@ -201,7 +201,7 @@ TEST(ArenaTests, ArenaAllocatorOnAWarmArenaMakesNoHeapAllocation){
     arena.allocate(1);
     if (!testsupport::countsAllocations())
         GTEST_SKIP() << "this platform's test binary cannot count allocations";
-    const testsupport::AllocationCountScope scope;
+    const testsupport::ThreadAllocationCount scope;
     {
         std::vector<int, ArenaAllocator<int>> values{ArenaAllocator<int>(arena)};
         for (int value = 0; value < 1000; value++)
@@ -260,13 +260,16 @@ TEST(ScratchScopeTests, NestedScopesRewindToTheirOwnMarks){
     ScratchScope outer;
     int* a = outer.allocateArray<int>(16);
     a[0] = 11;
+    uintptr_t innerStart;
     {
         ScratchScope inner;
         int* b = inner.allocateArray<int>(1024);
+        innerStart = reinterpret_cast<uintptr_t>(b);
         b[1023] = 22;
         EXPECT_NE((void*)a, (void*)b);
     }
-    int* c = outer.allocateArray<int>(4);
+    int* c = outer.allocateArray<int>(1024);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(c), innerStart) << "closing the inner scope returned its storage";
     c[0] = 33;
     EXPECT_EQ(a[0], 11);
     EXPECT_EQ(c[0], 33);
@@ -325,7 +328,7 @@ TEST(ScratchScopeTests, SteadyUseAllocatesNothing){
     }
     if (!testsupport::countsAllocations())
         GTEST_SKIP() << "this platform's test binary cannot count allocations";
-    const testsupport::AllocationCountScope counting;
+    const testsupport::ThreadAllocationCount counting;
     for (int i = 0; i < 1000; i++){
         ScratchScope scope;
         scope.allocateArray<char>(32 * 1024)[0] = 1;

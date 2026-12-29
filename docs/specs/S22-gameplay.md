@@ -169,8 +169,10 @@ Out of scope:
 - **R5** Touch. `Touch` gains `phase` (BEGAN, MOVED, STATIONARY, ENDED, CANCELED), `delta`,
   `startPosition` and `time` (seconds since began). `getTouches()` keeps its contents (active
   touches only). `getTouchCount()`/`getTouch(i)` return the frame list, which also holds touches
-  that ended or were cancelled in the window. A touch that began and ended in one window appears
-  once with phase ENDED and `began = true`. `getTouchDown(pointer)`/`getTouchUp(pointer)` follow R2.
+  that ended or were cancelled in the window. A touch that began and ended in one window is listed
+  with phase BEGAN and `began = true` in that frame and with phase ENDED (CANCELED) and
+  `began = false` in the next (changed decision, see 10). `getTouchDown(pointer)`/`getTouchUp(pointer)`
+  follow R2: both in the first frame.
   Mouse-as-touch emulation (`callTouchInMouseEvent`) feeds the same records.
 - **R6** Pointer lock. `Input::getPointerLockState()` returns UNLOCKED, PENDING or LOCKED.
   Desktop goes straight to LOCKED on `MouseMode::CAPTURED`. Web stays PENDING until
@@ -676,6 +678,25 @@ Recorded during implementation (branch `feat/s22-gameplay`).
   - upstream's `test_water.py` waited inside one Lua call for `Water.getTime()` to move. The
     clock is now latched once a frame (R29), so it waits frames instead.
   - R37 on C (not enforced): 100 bodies × 4 columns take 0.075 ms a step.
+- **CharacterController.moveKinematic (Owner decision 2026-12-08, #560).** Unity has no such
+  call; a scripted path (a mantle, a ladder) moved the Transform and went through geometry. It is
+  `move` without the step-up, the floor stick, the steep-slope stop and `minMoveDistance`: it still
+  collides and slides (Jolt's CharacterVirtual update), pushes bodies and reports hits as `move`,
+  and resets simpleMove's fall speed. `move` and it also return the part of the motion that was
+  blocked. 3D only: the 2D controller has none.
+- **R5 quick taps (changed decision, #996).** R5 reported a touch that began and ended in one window
+  once, as `ENDED` with `began = true`. Unity reports it `Began` in its first frame and `Ended` in a
+  later one, so the Unity idiom `touch.phase == TouchPhase.Began`, which the guide's own example
+  used, lost every such tap: on emulators and test tools (`adb shell input tap`, `send_input` with
+  `hold_frames: 0`) that is every tap. Now the latch lists it `BEGAN` (with `began`, its final
+  position, `delta` from its start, `deltaTime` 0) and carries its end to the next latch: `ENDED`
+  (or `CANCELED`), `began = false`, `delta` 0, `deltaTime` since the first latch, same `fingerId`
+  and `tapCount`. Code that reads `began` sees the tap in the same frame as before, with no extra
+  latency; only the `ENDED` entry comes one frame later. `getTouchDown`/`getTouchUp`, the keys, the
+  mouse and gamepad buttons keep R2 (a press and release in one window: both edges in one frame, as
+  Unity's GetKeyDown/GetMouseButtonDown). Two taps of one finger in one window are both listed
+  `BEGAN`, then both `ENDED`. A recording replays its raw touch events, so an old recording of a
+  one-frame tap replays as this build runs it live (two frames).
 
 ## 11. Upstream absorption (SYNC#4)
 
@@ -765,6 +786,10 @@ disagreed, S22's semantics stand and the choice is listed below.
 - `getInputString()` (Unity's `inputString`: typed text of the window, `\b`, `\n`),
   `getPressedControl()` (the first control pressed: control names, `left_x+`, `right_trigger`),
   `isAnyKeyPressed()` (`anyKey`), `isAnyKeyDown()`.
+- Keys are positions, as Unity's Input System `Key`: `D_KEY_W` is the key above S on every layout and
+  every target, Play included (#1626). `getKeyLabel(key)` is what the user's layout prints there
+  (`KeyControl.displayName`), `getPrintedKey(key)` the `D_KEY_*` of that letter, by which text fields'
+  shortcuts and the DOM's `key` go. Text, and the editor's own shortcuts, follow the letters.
 - The mouse delta counts moves outside the canvas too (`Engine::systemMouseMove` adds every
   movement; the position stays the last inside one). `addMouseMovement`, `addMouseDelta`,
   `resetMouseMovement`.
@@ -855,9 +880,10 @@ area), then the asset's other actions. S22's `InputVirtualControls` (`bindVirtua
 
 ### 11.6 Choices where the two disagreed (S22 stands)
 
-- A touch that begins and ends in one window is one `ENDED` touch with `began` (upstream: Began,
-  then Ended the frame after). The frame's touches list the fingers down first, then the ones
-  lifted (upstream: the ended one first).
+- A touch that begins and ends in one window: upstream's rule now stands (Began, then Ended the frame
+  after; S22's single `ENDED` touch with `began` was reversed, see 10). The frame's touches list the
+  fingers down first, then the ends carried from the last frame, then the ones lifted (upstream: the
+  ended one first).
 - Edges inside fixed steps are the fixed window's, each seen by one step (upstream: every step of
   the frame), for the Input Manager's `getButtonDown`/`Up` too.
 - An app pause or focus loss cancels the fingers through `systemTouchCancel` (onTouchCancel comes

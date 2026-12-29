@@ -33,6 +33,7 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreMotion/CoreMotion.h>
 
 #import "ios/EngineView.h"
 
@@ -283,6 +284,19 @@ std::string JasperEngineApple::getUserDataPath(){
     NSString *documentsDirectory = [paths objectAtIndex:0];
     
     return [documentsDirectory UTF8String];
+}
+
+void JasperEngineApple::excludeFromBackup(const std::string& folder){
+    // Documents (iOS: what iCloud and the computer back up) and Application Support (Time Machine)
+    @autoreleasepool {
+        NSString* path = [NSString stringWithUTF8String:folder.c_str()];
+        if (!path) return;
+        NSURL* url = [NSURL fileURLWithPath:path isDirectory:YES];
+        NSError* error = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error])
+            jasperengine::Log::warn("%s stays in the backups: %s", folder.c_str(), error ? [[error localizedDescription] UTF8String] : "");
+    }
 }
 
 std::string JasperEngineApple::getCrashReportPath(){
@@ -867,6 +881,60 @@ jasperengine::DeviceOrientation JasperEngineApple::getDeviceOrientation(){
     return jasperengine::DeviceOrientation::Unknown;
 #else
     return jasperengine::DeviceOrientation::Unknown;
+#endif
+}
+
+#if TARGET_OS_IPHONE
+// Input.acceleration: CoreMotion's accelerometer, read once per frame (Apple's advice for games: no
+// handler, no queue). Raw accelerometer data needs no permission and no Info.plist key (only motion
+// activity and the pedometer do). CMAcceleration is in g in Unity's convention already.
+static CMMotionManager* motionManager(){
+    static CMMotionManager* manager = [[CMMotionManager alloc] init];
+    return manager;
+}
+static NSTimeInterval lastAccelerationTimestamp = 0.0;
+#endif
+
+bool JasperEngineApple::hasAccelerometer(){
+#if TARGET_OS_IPHONE
+    return motionManager().accelerometerAvailable;
+#else
+    return false;
+#endif
+}
+
+void JasperEngineApple::setAccelerometerActive(bool active){
+#if TARGET_OS_IPHONE
+    CMMotionManager* manager = motionManager();
+    if (!manager.accelerometerAvailable) return;
+    if (!active){
+        if (manager.accelerometerActive) [manager stopAccelerometerUpdates];
+        return;
+    }
+    if (manager.accelerometerActive) return;
+    manager.accelerometerUpdateInterval = 1.0 / 60.0;
+    [manager startAccelerometerUpdates];
+    lastAccelerationTimestamp = 0.0;
+    // a sample CoreMotion already has is the read's (usually none yet: the first comes an interval later)
+    pollAccelerometer();
+#endif
+}
+
+void JasperEngineApple::pollAccelerometer(){
+#if TARGET_OS_IPHONE
+    CMAccelerometerData* data = motionManager().accelerometerData;
+    if (!data || data.timestamp == lastAccelerationTimestamp) return;
+    lastAccelerationTimestamp = data.timestamp;
+    jasperengine::Engine::systemAcceleration((float)data.acceleration.x, (float)data.acceleration.y, (float)data.acceleration.z);
+#endif
+}
+
+int JasperEngineApple::getDisplayRotation(){
+#if TARGET_OS_IPHONE
+    // CoreMotion's frame is the portrait one on every iPhone and iPad
+    return jasperengine::PlatformRules::rotationOf(getScreenOrientation());
+#else
+    return 0;
 #endif
 }
 

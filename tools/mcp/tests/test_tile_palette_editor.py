@@ -183,13 +183,9 @@ def tile_doc(ed: Editor, tile: int) -> dict:
 
 
 async def probe(ed: Editor, name: str, frames: int = 60) -> list:
-    """The UI probe rect [x0, y0, x1, y1] of `name` once the editor draws it whole"""
-    for _ in range(frames // 2):
-        rect = ed.ui_items().get(name)
-        if rect:
-            return rect
-        await ui_input.frames(ed, 2)
-    ed.fail(f"the UI probe never listed {name!r}: {sorted(ed.ui_items())[:40]}")
+    """The UI probe rect [x0, y0, x1, y1] of `name` once the editor draws it whole (scrolled to when
+    its window's edge clips it)"""
+    return await ui(ed).wait_probe(name, frames)
 
 
 def overlay_cells(ed: Editor) -> int | None:
@@ -588,6 +584,11 @@ async def test_a_stroke_never_lands_in_another_scene(ed: Editor):
     """R66, R70: a tool in another scene's view refuses the Active Tilemap of this one: its stroke
     edited this scene's layer and went to the other scene's undo history"""
     sid = STATE["scene"]
+    # Paint belongs to a view, but starting it also resets the active layer to that scene.
+    # Arm the empty view first, then choose the other scene's layer and brush.
+    other = (await ed.call("create_scene", name="Other", type="2d"))["scene"]["id"]
+    await ed.call("select_scene", scene=other)
+    await ed.call("run_command", id="tilePalette.paint")
     await ed.call("select_scene", scene=sid)
     await ed.call("select_entities", scene=sid, entities=[STATE["layer"]])
     await ui_input.frames(ed, 4)
@@ -596,11 +597,9 @@ async def test_a_stroke_never_lands_in_another_scene(ed: Editor):
     before = await cells(ed)
     # the Palette follows the selected scene's Grid: closed, the Active Tilemap stays this scene's
     await close_window(ed, PALETTE)
-    other = (await ed.call("create_scene", name="Other", type="2d"))["scene"]["id"]
     try:
         await ed.call("select_scene", scene=other)
         await ui_input.frames(ed, 6)
-        await ed.call("run_command", id="tilePalette.paint")
         view = (await ed.call_raw("screenshot", {"view": "scene", "scene": other, "max_width": 0})).structured["view_rect_in_window"]
         await ui(ed).click(ui(ed).at(view, (view["width"] / 2, view["height"] / 2)))
         await ui_input.frames(ed, 4)
@@ -928,7 +927,7 @@ async def test_brush_memory_and_tool_keys_from_the_scene_view(ed: Editor):
     await ui(ed).key("Escape")
     await close_window(ed, PALETTE)
     await ed.call("select_entities", scene=sid, entities=[L["grid"]])
-    await ed.call("focus_window", window="scene")
+    await ui(ed).focus_window("scene")
     await press_key_over_scene(ed, "b")
     await ui(ed).click(await lcell(ed, 10, 13))
     ed.check_eq(await tile_on(ed, "Top", 10, 13), 2, "B armed Paint on the active layer with its brush")
@@ -959,7 +958,7 @@ async def project_entry(ed: Editor, name: str, folders=("assets", "art")) -> tup
         for folder in reversed(folders):
             if "project.file." + folder in items:
                 r = items["project.file." + folder]
-                await ui(ed).double_click(ui(ed).at([(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]))
+                await ui(ed).double_click(ui(ed).at([(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]), until=ui_input.project_folder_open(ed, folder))
                 break
     ed.fail(f"the Project window never lists {name}: {sorted(ed.ui_items())[:60]}")
 
@@ -1330,8 +1329,12 @@ async def test_tile_rules_window(ed: Editor):
         solid = rules_doc(ed)["values"][0]
         # R105: a double-click in the Project window opens it
         await ed.call("sync_files", full=False)
-        await ui(ed).double_click(await project_entry(ed, "cave.tilerules"))
-        ed.check(await ui(ed).find("##addValue", RULES_WINDOW, frames=120) is not None, "the double-click opened the Tile Rules window")
+        async def rules_open() -> bool:
+            return await ui(ed).find("##addValue", RULES_WINDOW, frames=1) is not None
+
+        # the window may open over the entry: a resend waits until a slow first one would show
+        ed.check(await ui(ed).double_click(await project_entry(ed, "cave.tilerules"), until=rules_open, effect_frames=120),
+                 "the double-click opened the Tile Rules window")
         await ui_input.frames(ed, 6)
 
         # R105, R108: Add Value takes the palette's least used colour
@@ -1655,12 +1658,13 @@ async def test_objects_tab_takes_a_dragged_prefab_and_makes_object_layers(ed: Ed
     if left - 16 <= start[0] <= right + 16 and top - 16 <= start[1] <= bottom:
         await ui(ed).drag((right - 120, top), (right - 120, ui(ed).at([0, 70])[1]), steps=8)
         await ui_input.frames(ed, 4)
-    box = (await ui(ed).reveal("##objectFilter", PALETTE))["rect"]
+    # (the drop lands 40 px under the filter: kept in view)
+    box = (await ui(ed).reveal("##objectFilter", PALETTE, room=ui_input.ROOM))["rect"]
     await ui(ed).drag(start, ui(ed).at(box, (box["width"] / 2, box["height"] + 40)), steps=12)
     await ui_input.frames(ed, 6)
     ed.check("placement:" in (ed.project / gem).read_text(), "the drop gave Gem a placement block")
-    listed = [i for i in (await ed.call("find_ui_item", label="##objectPrefab.Gem", window=PALETTE)).get("items", []) if i.get("visible", True)]
-    ed.check(bool(listed), "the Objects tab lists Gem")
+    # (a row under the filter: scrolled to, so a row cut at the edge is not taken for a missing one)
+    await ui(ed).reveal("##objectPrefab.Gem", PALETTE)
     project_steps = [e["name"] for e in (await ed.call("get_undo_history", scope="project", limit=50))["entries"]]
     ed.check(any(name == "Add Placement Gem" for name in project_steps), f"one step of the project history: {project_steps[:5]}")
     await shot104(ed, "objects-tab-dropped")
@@ -1831,7 +1835,7 @@ async def test_o1_fixed_flow_paints_a_colliding_auto_tiled_level(ed: Editor):
     ed.check_eq((fields.get("tile_width"), fields.get("tile_height")), (16, 16), f"the tile size from the name: {dialog}")
     ed.check_in("template", fields, f"R94: the dialog offers the Tile Rules template: {dialog}")
     # 2, 3: the template list opened, block_3x3 chosen
-    await ui(ed).click_item("Tile Rules", "CreateTilemap")
+    await ui(ed).click_item("##Tile Rules", "CreateTilemap")
     inputs += 1
     await ui(ed).click_item("block_3x3", "##Combo")
     inputs += 1

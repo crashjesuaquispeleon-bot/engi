@@ -36,6 +36,8 @@
 #include "subsystem/MeshSystem.h"
 #include "subsystem/RenderSystem.h"
 #include "util/GrowArray.h"
+#include "project/PrefabRecords.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -211,21 +213,36 @@ namespace{
         if (project->resolveRegistryClipRefs(sceneProject->scene, true)) sceneProject->isModified = true;
     }
 
-    void chainTimeline(){
-        std::function<void(size_t, bool)> modified = CommandHistory::onSceneModified;
-        CommandHistory::onSceneModified = [modified](size_t id, bool structural){
+    // the listeners chainTimeline puts in front of CommandHistory's: types of their own, so a
+    // second install finds them there and chains nothing more (twice chained, every change was
+    // counted twice and an undo read as a new step)
+    struct TimelineModified{
+        std::function<void(size_t, bool)> next;
+        void operator()(size_t id, bool structural) const{
             // an undo / redo step (beforeStep marked it) has run: CommandHistory reports it here
             // right after the step, as it does for a new command
             const bool step = timeline().stepping.count(id) > 0;
             if (step) resolveClipRefsAfterStep(id);
-            if (modified) modified(id, structural);
+            if (next) next(id, structural);
             historyChanged(id);
-        };
-        std::function<void(size_t)> before = CommandHistory::beforeStep;
-        CommandHistory::beforeStep = [before](size_t id){
-            if (before) before(id);
+        }
+    };
+
+    struct TimelineBeforeStep{
+        std::function<void(size_t)> next;
+        void operator()(size_t id) const{
+            if (next) next(id);
             timeline().stepping.insert(id);
-        };
+        }
+    };
+
+    void chainTimeline(){
+        if (!CommandHistory::onSceneModified.target<TimelineModified>()){
+            CommandHistory::onSceneModified = TimelineModified{CommandHistory::onSceneModified};
+        }
+        if (!CommandHistory::beforeStep.target<TimelineBeforeStep>()){
+            CommandHistory::beforeStep = TimelineBeforeStep{CommandHistory::beforeStep};
+        }
     }
 
     void installTimeline(Project* project){
@@ -913,7 +930,7 @@ std::vector<std::string> AnimationClipController::maskedTracks() const{
     anim::HumanoidSlots slots;
     if (mask.usesHumanoid()) slots = anim::resolveHumanoidSlots(scene, root);
     const std::vector<Entity> entries = anim::bindMaskPaths(mask, scene, root);
-    const std::string reason = "masked out by " + fs::u8path(layers[(size_t)layer].mask).filename().string() + " on layer " + layers[(size_t)layer].name;
+    const std::string reason = "masked out by " + jasperengine::editor::FileUtils::pathFromUtf8(layers[(size_t)layer].mask).filename().string() + " on layer " + layers[(size_t)layer].name;
     masked.assign(trackCount, std::string());
     for (size_t t = 0; t < trackCount; t++){
         // humanoid tracks: their slot's bone on the root's rig
@@ -964,7 +981,7 @@ Entity AnimationClipController::findPreviewInstance(SceneProject* sceneProject) 
                 project->resolveAssetPath(FileUtils::pathFromUtf8(component->filename.path)).lexically_normal() == target) return true;
         }
         PrefabObjectRef ref;
-        if (project->isPrefabInstanceRoot(sceneProject->id, entity) && project->findPrefabObject(sceneProject->id, entity, ref) &&
+        if (project->prefabs().isPrefabInstanceRoot(sceneProject->id, entity) && project->prefabs().findPrefabObject(sceneProject->id, entity, ref) &&
             !ref.path.empty()){
             const fs::path prefab = ref.path.is_absolute() ? ref.path : project->getProjectPath() / ref.path;
             if (prefab.lexically_normal() == target) return true;

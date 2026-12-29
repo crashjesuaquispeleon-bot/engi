@@ -2,23 +2,33 @@
 // SPDX-License-Identifier: MIT
 
 #include "TextureDataPool.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
+
+#include <unordered_map>
+#include "io/StrippedAssets.h"
 
 #include "Engine.h"
 #include "Log.h"
 #include "io/Data.h"
+#include "io/ContentFiles.h"
 #include "io/FileData.h"
 #include "thread/ResourceProgress.h"
 #include "render/SystemRender.h"
 #include "io/AssetIOService.h"
+#include "jobs/detail/JobCore.h"
 #include "pool/TexturePool.h"
 #include "render/SystemRender.h"
 #include "texture/BasisTranscode.h"
 #include "texture/Ktx2.h"
+#include "texture/TextureDecode.h"
 #include "texture/TextureFallback.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <cstdlib>
 #include <set>
@@ -33,6 +43,8 @@ std::vector<std::shared_ptr<TextureDataPool::BasisJob>> TextureDataPool::basisJo
 std::unordered_map<std::string, std::function<TextureData()>> TextureDataPool::generators;
 std::mutex TextureDataPool::cacheMutex;
 std::atomic<bool> TextureDataPool::shutdownRequested{false};
+uint64_t TextureDataPool::requestEpoch = 0;
+std::vector<std::pair<std::string, TextureDataPool::PendingTexture>> TextureDataPool::stoppedBuilds;
 std::atomic<uint32_t> TextureDataPool::replaceEpoch{0};
 
 // A resident texture's place in the budget: its size at every drop comes from its full size
@@ -60,7 +72,10 @@ struct TextureDataPool::Resident {
 // band of block rows at a time, ETC1S a level at a time
 struct TextureDataPool::BasisJob {
     std::string id;
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     bool replacing = false;
+    // the request epoch it was last asked for in (a first load's; cancelUnaskedLoads)
+    uint64_t asked = 0;
     BasisTranscode::Session session;
     GpuTextureFormat target = GpuTextureFormat::RGBA8;
     TextureContent content = TextureContent::ColorOpaque;
@@ -78,6 +93,18 @@ struct TextureDataPool::BasisJob {
 };
 
 namespace {
+    // TextureDataPool::startAsyncLoad's builds, numbered (their ResourceProgress entries)
+    std::atomic<uint64_t> textureBuildSerial{0};
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    std::mutex textureDecodeHookMutex;
+    std::function<void(const std::string&)> textureDecodeHookFn;
+
+    std::function<void(const std::string&)> textureDecodeHook(){
+        std::lock_guard<std::mutex> lock(textureDecodeHookMutex);
+        return textureDecodeHookFn;
+    }
+#endif
+
     int poolTextureQuality = 0;
     uint64_t poolMemoryBudget = 0;
 #if defined(__EMSCRIPTEN__)
@@ -90,6 +117,7 @@ namespace {
     std::set<std::string> poolPlannedReloads;
     TextureDataPool::ProcessingProvider poolProcessingProvider;
     std::mutex poolProviderMutex;
+    TextureDataPool::PendingReplacementCounter poolPendingReplacements;
 
     // the progressive tail is every level up to this size
     constexpr int kTextureTailSize = 64;
@@ -100,25 +128,55 @@ namespace {
     constexpr double kBasisFrameSliceMs = 4.0;
     constexpr uint32_t kBasisBandRows = 32;
 
+    // How many updates a generator's finished pixels wait for a Texture to claim them. Dropping them
+    // costs one more job if a Texture that isn't drawn every frame asks again.
+    constexpr uint32_t kUnclaimedUpdates = 600;
+
     bool transcodeOnMainThread(){
         return jobs::hasSystem() && jobs::system().isSingleThreaded();
     }
 
     // A cooked cube's 256 px RGBA8 copy (its `cpu` file) as six faces, for IBL
+    // a cube's copy (six faces) or a six-file cube's face's (one, in [0])
     std::shared_ptr<std::array<TextureData,6>> decodeCpuCopy(const std::vector<uint8_t>& bytes, const std::string& file){
-        TextureData cube;
+        TextureData copy;
         std::string error;
-        if (!cube.loadKtx2(bytes.data(), (unsigned int)bytes.size(), 0, nullptr, false, &error) ||
-            cube.getGpuFormat() != GpuTextureFormat::RGBA8 || cube.getFaceCount() != 6 || !cube.getData()){
-            Log::error("Cooked texture CPU copy %s is not an RGBA8 cube: %s", file.c_str(), error.c_str());
+        if (!copy.loadKtx2(bytes.data(), (unsigned int)bytes.size(), 0, nullptr, false, &error) ||
+            copy.getGpuFormat() != GpuTextureFormat::RGBA8 || (copy.getFaceCount() != 6 && copy.getFaceCount() != 1) || !copy.getData()){
+            Log::error("Cooked texture CPU copy %s is not an RGBA8 cube or face: %s", file.c_str(), error.c_str());
             return nullptr;
         }
         auto faces = std::make_shared<std::array<TextureData,6>>();
-        const size_t faceBytes = (size_t)cube.getWidth() * (size_t)cube.getHeight() * 4;
-        const uint8_t* pixels = (const uint8_t*)cube.getData();
-        for (size_t f = 0; f < 6; f++)
-            (*faces)[f].setLevels(GpuTextureFormat::RGBA8, true, 1, cube.getWidth(), cube.getHeight(),
+        const size_t faceBytes = (size_t)copy.getWidth() * (size_t)copy.getHeight() * 4;
+        const uint8_t* pixels = (const uint8_t*)copy.getData();
+        for (size_t f = 0; f < (size_t)copy.getFaceCount(); f++)
+            (*faces)[f].setLevels(GpuTextureFormat::RGBA8, true, 1, copy.getWidth(), copy.getHeight(),
                                   {std::vector<uint8_t>(pixels + faceBytes * f, pixels + faceBytes * (f + 1))});
+        return faces;
+    }
+
+    // The copies of a cube's files as the cube's copy: a one-file cube's own, or the six faces' of a
+    // six-file cube, all there and of one size; else none. A face without one is no error here: the
+    // load does not know whether IBL needs it (its maps may be cached, a cook with the copy may be on
+    // its way), RenderSystem decides. Faces of two sizes are (`path` names the cube).
+    std::shared_ptr<std::array<TextureData,6>> joinCpuCopies(const std::vector<std::shared_ptr<std::array<TextureData,6>>>& copies,
+                                                             const std::string& path){
+        if (copies.size() == 1)
+            return copies[0];
+        if (copies.size() != 6)
+            return nullptr;
+        for (size_t f = 0; f < 6; f++)
+            if (!copies[f] || !(*copies[f])[0].getData())
+                return nullptr;
+        auto faces = std::make_shared<std::array<TextureData,6>>();
+        for (size_t f = 0; f < 6; f++){
+            (*faces)[f] = (*copies[f])[0];
+            if ((*faces)[f].getWidth() != (*faces)[0].getWidth() || (*faces)[f].getHeight() != (*faces)[0].getHeight()){
+                Log::error("The six-file cube of %s has faces of two sizes (face %zu is %dx%d, face 0 %dx%d): give the six faces one size",
+                           path.c_str(), f, (*faces)[f].getWidth(), (*faces)[f].getHeight(), (*faces)[0].getWidth(), (*faces)[0].getHeight());
+                return nullptr;
+            }
+        }
         return faces;
     }
 
@@ -296,7 +354,21 @@ std::vector<std::string> TextureDataPool::findIdsUsingFile(const std::string& sy
 }
 
 std::array<TextureData,6> TextureDataPool::decode(const std::string& id, const TextureSource& source){
-    return loadTextureInternal(id, source.paths, source.numFaces, source.fixAlphaBorder, false);
+    return loadTextureInternal(id, source.paths, source.numFaces, source.fixAlphaBorder, false,
+                               findCooked(source.paths, source.numFaces));
+}
+
+std::array<TextureData,6> TextureDataPool::decodeBytes(const std::string& path, std::span<const uint8_t> bytes){
+    std::array<TextureData,6> data;
+    // (the decoders read only)
+    if (!data[0].loadTextureFromFileData(path.c_str(), const_cast<uint8_t*>(bytes.data()), static_cast<unsigned int>(bytes.size()))){
+        throw std::runtime_error("Failed to load texture from file: " + path);
+    }
+    // a source .ktx2 already holds its levels
+    if (!data[0].hasLevels()) {
+        prepareLevels(data, 1, path, false);
+    }
+    return data;
 }
 
 std::shared_ptr<std::array<TextureData,6>> TextureDataPool::shareDecoded(std::array<TextureData,6> data){
@@ -354,6 +426,9 @@ std::shared_ptr<std::array<TextureData,6>> TextureDataPool::get(const std::strin
     auto it = map.find(id);
 
     if (it != map.end() && it->second){
+        // a pooled texture the game takes again is a load a build must serve too (editor Play's
+        // build content check, StrippedAssets)
+        StrippedAssets::noteLoad(id);
         return it->second;
     }
 
@@ -370,6 +445,63 @@ bool TextureDataPool::hasPixelsOfSize(const std::string& id, size_t size){
 void TextureDataPool::releasePixels(const std::shared_ptr<std::array<TextureData,6>>& data, size_t face){
     std::lock_guard<std::mutex> lock(entriesMutex());
     TextureData::cleanupTexture(&data->at(face));
+}
+
+namespace {
+    // the CPU readers: each holder's id, and the count per id (TextureDataPool::setCpuReader);
+    // under entriesMutex
+    struct CpuReaders {
+        std::unordered_map<const void*, std::string> holders;
+        std::unordered_map<std::string, int> counts;
+    };
+    CpuReaders& cpuReaders(){
+        static auto* readers = new CpuReaders();
+        return *readers;
+    }
+}
+
+void TextureDataPool::setCpuReader(const void* holder, const std::string& id){
+    std::lock_guard<std::mutex> lock(entriesMutex());
+    CpuReaders& readers = cpuReaders();
+    auto held = readers.holders.find(holder);
+    if (held != readers.holders.end()){
+        if (held->second == id)
+            return;
+        auto count = readers.counts.find(held->second);
+        if (count != readers.counts.end() && --count->second <= 0)
+            readers.counts.erase(count);
+        readers.holders.erase(held);
+    }
+    if (!id.empty()){
+        readers.holders[holder] = id;
+        readers.counts[id]++;
+    }
+}
+
+bool TextureDataPool::isCpuRead(const std::string& id){
+    std::lock_guard<std::mutex> lock(entriesMutex());
+    return cpuReaders().counts.count(id) > 0;
+}
+
+namespace {
+    std::shared_mutex& pixelReadMutex(){
+        static std::shared_mutex* mutex = new std::shared_mutex();
+        return *mutex;
+    }
+}
+
+TextureDataPool::PixelReadScope::PixelReadScope(): lock(pixelReadMutex()){
+}
+
+bool TextureDataPool::releasePixels(const std::shared_ptr<std::array<TextureData,6>>& data, size_t face, const std::string& id){
+    // (never waited for: the reader may be copying a large image)
+    std::unique_lock<std::shared_mutex> reads(pixelReadMutex(), std::try_to_lock);
+    if (!reads.owns_lock())
+        return false;
+    std::lock_guard<std::mutex> lock(entriesMutex());
+    if (!cpuReaders().counts.count(id))
+        TextureData::cleanupTexture(&data->at(face));
+    return true;
 }
 
 void TextureDataPool::setEntry(const std::string& id, std::shared_ptr<std::array<TextureData,6>> data){
@@ -426,8 +558,69 @@ void TextureDataPool::setProcessingProvider(ProcessingProvider provider){
     poolProcessingProvider = std::move(provider);
 }
 
-bool TextureDataPool::findCooked(const std::array<std::string, 6>& paths, size_t numFaces, std::vector<CookedTextureEntry>& entries){
-    entries.clear();
+namespace {
+    // the frame of the last load that replaced a shown image, plus one (0: none yet)
+    std::atomic<uint64_t> poolLoadReplacedFramePlusOne{0};
+}
+
+void TextureDataPool::noteLoadReplacedImage(){
+    poolLoadReplacedFramePlusOne.store(SystemRender::getFrameCount() + 1, std::memory_order_release);
+}
+
+bool TextureDataPool::getLoadReplacedFrame(uint64_t& frame){
+    const uint64_t plusOne = poolLoadReplacedFramePlusOne.load(std::memory_order_acquire);
+    frame = plusOne > 0 ? plusOne - 1 : 0;
+    return plusOne > 0;
+}
+
+void TextureDataPool::setPendingReplacementCounter(PendingReplacementCounter counter){
+    std::lock_guard<std::mutex> lock(poolProviderMutex);
+    poolPendingReplacements = std::move(counter);
+}
+
+size_t TextureDataPool::getPendingReplacementCount(std::string* describe){
+    // (a copy, called outside the pool's locks: the counter takes its owner's own)
+    PendingReplacementCounter counter;
+    {
+        std::lock_guard<std::mutex> lock(poolProviderMutex);
+        counter = poolPendingReplacements;
+    }
+    return counter ? counter(describe) : 0;
+}
+
+namespace {
+    // A build that ships neither the asked version of a float image nor its source: its other version (an
+    // image nothing seen by the build names, loaded by a script or a bundle). Said once per image, as it
+    // loads, so whatever draws it says so and a frame costs nothing
+    bool findOtherVersion(const std::string& path, CookedTextureEntry& entry){
+        const std::string clean = TextureData::parseSvgScalePath(path);
+        if (!TextureData::isFloatImagePath(clean) || CookedTextures::hasProvider())
+            return false;
+        const bool wantsValues = TextureData::isFileValuesPath(path);
+        if (!CookedTextures::find(wantsValues ? clean : TextureData::buildFileValuesPath(clean), entry))
+            return false;
+        // the source ships too (Ship Source): read as the version asked for
+        std::string extension = clean.substr(clean.rfind('.'));
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+        if ((extension == ".hdr" || TextureData::hasFloatDecoder(extension)) && ContentFiles::exists(CookedTextures::normalize(clean)))
+            return false;
+        static std::mutex warnedMutex;
+        static std::set<std::string> warned;
+        std::lock_guard<std::mutex> lock(warnedMutex);
+        if (warned.insert(path).second){
+            if (wantsValues)
+                Log::warn("Texture %s: a shader's linear slot reads its file values and the build has only the display-encoded version, "
+                          "so it reads too light there. Set it in a material the build sees, or add it to Always Include", clean.c_str());
+            else
+                Log::warn("Texture %s: the build has only its file values, for a shader's linear slot, so it shows too dark here. "
+                          "Add it to Always Include to ship both versions", clean.c_str());
+        }
+        return true;
+    }
+}
+
+std::vector<CookedTextureEntry> TextureDataPool::findCooked(const std::array<std::string, 6>& paths, size_t numFaces){
+    std::vector<CookedTextureEntry> entries;
     bool singleFile = !paths[0].empty();
     for (size_t f = 1; f < 6 && singleFile; f++)
         singleFile = paths[f].empty();
@@ -435,14 +628,14 @@ bool TextureDataPool::findCooked(const std::array<std::string, 6>& paths, size_t
     for (size_t f = 0; f < files; f++){
         CookedTextureEntry entry;
         if (paths[f].empty() || TextureData::hasSvgExtension(TextureData::parseSvgScalePath(paths[f]).c_str()) ||
-            !CookedTextures::find(paths[f], entry))
-            return false;
+            (!CookedTextures::find(paths[f], entry) && !findOtherVersion(paths[f], entry)))
+            return {};
         // a single-file cube is cooked as a cube; six files as six 2D faces
         if ((singleFile && numFaces == 6) != (entry.faces == 6))
-            return false;
+            return {};
         entries.push_back(entry);
     }
-    return !entries.empty();
+    return entries;
 }
 
 int TextureDataPool::levelDropFor(const std::string& id, const CookedTextureEntry& entry){
@@ -458,6 +651,9 @@ int TextureDataPool::levelDropFor(const std::string& id, const CookedTextureEntr
 
 void TextureDataPool::prepareLevels(std::array<TextureData,6>& data, size_t numFaces, const std::string& path, bool fixAlphaBorder){
     TextureProcessing processing = TextureProcessing::defaultFor(data[0], fixAlphaBorder, numFaces == 6);
+    // import settings that keep the pixels readable (Read/Write, a CPU slot): flagged as a cook of
+    // them is (TextureCooker), so the editor's Play and a game agree on what Lua may read and write
+    bool cpuReadable = false;
     {
         std::lock_guard<std::mutex> lock(poolProviderMutex);
         TextureProcessing configured;
@@ -465,12 +661,15 @@ void TextureDataPool::prepareLevels(std::array<TextureData,6>& data, size_t numF
             configured.alphaIsTransparency = configured.alphaIsTransparency || fixAlphaBorder;
             configured.cube = numFaces == 6;
             processing = configured;
+            cpuReadable = configured.keepSourceChannels;
         }
     }
     if (Engine::getTextureStrategy() == TextureStrategy::FIT)
         processing.strategy = TextureSizeStrategy::Fit;
     else if (Engine::getTextureStrategy() == TextureStrategy::RESIZE)
         processing.strategy = TextureSizeStrategy::Resize;
+
+    processing.fileValues = TextureData::isFileValuesPath(path);
 
     std::vector<const TextureData*> faces;
     for (size_t f = 0; f < numFaces; f++)
@@ -485,7 +684,7 @@ void TextureDataPool::prepareLevels(std::array<TextureData,6>& data, size_t numF
 
     // CPU readers of a float or normal cube (IBL) read a 256 px RGBA8 copy
     std::shared_ptr<std::array<TextureData,6>> cpuCopy;
-    if (numFaces == 6 && prepared.layout != PreparedTexture::Layout::RGBA8){
+    if (numFaces == 6 && prepared.layout != PreparedTexture::Layout::RGBA8 && !prepared.fileValues){
         cpuCopy = std::make_shared<std::array<TextureData,6>>();
         int level = 0;
         while (level + 1 < prepared.levelCount() && std::max(prepared.faces[0][level].width, prepared.faces[0][level].height) > 256)
@@ -530,7 +729,8 @@ void TextureDataPool::prepareLevels(std::array<TextureData,6>& data, size_t numF
     out.setLogicalSize(prepared.logicalWidth, prepared.logicalHeight);
     uint32_t flags = (prepared.hasAlpha ? TEXTURE_FLAG_ALPHA : 0) | (numFaces == 6 ? TEXTURE_FLAG_CUBE : 0) |
                      (prepared.layout == PreparedTexture::Layout::RG8 ? TEXTURE_FLAG_NORMAL_RG : 0) |
-                     (prepared.layout == PreparedTexture::Layout::RGBAF ? TEXTURE_FLAG_DISPLAY_ENCODED : 0);
+                     (prepared.layout == PreparedTexture::Layout::RGBAF && !prepared.fileValues ? TEXTURE_FLAG_DISPLAY_ENCODED : 0) |
+                     (cpuReadable ? TEXTURE_FLAG_CPU_READABLE : 0);
     out.setFlags(flags);
     out.setDroppedLevels(0, out.getLevels().empty() ? 1 : (int)out.getLevels().size());
     if (cpuCopy)
@@ -538,47 +738,103 @@ void TextureDataPool::prepareLevels(std::array<TextureData,6>& data, size_t numF
 }
 
 TextureLoadResult TextureDataPool::loadFromFile(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces, bool fixAlphaBorder) {
-    std::shared_ptr<std::array<TextureData,6>> shared;
+    return loadFromFile(id, paths, numFaces, fixAlphaBorder, false);
+}
 
+TextureLoadResult TextureDataPool::loadFromFile(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces,
+                                               bool fixAlphaBorder, bool deferAstc) {
     TextureLoadResult result;
     result.id = id;
-
-    bool hasPixels = false;
-    {
+    auto cached = [&](bool rememberSource){
         std::lock_guard<std::mutex> lock(entriesMutex());
-        shared = getMap()[id];
-        // what a hot reload decodes again
-        getSources()[id] = TextureSource{paths, numFaces, fixAlphaBorder};
-        hasPixels = shared && hasTexturePixels(shared, numFaces);
-    }
-
-    if (hasPixels) {
+        const auto& shared = getMap()[id];
+        if (rememberSource)
+            getSources()[id] = TextureSource{paths, numFaces, fixAlphaBorder};
+        if (!shared || !hasTexturePixels(shared, numFaces))
+            return false;
         result.state = ResourceLoadState::Finished;
         result.data = shared;
+        return true;
+    };
+    if (cached(true))
         return result;
-    }
 
     // The pool entry may still exist while other Texture instances hold the old
     // shared_ptr, even after releaseDataAfterLoad freed the pixel buffer. In
     // that case, keep the stale object alive for existing holders but replace
     // the cached map entry with a freshly loaded copy.
 
-    if (Engine::isAsyncLoading()) {
-        std::lock_guard<std::mutex> lock(cacheMutex);
+    std::shared_ptr<std::array<TextureData,6>> shared;
+    const bool async = Engine::isAsyncLoading();
+    std::vector<CookedTextureEntry> cooked;
+    if (!async){
+        try {
+            cooked = findCooked(paths, numFaces);
+        } catch (const std::exception& e) {
+            result.state = ResourceLoadState::Failed;
+            result.errorMessage = e.what();
+            return result;
+        }
+    }
+    // A CPU ASTC decode can take longer than Android will wait for a frame to give
+    // control back to the activity. Only the cooked 2D fallback needs this exception.
+    GpuTextureFormat format;
+    const bool astc = !cooked.empty() && numFaces == 1 && gpuFormatFromName(cooked.front().format, format) &&
+            TextureDecode::canDecodeAstc(format) && !SystemRender::isTextureFormatSupported(format) &&
+            jobs::hasSystem() && !jobs::system().isSingleThreaded() && AssetIOService::instance().isRunning();
+    if (async || astc) {
+        std::unique_lock<std::mutex> lock(cacheMutex);
 
         if (shutdownRequested.load()) {
             throw std::runtime_error("Shutdown requested");
         }
 
         auto it = pendingBuilds.find(id);
-        if (it != pendingBuilds.end()) {
-            jobs::Task<LoadResult>& task = it->second.task;
-            if (!task.isReady()) {
-                result.state = ResourceLoadState::Loading;
+        if (it == pendingBuilds.end()){
+            if (cached(false))
                 return result;
+            // Either reader can arrive first. Both take the same full image.
+            if (astc)
+                it = pendingBuilds.emplace(id, startAsyncLoad(id, paths, numFaces, fixAlphaBorder, &cooked.front())).first;
+        }
+        while (it != pendingBuilds.end()){
+            it->second.asked = requestEpoch;
+            if (async || deferAstc){
+                if (it->second.synchronousReader || !it->second.task.isReady()){
+                    result.state = ResourceLoadState::Loading;
+                    return result;
+                }
+            }else if (!it->second.task.isReady()){
+                // Only an explicit synchronous load waits. Its task can run its own read
+                // and decode, without a free worker or a publication on the next frame.
+                it->second.synchronousReader = true;
+                const jobs::TaskRef task = it->second.task;
+                const uint64_t build = it->second.buildId;
+                const uint64_t epoch = requestEpoch;
+                lock.unlock();
+                task.wait();
+                lock.lock();
+                it = pendingBuilds.find(id);
+                if (it == pendingBuilds.end() || it->second.buildId != build){
+                    // Another reader adopted it, or a switch cancelled this request.
+                    if (it != pendingBuilds.end() || epoch != requestEpoch || !cached(false)){
+                        result.state = ResourceLoadState::Failed;
+                        result.errorMessage = "Texture load cancelled";
+                    }
+                    return result;
+                }
+                continue;
             }
             try {
-                LoadResult loaded = task.get();
+                LoadResult loaded = it->second.task.get();
+                // Async loading was switched off during a progressive read. Finish that
+                // read before publishing: a synchronous reader cannot take just the tail.
+                if (astc && !loaded.complete && !loaded.rest.empty()){
+                    const uint64_t build = it->second.buildId;
+                    it->second = startRestLoad(id, std::move(loaded));
+                    it->second.buildId = build;
+                    continue;
+                }
                 pendingBuilds.erase(it);
                 if (!loaded.complete){
                     // the rest reads in the background; the tail (when there is one) shows now
@@ -586,6 +842,7 @@ TextureLoadResult TextureDataPool::loadFromFile(const std::string& id, const std
                     std::array<TextureData,6> tail = loaded.data;
                     if (loaded.basis){
                         loaded.basis->replacing = hasTail;
+                        loaded.basis->asked = requestEpoch;
                         basisJobs.push_back(loaded.basis);
                     }else if (!loaded.rest.empty()){
                         backgroundBuilds[id] = startRestLoad(id, std::move(loaded));
@@ -609,7 +866,7 @@ TextureLoadResult TextureDataPool::loadFromFile(const std::string& id, const std
                 result.data = shared;
                 return result;
             } catch (const std::exception& e) {
-                pendingBuilds.erase(it);
+                pendingBuilds.erase(id);
 
                 result.state = ResourceLoadState::Failed;
                 result.errorMessage = e.what();
@@ -620,19 +877,20 @@ TextureLoadResult TextureDataPool::loadFromFile(const std::string& id, const std
         // a basis job of this id already waits for the main thread
         for (const auto& job : basisJobs){
             if (job->id == id && !job->replacing){
+                job->asked = requestEpoch;
                 result.state = ResourceLoadState::Loading;
                 return result;
             }
         }
 
         pendingBuilds[id] = startAsyncLoad(id, paths, numFaces, fixAlphaBorder);
+        pendingBuilds[id].asked = requestEpoch;
 
     } else {
         try {
-            shared = shareDecoded(loadTextureInternal(id, paths, numFaces, fixAlphaBorder, false));
+            shared = shareDecoded(loadTextureInternal(id, paths, numFaces, fixAlphaBorder, false, cooked));
             setEntry(id, shared);
-            std::vector<CookedTextureEntry> entries;
-            noteResident(id, *shared, findCooked(paths, numFaces, entries));
+            noteResident(id, *shared, !cooked.empty());
 
             result.state = ResourceLoadState::Finished;
             result.data = shared;
@@ -685,6 +943,14 @@ TextureLoadResult TextureDataPool::loadGenerated(const std::string& id) {
 
     auto pending = pendingBuilds.find(id);
     if (pending == pendingBuilds.end()) {
+        // asked for again while a switch's stop lets it run out: it is wanted after all
+        auto stopped = std::find_if(stoppedBuilds.begin(), stoppedBuilds.end(), [&id](const auto& build){ return build.first == id; });
+        if (stopped != stoppedBuilds.end()) {
+            pending = pendingBuilds.emplace(id, std::move(stopped->second)).first;
+            stoppedBuilds.erase(stopped);
+        }
+    }
+    if (pending == pendingBuilds.end()) {
         PendingTexture build;
         std::function<TextureData()> make = generator->second;
         build.task = jobs::submit([make]() -> LoadResult {
@@ -692,10 +958,14 @@ TextureLoadResult TextureDataPool::loadGenerated(const std::string& id) {
             made.data[0] = make();
             return made;
         }, {jobs::Lane::Background, jobs::GateClass::Heavy, "texture-generate", jobs::Tag::Asset});
+        build.asked = requestEpoch;
+        build.generated = true;
         pendingBuilds[id] = std::move(build);
         result.state = ResourceLoadState::Loading;
         return result;
     }
+    pending->second.asked = requestEpoch;
+    pending->second.unaskedUpdates = 0;
     if (!pending->second.task.isReady()) {
         result.state = ResourceLoadState::Loading;
         return result;
@@ -723,9 +993,12 @@ TextureLoadResult TextureDataPool::loadGenerated(const std::string& id) {
     return result;
 }
 
-TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces, bool fixAlphaBorder) {
+TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces,
+                                                              bool fixAlphaBorder, const CookedTextureEntry* wholeImage) {
     const std::string textureName = std::filesystem::path(paths[0].empty() ? id : paths[0]).filename().string();
-    const uint64_t buildId = std::hash<std::string>{}(id);
+    // one progress entry per build, not per image: a build a switch stopped ends only its own entry
+    // when its late callbacks come, not the one of the same image's next build
+    const uint64_t buildId = std::hash<std::string>{}(id) ^ (++textureBuildSerial * 0x9E3779B97F4A7C15ull);
 
     ResourceProgress::startBuild(buildId, ResourceType::Texture, textureName);
 
@@ -744,15 +1017,15 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
             PendingTexture failed;
             failed.task = jobs::submit([f]() -> LoadResult {
                 throw std::runtime_error("Texture is missing texture for face " + std::to_string(f));
-            });
+            }, {jobs::Lane::Normal, jobs::GateClass::Default, "texture-missing-face"});
             return failed;
         }
     }
 
     // a cooked file reads its first bytes: the metadata and the levels <= 64 px (all of it when
     // that is the whole file); the device's formats are read here, on the main thread
-    std::vector<CookedTextureEntry> cooked;
-    const bool isCooked = findCooked(paths, numFaces, cooked);
+    const auto cooked = wholeImage ? std::vector<CookedTextureEntry>{*wholeImage} : findCooked(paths, numFaces);
+    const bool isCooked = !cooked.empty();
     const TextureFormatSupport support = SystemRender::getTextureFormatSupport();
     const bool lowMemory = poolLowMemoryFallback;
     const bool deferBasis = transcodeOnMainThread();
@@ -778,7 +1051,7 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
         if (isCooked){
             entry = cooked[f];
             request.path = entry.file;
-            if (entry.tailBytes > 0 && entry.tailBytes < entry.bytes)
+            if (!wholeImage && entry.tailBytes > 0 && entry.tailBytes < entry.bytes)
                 request.size = (uint32_t)entry.tailBytes;
         }else{
             request.path = TextureData::parseSvgScalePath(paths[f]);
@@ -789,8 +1062,9 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
                 Log::error("Failed to load texture from file: %s (%s)", path.c_str(), error.c_str());
         };
         const uint32_t firstLevel = firstLevels[f];
+        const bool allowTail = !wholeImage;
         faces.push_back(AssetIOService::instance().submitRead(request,
-            [id, path, f, files, numFaces, isSingleFileCube, buildId, decoded, isCooked, entry, firstLevel, support, lowMemory, deferBasis](std::vector<uint8_t>&& bytes) {
+            [id, path, f, files, numFaces, isSingleFileCube, buildId, decoded, isCooked, entry, firstLevel, allowTail, support, lowMemory, deferBasis](std::vector<uint8_t>&& bytes) {
                 LoadResult result;
                 std::array<TextureData,6>& data = result.data;
                 if (shutdownRequested.load()) {
@@ -804,6 +1078,10 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
                     return value ? std::max(0, std::atoi(value)) : 0;
                 }();
                 if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+#ifdef JASPERENGINE_TEST_RECEIPTS
+                if (const std::function<void(const std::string&)> hook = textureDecodeHook())
+                    hook(path);
+#endif
                 if (isCooked) {
                     result.cooked = true;
                     CookedPiece piece;
@@ -811,7 +1089,7 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
                     // a cube of six files has no progressive tail nor main-thread transcode
                     const bool single = files == 1;
                     auto shared = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
-                    if (!loadCookedBytes(id, entry, *shared, firstLevel, true, deferBasis && single, support, lowMemory, piece, error)) {
+                    if (!loadCookedBytes(id, entry, *shared, firstLevel, allowTail, deferBasis && single, support, lowMemory, piece, error)) {
                         ResourceProgress::failBuild(buildId);
                         Log::error("Failed to load cooked texture %s for %s: %s", entry.file.c_str(), path.c_str(), error.c_str());
                         throw std::runtime_error("Failed to load cooked texture for " + path + ": " + error);
@@ -855,25 +1133,31 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
             }));
     }
 
-    // a cooked cube's CPU copy (IBL reads it, the GPU data is compressed or float)
-    jobs::Task<std::shared_ptr<std::array<TextureData,6>>> cpuCopyTask;
-    const bool hasCpuCopy = isCooked && files == 1 && !cooked[0].cpuFile.empty();
-    if (hasCpuCopy){
+    // a cooked cube's CPU copy (IBL reads it, the GPU data is compressed or float): a one-file
+    // cube's, or one per face of a six-file cube, joined once all are read
+    // (a face's copy is the cube's business: the same file loaded as a 2D texture leaves it)
+    std::vector<jobs::Task<std::shared_ptr<std::array<TextureData,6>>>> cpuCopyTasks;
+    std::vector<size_t> cpuCopyFiles;
+    for (size_t f = 0; f < files && isCooked && numFaces == 6; f++){
+        if (cooked[f].cpuFile.empty())
+            continue;
         AssetIOService::ReadRequest request;
-        request.path = cooked[0].cpuFile;
+        request.path = cooked[f].cpuFile;
         request.priority = IOPriority::Normal;
         request.gateClass = jobs::GateClass::Heavy;
         request.name = "texture-cpu-copy";
         request.cancel = token;
-        const std::string file = cooked[0].cpuFile;
+        const std::string file = cooked[f].cpuFile;
         request.onFailure = [file](const std::string& error){
             if (!AssetIOService::isCancellation(error))
                 Log::error("Failed to read cooked texture CPU copy %s (%s)", file.c_str(), error.c_str());
         };
-        cpuCopyTask = AssetIOService::instance().submitRead(request, [file](std::vector<uint8_t>&& bytes){
+        cpuCopyTasks.push_back(AssetIOService::instance().submitRead(request, [file](std::vector<uint8_t>&& bytes){
             return decodeCpuCopy(bytes, file);
-        });
+        }));
+        cpuCopyFiles.push_back(f);
     }
+    const bool hasCpuCopy = !cpuCopyTasks.empty();
 
     // the faces' results are combined (and a cubemap validated and prepared) once all are decoded
     jobs::SubmitOptions options;
@@ -883,12 +1167,12 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
     options.tags = jobs::Tag::Asset;
     options.cancel = &token;
     std::vector<jobs::TaskRef> deps(faces.begin(), faces.end());
-    if (hasCpuCopy)
-        deps.push_back(cpuCopyTask);
+    deps.insert(deps.end(), cpuCopyTasks.begin(), cpuCopyTasks.end());
     PendingTexture pending;
     pending.cancel = token;
+    pending.buildId = buildId;
     const std::string sourcePath = paths[0];
-    pending.task = jobs::submit([faces, files, numFaces, buildId, isCooked, sourcePath, fixAlphaBorder, hasCpuCopy, cpuCopyTask]() {
+    pending.task = jobs::submit([faces, files, numFaces, buildId, isCooked, sourcePath, fixAlphaBorder, hasCpuCopy, cpuCopyTasks, cpuCopyFiles]() {
         LoadResult combined;
         combined.cooked = isCooked;
         for (size_t f = 0; f < files; f++) {
@@ -916,7 +1200,11 @@ TextureDataPool::PendingTexture TextureDataPool::startAsyncLoad(const std::strin
                 combined.data[f] = TextureData();
         }
         if (hasCpuCopy) {
-            std::shared_ptr<std::array<TextureData,6>> copy = cpuCopyTask.get();
+            // (every copy is in: the combine waits for all, so IBL never sees part of a sky)
+            std::vector<std::shared_ptr<std::array<TextureData,6>>> copies(files);
+            for (size_t i = 0; i < cpuCopyTasks.size(); i++)
+                copies[cpuCopyFiles[i]] = cpuCopyTasks[i].get();
+            std::shared_ptr<std::array<TextureData,6>> copy = joinCpuCopies(copies, sourcePath);
             combined.data[0].setCpuCopy(copy);
             if (combined.basis)
                 combined.basis->cpuCopy = copy;
@@ -996,7 +1284,8 @@ TextureDataPool::PendingTexture TextureDataPool::startRestLoad(const std::string
     return pending;
 }
 
-std::array<TextureData,6> TextureDataPool::loadTextureInternal(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces, bool fixAlphaBorder, bool trackProgress) {
+std::array<TextureData,6> TextureDataPool::loadTextureInternal(const std::string& id, const std::array<std::string, 6>& paths, size_t numFaces,
+                                                             bool fixAlphaBorder, bool trackProgress, const std::vector<CookedTextureEntry>& cooked) {
     uint64_t buildId = std::hash<std::string>{}(id);
 
     if (trackProgress) {
@@ -1013,8 +1302,7 @@ std::array<TextureData,6> TextureDataPool::loadTextureInternal(const std::string
     std::array<TextureData,6> data;
 
     // cooked: each file read whole, kept from its drop down
-    std::vector<CookedTextureEntry> cooked;
-    if (findCooked(paths, numFaces, cooked)) {
+    if (!cooked.empty()) {
         const TextureFormatSupport support = SystemRender::getTextureFormatSupport();
         for (size_t f = 0; f < cooked.size(); f++) {
             Data file;
@@ -1032,12 +1320,19 @@ std::array<TextureData,6> TextureDataPool::loadTextureInternal(const std::string
             }
             data[f] = piece.data;
         }
-        if (cooked.size() == 1 && !cooked[0].cpuFile.empty()) {
-            Data file;
-            if (file.open(cooked[0].cpuFile.c_str()) == FileErrors::FILEDATA_OK) {
+        bool anyCopy = false;
+        for (const CookedTextureEntry& entry : cooked)
+            anyCopy = anyCopy || !entry.cpuFile.empty();
+        if (numFaces == 6 && anyCopy) {
+            std::vector<std::shared_ptr<std::array<TextureData,6>>> copies(cooked.size());
+            for (size_t f = 0; f < cooked.size(); f++) {
+                Data file;
+                if (cooked[f].cpuFile.empty() || file.open(cooked[f].cpuFile.c_str()) != FileErrors::FILEDATA_OK)
+                    continue;
                 std::vector<uint8_t> bytes(file.getMemPtr(), file.getMemPtr() + file.length());
-                data[0].setCpuCopy(decodeCpuCopy(bytes, cooked[0].cpuFile));
+                copies[f] = decodeCpuCopy(bytes, cooked[f].cpuFile);
             }
+            data[0].setCpuCopy(joinCpuCopies(copies, paths[0]));
         }
         if (trackProgress) {
             ResourceProgress::updateProgress(buildId, 1.0f);
@@ -1315,6 +1610,7 @@ void TextureDataPool::adopt(const std::string& id, LoadResult& result, bool repl
     if (replacing || pooled){
         replace(id, shared);
         TexturePool::invalidate(id);
+        noteLoadReplacedImage();
     }else{
         setEntry(id, shared);
         TexturePool::noteReady();
@@ -1322,10 +1618,41 @@ void TextureDataPool::adopt(const std::string& id, LoadResult& result, bool repl
     noteResident(id, *shared, result.cooked);
 }
 
+void TextureDataPool::dropUnclaimed(){
+    const auto unclaimed = [](const auto& build){ return build.second.generated && build.second.task.isReady(); };
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (std::none_of(pendingBuilds.begin(), pendingBuilds.end(), unclaimed))
+            return;
+    }
+    // asked without the lock. While the scenes load, what waits for its pixels may not ask yet
+    if (!Engine::areScenesLoaded(false))
+        return;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    for (auto it = pendingBuilds.begin(); it != pendingBuilds.end();){
+        if (!unclaimed(*it) || ++it->second.unaskedUpdates < kUnclaimedUpdates){
+            ++it;
+            continue;
+        }
+        discardPending(it->first, it->second, false);
+        it = pendingBuilds.erase(it);
+    }
+}
+
 void TextureDataPool::update(){
+    dropUnclaimed();
     std::vector<std::string> finished;
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
+        // the loads a switch stopped that have ended on their worker: what they made goes
+        for (auto it = stoppedBuilds.begin(); it != stoppedBuilds.end();){
+            if (!it->second.task.isReady()){
+                ++it;
+                continue;
+            }
+            discardPending(it->first, it->second, false);
+            it = stoppedBuilds.erase(it);
+        }
         // the rest of progressive loads, and reloads
         for (auto it = backgroundBuilds.begin(); it != backgroundBuilds.end();){
             if (!it->second.task.isReady()){
@@ -1497,25 +1824,77 @@ size_t TextureDataPool::pendingWorkCount(){
 
 size_t TextureDataPool::getLoadingCount(){
     std::lock_guard<std::mutex> lock(cacheMutex);
-    size_t count = basisJobs.size();
-    for (const auto* builds : {&pendingBuilds, &backgroundBuilds}){
-        for (const auto& [id, pending] : *builds){
-            if (!pending.task.isReady()) count++;
-        }
+    size_t count = basisJobs.size() + backgroundBuilds.size();
+    for (const auto& [id, pending] : pendingBuilds){
+        if (!pending.task.isReady()) count++;
     }
     return count;
 }
 
-std::vector<std::string> TextureDataPool::getLoadingIds(size_t max){
+size_t TextureDataPool::getAdoptableCount(){
     std::lock_guard<std::mutex> lock(cacheMutex);
-    std::vector<std::string> out;
-    for (const auto* builds : {&pendingBuilds, &backgroundBuilds}){
-        for (const auto& [id, pending] : *builds){
-            if (out.size() < max && !pending.task.isReady()) out.push_back(id);
+    size_t count = 0;
+    for (const auto& [id, pending] : backgroundBuilds){
+        if (pending.task.isReady()) count++;
+    }
+    return count;
+}
+
+bool TextureDataPool::isLoading(const std::string& id){
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    for (const auto& job : basisJobs){
+        if (job->id == id) return true;
+    }
+    auto pending = pendingBuilds.find(id);
+    if (pending != pendingBuilds.end() && !pending->second.task.isReady()) return true;
+    return backgroundBuilds.count(id) > 0;
+}
+
+std::string TextureDataPool::describeLoading(size_t max, bool log){
+    // the reads first, outside the pool's lock: a load finds its own by the token they share
+    const AssetIOService::IOStats io = AssetIOService::instance().stats();
+    const auto now = std::chrono::steady_clock::now();
+    auto age = [now](std::chrono::steady_clock::time_point since){
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.1f s", std::chrono::duration<double>(now - since).count());
+        return std::string(text);
+    };
+    std::vector<std::string> lines;
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        for (const auto* builds : {&pendingBuilds, &backgroundBuilds}){
+            for (const auto& [id, pending] : *builds){
+                // (a finished first load is the draw's to take; the rest of one counts until adopted)
+                if (pending.task.isReady() && builds == &pendingBuilds) continue;
+                if (++count > max) continue;
+                if (pending.task.isReady()){
+                    lines.push_back(id + " (read, adopted at the next frame, " + age(pending.started) + ")");
+                    continue;
+                }
+                bool queued = false, running = false;
+                for (const AssetIOService::ReadInfo& read : io.inFlight){
+                    if (read.cancel != pending.cancel.getState()) continue;
+                    (read.claimed ? running : queued) = true;
+                }
+                std::string state;
+                if (running) state = "file read running";
+                else if (queued) state = "file read queued";
+                else if (pending.task.status() == jobs::TaskStatus::Running) state = "combining";
+                else if (const uint32_t inputs = pending.task.getState()->pendingDeps.load(std::memory_order_relaxed)) state = "decoding (waiting on " + std::to_string(inputs) + " input(s))";
+                else state = "waiting for a worker";
+                lines.push_back(id + " (" + state + ", " + age(pending.started) + ")");
+            }
+        }
+        for (const auto& job : basisJobs){
+            if (++count <= max) lines.push_back(job->id + " (transcode waiting for the main thread, " + age(job->started) + ")");
         }
     }
-    for (const auto& job : basisJobs){
-        if (out.size() < max) out.push_back(job->id);
+    if (count == 0) return "";
+    std::string out = std::to_string(count) + " texture load(s): ";
+    for (size_t i = 0; i < lines.size(); i++){
+        out += (i ? ", " : "") + lines[i];
+        if (log) Log::print("Texture still loading: %s", lines[i].c_str());
     }
     return out;
 }
@@ -1524,8 +1903,8 @@ void TextureDataPool::discardPending(const std::string& id, PendingTexture& pend
     if (cancel) {
         // the queued reads go, a decode in progress sees the token
         pending.cancel.cancel();
-        if (pending.task.cancel())
-            ResourceProgress::failBuild(std::hash<std::string>{}(id));
+        if (pending.task.cancel() && pending.buildId != 0)
+            ResourceProgress::failBuild(pending.buildId);
     }
     pending.task.wait();
     if (pending.task.status() == jobs::TaskStatus::Completed){
@@ -1540,8 +1919,60 @@ void TextureDataPool::quiescePending(bool cancel) {
             discardPending(id, pending, cancel);
         builds->clear();
     }
+    for (auto& [id, pending] : stoppedBuilds)
+        discardPending(id, pending, cancel);
+    stoppedBuilds.clear();
     basisJobs.clear();
 }
+
+void TextureDataPool::markSceneSwitch() {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    requestEpoch++;
+}
+
+size_t TextureDataPool::cancelUnaskedLoads() {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    // never waits: a queued load never runs; a running one ends on its worker and update() lets its
+    // pixels go. Either leaves the loading counts here
+    size_t stopped = 0;
+    for (auto it = pendingBuilds.begin(); it != pendingBuilds.end();){
+        PendingTexture& pending = it->second;
+        if (pending.asked >= requestEpoch){
+            ++it;
+            continue;
+        }
+        stopped++;
+        if (pending.generated){
+            // one job, nothing it depends on
+            if (pending.task.cancel()){
+                it = pendingBuilds.erase(it);
+                continue;
+            }
+        }else{
+            // the queued reads go (their decodes with them); a decode running ends, and the job
+            // joining the faces with it. Not the join itself: a decode it would drop keeps its pixels
+            pending.cancel.cancel();
+            if (pending.buildId != 0)
+                ResourceProgress::failBuild(pending.buildId);
+        }
+        stoppedBuilds.emplace_back(it->first, std::move(pending));
+        it = pendingBuilds.erase(it);
+    }
+    // a first load's main-thread transcode nobody waits for any more (a replacing one belongs to the
+    // shown texture of its pool entry)
+    const size_t jobs = basisJobs.size();
+    basisJobs.erase(std::remove_if(basisJobs.begin(), basisJobs.end(), [](const std::shared_ptr<BasisJob>& job){
+        return !job->replacing && job->asked < requestEpoch;
+    }), basisJobs.end());
+    return stopped + (jobs - basisJobs.size());
+}
+
+#ifdef JASPERENGINE_TEST_RECEIPTS
+void jasperengine::test::setTextureDecodeHook(std::function<void(const std::string& path)> hook) {
+    std::lock_guard<std::mutex> lock(textureDecodeHookMutex);
+    textureDecodeHookFn = std::move(hook);
+}
+#endif
 
 void TextureDataPool::requestShutdown() {
     std::lock_guard<std::mutex> lock(cacheMutex);
@@ -1624,7 +2055,6 @@ void TextureDataPool::clear(){
     {
 		std::lock_guard<std::mutex> lock(cacheMutex);
 		quiescePending(false);
-		generators.clear();
 	}
     texturesdata_t entries;
     {
@@ -1638,6 +2068,11 @@ void TextureDataPool::clear(){
     }
     poolPlannedReloads.clear();
     poolBudgetDirty = false;
+}
+
+void TextureDataPool::clearGenerators(){
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    generators.clear();
 }
 
 void TextureDataPool::clearUnused(){

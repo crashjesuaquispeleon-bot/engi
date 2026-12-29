@@ -10,6 +10,7 @@
 #include "util/SafeWrite.h"
 #include "util/GlbBuilder.h"
 #include "util/Util.h"
+#include "subsystem/MeshSystem.h"
 
 #include "ufbx.h"
 #include "json.hpp"
@@ -22,7 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -105,13 +108,22 @@ struct CachedInfo {
 };
 
 std::mutex importMutex;
+std::function<void()> afterReadForTest;   // importMutex
 std::mutex cacheMutex;
+// the last reimport of each FBX that moved its nodes, by its normalized path (cacheMutex)
+struct StoredRelayout {
+    FbxImporter::Result::Relayout relayout;
+    bool reported = false;
+};
+std::unordered_map<std::string, StoredRelayout> relayouts;
 std::unordered_map<std::string, FileStamp> fileStamps;
 std::unordered_map<std::string, CachedInfo> importInfos;
 std::unordered_map<std::string, MaterialMode> materialModes;
 std::atomic<bool> defaultMaterials{true};
 // the open project's FBX Submesh Order is Used Materials (FbxImporter::setDefaultUsedMaterialsOrder)
 std::atomic<bool> defaultUsedMaterialsOrder{false};
+// the open project's Collapse Single Root (FbxImporter::setDefaultCollapsesSingleRoot)
+std::atomic<bool> defaultCollapse{false};
 
 // Whether the FBX's import makes materials (Material Creation Mode Import), its sidecar's mode or
 // else the project's: a model without a sidecar costs one failed stat
@@ -373,6 +385,87 @@ std::vector<std::pair<std::string, std::vector<std::string>>> submeshMaterials(c
     return out;
 }
 
+// Where each node of an import stands under the model, by its name (the importer's names are
+// unique): ModelSubClips' rule, a collapsed root ("" , the model itself) leaving its children
+// without a parent; and that root's index (-1 without one)
+struct NodeLayout {
+    std::map<std::string, std::string> paths;
+    int collapsed = -1;
+};
+
+NodeLayout nodeLayoutOf(const Json& doc) {
+    NodeLayout out;
+    const Json nodes = doc.value("nodes", Json::array());
+    const Json scenes = doc.value("scenes", Json::array());
+    const int sceneIndex = doc.value("scene", 0);
+    if (sceneIndex >= 0 && static_cast<size_t>(sceneIndex) < scenes.size()) {
+        const Json& root = scenes[static_cast<size_t>(sceneIndex)];
+        const Json roots = root.value("nodes", Json::array());
+        const Json extras = root.value("extras", Json::object());
+        if (roots.size() == 1 && roots[0].is_number_integer() && extras.is_object() &&
+                extras.value(MeshSystem::GLTF_COLLAPSED_ROOT_KEY, false)) {
+            out.collapsed = roots[0].get<int>();
+        }
+    }
+    std::vector<int> parents(nodes.size(), -1);
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (static_cast<int>(i) == out.collapsed) {
+            continue;
+        }
+        for (const Json& child : nodes[i].value("children", Json::array())) {
+            if (child.is_number_integer() && child.get<int>() >= 0 && child.get<size_t>() < nodes.size() && child.get<size_t>() != i) {
+                parents[child.get<size_t>()] = static_cast<int>(i);
+            }
+        }
+    }
+    auto nameOf = [&](size_t i) {
+        const std::string name = nodes[i].value("name", std::string());
+        return name.empty() ? "Node " + std::to_string(i) : name;
+    };
+    for (size_t i = 0; i < nodes.size(); i++) {
+        std::string path;
+        if (static_cast<int>(i) != out.collapsed) {
+            path = nameOf(i);
+            int current = parents[i];
+            for (size_t steps = 0; current >= 0 && steps <= nodes.size(); steps++) {
+                path = nameOf(static_cast<size_t>(current)) + "/" + path;
+                current = parents[static_cast<size_t>(current)];
+            }
+        }
+        out.paths[nameOf(i)] = path;
+    }
+    return out;
+}
+
+// What a reimport changed in where the nodes stand (Collapse Single Root turned on or off)
+FbxImporter::Result::Relayout relayoutOf(const Json& previous, const Json& current) {
+    FbxImporter::Result::Relayout out;
+    const NodeLayout before = nodeLayoutOf(previous);
+    const NodeLayout after = nodeLayoutOf(current);
+    for (const auto& [name, path] : after.paths) {
+        auto old = before.paths.find(name);
+        if (old != before.paths.end() && old->second != path) {
+            out.paths.emplace_back(old->second, path);
+        }
+    }
+    out.changed = !out.paths.empty() || (before.collapsed >= 0) != (after.collapsed >= 0);
+    if (!out.changed) {
+        return out;
+    }
+    out.collapsed = after.collapsed >= 0;
+    const Json& doc = out.collapsed ? current : previous;
+    const int root = out.collapsed ? after.collapsed : before.collapsed;
+    const Json nodes = doc.value("nodes", Json::array());
+    if (root >= 0 && static_cast<size_t>(root) < nodes.size()) {
+        const Json& node = nodes[static_cast<size_t>(root)];
+        out.rootName = node.value("name", std::string());
+        out.rootTranslation = node.value("translation", std::vector<double>());
+        out.rootRotation = node.value("rotation", std::vector<double>());
+        out.rootScale = node.value("scale", std::vector<double>());
+    }
+    return out;
+}
+
 std::string joinedNames(const std::vector<std::string>& names) {
     std::string out;
     for (const std::string& name : names) {
@@ -382,9 +475,10 @@ std::string joinedNames(const std::vector<std::string>& names) {
 }
 
 // The marker that ties a .glb to the files it was imported from, with what the import made of it
-// (its options, no materials) and its warnings (the import report: inspect_models, the Model Importer)
-tinygltf::Value describeImport(const GlbBuilder& builder, const fs::path& fbxPath, const fs::path& assetsRoot, const std::string& options,
-                               bool materials, const std::vector<std::string>& warnings) {
+// (its options, no materials) and its warnings (the import report: inspect_models, the Model Importer).
+// Each file's hash is from before it was read: one that changed meanwhile makes the import stale.
+tinygltf::Value describeImport(const GlbBuilder& builder, const fs::path& fbxPath, const std::string& fbxHash, const fs::path& assetsRoot,
+                               const std::string& options, bool materials, const std::vector<std::string>& warnings) {
     const fs::path fbxDir = fbxPath.parent_path().lexically_normal();
     // Relative to the FBX when part of the project
     auto pathOf = [&](const fs::path& path) {
@@ -392,19 +486,19 @@ tinygltf::Value describeImport(const GlbBuilder& builder, const fs::path& fbxPat
         const bool relative = Util::isInsidePath(normal, fbxDir) || Util::isInsidePath(normal, assetsRoot);
         return FileUtils::pathToGenericUtf8(relative ? normal.lexically_relative(fbxDir) : normal);
     };
-    auto describe = [&](const fs::path& path) {
+    auto describe = [&](const fs::path& path, const std::string& hash) {
         tinygltf::Value::Object entry;
         entry["path"] = tinygltf::Value(pathOf(path));
-        entry["hash"] = tinygltf::Value(hashFile(path.lexically_normal()));
+        entry["hash"] = tinygltf::Value(hash);
         if (builder.isLinked(path)) {
             entry["linked"] = tinygltf::Value(true);
         }
         return tinygltf::Value(entry);
     };
 
-    tinygltf::Value::Array files = {describe(fbxPath)};
-    for (const fs::path& dependency : builder.getDependencies()) {
-        files.push_back(describe(dependency));
+    tinygltf::Value::Array files = {describe(fbxPath, fbxHash)};
+    for (const auto& [dependency, hash] : builder.getDependencies()) {
+        files.push_back(describe(dependency, hash));
     }
     tinygltf::Value::Array textures;
     for (const GlbBuilder::TextureLookup& lookup : builder.getTextureLookups()) {
@@ -447,6 +541,9 @@ std::string FbxImporter::Options::canonical() const {
     if (usedMaterialsOrder) {
         out += "submeshOrder=used_materials;";
     }
+    if (collapseSingleRoot) {
+        out += "collapseSingleRoot;";
+    }
     return out;
 }
 
@@ -457,6 +554,7 @@ void FbxImporter::setDefaultUsedMaterialsOrder(bool usedMaterials) {
 FbxImporter::Options FbxImporter::readOptions(const fs::path& fbxPath) {
     Options options;
     options.usedMaterialsOrder = defaultUsedMaterialsOrder.load();
+    options.collapseSingleRoot = defaultCollapse.load();
     ModelImportSettings settings;
     const YAML::Node section = SetAssetMetaCmd::read(fbxPath, ModelImportSettings::metaKey);
     // a malformed section imports with the defaults (its error is the Inspector's and the audit's)
@@ -469,11 +567,41 @@ FbxImporter::Options FbxImporter::readOptions(const fs::path& fbxPath) {
         options.restPoseTake = *values.restPoseTake;
     }
     options.smoothingGroups = values.smoothnessSource && *values.smoothnessSource != SmoothnessSource::FromAngle;
+    options.collapseSingleRoot = settings.collapseSingleRoot.value_or(options.collapseSingleRoot);
     return options;
 }
 
 void FbxImporter::setDefaultCreatesMaterials(bool materials) {
     defaultMaterials.store(materials);
+}
+
+void FbxImporter::setDefaultCollapsesSingleRoot(bool collapse) {
+    defaultCollapse.store(collapse);
+}
+
+bool FbxImporter::getRelayout(const fs::path& fbxPath, Result::Relayout& out, bool* firstReport) {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto it = relayouts.find(FileUtils::pathToGenericUtf8(fbxPath.lexically_normal()));
+    if (it == relayouts.end()) {
+        return false;
+    }
+    out = it->second.relayout;
+    if (firstReport) {
+        *firstReport = !it->second.reported;
+        it->second.reported = true;
+    }
+    return true;
+}
+
+bool FbxImporter::takeRelayout(const fs::path& fbxPath, Result::Relayout& out) {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto it = relayouts.find(FileUtils::pathToGenericUtf8(fbxPath.lexically_normal()));
+    if (it == relayouts.end()) {
+        return false;
+    }
+    out = it->second.relayout;
+    relayouts.erase(it);
+    return true;
 }
 
 bool FbxImporter::isFbxFile(const fs::path& path) {
@@ -542,6 +670,64 @@ bool FbxImporter::isCurrentImport(const tinygltf::Model& model, const fs::path& 
         std::equal(loaded.files.begin(), loaded.files.end(), current.files.begin(), [](const Dependency& a, const Dependency& b) {
             return a.path == b.path && a.hash == b.hash && a.linked == b.linked;
         });
+}
+
+bool ModelImportNodes::sameNodes(const ModelImportNodes& other) const {
+    return names == other.names && children == other.children && meshes == other.meshes && skinned == other.skinned &&
+        collapsedRoot == other.collapsedRoot;
+}
+
+bool FbxImporter::readNodes(const fs::path& glbPath, ModelImportNodes& out) {
+    out = ModelImportNodes();
+    Json doc;
+    if (!readGlbJson(glbPath, doc) || !doc.is_object()) {
+        return false;
+    }
+    const Json nodes = doc.value("nodes", Json::array());
+    if (!nodes.is_array()) {
+        return false;
+    }
+    for (const Json& node : nodes) {
+        if (!node.is_object()) {
+            return false;
+        }
+        std::vector<int> children;
+        for (const Json& child : node.value("children", Json::array())) {
+            children.push_back(child.is_number_integer() ? child.get<int>() : -1);
+        }
+        out.names.push_back(node.value("name", std::string()));
+        out.children.push_back(std::move(children));
+        out.meshes.push_back(node.contains("mesh"));
+        out.skinned.push_back(node.contains("skin"));
+    }
+    out.collapsedRoot = nodeLayoutOf(doc).collapsed;
+    const Json skins = doc.value("skins", Json::array());
+    const Json animations = doc.value("animations", Json::array());
+    out.skins = skins.is_array() ? skins.size() : 0;
+    out.animations = animations.is_array() ? animations.size() : 0;
+    return true;
+}
+
+void FbxImporter::readNodes(const tinygltf::Model& model, ModelImportNodes& out) {
+    out = ModelImportNodes();
+    for (const tinygltf::Node& node : model.nodes) {
+        out.names.push_back(node.name);
+        out.children.push_back(node.children);
+        out.meshes.push_back(node.mesh >= 0);
+        out.skinned.push_back(node.skin >= 0);
+    }
+    // the marked root as nodeLayoutOf reads it from the JSON
+    const int sceneIndex = model.defaultScene >= 0 ? model.defaultScene : 0;
+    if (sceneIndex < static_cast<int>(model.scenes.size())) {
+        const tinygltf::Scene& scene = model.scenes[static_cast<size_t>(sceneIndex)];
+        const tinygltf::Value& extras = scene.extras;
+        if (scene.nodes.size() == 1 && extras.IsObject() && extras.Has(MeshSystem::GLTF_COLLAPSED_ROOT_KEY) &&
+                extras.Get(MeshSystem::GLTF_COLLAPSED_ROOT_KEY).IsBool() && extras.Get(MeshSystem::GLTF_COLLAPSED_ROOT_KEY).Get<bool>()) {
+            out.collapsedRoot = scene.nodes[0];
+        }
+    }
+    out.skins = model.skins.size();
+    out.animations = model.animations.size();
 }
 
 std::vector<std::string> FbxImporter::getImportWarnings(const fs::path& glbPath) {
@@ -616,6 +802,11 @@ std::vector<fs::path> FbxImporter::findLinkedFiles(const fs::path& fbxPath, cons
     return linked;
 }
 
+void FbxImporter::setAfterReadForTest(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(importMutex);
+    afterReadForTest = std::move(hook);
+}
+
 FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path& glbPath, const fs::path& assetsRoot, bool force) {
     std::lock_guard<std::mutex> lock(importMutex);
 
@@ -647,6 +838,7 @@ FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path&
     // ByPolygon smoothing groups are bit masks ufbx keeps only in the DOM
     options.retain_dom = importOptions.smoothingGroups;
 
+    const std::string fbxHash = hashFile(fbxPath);
     ufbx_error error;
     ufbx_scene* scene = ufbx_load_file(FileUtils::pathToUtf8(fbxPath).c_str(), &options, &error);
     if (!scene) {
@@ -669,6 +861,8 @@ FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path&
     buildOptions.firstFrameRestPose = importOptions.firstFrameRestPose;
     buildOptions.restPoseTake = importOptions.restPoseTake;
     buildOptions.usedMaterialsOrder = importOptions.usedMaterialsOrder;
+    buildOptions.collapseSingleRoot = importOptions.collapseSingleRoot;
+    buildOptions.hashFile = [](const fs::path& path) { return hashFile(path.lexically_normal()); };
 
     // what the last import drew, by mesh and submesh
     Json previous;
@@ -687,10 +881,14 @@ FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path&
         GlbBuilder builder(scene, fbxPath, assetsRoot, buildOptions);
         const bool built = builder.build(result.error);
         result.warnings.insert(result.warnings.end(), builder.getWarnings().begin(), builder.getWarnings().end());
+        result.notes.insert(result.notes.end(), builder.getNotes().begin(), builder.getNotes().end());
         if (!built) {
             return result;
         }
-        glb = builder.write(describeImport(builder, fbxPath, assetsRoot, importOptions.canonical(), materials, result.warnings));
+        if (afterReadForTest) {
+            afterReadForTest();
+        }
+        glb = builder.write(describeImport(builder, fbxPath, fbxHash, assetsRoot, importOptions.canonical(), materials, result.warnings));
     } catch (const std::exception& e) {
         result.error = e.what();
         return result;
@@ -712,6 +910,7 @@ FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path&
                     " (were " + joinedNames(before[i].second) + "): submeshes follow the FBX material slots");
             }
         }
+        result.relayout = relayoutOf(previous, current);
     }
 
     if (!writeFile(glbPath, glb, result.error)) {
@@ -721,6 +920,13 @@ FbxImporter::Result FbxImporter::import(const fs::path& fbxPath, const fs::path&
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
         importInfos.erase(FileUtils::pathToGenericUtf8(glbPath.lexically_normal()));
+        // the latest import decides what moved
+        const std::string key = FileUtils::pathToGenericUtf8(fbxPath.lexically_normal());
+        if (result.relayout.changed) {
+            relayouts[key] = {result.relayout, false};
+        } else {
+            relayouts.erase(key);
+        }
     }
 
     result.success = true;

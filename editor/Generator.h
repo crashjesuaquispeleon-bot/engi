@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "audio/AudioCookValues.h"
 #include "audio/AudioQaSettings.h"
 #include "render/GpuCreation.h"
 #include "registry/SortingLayers.h"
@@ -21,7 +22,7 @@
 #include "Scene.h"
 #include "DebugSettings.h"
 #include "registry/TagManager.h"
-#include "util/Prefab.h"
+#include "GeneratorTypes.h"
 #include "util/BuildDiagnostics.h"
 #include "util/CommandRunner.h"
 #include "io/watch/FileIdentity.h"
@@ -32,25 +33,6 @@
 namespace fs = std::filesystem;
 
 namespace jasperengine::editor {
-
-    struct ScriptPropertyInfo {
-        std::string name;
-        bool isPtr;
-        std::string ptrTypeName;
-    };
-
-    struct SceneScriptSource {
-        fs::path path;
-        fs::path headerPath;
-        std::string className;
-        std::vector<ScriptPropertyInfo> properties;
-    };
-
-
-    struct PrefabSceneInfo {
-        std::filesystem::path prefabPath; // relative path of the .prefab file
-        std::string guid;                 // the prefab's asset GUID (the path follows it)
-    };
 
     // Which cmake the editor would run, and where it came from.
     struct CMakeInfo {
@@ -68,24 +50,6 @@ namespace jasperengine::editor {
         std::string generator;    // e.g. "MinGW Makefiles" (Windows only, empty = CMake default)
         bool available = true;            // false = detected but not usable (shown disabled in UI)
         std::string unavailableReason;    // e.g. "requires Ninja on PATH"
-    };
-
-    // Values must stay in sync with the JASPERENGINE_WINDOW_MODE macro consumed by
-    // the engine platform backends (0 = windowed, 1 = maximized, 2 = fullscreen).
-    enum class WindowMode {
-        WINDOWED = 0,
-        MAXIMIZED = 1,
-        FULLSCREEN = 2
-    };
-
-    // Initial window state for generated/exported desktop builds.
-    // Web and mobile targets ignore these settings.
-    struct WindowSettings {
-        WindowMode mode = WindowMode::WINDOWED;
-        unsigned int width = 1280;
-        unsigned int height = 720;
-        bool resizable = true;
-        std::string title = "JasperEngine";
     };
 
     // SceneManager loading screen of generated builds and the editor's Play
@@ -108,6 +72,7 @@ namespace jasperengine::editor {
         bool recordDuringPlay = false;       // the editor's Play records the warm-up list
         bool includeInBuilds = true;         // exports build and ship the list's variants
         bool holdFirstScene = true;          // a game's first scene waits for the list
+        bool cacheCompiledShaders = true;    // the compiled-shader cache (spec S32 deviation 10)
 
         // the budget into its range (a hand-edited project.yaml)
         void clamp(){
@@ -120,12 +85,14 @@ namespace jasperengine::editor {
             settings.mainThreadBudgetMs = mainThreadBudgetMs;
             settings.glWarmDraws = glWarmDraws;
             settings.holdFirstSceneForWarmup = holdFirstScene;
+            settings.cacheCompiledShaders = cacheCompiledShaders;
             return settings;
         }
         bool operator==(const ShaderCreationProjectSettings& other) const{
             return asyncCreation == other.asyncCreation && mainThreadBudgetMs == other.mainThreadBudgetMs &&
                    glWarmDraws == other.glWarmDraws && recordDuringPlay == other.recordDuringPlay &&
-                   includeInBuilds == other.includeInBuilds && holdFirstScene == other.holdFirstScene;
+                   includeInBuilds == other.includeInBuilds && holdFirstScene == other.holdFirstScene &&
+                   cacheCompiledShaders == other.cacheCompiledShaders;
         }
         bool operator!=(const ShaderCreationProjectSettings& other) const{ return !(*this == other); }
     };
@@ -194,6 +161,8 @@ namespace jasperengine::editor {
         float truePeakCeilingDbtp = -1.0f;
         std::string outputStage = "roundoff";        // roundoff | linear
         std::string iosSessionCategory = "default";  // default (miniaudio's) | ambient | solo_ambient | playback
+        // Import Defaults: how exports cook a clip that does not say, per platform (AudioCookSettings.h)
+        std::array<AudioCookValues, kAudioPlatformCount> importDefaults{};
 
         bool operator==(const AudioSettings& other) const {
             return mixer == other.mixer && maxRealVoices == other.maxRealVoices && maxVoices == other.maxVoices &&
@@ -202,14 +171,11 @@ namespace jasperengine::editor {
                    truePeakCeilingDbtp == other.truePeakCeilingDbtp && outputStage == other.outputStage &&
                    iosSessionCategory == other.iosSessionCategory && seed == other.seed && creditsFile == other.creditsFile &&
                    unusedClipCacheMb == other.unusedClipCacheMb &&
-                   captureMaxSeconds == other.captureMaxSeconds && captureKeep == other.captureKeep && captureStems == other.captureStems && qa == other.qa;
+                   captureMaxSeconds == other.captureMaxSeconds && captureKeep == other.captureKeep && captureStems == other.captureStems && qa == other.qa &&
+                   importDefaults == other.importDefaults;
         }
         bool operator!=(const AudioSettings& other) const { return !(*this == other); }
     };
-
-    // Layer Collision Matrix of Project Settings > Physics or Physics 2D: index = layer,
-    // bit j set when that layer and layer j collide (kept symmetric)
-    using LayerCollisionRows = std::array<uint32_t, MAX_LAYERS>;
 
     inline LayerCollisionRows allLayersCollide() {
         LayerCollisionRows rows;
@@ -361,7 +327,14 @@ namespace jasperengine::editor {
         // MSVC's /MP processMax accepts at most 65536, making this the universal
         // (machine-independent) ceiling for a stored Parallel Jobs value.
         static constexpr unsigned int MAX_SUPPORTED_PARALLEL_BUILD_JOBS = 65536;
+        // Parallel Jobs "automatic": the compiles this machine's memory holds, never more than its cores
+        // (automaticParallelBuildJobs of its logical CPUs and HostServices::systemMemoryMiB)
         static unsigned int getAutomaticParallelBuildJobs();
+        // tools/ci/build_jobs.py's rule, so the editor and CI agree: the memory to the nearest GiB (a half to the even one) over
+        // 2.5 GiB a compile (4 GiB a unity or sanitizer one), within the cores, at least 1; memory 0
+        // (unknown) leaves the cores
+        static unsigned int automaticParallelBuildJobs(unsigned int cores, unsigned long long memoryMiB, bool unity);
+        // the most a stored or given Parallel Jobs may be: 4 a logical CPU (never bounded by memory)
         static unsigned int getMaxParallelBuildJobs();
         // cmake --build's --parallel for the tree configured at buildPath: `jobs`, but 1 under a
         // Visual Studio generator. There each project's cl already compiles `jobs` files at once

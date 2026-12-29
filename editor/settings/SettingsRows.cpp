@@ -7,7 +7,9 @@
 // keys then gets the page, section and label the windows show it under. The rest are the rows
 // the windows draw that MCP does not set (their get reads the value).
 
+#include "preset/Preset.h"
 #include "SettingsRegistry.h"
+#include "player/PlayerModules.h"
 #include "recorder/RecordInput.h"
 
 #include "App.h"
@@ -28,6 +30,7 @@
 #include "command/type/InputActionsCmd.h"
 #include "command/type/DebugSettingsCmd.h"
 #include "command/type/PhysicsQuerySettingsCmd.h"
+#include "command/type/MaxDecalsSettingsCmd.h"
 #include "titleart/TitleArtSettingsCmd.h"
 #include "command/type/DrawSubmissionSettingsCmd.h"
 #include "command/type/SortingLayersCmd.h"
@@ -39,6 +42,7 @@
 #include "command/UndoOrigin.h"
 #include "DebugSettings.h"
 #include "Generator.h"
+#include "audio/AudioCookSettings.h"
 #include "audio/AudioMixer.h"
 #include "util/ShaderGlobalsJson.h"
 #include "reflect/Reflect.h"
@@ -59,9 +63,23 @@
 #include "util/FileUtils.h"
 #include "util/NativeExportAndroid.h"
 #include "util/NativePlugins.h"
+#include "platform/WindowsSigning.h"
 #include "util/SystemFonts.h"
 #include "window/ConsoleWindow.h"
+#include "window/vcs/VcsUi.h"
 #include "vcs/VcsService.h"
+#include "procmat/ProcMatQaSettings.h"
+#include "vfx/VfxQaSettings.h"
+#include "voxel/VoxelProjectSettings.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
+#include "project/ProjectShaders.h"
+#include "particles/ParticleQaSettings.h"
+#include "navigation/NavigationProjectSettings.h"
+#include "terrain/TerrainQuality.h"
+#include "organisation/AssetLabels.h"
+#include "subsystem/GamepadCursor.h"
 
 #include <cmath>
 #include <algorithm>
@@ -358,11 +376,11 @@ bool setInputManagerActions(SettingsContext& ctx, const Json& value, bool apply,
     }
     if (!apply) return true;
     Project* p = ctx.project();
-    if (InputManagerFormat::actionsToJson(actions) == InputManagerFormat::actionsToJson(p->getInputManagerActions()) &&
-            !p->getInputActionsAsset().empty())
+    if (InputManagerFormat::actionsToJson(actions) == InputManagerFormat::actionsToJson(p->settings().getInputManagerActions()) &&
+            !p->settings().getInputActionsAsset().empty())
         return true;
     // a project without an asset that keeps the defaults keeps having none
-    if (p->getInputActionsAsset().empty() && InputManagerFormat::actionsToJson(actions) == InputManagerFormat::actionsToJson(InputManagerFormat::defaults()))
+    if (p->settings().getInputActionsAsset().empty() && InputManagerFormat::actionsToJson(actions) == InputManagerFormat::actionsToJson(InputManagerFormat::defaults()))
         return true;
     auto* command = new InputActionsCmd(p, actions);
     command->setNoMerge();
@@ -451,7 +469,7 @@ Setting layerCollisionSetting(const std::string& key, bool is3D) {
                     "exist before the call (name them with tags_and_layers.layers in an earlier call) or use indexes.";
     s.get = [is3D](SettingsContext& ctx) {
         Project* p = ctx.project();
-        return layerCollisionJson(is3D ? p->getLayerCollisionMatrix3D() : p->getLayerCollisionMatrix2D());
+        return layerCollisionJson(is3D ? p->settings().getLayerCollisionMatrix3D() : p->settings().getLayerCollisionMatrix2D());
     };
     s.set = [is3D](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
         if (!value.is_array()) {
@@ -471,8 +489,8 @@ Setting layerCollisionSetting(const std::string& key, bool is3D) {
         }
         if (apply) {
             Project* p = ctx.project();
-            if (is3D) p->setLayerCollisionMatrices(rows, p->getLayerCollisionMatrix2D());
-            else p->setLayerCollisionMatrices(p->getLayerCollisionMatrix3D(), rows);
+            if (is3D) p->settings().setLayerCollisionMatrices(rows, p->settings().getLayerCollisionMatrix2D());
+            else p->settings().setLayerCollisionMatrices(p->settings().getLayerCollisionMatrix3D(), rows);
         }
         return true;
     };
@@ -548,7 +566,7 @@ bool applyApplePrivacy(SettingsContext& ctx, ApplePrivacy::Manifest privacy, boo
     privacy = ApplePrivacy::normalized(privacy);
     error = ApplePrivacy::validate(privacy);
     if (!error.empty()) return false;
-    if (!apply || privacy == ctx.project()->getApplePrivacy()) return true;
+    if (!apply || privacy == ctx.project()->settings().getApplePrivacy()) return true;
     ApplePrivacySettingsCmd* command = new ApplePrivacySettingsCmd(ctx.project(), privacy);
     // the apple.privacy_* keys of one agent call are one undo step (the history merges a call's own commands)
     if (UndoOriginScope::current().kind != UndoOriginKind::Agent) command->setNoMerge();
@@ -583,9 +601,9 @@ void addApplePrivacySettings(const std::function<void(Setting)>& add) {
         s.key = "apple.privacy_tracking";
         s.type = "bool";
         s.description = "Privacy manifest NSPrivacyTracking: the app or its SDKs track users (an ads SDK)." + tail;
-        s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getApplePrivacy().tracking); };
+        s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getApplePrivacy().tracking); };
         s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            ApplePrivacy::Manifest privacy = ctx.project()->getApplePrivacy();
+            ApplePrivacy::Manifest privacy = ctx.project()->settings().getApplePrivacy();
             if (!readBool(value, privacy.tracking, error)) return false;
             return applyApplePrivacy(ctx, privacy, apply, error);
         };
@@ -596,9 +614,9 @@ void addApplePrivacySettings(const std::function<void(Setting)>& add) {
         s.key = "apple.privacy_tracking_domains";
         s.type = "list";
         s.description = "Privacy manifest NSPrivacyTrackingDomains: host names that track (\"ads.example.com\")." + tail;
-        s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getApplePrivacy().trackingDomains); };
+        s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getApplePrivacy().trackingDomains); };
         s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            ApplePrivacy::Manifest privacy = ctx.project()->getApplePrivacy();
+            ApplePrivacy::Manifest privacy = ctx.project()->settings().getApplePrivacy();
             if (!readNameList(value, "host names", privacy.trackingDomains, error)) return false;
             if (privacy.trackingDomains.size() > 64) {
                 error = "holds at most 64 domains";
@@ -616,13 +634,13 @@ void addApplePrivacySettings(const std::function<void(Setting)>& add) {
                         "(type \"DeviceID\", purposes [\"ThirdPartyAdvertising\"])." + tail;
         s.get = [](SettingsContext& ctx) {
             Json list = Json::array();
-            for (const ApplePrivacy::CollectedData& data : ctx.project()->getApplePrivacy().collectedData) {
+            for (const ApplePrivacy::CollectedData& data : ctx.project()->settings().getApplePrivacy().collectedData) {
                 list.push_back({{"type", data.type}, {"linked", data.linked}, {"tracking", data.tracking}, {"purposes", data.purposes}});
             }
             return list;
         };
         s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            ApplePrivacy::Manifest privacy = ctx.project()->getApplePrivacy();
+            ApplePrivacy::Manifest privacy = ctx.project()->settings().getApplePrivacy();
             if (!value.is_array()) {
                 error = "must be a list of {type, linked, tracking, purposes}";
                 return false;
@@ -658,13 +676,13 @@ void addApplePrivacySettings(const std::function<void(Setting)>& add) {
                         "SystemBootTime, DiskSpace, ActiveKeyboards or UserDefaults; reasons Apple's codes, \"E174.1\")." + tail;
         s.get = [](SettingsContext& ctx) {
             Json list = Json::array();
-            for (const ApplePrivacy::AccessedApi& api : ctx.project()->getApplePrivacy().accessedApis) {
+            for (const ApplePrivacy::AccessedApi& api : ctx.project()->settings().getApplePrivacy().accessedApis) {
                 list.push_back({{"type", api.type}, {"reasons", api.reasons}});
             }
             return list;
         };
         s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            ApplePrivacy::Manifest privacy = ctx.project()->getApplePrivacy();
+            ApplePrivacy::Manifest privacy = ctx.project()->settings().getApplePrivacy();
             if (!value.is_array()) {
                 error = "must be a list of {type, reasons}";
                 return false;
@@ -780,13 +798,13 @@ Setting debugSetting(const std::string& key, const std::string& type, const std:
     s.type = type;
     s.description = description + " Undoable (undo scope project).";
     s.values = std::move(values);
-    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getDebugSettings()); };
+    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->settings().getDebugSettings()); };
     s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
         Project* p = ctx.project();
-        DebugSettings changed = p->getDebugSettings();
+        DebugSettings changed = p->settings().getDebugSettings();
         if (!set(changed, value, error)) return false;
-        if (apply && changed != p->getDebugSettings()) {
-            auto* command = new DebugSettingsCmd(p, p->getDebugSettings(), changed);
+        if (apply && changed != p->settings().getDebugSettings()) {
+            auto* command = new DebugSettingsCmd(p, p->settings().getDebugSettings(), changed);
             command->setNoMerge();
             if (!p->getProjectCommandHistory()->addCommand(command)) {
                 error = "the debug settings could not be applied";
@@ -806,17 +824,17 @@ Setting queriesHitTriggersSetting(const std::string& key, bool is2D) {
     s.description = std::string("Whether ") + (is2D ? "2D" : "3D") + " queries (raycasts, overlaps, casts) report trigger colliders when their "
                     "QueryTriggerInteraction is USE_GLOBAL (default true). Undoable (undo scope project).";
     s.get = [is2D](SettingsContext& ctx) {
-        const PhysicsQuerySettings& queries = ctx.project()->getPhysicsQuerySettings();
+        const PhysicsQuerySettings& queries = ctx.project()->settings().getPhysicsQuerySettings();
         return Json(is2D ? queries.hitTriggers2D : queries.hitTriggers3D);
     };
     s.set = [is2D](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
         bool b;
         if (!readBool(value, b, error)) return false;
         Project* p = ctx.project();
-        PhysicsQuerySettings changed = p->getPhysicsQuerySettings();
+        PhysicsQuerySettings changed = p->settings().getPhysicsQuerySettings();
         (is2D ? changed.hitTriggers2D : changed.hitTriggers3D) = b;
-        if (apply && changed != p->getPhysicsQuerySettings()) {
-            auto* command = new PhysicsQuerySettingsCmd(p, p->getPhysicsQuerySettings(), changed);
+        if (apply && changed != p->settings().getPhysicsQuerySettings()) {
+            auto* command = new PhysicsQuerySettingsCmd(p, p->settings().getPhysicsQuerySettings(), changed);
             command->setNoMerge();
             if (!p->getProjectCommandHistory()->addCommand(command)) {
                 error = "the queries hit triggers setting could not be applied";
@@ -837,13 +855,13 @@ Setting titleArtSetting(const std::string& key, const std::string& type, const s
     s.type = type;
     s.description = description + " Undoable (undo scope project).";
     s.values = std::move(values);
-    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getTitleArtSettings()); };
+    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->settings().getTitleArtSettings()); };
     s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
         Project* p = ctx.project();
-        TitleArtProjectSettings changed = p->getTitleArtSettings();
+        TitleArtProjectSettings changed = p->settings().getTitleArtSettings();
         if (!set(changed, value, error)) return false;
-        if (apply && changed != p->getTitleArtSettings()) {
-            auto* command = new TitleArtSettingsCmd(p, p->getTitleArtSettings(), changed);
+        if (apply && changed != p->settings().getTitleArtSettings()) {
+            auto* command = new TitleArtSettingsCmd(p, p->settings().getTitleArtSettings(), changed);
             command->setNoMerge();
             if (!p->getProjectCommandHistory()->addCommand(command)) {
                 error = "the Title Art settings could not be applied";
@@ -859,9 +877,9 @@ Setting titleArtSetting(const std::string& key, const std::string& type, const s
 // scope project)
 bool setDrawSubmission(SettingsContext& ctx, const std::function<void(DrawSubmissionSettings&)>& change, bool apply, std::string& error) {
     Project* p = ctx.project();
-    DrawSubmissionSettings changed = p->getDrawSubmissionSettings();
+    DrawSubmissionSettings changed = p->settings().getDrawSubmissionSettings();
     change(changed);
-    if (apply && changed != p->getDrawSubmissionSettings()) {
+    if (apply && changed != p->settings().getDrawSubmissionSettings()) {
         auto* command = new DrawSubmissionSettingsCmd(p, changed);
         command->setNoMerge();
         if (!p->getProjectCommandHistory()->addCommand(command)) {
@@ -890,9 +908,9 @@ bool setSorting(SettingsContext& ctx, const SortingSettings& changed, bool apply
 // Screen Transitions (S48 R41): the defaults changed, applied as one undoable step (undo scope project)
 bool setTransitionDefaults(SettingsContext& ctx, const std::function<void(jasperengine::pixelart::TransitionDefaults&)>& change, bool apply) {
     Project* p = ctx.project();
-    jasperengine::pixelart::TransitionDefaults changed = p->getTransitionDefaults();
+    jasperengine::pixelart::TransitionDefaults changed = p->settings().getTransitionDefaults();
     change(changed);
-    if (apply && changed != p->getTransitionDefaults()) {
+    if (apply && changed != p->settings().getTransitionDefaults()) {
         auto* command = new TransitionSettingsCmd(p, changed);
         command->setNoMerge();
         p->getProjectCommandHistory()->addCommand(command);
@@ -908,12 +926,12 @@ Setting deviceSetting(const std::string& key, const std::string& type, const std
     s.key = key;
     s.type = type;
     s.description = description + " Undoable (undo scope project).";
-    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getDeviceSettings()); };
+    s.get = [get](SettingsContext& ctx) { return get(ctx.project()->settings().getDeviceSettings()); };
     s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
         Project* p = ctx.project();
-        DeviceSettings changed = p->getDeviceSettings();
+        DeviceSettings changed = p->settings().getDeviceSettings();
         if (!set(changed, value, error)) return false;
-        if (apply && changed != p->getDeviceSettings()) {
+        if (apply && changed != p->settings().getDeviceSettings()) {
             auto* command = new DeviceSettingsCmd(p, changed);
             command->setNoMerge();
             if (!p->getProjectCommandHistory()->addCommand(command)) {
@@ -998,8 +1016,8 @@ void addDeviceSettings(const std::function<void(Setting)>& add) {
                 std::string("The ") + DeviceNames::tierLabel(tier) + " tier's overrides on " + DeviceNames::groupLabel(group) +
                 " (docs/device-tiers.md): an object of cells merged in, null inherits the project's value; caps lower, never raise "
                 "(render_scale, msaa_samples, shadow_quality, shadow_distance, lit_quality, target_frame_rate, max_pixel_lights, "
-                "particle_budget, cavity_samples 4/8/16), texture_quality drops at least, bloom/ssao/volumetrics false turns them off, lod_bias and "
-                "shadow_lod_bias multiply.",
+                "particle_budget, cavity_samples 4/8/16, max_decals, ssao_quality low/medium/high for CORTAO), texture_quality drops at least, "
+                "bloom/ssao/volumetrics false turns them off, lod_bias and shadow_lod_bias multiply.",
                 [group, tier](const DeviceSettings& d) { return deviceTierJson(d.tier(group, tier)); },
                 [group, tier](DeviceSettings& d, const Json& v, std::string& e) { return mergeDeviceTier(d.tier(group, tier), v, e); }));
         }
@@ -1091,12 +1109,12 @@ void addShaderCreationSettings(const std::function<void(Setting)>& add) {
         s.description = field.tooltip ? field.tooltip : "";
         const reflect::FieldDesc* desc = &field;
         s.get = [desc](SettingsContext& ctx) {
-            ShaderCreationProjectSettings settings = ctx.project()->getShaderCreationSettings();
+            ShaderCreationProjectSettings settings = ctx.project()->shaders().getShaderCreationSettings();
             void* value = desc->ref(&settings);
             return desc->kind == reflect::Kind::Bool ? Json(*static_cast<bool*>(value)) : Json(*static_cast<float*>(value));
         };
         s.set = [desc](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            ShaderCreationProjectSettings settings = ctx.project()->getShaderCreationSettings();
+            ShaderCreationProjectSettings settings = ctx.project()->shaders().getShaderCreationSettings();
             void* target = desc->ref(&settings);
             if (desc->kind == reflect::Kind::Bool) {
                 bool b;
@@ -1107,7 +1125,7 @@ void addShaderCreationSettings(const std::function<void(Setting)>& add) {
                 if (!readNumber(value, desc->min, desc->max, v, error)) return false;
                 *static_cast<float*>(target) = static_cast<float>(v);
             }
-            if (apply && settings != ctx.project()->getShaderCreationSettings())
+            if (apply && settings != ctx.project()->shaders().getShaderCreationSettings())
                 ctx.project()->getProjectCommandHistory()->addCommand(new ShaderCreationSettingsCmd(ctx.project(), settings));
             return true;
         };
@@ -1125,15 +1143,15 @@ void addSaveGameSettings(const std::function<void(Setting)>& add) {
         s.description = std::string(field.tooltip ? field.tooltip : "") + " Undoable (undo scope project).";
         const reflect::FieldDesc* desc = &field;
         s.get = [desc](SettingsContext& ctx) {
-            SaveGameSettings settings = ctx.project()->getSaveGameSettings();
+            SaveGameSettings settings = ctx.project()->settings().getSaveGameSettings();
             return Json(*static_cast<int*>(desc->ref(&settings)));
         };
         s.set = [desc](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-            SaveGameSettings settings = ctx.project()->getSaveGameSettings();
+            SaveGameSettings settings = ctx.project()->settings().getSaveGameSettings();
             long long v;
             if (!readInt(value, static_cast<long long>(desc->min), static_cast<long long>(desc->max), v, error)) return false;
             *static_cast<int*>(desc->ref(&settings)) = static_cast<int>(v);
-            if (apply && settings != ctx.project()->getSaveGameSettings())
+            if (apply && settings != ctx.project()->settings().getSaveGameSettings())
                 ctx.project()->getProjectCommandHistory()->addCommand(new SaveGameSettingsCmd(ctx.project(), settings));
             return true;
         };
@@ -1245,16 +1263,16 @@ std::vector<Setting> mcpSettingsTable() {
             add(s);
         }
         add(stringSetting("player.application_name", "Application display name shared by every platform; \"\" uses the project name.",
-                          [](Project& p) -> std::string& { return p.getApplicationSettings().name; }));
+                          [](Project& p) -> std::string& { return p.settings().getApplicationSettings().name; }));
         {
             Setting s = stringSetting("player.identifier", "Application identifier (reverse domain, letters and digits, e.g. com.mycompany.game) shared by every platform.",
-                                      [](Project& p) -> std::string& { return p.getApplicationSettings().identifier; },
+                                      [](Project& p) -> std::string& { return p.settings().getApplicationSettings().identifier; },
                                       [](const std::string& v) { return isDottedIdentifier(v, sharedIdPart); },
                                       "two or more dot-separated parts of letters and digits, each starting with a letter");
             add(s);
         }
         add(stringSetting("player.version", "Application version (1 to 3 numeric parts, e.g. 1.2.0).",
-                          [](Project& p) -> std::string& { return p.getApplicationSettings().version; },
+                          [](Project& p) -> std::string& { return p.settings().getApplicationSettings().version; },
                           [](const std::string& v) { return isNumericVersion(v, 3, 65535); }, "1 to 3 numeric parts, each 0-65535"));
         // Player > Resolution and Presentation (upstream's platform services; android.orientation and
         // android.keep_screen_on of earlier projects migrate to these)
@@ -1266,12 +1284,12 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "Orientation phones and tablets start in (Android and iOS); auto_rotation turns within "
                             "player.allowed_orientations. landscape_left = device turned counter-clockwise.";
             s.get = [](SettingsContext& ctx) {
-                return Json(enumName(playerOrientations, ctx.project()->getPresentationSettings().defaultOrientation));
+                return Json(enumName(playerOrientations, ctx.project()->settings().getPresentationSettings().defaultOrientation));
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 ScreenOrientation o;
                 if (!parseEnum(playerOrientations, value, o, error)) return false;
-                if (apply) ctx.project()->getPresentationSettings().defaultOrientation = o;
+                if (apply) ctx.project()->settings().getPresentationSettings().defaultOrientation = o;
                 return true;
             };
             add(s);
@@ -1284,7 +1302,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "Allowed Orientations for Auto Rotation: non-empty subset; a fixed default is always allowed too.";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                const uint8_t mask = ctx.project()->getPresentationSettings().allowedOrientations;
+                const uint8_t mask = ctx.project()->settings().getPresentationSettings().allowedOrientations;
                 for (int i = 0; i < 4; i++) {
                     if (mask & PlatformRules::orientationBit(playerOrientations[i].value)) list.push_back(playerOrientations[i].name);
                 }
@@ -1304,45 +1322,51 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     mask |= PlatformRules::orientationBit(o);
                 }
-                if (apply) ctx.project()->getPresentationSettings().allowedOrientations = mask;
+                if (apply) ctx.project()->settings().getPresentationSettings().allowedOrientations = mask;
                 return true;
             };
             add(s);
         }
         add(boolField("player.keep_screen_on", "Initial Screen.sleepTimeout on Android/iOS: true = NeverSleep, false = the device setting.",
-                      [](Project& p) -> bool& { return p.getPresentationSettings().keepScreenOn; }));
+                      [](Project& p) -> bool& { return p.settings().getPresentationSettings().keepScreenOn; }));
         add(boolField("player.pause_on_focus_loss", "Engine.onPauseRequested(reason) fires on a focus loss, an app pause and the gamepad's disconnect while no Is Menu document shows.",
-                      [](Project& p) -> bool& { return p.getPresentationSettings().pauseOnFocusLoss; }));
+                      [](Project& p) -> bool& { return p.settings().getPresentationSettings().pauseOnFocusLoss; }));
         {
             Setting s;
             s.key = "player.target_frame_rate";
             s.type = "int";
             s.description = "Initial Engine.targetFrameRate; -1 = platform default (60 mobile; desktops ignore it with vsync on).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getPresentationSettings().targetFrameRate); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getPresentationSettings().targetFrameRate); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, -1, 1000, v, error)) return false;
-                if (apply) ctx.project()->getPresentationSettings().targetFrameRate = v <= 0 ? -1 : (int)v;
+                if (apply) ctx.project()->settings().getPresentationSettings().targetFrameRate = v <= 0 ? -1 : (int)v;
                 return true;
             };
             add(s);
         }
         add(boolField("player.allow_insecure_http", "Plain http:// to hosts other than localhost/127.0.0.1/::1 (Http). Off (default): "
                       "insecure_http on every platform, editor Play included; exports set Android cleartext and iOS/macOS ATS to match.",
-                      [](Project& p) -> bool& { return p.getApplicationSettings().allowInsecureHttp; }));
+                      [](Project& p) -> bool& { return p.settings().getApplicationSettings().allowInsecureHttp; }));
+        add(stringSetting("player.microphone_usage_description",
+                          "Unity's Microphone Usage Description: why the game records the player (the iOS/macOS prompt shows it). "
+                          "Set, the game may use Microphone on every platform: exports add Android's RECORD_AUDIO, the Apple usage "
+                          "string and macOS's audio-input entitlement. \"\" (default): Microphone answers not_declared everywhere, "
+                          "editor Play included, and exports declare nothing.",
+                          [](Project& p) -> std::string& { return p.settings().getApplicationSettings().microphoneUsageDescription; }));
         add(intField("player.build", "Build number (Apple build number, Android version code).", 1, 2100000000,
-                     [](Project& p) -> unsigned int& { return p.getApplicationSettings().build; }));
+                     [](Project& p) -> unsigned int& { return p.settings().getApplicationSettings().build; }));
         {
             Setting s;
             s.key = "player.window_mode";
             s.type = "enum";
             s.values = enumNames(windowModes);
             s.description = "Desktop window mode of the built player.";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(windowModes, ctx.project()->getWindowMode())); };
+            s.get = [](SettingsContext& ctx) { return Json(enumName(windowModes, ctx.project()->settings().getWindowMode())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 WindowMode mode;
                 if (!parseEnum(windowModes, value, mode, error)) return false;
-                if (apply) ctx.project()->setWindowMode(mode);
+                if (apply) ctx.project()->settings().setWindowMode(mode);
                 return true;
             };
             add(s);
@@ -1353,32 +1377,32 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "int";
             s.description = std::string("Desktop window ") + (width ? "width" : "height") + " in pixels.";
             s.get = [width](SettingsContext& ctx) {
-                return Json(width ? ctx.project()->getWindowWidth() : ctx.project()->getWindowHeight());
+                return Json(width ? ctx.project()->settings().getWindowWidth() : ctx.project()->settings().getWindowHeight());
             };
             s.set = [width](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, 1, 16384, v, error)) return false;
                 if (apply) {
                     Project* p = ctx.project();
-                    if (width) p->setWindowSize(static_cast<unsigned>(v), p->getWindowHeight());
-                    else p->setWindowSize(p->getWindowWidth(), static_cast<unsigned>(v));
+                    if (width) p->settings().setWindowSize(static_cast<unsigned>(v), p->settings().getWindowHeight());
+                    else p->settings().setWindowSize(p->settings().getWindowWidth(), static_cast<unsigned>(v));
                 }
                 return true;
             };
             add(s);
         }
         add(boolSetting("player.window_resizable", "The desktop window can be resized.",
-                        [](Project& p) { return p.isWindowResizable(); }, [](Project& p, bool v) { p.setWindowResizable(v); }));
+                        [](Project& p) { return p.settings().isWindowResizable(); }, [](Project& p, bool v) { p.settings().setWindowResizable(v); }));
         {
             Setting s;
             s.key = "player.window_title";
             s.type = "string";
             s.description = "Desktop window title; \"\" uses the project name.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getWindowTitle()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getWindowTitle()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::string text;
                 if (!readString(value, text, error, 255)) return false;
-                if (apply) ctx.project()->setWindowTitle(text);
+                if (apply) ctx.project()->settings().setWindowTitle(text);
                 return true;
             };
             add(s);
@@ -1388,11 +1412,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.window_icon";
             s.type = "path";
             s.description = "Default icon (desktop window and platforms without their own), a project-relative image; \"\" clears it.";
-            s.get = [](SettingsContext& ctx) { return Json(FileUtils::pathToGenericUtf8(ctx.project()->getWindowIcon())); };
+            s.get = [](SettingsContext& ctx) { return Json(FileUtils::pathToGenericUtf8(ctx.project()->settings().getWindowIcon())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 fs::path path;
                 if (!readProjectFile(ctx, value, path, error)) return false;
-                if (apply) ctx.project()->setWindowIcon(path);
+                if (apply) ctx.project()->settings().setWindowIcon(path);
                 return true;
             };
             add(s);
@@ -1403,7 +1427,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "scene";
             s.description = "Splash/loading scene shown while the start scene loads: a saved scene (id, name or .scene path), or null for none.";
             s.get = [](SettingsContext& ctx) {
-                const SceneProject* scene = ctx.project()->getScene(ctx.project()->getLoadingSettings().sceneId);
+                const SceneProject* scene = ctx.project()->getScene(ctx.project()->settings().getLoadingSettings().sceneId);
                 return scene ? Json{{"id", scene->id}, {"name", scene->name}} : Json(nullptr);
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -1417,7 +1441,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     id = scene->id;
                 }
-                if (apply) ctx.project()->getLoadingSettings().sceneId = id;
+                if (apply) ctx.project()->settings().getLoadingSettings().sceneId = id;
                 return true;
             };
             add(s);
@@ -1427,11 +1451,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.loading_delay";
             s.type = "number";
             s.description = "Seconds the loading scene stays at least.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getLoadingSettings().delay); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getLoadingSettings().delay); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 600.0, v, error)) return false;
-                if (apply) ctx.project()->getLoadingSettings().delay = static_cast<float>(v);
+                if (apply) ctx.project()->settings().getLoadingSettings().delay = static_cast<float>(v);
                 return true;
             };
             add(s);
@@ -1441,17 +1465,17 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.loading_timeout";
             s.type = "number";
             s.description = "Seconds before the loading scene gives up waiting.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getLoadingSettings().timeout); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getLoadingSettings().timeout); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 3600.0, v, error)) return false;
-                if (apply) ctx.project()->getLoadingSettings().timeout = static_cast<float>(v);
+                if (apply) ctx.project()->settings().getLoadingSettings().timeout = static_cast<float>(v);
                 return true;
             };
             add(s);
         }
         add(boolField("player.async_loading", "Load the start scene asynchronously behind the loading scene.",
-                      [](Project& p) -> bool& { return p.getLoadingSettings().asyncLoading; }));
+                      [](Project& p) -> bool& { return p.settings().getLoadingSettings().asyncLoading; }));
         // ---- threading (Project Settings > Player > Threading)
         {
             struct ThreadCount {
@@ -1474,7 +1498,7 @@ std::vector<Setting> mcpSettingsTable() {
                 const auto field = count.field;
                 const int minimum = count.minimum;
                 const int maximum = count.maximum;
-                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getThreadingSettings().*field); };
+                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getThreadingSettings().*field); };
                 s.set = [field, minimum, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                     long long v;
                     if (!readInt(value, -1, maximum, v, error)) return false;
@@ -1483,9 +1507,9 @@ std::vector<Setting> mcpSettingsTable() {
                         return false;
                     }
                     if (apply) {
-                        ThreadingProjectSettings settings = ctx.project()->getThreadingSettings();
+                        ThreadingProjectSettings settings = ctx.project()->settings().getThreadingSettings();
                         settings.*field = static_cast<int>(v);
-                        ctx.project()->setThreadingSettings(settings);
+                        ctx.project()->settings().setThreadingSettings(settings);
                     }
                     return true;
                 };
@@ -1497,28 +1521,28 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.threading.web_pump_budget_ms";
             s.type = "number";
             s.description = "Web builds without threads: Background job time per frame (ms, 0.5-50).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getThreadingSettings().webPumpBudgetMs); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getThreadingSettings().webPumpBudgetMs); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.5, 50.0, v, error)) return false;
                 if (apply) {
-                    ThreadingProjectSettings settings = ctx.project()->getThreadingSettings();
+                    ThreadingProjectSettings settings = ctx.project()->settings().getThreadingSettings();
                     settings.webPumpBudgetMs = static_cast<float>(v);
-                    ctx.project()->setThreadingSettings(settings);
+                    ctx.project()->settings().setThreadingSettings(settings);
                 }
                 return true;
             };
             add(s);
         }
         add(boolSetting("player.threading.web_multithreaded", "Web export also builds a pthreads player, picked when the page is cross-origin isolated.",
-                        [](Project& p) { return p.getThreadingSettings().webMultithreaded; },
-                        [](Project& p, bool v) { ThreadingProjectSettings settings = p.getThreadingSettings(); settings.webMultithreaded = v; p.setThreadingSettings(settings); }));
+                        [](Project& p) { return p.settings().getThreadingSettings().webMultithreaded; },
+                        [](Project& p, bool v) { ThreadingProjectSettings settings = p.settings().getThreadingSettings(); settings.webMultithreaded = v; p.settings().setThreadingSettings(settings); }));
         add(boolSetting("player.development_build", "Development Build: Release builds keep the profiler and --profile/--profile-capture (S15).",
-                        [](Project& p) { return p.isDevelopmentBuild(); }, [](Project& p, bool v) { p.setDevelopmentBuild(v); }));
+                        [](Project& p) { return p.settings().isDevelopmentBuild(); }, [](Project& p, bool v) { p.settings().setDevelopmentBuild(v); }));
         add(boolSetting("player.include_tests", "Include Tests: a Development build carries Tests/ (no goldens) for --run-tests.",
-                        [](Project& p) { return p.isIncludeTests(); }, [](Project& p, bool v) { p.setIncludeTests(v); }));
+                        [](Project& p) { return p.settings().isIncludeTests(); }, [](Project& p, bool v) { p.settings().setIncludeTests(v); }));
         add(boolSetting("player.pack_native_resources", "Experimental: pack assets and Lua into resources.pak in native builds instead of copying folders.",
-                        [](Project& p) { return p.shouldPackNativeResources(); }, [](Project& p, bool v) { p.setPackNativeResources(v); }));
+                        [](Project& p) { return p.settings().shouldPackNativeResources(); }, [](Project& p, bool v) { p.settings().setPackNativeResources(v); }));
         // S30: how Build makes the game, and the prebuilt player's content pack
         auto nameChoice = [&add](const std::string& key, const std::string& description, std::vector<std::string> names,
                                  std::function<std::string(Project&)> get, std::function<void(Project&, const std::string&)> set) {
@@ -1552,7 +1576,7 @@ std::vector<Setting> mcpSettingsTable() {
                 Json list = Json::array();
                 for (BuildPlatform platform : {BuildPlatform::Windows, BuildPlatform::Linux, BuildPlatform::MacOS, BuildPlatform::Android,
                                                BuildPlatform::IOS, BuildPlatform::Web}) {
-                    if (ctx.project()->isTargetPlatform(platform)) list.push_back(buildPlatformName(platform));
+                    if (ctx.project()->settings().isTargetPlatform(platform)) list.push_back(buildPlatformName(platform));
                 }
                 return list;
             };
@@ -1569,51 +1593,95 @@ std::vector<Setting> mcpSettingsTable() {
                         error = fix;
                         return false;
                     }
-                    targets |= Project::targetPlatformBit(platform);
+                    targets |= ProjectSettings::targetPlatformBit(platform);
                 }
-                if (apply) ctx.project()->setTargetPlatforms(targets);
+                if (apply) ctx.project()->settings().setTargetPlatforms(targets);
                 return true;
             };
             add(s);
         }
         nameChoice("player.build_method", "Build Settings > Build Method: auto (a prebuilt player unless the project needs native code), prebuilt or compile.",
-                   {"auto", "prebuilt", "compile"}, [](Project& p) { return p.getBuildMethod(); },
-                   [](Project& p, const std::string& v) { p.setBuildMethod(v); });
+                   {"auto", "prebuilt", "compile"}, [](Project& p) { return p.settings().getBuildMethod(); },
+                   [](Project& p, const std::string& v) { p.settings().setBuildMethod(v); });
         nameChoice("player.engine_library", "Build Settings > Engine Library of a compiled build: auto (the prebuilt engine library when it "
                    "fits, else the engine compiles), prebuilt (fail when it cannot be used) or local (always compile the engine).",
-                   {"auto", "prebuilt", "local"}, [](Project& p) { return p.getEngineLibrary(); },
-                   [](Project& p, const std::string& v) { p.setEngineLibrary(v); });
+                   {"auto", "prebuilt", "local"}, [](Project& p) { return p.settings().getEngineLibrary(); },
+                   [](Project& p, const std::string& v) { p.settings().setEngineLibrary(v); });
         add(boolSetting("player.pack_content", "Prebuilt builds keep their content in one content.jpak (the web always packs it).",
-                        [](Project& p) { return p.isPackContent(); }, [](Project& p, bool v) { p.setPackContent(v); }));
+                        [](Project& p) { return p.settings().isPackContent(); }, [](Project& p, bool v) { p.settings().setPackContent(v); }));
         add(boolSetting("player.strip_engine_code", "Builds leave out the engine modules nothing in the project reaches (HTML UI, video, the runtime "
                         "shader compiler, 3D or 2D physics): a smaller player that behaves the same. Off: every module the settings allow.",
-                        [](Project& p) { return p.isStripEngineCode(); }, [](Project& p, bool v) { p.setStripEngineCode(v); }));
+                        [](Project& p) { return p.settings().isStripEngineCode(); }, [](Project& p, bool v) { p.settings().setStripEngineCode(v); }));
+        {
+            Setting s;
+            s.key = "player.always_include_modules";
+            s.type = "list";
+            s.description = "Engine modules every build keeps though nothing in the project reaches them (ids as build results' "
+                            "modules name them); a module its own setting turns off stays off.";
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAlwaysIncludeModules()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                const std::vector<std::string>& known = player::allModules();
+                std::string names;
+                for (const std::string& name : known) names += (names.empty() ? "" : ", ") + name;
+                if (!value.is_array()) {
+                    error = "must be a list of engine module ids: " + names;
+                    return false;
+                }
+                // an unknown id the project already lists stays as written (Project Settings shows it unknown)
+                const std::vector<std::string>& current = ctx.project()->settings().getAlwaysIncludeModules();
+                std::vector<std::string> modules;
+                for (const Json& item : value) {
+                    if (!item.is_string() || (std::find(known.begin(), known.end(), item.get<std::string>()) == known.end() &&
+                                              std::find(current.begin(), current.end(), item.get<std::string>()) == current.end())) {
+                        error = (item.is_string() ? "\"" + item.get<std::string>() + "\" is no engine module" : std::string("not a module id")) +
+                                "; the ids: " + names;
+                        return false;
+                    }
+                    if (std::find(modules.begin(), modules.end(), item.get<std::string>()) == modules.end()) modules.push_back(item.get<std::string>());
+                }
+                if (apply) ctx.project()->settings().setAlwaysIncludeModules(modules);
+                return true;
+            };
+            add(s);
+        }
+        // content-bundles R50, R55, R64: a Build Profile overrides them as it does any player.* key
+        add(boolSetting("player.protect_content", "Protect Content: release builds and bundles ship their content encrypted, Lua as "
+                        "bytecode. It makes taking the content need reverse engineering, not an unzip; it does not make it impossible. "
+                        "Development Builds are never protected.",
+                        [](Project& p) { return p.settings().isProtectContent(); }, [](Project& p, bool v) { p.settings().setProtectContent(v); }));
+        add(boolSetting("player.strip_lua_line_numbers", "Strip Lua Line Numbers: protected builds' Lua bytecode keeps no line numbers, so "
+                        "errors and crash reports no longer name path:line.",
+                        [](Project& p) { return p.settings().isStripLuaLineNumbers(); }, [](Project& p, bool v) { p.settings().setStripLuaLineNumbers(v); }));
+        nameChoice("player.bundles.apply_updates", "Bundles > Apply Updates: what a bundle mounted while the game runs does to content "
+                   "the game already has: next_start (newer copies wait for the next start) or when_mounted (hot reloaded at once).",
+                   {"next_start", "when_mounted"}, [](Project& p) { return p.settings().getBundleApplyUpdates(); },
+                   [](Project& p, const std::string& v) { p.settings().setBundleApplyUpdates(v); });
         {
             Setting s;
             s.key = "player.size_budgets";
             s.type = "list";
             s.description = "Size Budgets: [{platform, category, limit_mb}] checked at export against the Build Report (platform all, "
                             "desktop or one; category total or one; 1 MB = 1,048,576 bytes); a platform's row replaces the all row.";
-            s.get = [](SettingsContext& ctx) { return sizebudget::toJson(ctx.project()->getSizeBudgets()); };
+            s.get = [](SettingsContext& ctx) { return sizebudget::toJson(ctx.project()->settings().getSizeBudgets()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::vector<SizeBudgetRow> rows;
                 if (!sizebudget::fromJson(value, rows, error)) return false;
-                if (apply) ctx.project()->setSizeBudgets(rows);
+                if (apply) ctx.project()->settings().setSizeBudgets(rows);
                 return true;
             };
             add(s);
         }
         nameChoice("player.size_budget_action", "When Over Budget: warn (W-SIZE-BUDGET) or fail the build.", {"warn", "fail"},
-                   [](Project& p) { return std::string(p.isSizeBudgetFail() ? "fail" : "warn"); },
-                   [](Project& p, const std::string& v) { p.setSizeBudgetFail(v == "fail"); });
+                   [](Project& p) { return std::string(p.settings().isSizeBudgetFail() ? "fail" : "warn"); },
+                   [](Project& p, const std::string& v) { p.settings().setSizeBudgetFail(v == "fail"); });
         // S98 REQ-8: Asset Stripping and its two lists (project-relative globs)
         nameChoice("player.asset_stripping", "What builds ship: ship_all (every asset), or referenced_only (what the build's scenes, project "
                    "settings and Lua/C++ string literals reach, plus player.always_include).", {"ship_all", "referenced_only"},
-                   [](Project& p) { return std::string(assetStrippingModeName(p.getAssetStripping().mode)); },
+                   [](Project& p) { return std::string(assetStrippingModeName(p.settings().getAssetStripping().mode)); },
                    [](Project& p, const std::string& v) {
-                       AssetStrippingSettings settings = p.getAssetStripping();
+                       AssetStrippingSettings settings = p.settings().getAssetStripping();
                        assetStrippingModeFromName(v, settings.mode);
-                       p.setAssetStripping(settings);
+                       p.settings().setAssetStripping(settings);
                    });
         auto globList = [&add](const char* key, const char* description, bool exclude) {
             Setting s;
@@ -1621,7 +1689,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "list";
             s.description = description;
             s.get = [exclude](SettingsContext& ctx) {
-                const AssetStrippingSettings& settings = ctx.project()->getAssetStripping();
+                const AssetStrippingSettings& settings = ctx.project()->settings().getAssetStripping();
                 return Json(exclude ? settings.exclude : settings.alwaysInclude);
             };
             s.set = [exclude](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -1640,9 +1708,9 @@ std::vector<Setting> mcpSettingsTable() {
                     if (std::find(globs.begin(), globs.end(), glob) == globs.end()) globs.push_back(glob);
                 }
                 if (apply) {
-                    AssetStrippingSettings settings = ctx.project()->getAssetStripping();
+                    AssetStrippingSettings settings = ctx.project()->settings().getAssetStripping();
                     (exclude ? settings.exclude : settings.alwaysInclude) = globs;
-                    ctx.project()->setAssetStripping(settings);
+                    ctx.project()->settings().setAssetStripping(settings);
                 }
                 return true;
             };
@@ -1659,85 +1727,133 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "number";
             s.description = std::string("MB a ") + modelFamilyName(family) + (family == ModelFamily::Web ? " build downloads (gzip estimate)" : " build weighs") +
                             "; over it build_project warns W-BUILD-OVER-BUDGET. 0 = off.";
-            s.get = [family](SettingsContext& ctx) { return Json(ctx.project()->getDownloadBudgetMB(family)); };
+            s.get = [family](SettingsContext& ctx) { return Json(ctx.project()->settings().getDownloadBudgetMB(family)); };
             s.set = [family](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 1e6, v, error)) return false;
-                if (apply) ctx.project()->setDownloadBudgetMB(family, v);
+                if (apply) ctx.project()->settings().setDownloadBudgetMB(family, v);
                 return true;
             };
             add(s);
         }
         nameChoice("android.package_format", "Android builds make an App Bundle (aab, for Google Play: one ABI per device), one APK per ABI "
                    "(apk-per-abi), or one universal APK of every selected ABI (apk).", {"aab", "apk-per-abi", "apk"},
-                   [](Project& p) { return p.getAndroidProjectSettings().packageFormat; },
-                   [](Project& p, const std::string& v) { p.getAndroidProjectSettings().packageFormat = v; });
+                   [](Project& p) { return p.settings().getAndroidProjectSettings().packageFormat; },
+                   [](Project& p, const std::string& v) { p.settings().getAndroidProjectSettings().packageFormat = v; });
+        nameChoice("android.debug_symbols", "Debug Symbols: the native debug metadata a release Android App Bundle carries for Google Play: "
+                   "full (function names, files, lines), symbol_table (function names) or none. The build keeps the full symbols either way.",
+                   {"full", "symbol_table", "none"}, [](Project& p) { return p.settings().getAndroidProjectSettings().debugSymbols; },
+                   [](Project& p, const std::string& v) { p.settings().getAndroidProjectSettings().debugSymbols = v; });
         add(pathSetting("android.keystore_path", "The keystore that signs Android release builds (passwords are asked at build time, never saved).",
-                        [](Project& p) -> fs::path& { return p.getAndroidProjectSettings().keystorePath; }));
+                        [](Project& p) -> fs::path& { return p.settings().getAndroidProjectSettings().keystorePath; }));
         add(stringSetting("android.keystore_alias", "The key alias of the Android keystore.",
-                          [](Project& p) -> std::string& { return p.getAndroidProjectSettings().keystoreAlias; }));
+                          [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().keystoreAlias; }));
         add(stringSetting("android.debug_package_suffix", "Debug Package Suffix: appended to the package name of Android debug builds "
                           "(\".debug\"), so they install beside the release one. Empty: the same package.",
-                          [](Project& p) -> std::string& { return p.getAndroidProjectSettings().debugPackageSuffix; },
+                          [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().debugPackageSuffix; },
                           [](const std::string& v) { return v.size() > 1 && v[0] == '.' && isDottedIdentifier("x" + v, javaIdPart); },
                           "a dot and a Java identifier, like .debug"));
         add(stringSetting("ios.team_id", "The Apple Developer team id that signs iOS device builds (DEVELOPMENT_TEAM).",
-                          [](Project& p) -> std::string& { return p.getIOSProjectSettings().teamId; }));
+                          [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().teamId; }));
         nameChoice("ios.export_method", "How an iOS archive is exported to an .ipa.", {"development", "ad-hoc", "app-store", "enterprise"},
-                   [](Project& p) { return p.getIOSProjectSettings().exportMethod; },
-                   [](Project& p, const std::string& v) { p.getIOSProjectSettings().exportMethod = v; });
+                   [](Project& p) { return p.settings().getIOSProjectSettings().exportMethod; },
+                   [](Project& p, const std::string& v) { p.settings().getIOSProjectSettings().exportMethod = v; });
 
         // ---- per platform (overrides: "" inherits the shared player value)
-        add(stringSetting("web.application_name", "Web page title override.", [](Project& p) -> std::string& { return p.getWebProjectSettings().applicationName; }));
-        add(pathSetting("web.favicon", "Web favicon.", [](Project& p) -> fs::path& { return p.getWebProjectSettings().favicon; }));
-        add(pathSetting("web.custom_html_shell", "Custom Emscripten HTML shell.", [](Project& p) -> fs::path& { return p.getWebProjectSettings().customHtmlShell; }));
-        add(stringSetting("web.head_include", "Extra HTML put in the page <head>.", [](Project& p) -> std::string& { return p.getWebProjectSettings().headInclude; }));
-        add(boolField("web.resize_canvas_to_window", "The canvas follows the browser window size.", [](Project& p) -> bool& { return p.getWebProjectSettings().resizeCanvasToWindow; }));
-        add(boolField("web.hide_emscripten_ui", "Hide the Emscripten status/console UI.", [](Project& p) -> bool& { return p.getWebProjectSettings().hideEmscriptenUI; }));
+        add(stringSetting("web.application_name", "Web page title override.", [](Project& p) -> std::string& { return p.settings().getWebProjectSettings().applicationName; }));
+        add(pathSetting("web.favicon", "Web favicon.", [](Project& p) -> fs::path& { return p.settings().getWebProjectSettings().favicon; }));
+        add(pathSetting("web.custom_html_shell", "Custom Emscripten HTML shell.", [](Project& p) -> fs::path& { return p.settings().getWebProjectSettings().customHtmlShell; }));
+        add(stringSetting("web.head_include", "Extra HTML put in the page <head>.", [](Project& p) -> std::string& { return p.settings().getWebProjectSettings().headInclude; }));
+        add(boolField("web.resize_canvas_to_window", "The canvas follows the browser window size.", [](Project& p) -> bool& { return p.settings().getWebProjectSettings().resizeCanvasToWindow; }));
+        add(boolField("web.hide_emscripten_ui", "Hide the Emscripten status/console UI.", [](Project& p) -> bool& { return p.settings().getWebProjectSettings().hideEmscriptenUI; }));
         add(stringListField("web.script_urls", "Native plugins: SDK script URLs, each a <script src> in <head> before plugins/native/web/*.js (in order).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getWebProjectSettings().scriptUrls; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getWebProjectSettings().scriptUrls; },
                             [](const std::string& v) { return v.find_first_of("<>\"") != std::string::npos ? std::string("is not a URL") : std::string(); }));
-        add(boolField("web.viewport_fit_cover", "Page viewport-fit=cover: canvas under the notch, safe area from env().", [](Project& p) -> bool& { return p.getWebProjectSettings().viewportFitCover; }));
-        add(stringSetting("linux.application_name", "Linux .desktop name override.", [](Project& p) -> std::string& { return p.getLinuxProjectSettings().applicationName; }));
-        add(stringSetting("linux.comment", "Linux .desktop comment.", [](Project& p) -> std::string& { return p.getLinuxProjectSettings().comment; }));
-        add(stringSetting("linux.categories", "Linux .desktop categories (e.g. Game;).", [](Project& p) -> std::string& { return p.getLinuxProjectSettings().categories; }));
-        add(stringSetting("windows.product_name", "Windows product name override.", [](Project& p) -> std::string& { return p.getWindowsProjectSettings().productName; }));
-        add(stringSetting("windows.company_name", "Windows company name.", [](Project& p) -> std::string& { return p.getWindowsProjectSettings().companyName; }));
-        add(stringSetting("windows.file_version", "Windows file version override (1-4 numeric parts).", [](Project& p) -> std::string& { return p.getWindowsProjectSettings().fileVersion; },
+        add(boolField("web.viewport_fit_cover", "Page viewport-fit=cover: canvas under the notch, safe area from env().", [](Project& p) -> bool& { return p.settings().getWebProjectSettings().viewportFitCover; }));
+        add(stringSetting("linux.application_name", "Linux .desktop name override.", [](Project& p) -> std::string& { return p.settings().getLinuxProjectSettings().applicationName; }));
+        add(stringSetting("linux.comment", "Linux .desktop comment.", [](Project& p) -> std::string& { return p.settings().getLinuxProjectSettings().comment; }));
+        add(stringSetting("linux.categories", "Linux .desktop categories (e.g. Game;).", [](Project& p) -> std::string& { return p.settings().getLinuxProjectSettings().categories; }));
+        add(stringSetting("windows.product_name", "Windows product name override.", [](Project& p) -> std::string& { return p.settings().getWindowsProjectSettings().productName; }));
+        add(stringSetting("windows.company_name", "Windows company name.", [](Project& p) -> std::string& { return p.settings().getWindowsProjectSettings().companyName; }));
+        add(stringSetting("windows.file_version", "Windows file version override (1-4 numeric parts).", [](Project& p) -> std::string& { return p.settings().getWindowsProjectSettings().fileVersion; },
                           [](const std::string& v) { return isNumericVersion(v, 4, 65535); }, "1 to 4 numeric parts"));
-        add(stringSetting("windows.product_version", "Windows product version override (1-4 numeric parts).", [](Project& p) -> std::string& { return p.getWindowsProjectSettings().productVersion; },
+        add(stringSetting("windows.product_version", "Windows product version override (1-4 numeric parts).", [](Project& p) -> std::string& { return p.settings().getWindowsProjectSettings().productVersion; },
                           [](const std::string& v) { return isNumericVersion(v, 4, 65535); }, "1 to 4 numeric parts"));
-        add(stringSetting("macos.application_name", "macOS name override.", [](Project& p) -> std::string& { return p.getMacOSProjectSettings().applicationName; }));
-        add(stringSetting("macos.bundle_identifier", "macOS bundle identifier override.", [](Project& p) -> std::string& { return p.getMacOSProjectSettings().bundleIdentifier; },
+        // Build Settings > Windows > Code Signing: no secret is a setting (the password's variable is named)
+        auto signing = [](Project& p) -> WindowsCodeSigning& { return p.settings().getWindowsProjectSettings().signing; };
+        add(boolField("windows.signing.enabled", "Sign the Windows build's .exe and .dll files (Authenticode).",
+                      [signing](Project& p) -> bool& { return signing(p).enabled; }));
+        nameChoice("windows.signing.method", "pfx: your certificate file; artifact_signing: Azure Artifact Signing (Windows hosts only).",
+                   {"pfx", "artifact_signing"}, [signing](Project& p) { return signing(p).method; },
+                   [signing](Project& p, const std::string& v) { signing(p).method = v; });
+        {
+            Setting s;
+            s.key = "windows.signing.certificate";
+            s.type = "path";
+            s.description = "The .pfx file, outside the project folder; \"\" clears it.";
+            s.get = [signing](SettingsContext& ctx) { return Json(FileUtils::pathToGenericUtf8(signing(*ctx.project()).certificate)); };
+            s.set = [signing](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                std::string text;
+                if (!readString(value, text, error)) return false;
+                const fs::path path = FileUtils::pathFromUtf8(FileUtils::portablePath(text)).lexically_normal();
+                const fs::path projectDir = ctx.project()->getProjectPath();
+                if (!text.empty()) error = platform::certificateRefusal(path.is_absolute() ? path : projectDir / path, projectDir);
+                if (!error.empty()) return false;
+                if (apply) signing(*ctx.project()).certificate = text.empty() ? fs::path() : path;
+                return true;
+            };
+            add(s);
+        }
+        add(stringSetting("windows.signing.password_env", "The environment variable holding the .pfx password (never the password).",
+                          [signing](Project& p) -> std::string& { return signing(p).passwordEnv; }, platform::isEnvironmentName,
+                          "letters, digits and _ (a variable name, never the password)"));
+        auto httpsUrl = [](const std::string& v) { return v.rfind("https://", 0) == 0; };
+        add(stringSetting("windows.signing.endpoint", "Artifact Signing: the account's regional endpoint (https://eus.codesigning.azure.net...).",
+                          [signing](Project& p) -> std::string& { return signing(p).endpoint; }, httpsUrl, "an https:// URL"));
+        add(stringSetting("windows.signing.account_name", "Artifact Signing: the account name.",
+                          [signing](Project& p) -> std::string& { return signing(p).accountName; }));
+        add(stringSetting("windows.signing.certificate_profile", "Artifact Signing: the certificate profile name.",
+                          [signing](Project& p) -> std::string& { return signing(p).certificateProfile; }));
+        add(stringSetting("windows.signing.timestamp_url", "RFC 3161 timestamp server; \"\" = the method's default, \"none\" = no timestamp.",
+                          [signing](Project& p) -> std::string& { return signing(p).timestampUrl; },
+                          [](const std::string& v) { return v == "none" || v.rfind("http://", 0) == 0 || v.rfind("https://", 0) == 0; },
+                          "an http(s) URL or none"));
+        add(stringSetting("windows.signing.description", "Optional program name in the signature.",
+                          [signing](Project& p) -> std::string& { return signing(p).description; }));
+        add(stringSetting("windows.signing.description_url", "Optional web page in the signature.",
+                          [signing](Project& p) -> std::string& { return signing(p).descriptionUrl; },
+                          [](const std::string& v) { return v.rfind("http://", 0) == 0 || v.rfind("https://", 0) == 0; }, "an http(s) URL"));
+        add(stringSetting("macos.application_name", "macOS name override.", [](Project& p) -> std::string& { return p.settings().getMacOSProjectSettings().applicationName; }));
+        add(stringSetting("macos.bundle_identifier", "macOS bundle identifier override.", [](Project& p) -> std::string& { return p.settings().getMacOSProjectSettings().bundleIdentifier; },
                           [](const std::string& v) { return isDottedIdentifier(v, appleIdPart); }, "dot-separated parts of letters, digits and hyphens"));
-        add(stringSetting("macos.version_name", "macOS version override.", [](Project& p) -> std::string& { return p.getMacOSProjectSettings().versionName; },
+        add(stringSetting("macos.version_name", "macOS version override.", [](Project& p) -> std::string& { return p.settings().getMacOSProjectSettings().versionName; },
                           [](const std::string& v) { return isNumericVersion(v, 3, 65535); }, "1 to 3 numeric parts"));
-        add(stringSetting("macos.build_number", "macOS build number override.", [](Project& p) -> std::string& { return p.getMacOSProjectSettings().buildNumber; },
+        add(stringSetting("macos.build_number", "macOS build number override.", [](Project& p) -> std::string& { return p.settings().getMacOSProjectSettings().buildNumber; },
                           [](const std::string& v) { return isNumericVersion(v, 3, 0xFFFFFFFFull); }, "1 to 3 numeric parts"));
-        add(pathSetting("macos.icon", "macOS icon.", [](Project& p) -> fs::path& { return p.getMacOSProjectSettings().icon; }));
-        add(boolField("macos.high_dpi", "macOS high DPI (Retina) rendering.", [](Project& p) -> bool& { return p.getMacOSProjectSettings().highDpi; }));
+        add(pathSetting("macos.icon", "macOS icon.", [](Project& p) -> fs::path& { return p.settings().getMacOSProjectSettings().icon; }));
+        add(boolField("macos.high_dpi", "macOS high DPI (Retina) rendering.", [](Project& p) -> bool& { return p.settings().getMacOSProjectSettings().highDpi; }));
         add(plistEntriesField("macos.plist_entries", "Native plugins: macOS Info.plist keys -> string, boolean, number or string list (replacing the export's keys).",
-                              [](Project& p) -> std::map<std::string, NativePlistValue>& { return p.getMacOSProjectSettings().plistEntries; }));
+                              [](Project& p) -> std::map<std::string, NativePlistValue>& { return p.settings().getMacOSProjectSettings().plistEntries; }));
         add(stringListField("macos.frameworks", "Native plugins: macOS system frameworks linked (\"GameKit\"; \"Name?\" = weak).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getMacOSProjectSettings().frameworks; }, frameworkNameError));
-        add(stringSetting("ios.application_name", "iOS name override.", [](Project& p) -> std::string& { return p.getIOSProjectSettings().applicationName; }));
-        add(stringSetting("ios.bundle_identifier", "iOS bundle identifier override.", [](Project& p) -> std::string& { return p.getIOSProjectSettings().bundleIdentifier; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getMacOSProjectSettings().frameworks; }, frameworkNameError));
+        add(stringSetting("ios.application_name", "iOS name override.", [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().applicationName; }));
+        add(stringSetting("ios.bundle_identifier", "iOS bundle identifier override.", [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().bundleIdentifier; },
                           [](const std::string& v) { return isDottedIdentifier(v, appleIdPart); }, "dot-separated parts of letters, digits and hyphens"));
-        add(stringSetting("ios.version_name", "iOS version override.", [](Project& p) -> std::string& { return p.getIOSProjectSettings().versionName; },
+        add(stringSetting("ios.version_name", "iOS version override.", [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().versionName; },
                           [](const std::string& v) { return isNumericVersion(v, 3, 65535); }, "1 to 3 numeric parts"));
-        add(stringSetting("ios.build_number", "iOS build number override.", [](Project& p) -> std::string& { return p.getIOSProjectSettings().buildNumber; },
+        add(stringSetting("ios.build_number", "iOS build number override.", [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().buildNumber; },
                           [](const std::string& v) { return isNumericVersion(v, 3, 0xFFFFFFFFull); }, "1 to 3 numeric parts"));
-        add(pathSetting("ios.icon", "iOS icon.", [](Project& p) -> fs::path& { return p.getIOSProjectSettings().icon; }));
-        add(boolField("ios.hide_status_bar", "Hide the iOS status bar.", [](Project& p) -> bool& { return p.getIOSProjectSettings().hideStatusBar; }));
-        add(boolField("ios.hide_home_indicator", "Hide the iOS home indicator.", [](Project& p) -> bool& { return p.getIOSProjectSettings().hideHomeIndicator; }));
-        add(boolField("ios.supports_high_refresh_rate", "Allow 120 Hz on ProMotion devices.", [](Project& p) -> bool& { return p.getIOSProjectSettings().supportsHighRefreshRate; }));
+        add(pathSetting("ios.icon", "iOS icon.", [](Project& p) -> fs::path& { return p.settings().getIOSProjectSettings().icon; }));
+        add(boolField("ios.hide_status_bar", "Hide the iOS status bar.", [](Project& p) -> bool& { return p.settings().getIOSProjectSettings().hideStatusBar; }));
+        add(boolField("ios.hide_home_indicator", "Hide the iOS home indicator.", [](Project& p) -> bool& { return p.settings().getIOSProjectSettings().hideHomeIndicator; }));
+        add(boolField("ios.supports_high_refresh_rate", "Allow 120 Hz on ProMotion devices.", [](Project& p) -> bool& { return p.settings().getIOSProjectSettings().supportsHighRefreshRate; }));
         add(plistEntriesField("ios.plist_entries", "Native plugins: iOS Info.plist keys -> string, boolean, number or string list, replacing the export's "
                               "(NSUserTrackingUsageDescription, NSCameraUsageDescription...).",
-                              [](Project& p) -> std::map<std::string, NativePlistValue>& { return p.getIOSProjectSettings().plistEntries; }));
+                              [](Project& p) -> std::map<std::string, NativePlistValue>& { return p.settings().getIOSProjectSettings().plistEntries; }));
         add(xmlField("ios.plist_xml", "Native plugins: raw <key>..</key><value> pairs appended to the iOS Info.plist top dict (SKAdNetworkItems...).",
-                     [](Project& p) -> std::string& { return p.getIOSProjectSettings().plistXml; }));
+                     [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().plistXml; }));
         add(stringListField("ios.frameworks", "Native plugins: iOS system frameworks linked (\"StoreKit\", \"AppTrackingTransparency?\" = weak).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getIOSProjectSettings().frameworks; }, frameworkNameError));
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getIOSProjectSettings().frameworks; }, frameworkNameError));
         {
             Setting s;
             s.key = "ios.cocoapods";
@@ -1746,7 +1862,7 @@ std::vector<Setting> mcpSettingsTable() {
                             ".xcworkspace); version like \"~> 1.7\", source a spec repository URL.";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const NativeCocoaPod& pod : ctx.project()->getIOSProjectSettings().cocoapods) {
+                for (const NativeCocoaPod& pod : ctx.project()->settings().getIOSProjectSettings().cocoapods) {
                     Json item = {{"name", pod.name}};
                     if (!pod.version.empty()) item["version"] = pod.version;
                     if (!pod.source.empty()) item["source"] = pod.source;
@@ -1782,7 +1898,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     pods.push_back(pod);
                 }
-                if (apply) ctx.project()->getIOSProjectSettings().cocoapods = pods;
+                if (apply) ctx.project()->settings().getIOSProjectSettings().cocoapods = pods;
                 return true;
             };
             add(s);
@@ -1794,7 +1910,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "Native plugins: Swift packages [{url, version, products[]}] of the iOS target (up to the next major version).";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const NativeSwiftPackage& package : ctx.project()->getIOSProjectSettings().swiftPackages) {
+                for (const NativeSwiftPackage& package : ctx.project()->settings().getIOSProjectSettings().swiftPackages) {
                     list.push_back({{"url", package.url}, {"version", package.version}, {"products", package.products}});
                 }
                 return list;
@@ -1834,38 +1950,38 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     packages.push_back(package);
                 }
-                if (apply) ctx.project()->getIOSProjectSettings().swiftPackages = packages;
+                if (apply) ctx.project()->settings().getIOSProjectSettings().swiftPackages = packages;
                 return true;
             };
             add(s);
         }
         add(xmlField("ios.entitlements_xml", "Native plugins: the <key>..</key><value> pairs of ios/JasperEngine.entitlements (CODE_SIGN_ENTITLEMENTS).",
-                     [](Project& p) -> std::string& { return p.getIOSProjectSettings().entitlementsXml; }));
+                     [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().entitlementsXml; }));
         addApplePrivacySettings(add);
         add(stringSetting("ios.deployment_target", "iOS deployment target of every target (IPHONEOS_DEPLOYMENT_TARGET), 15.0 or later.",
-                          [](Project& p) -> std::string& { return p.getIOSProjectSettings().deploymentTarget; },
+                          [](Project& p) -> std::string& { return p.settings().getIOSProjectSettings().deploymentTarget; },
                           [](const std::string& v) { return std::regex_match(v, std::regex("^[0-9]+\\.[0-9]+$")) && std::stod(v) >= 15.0; },
                           "a version like 15.0 or 16.4, at least 15.0"));
-        add(stringSetting("android.application_name", "Android label override.", [](Project& p) -> std::string& { return p.getAndroidProjectSettings().applicationName; }));
-        add(stringSetting("android.package_name", "Android package name override.", [](Project& p) -> std::string& { return p.getAndroidProjectSettings().packageName; },
+        add(stringSetting("android.application_name", "Android label override.", [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().applicationName; }));
+        add(stringSetting("android.package_name", "Android package name override.", [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().packageName; },
                           [](const std::string& v) { return isDottedIdentifier(v, javaIdPart); }, "a Java package name (dot-separated identifiers)"));
         add(intField("android.version_code", "Android version code override (0 inherits player.build).", 0, 2100000000,
-                     [](Project& p) -> unsigned int& { return p.getAndroidProjectSettings().versionCode; }));
-        add(stringSetting("android.version_name", "Android version name override.", [](Project& p) -> std::string& { return p.getAndroidProjectSettings().versionName; }));
-        add(pathSetting("android.launcher_icon", "Android launcher icon.", [](Project& p) -> fs::path& { return p.getAndroidProjectSettings().launcherIcon; }));
-        add(pathSetting("android.adaptive_icon_foreground", "Android adaptive icon foreground.", [](Project& p) -> fs::path& { return p.getAndroidProjectSettings().adaptiveIconForeground; }));
-        add(pathSetting("android.adaptive_icon_background", "Android adaptive icon background.", [](Project& p) -> fs::path& { return p.getAndroidProjectSettings().adaptiveIconBackground; }));
+                     [](Project& p) -> unsigned int& { return p.settings().getAndroidProjectSettings().versionCode; }));
+        add(stringSetting("android.version_name", "Android version name override.", [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().versionName; }));
+        add(pathSetting("android.launcher_icon", "Android launcher icon.", [](Project& p) -> fs::path& { return p.settings().getAndroidProjectSettings().launcherIcon; }));
+        add(pathSetting("android.adaptive_icon_foreground", "Android adaptive icon foreground.", [](Project& p) -> fs::path& { return p.settings().getAndroidProjectSettings().adaptiveIconForeground; }));
+        add(pathSetting("android.adaptive_icon_background", "Android adaptive icon background.", [](Project& p) -> fs::path& { return p.settings().getAndroidProjectSettings().adaptiveIconBackground; }));
         {
             Setting s;
             s.key = "android.min_sdk";
             s.type = "int";
             s.description = "Android minimum SDK level.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAndroidProjectSettings().minSdk); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAndroidProjectSettings().minSdk); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, 1, 100, v, error)) return false;
+                if (!readInt(value, AndroidProjectSettings::MIN_SDK_FLOOR, 100, v, error)) return false;
                 if (apply) {
-                    auto& a = ctx.project()->getAndroidProjectSettings();
+                    auto& a = ctx.project()->settings().getAndroidProjectSettings();
                     a.minSdk = static_cast<unsigned>(v);
                     a.targetSdk = std::max(a.targetSdk, a.minSdk);
                 }
@@ -1873,7 +1989,7 @@ std::vector<Setting> mcpSettingsTable() {
             };
             add(s);
         }
-        add(intField("android.target_sdk", "Android target SDK level.", 1, 100, [](Project& p) -> unsigned int& { return p.getAndroidProjectSettings().targetSdk; }));
+        add(intField("android.target_sdk", "Android target SDK level.", 1, 100, [](Project& p) -> unsigned int& { return p.settings().getAndroidProjectSettings().targetSdk; }));
         {
             Setting s;
             s.key = "android.abis";
@@ -1881,7 +1997,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.values = {"armeabi-v7a", "arm64-v8a", "x86_64"};
             s.description = "Android ABIs to build (at least one of armeabi-v7a, arm64-v8a, x86_64).";
             s.get = [](SettingsContext& ctx) {
-                const auto& a = ctx.project()->getAndroidProjectSettings();
+                const auto& a = ctx.project()->settings().getAndroidProjectSettings();
                 Json list = Json::array();
                 if (a.abiArmeabiV7a) list.push_back("armeabi-v7a");
                 if (a.abiArm64V8a) list.push_back("arm64-v8a");
@@ -1905,7 +2021,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                 }
                 if (apply) {
-                    auto& a = ctx.project()->getAndroidProjectSettings();
+                    auto& a = ctx.project()->settings().getAndroidProjectSettings();
                     a.abiArmeabiV7a = v7;
                     a.abiArm64V8a = v8;
                     a.abiX86_64 = x64;
@@ -1921,7 +2037,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "Android permissions, lower-case manifest names without the prefix (internet, vibrate, camera, record_audio, access_fine_location, ...).";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const std::string& p : ctx.project()->getAndroidProjectSettings().permissions) list.push_back(p);
+                for (const std::string& p : ctx.project()->settings().getAndroidProjectSettings().permissions) list.push_back(p);
                 return list;
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -1937,55 +2053,65 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     permissions.insert(lowerText(item.get<std::string>()));
                 }
-                if (apply) ctx.project()->getAndroidProjectSettings().permissions = permissions;
+                if (apply) ctx.project()->settings().getAndroidProjectSettings().permissions = permissions;
                 return true;
             };
             add(s);
         }
-        add(boolField("android.allow_backup", "Android allowBackup.", [](Project& p) -> bool& { return p.getAndroidProjectSettings().allowBackup; }));
-        add(boolField("android.fullscreen", "Android fullscreen theme.", [](Project& p) -> bool& { return p.getAndroidProjectSettings().fullscreen; }));
+        add(boolField("android.allow_backup", "Android allowBackup.", [](Project& p) -> bool& { return p.settings().getAndroidProjectSettings().allowBackup; }));
+        add(boolField("android.fullscreen", "Android fullscreen theme.", [](Project& p) -> bool& { return p.settings().getAndroidProjectSettings().fullscreen; }));
+        add(boolField("android.end_process_on_quit", "End Process On Quit: a game that quits ends its Android process, so every launch starts fresh.",
+                      [](Project& p) -> bool& { return p.settings().getAndroidProjectSettings().endProcessOnQuit; }));
         {
             Setting s;
             s.key = "android.internet_access";
             s.type = "enum";
             s.values = enumNames(androidInternetAccesses);
-            s.description = "INTERNET permission: auto adds it when exported Lua/C++ uses Http (or android.permissions has internet); "
-                            "require always adds it (e.g. a native plugin uses the network).";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(androidInternetAccesses, ctx.project()->getAndroidProjectSettings().internetAccess)); };
+            s.description = "Auto adds INTERNET for HTTP or sockets in Lua or C++, or when selected in android.permissions. "
+                            "Require always adds it, including for native plugins.";
+            s.get = [](SettingsContext& ctx) { return Json(enumName(androidInternetAccesses, ctx.project()->settings().getAndroidProjectSettings().internetAccess)); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 AndroidInternetAccess access;
                 if (!parseEnum(androidInternetAccesses, value, access, error)) return false;
-                if (apply) ctx.project()->getAndroidProjectSettings().internetAccess = access;
+                if (apply) ctx.project()->settings().getAndroidProjectSettings().internetAccess = access;
                 return true;
             };
             add(s);
         }
         add(stringListField("android.gradle_dependencies", "Native plugins: Gradle dependencies; \"group:name:version\" becomes api \"...\" in the "
                             "nativeplugins module, any other text is a dependencies line as is (implementation platform('...')).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getAndroidProjectSettings().gradleDependencies; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().gradleDependencies; },
                             [](const std::string& v) { return v.find('\n') != std::string::npos ? std::string("is more than one line") : std::string(); }));
         add(stringListField("android.gradle_repositories", "Native plugins: Maven repository URLs (allprojects.repositories).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getAndroidProjectSettings().gradleRepositories; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().gradleRepositories; },
                             [](const std::string& v) { return (v.find("://") == std::string::npos || v.find_first_of("\" \n") != std::string::npos)
                                 ? std::string("is not a repository URL (https://...)") : std::string(); }));
         add(stringListField("android.gradle_properties", "Native plugins: gradle.properties lines \"key=value\" (replacing a key already there).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getAndroidProjectSettings().gradleProperties; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().gradleProperties; },
                             [](const std::string& v) { return (v.find('=') == std::string::npos || v.find('=') == 0 || v.find('\n') != std::string::npos)
                                 ? std::string("is not a key=value line") : std::string(); }));
         add(stringListField("android.gradle_plugins", "Native plugins: Gradle plugins \"plugin.id:version\" (com.google.gms.google-services:4.4.2), "
                             "declared at the root and applied to the app module; their config files (google-services.json) go at the top "
                             "of plugins/native/android.",
-                            [](Project& p) -> std::vector<std::string>& { return p.getAndroidProjectSettings().gradlePlugins; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().gradlePlugins; },
                             [](const std::string& v) { return NativeExportAndroid::gradlePluginLine(v).empty()
                                 ? std::string("is not a Gradle plugin (plugin.id:version)") : std::string(); }));
         add(stringListField("android.extra_permissions", "Native plugins: <uses-permission> by full name (com.google.android.gms.permission.AD_ID).",
-                            [](Project& p) -> std::vector<std::string>& { return p.getAndroidProjectSettings().extraPermissions; },
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().extraPermissions; },
                             [](const std::string& v) { return (v.find('.') == std::string::npos || v.find_first_of("\"<>& ") != std::string::npos)
                                 ? std::string("is not a full permission name (android.permission.X)") : std::string(); }));
+        add(stringListField("android.allowed_signing_certificates", "Allowed Signing Certificates: the SHA-256 digests (64 hex "
+                            "characters) of the certificates a protected Android build may be installed with; with Play App Signing add "
+                            "Google's app signing certificate (Play Console > Test and release > App integrity).",
+                            [](Project& p) -> std::vector<std::string>& { return p.settings().getAndroidProjectSettings().allowedSigningCertificates; },
+                            [](const std::string& v) {
+                                const bool hex = v.size() == 64 && std::all_of(v.begin(), v.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+                                return hex ? std::string() : std::string("is not a SHA-256 digest: 64 hex characters, without the colons keytool prints");
+                            }));
         add(xmlField("android.manifest_xml", "Native plugins: raw XML inside <manifest>, before <application> (<queries>, tools:node=\"remove\" entries).",
-                     [](Project& p) -> std::string& { return p.getAndroidProjectSettings().manifestXml; }));
+                     [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().manifestXml; }));
         add(xmlField("android.manifest_application_xml", "Native plugins: raw XML inside <application> (<meta-data>, <activity>, <provider>).",
-                     [](Project& p) -> std::string& { return p.getAndroidProjectSettings().manifestApplicationXml; }));
+                     [](Project& p) -> std::string& { return p.settings().getAndroidProjectSettings().manifestApplicationXml; }));
 
         // ---- graphics / quality
         for (const bool width : {true, false}) {
@@ -1995,15 +2121,15 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = std::string("Reference resolution ") + (width ? "width" : "height") +
                             " the game is designed for (UI and 2D coordinates), scaled to the screen by graphics.scaling_mode.";
             s.get = [width](SettingsContext& ctx) {
-                return Json(width ? ctx.project()->getCanvasWidth() : ctx.project()->getCanvasHeight());
+                return Json(width ? ctx.project()->settings().getCanvasWidth() : ctx.project()->settings().getCanvasHeight());
             };
             s.set = [width](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, 1, 16384, v, error)) return false;
                 if (apply) {
                     Project* p = ctx.project();
-                    if (width) p->setCanvasSize(static_cast<unsigned>(v), p->getCanvasHeight());
-                    else p->setCanvasSize(p->getCanvasWidth(), static_cast<unsigned>(v));
+                    if (width) p->settings().setCanvasSize(static_cast<unsigned>(v), p->settings().getCanvasHeight());
+                    else p->settings().setCanvasSize(p->settings().getCanvasWidth(), static_cast<unsigned>(v));
                 }
                 return true;
             };
@@ -2015,11 +2141,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = enumNames(scalingModes);
             s.description = "How the canvas maps to the screen.";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(scalingModes, ctx.project()->getScalingMode())); };
+            s.get = [](SettingsContext& ctx) { return Json(enumName(scalingModes, ctx.project()->settings().getScalingMode())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 Scaling mode;
                 if (!parseEnum(scalingModes, value, mode, error)) return false;
-                if (apply) ctx.project()->setScalingMode(mode);
+                if (apply) ctx.project()->settings().setScalingMode(mode);
                 return true;
             };
             add(s);
@@ -2030,11 +2156,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "graphics.pixels_per_unit";
             s.type = "int";
             s.description = "Texels per world unit of sprites and tilemaps whose own Pixels Per Unit is 0 (1: a unit is a pixel).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getPixelsPerUnit()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getPixelsPerUnit()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, Project::minPixelsPerUnit, Project::maxPixelsPerUnit, v, error)) return false;
-                if (apply) ctx.project()->setPixelsPerUnit(static_cast<int>(v));
+                if (!readInt(value, ProjectSettings::minPixelsPerUnit, ProjectSettings::maxPixelsPerUnit, v, error)) return false;
+                if (apply) ctx.project()->settings().setPixelsPerUnit(static_cast<int>(v));
                 return true;
             };
             add(s);
@@ -2045,11 +2171,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "graphics.bitmap_text_cache_mib";
             s.type = "int";
             s.description = "MiB of styled bitmap glyphs (pixel outlines and shadows); 0: 2 on mobile and web, 8 on desktop.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getBitmapTextCacheMiB()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getBitmapTextCacheMiB()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, 0, Project::maxBitmapTextCacheMiB, v, error)) return false;
-                if (apply) ctx.project()->setBitmapTextCacheMiB(static_cast<int>(v));
+                if (!readInt(value, 0, ProjectSettings::maxBitmapTextCacheMiB, v, error)) return false;
+                if (apply) ctx.project()->settings().setBitmapTextCacheMiB(static_cast<int>(v));
                 return true;
             };
             add(s);
@@ -2063,11 +2189,11 @@ std::vector<Setting> mcpSettingsTable() {
                             "scale_with_screen_size|constant_physical_size, reference: [w,h], match_mode: "
                             "match_width_or_height|expand|shrink, match: 0 width..1 height, scale_factor, physical_unit, "
                             "fallback_dpi}; fields not given keep their value.";
-            s.get = [](SettingsContext& ctx) { return mcp::McpValues::canvasScalerToJson(ctx.project()->getUIScale()); };
+            s.get = [](SettingsContext& ctx) { return mcp::McpValues::canvasScalerToJson(ctx.project()->settings().getUIScale()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-                CanvasScalerSettings settings = ctx.project()->getUIScale();
+                CanvasScalerSettings settings = ctx.project()->settings().getUIScale();
                 if (!mcp::McpValues::canvasScalerFromJson(value, settings, error)) return false;
-                if (apply) ctx.project()->setUIScale(settings);
+                if (apply) ctx.project()->settings().setUIScale(settings);
                 return true;
             };
             add(s);
@@ -2079,14 +2205,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = {"enabled", "enabled_for_builds", "disabled"};
             s.description = "Sprite Atlases: enabled (editor, Play and builds draw from them), enabled_for_builds (only builds), disabled.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getSpriteAtlasMode()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getSpriteAtlasMode()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 const std::string mode = value.is_string() ? value.get<std::string>() : std::string();
                 if (mode != "enabled" && mode != "enabled_for_builds" && mode != "disabled") {
                     error = "sprite_atlas.mode is enabled, enabled_for_builds or disabled";
                     return false;
                 }
-                if (apply) ctx.project()->setSpriteAtlasMode(mode);
+                if (apply) ctx.project()->settings().setSpriteAtlasMode(mode);
                 return true;
             };
             add(s);
@@ -2097,11 +2223,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = enumNames(textureStrategies);
             s.description = "How textures larger than the GPU limit are handled.";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(textureStrategies, ctx.project()->getTextureStrategy())); };
+            s.get = [](SettingsContext& ctx) { return Json(enumName(textureStrategies, ctx.project()->settings().getTextureStrategy())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 TextureStrategy v;
                 if (!parseEnum(textureStrategies, value, v, error)) return false;
-                if (apply) ctx.project()->setTextureStrategy(v);
+                if (apply) ctx.project()->settings().setTextureStrategy(v);
                 return true;
             };
             add(s);
@@ -2112,11 +2238,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = enumNames(pbrTiers);
             s.description = "Built-in Lit extended lobes on Android, iOS and HTML5 exports: reduced leaves out iridescence, anisotropy direction maps and clear coat normal maps.";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(pbrTiers, ctx.project()->getMobilePbrTier())); };
+            s.get = [](SettingsContext& ctx) { return Json(enumName(pbrTiers, ctx.project()->settings().getMobilePbrTier())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 PbrTier v;
                 if (!parseEnum(pbrTiers, value, v, error)) return false;
-                if (apply) ctx.project()->setMobilePbrTier(v);
+                if (apply) ctx.project()->settings().setMobilePbrTier(v);
                 return true;
             };
             add(s);
@@ -2129,11 +2255,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "How lit meshes find their point and spot lights. Tiled lights every point and spot light per pixel from "
                             "screen tiles (Forward+, up to 32 a tile; a per-frame CPU job and one data texture); Per Object caps each "
                             "object's lights at Max Lights Per Object; Automatic (default) is Tiled on Medium tiers and above.";
-            s.get = [](SettingsContext& ctx) { return Json(enumName(lightModes, ctx.project()->getLightMode())); };
+            s.get = [](SettingsContext& ctx) { return Json(enumName(lightModes, ctx.project()->settings().getLightMode())); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 LightMode v;
                 if (!parseEnum(lightModes, value, v, error)) return false;
-                if (apply) ctx.project()->setLightMode(v);
+                if (apply) ctx.project()->settings().setLightMode(v);
                 return true;
             };
             add(s);
@@ -2149,11 +2275,11 @@ std::vector<Setting> mcpSettingsTable() {
                 s.type = type;
                 s.description = description;
                 s.values = std::move(values);
-                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getTextureSettings()); };
+                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->settings().getTextureSettings()); };
                 s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-                    TextureProjectSettings next = ctx.project()->getTextureSettings();
+                    TextureProjectSettings next = ctx.project()->settings().getTextureSettings();
                     if (!set(next, value, error)) return false;
-                    if (apply) ctx.project()->setTextureSettings(next);
+                    if (apply) ctx.project()->settings().setTextureSettings(next);
                     return true;
                 };
                 add(s);
@@ -2246,11 +2372,11 @@ std::vector<Setting> mcpSettingsTable() {
                 s.type = type;
                 s.description = description;
                 s.values = std::move(values);
-                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getModelSettings()); };
+                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->models().getModelSettings()); };
                 s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-                    ModelProjectSettings next = ctx.project()->getModelSettings();
+                    ModelProjectSettings next = ctx.project()->models().getModelSettings();
                     if (!set(next, value, error)) return false;
-                    if (apply) ctx.project()->setModelSettings(next);
+                    if (apply) ctx.project()->models().setModelSettings(next);
                     return true;
                 };
                 add(s);
@@ -2390,6 +2516,16 @@ std::vector<Setting> mcpSettingsTable() {
                             m.preserveHierarchyForNewModels = flag;
                             return true;
                         });
+            meshSetting("mesh.collapse_single_root", "bool",
+                        "Collapse Single Root of FBX models that do not set their own: a file of one top node imports it as the "
+                        "model's own GameObject, as Unity does (on in new projects; a change reimports those FBX).",
+                        [](const ModelProjectSettings& m) { return Json(m.collapseSingleRoot); },
+                        [](ModelProjectSettings& m, const Json& v, std::string& e) {
+                            bool flag = false;
+                            if (!readBool(v, flag, e)) return false;
+                            m.collapseSingleRoot = flag;
+                            return true;
+                        });
             meshSetting("mesh.generate_lightmap_uvs", "bool",
                         "Generate Lightmap UVs of models that do not set their own: the cook unwraps each mesh into its second UV "
                         "set for baked lighting.",
@@ -2439,15 +2575,15 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "int";
             s.description = "MSAA samples of the HTML/CSS UI documents' targets: 0 = Auto (1 sample on phones and the web, 4 on "
                             "desktop; new projects), 1, 2, 4 or 8. A scene's html_ui_msaa_samples replaces it for its documents.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getHtmlUiMsaaSamples()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getHtmlUiMsaaSamples()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, 0, 8, v, error)) return false;
-                if (!Project::isValidHtmlUiMsaaSamples(static_cast<int>(v))) {
+                if (!ProjectSettings::isValidHtmlUiMsaaSamples(static_cast<int>(v))) {
                     error = "must be 0 (Auto), 1, 2, 4 or 8";
                     return false;
                 }
-                if (apply) ctx.project()->setHtmlUiMsaaSamples(static_cast<int>(v));
+                if (apply) ctx.project()->settings().setHtmlUiMsaaSamples(static_cast<int>(v));
                 return true;
             };
             add(s);
@@ -2466,14 +2602,14 @@ std::vector<Setting> mcpSettingsTable() {
                 "numbers column-major, arrays N values, textures an asset path. Setting it replaces the list; "
                 "graphics.shader_globals.<name> upserts one ({type, default, array_size, name: renames}; null removes). The "
                 "read result adds glsl_vs / glsl_fs, the blocks to paste. Undoable. Details: jasper://docs/shaders#global-values.";
-            s.get = [](SettingsContext& ctx) { return ShaderGlobalsJson::listToJson(ctx.project()->getShaderGlobals()); };
+            s.get = [](SettingsContext& ctx) { return ShaderGlobalsJson::listToJson(ctx.project()->shaders().getShaderGlobals()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::vector<ShaderGlobalDecl> decls;
                 if (!value.is_null() && !ShaderGlobalsJson::listFromJson(value, decls, error)) return false;
                 if (!apply) return true;
                 Project* p = ctx.project();
-                if (decls == p->getShaderGlobals()) return true;
-                auto* command = new ShaderGlobalsCmd(p, p->getShaderGlobals(), decls, {});
+                if (decls == p->shaders().getShaderGlobals()) return true;
+                auto* command = new ShaderGlobalsCmd(p, p->shaders().getShaderGlobals(), decls, {});
                 command->setNoMerge();
                 if (!p->getProjectCommandHistory()->addCommand(command)) {
                     error = "the shader globals could not be applied";
@@ -2491,18 +2627,18 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "GPU memory of the HTML/CSS UI glyph atlas in MiB (two thirds bitmap glyphs, one third "
                             "distance-field glyphs); 0 = the platform's default (24 on desktop, 12 on Android, iOS and the web), "
                             "else 4-256. Pages not drawn lately are cleared when text needs more.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getHtmlUiRenderSettings().glyphAtlasMiB); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getHtmlUiRenderSettings().glyphAtlasMiB); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, 0, Project::maxHtmlUiGlyphAtlasMiB, v, error)) return false;
-                if (!Project::isValidHtmlUiGlyphAtlasMiB(static_cast<int>(v))) {
+                if (!readInt(value, 0, ProjectSettings::maxHtmlUiGlyphAtlasMiB, v, error)) return false;
+                if (!ProjectSettings::isValidHtmlUiGlyphAtlasMiB(static_cast<int>(v))) {
                     error = "must be 0 or 4-256";
                     return false;
                 }
                 if (apply) {
-                    HtmlUiRenderSettings settings = ctx.project()->getHtmlUiRenderSettings();
+                    HtmlUiRenderSettings settings = ctx.project()->settings().getHtmlUiRenderSettings();
                     settings.glyphAtlasMiB = static_cast<int>(v);
-                    ctx.project()->setHtmlUiRenderSettings(settings);
+                    ctx.project()->settings().setHtmlUiRenderSettings(settings);
                 }
                 return true;
             };
@@ -2516,14 +2652,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "MiB of HTML/CSS UI images kept on the GPU after no document draws them (an LRU), so the next "
                             "scene that shows them neither decodes nor uploads them; -1 = the platform's default (64 on desktop, "
                             "32 on Android, iOS and the web), 0 keeps none, else up to 1024.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getHtmlUiRenderSettings().imageCacheMiB); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getHtmlUiRenderSettings().imageCacheMiB); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, -1, Project::maxHtmlUiImageCacheMiB, v, error)) return false;
+                if (!readInt(value, -1, ProjectSettings::maxHtmlUiImageCacheMiB, v, error)) return false;
                 if (apply) {
-                    HtmlUiRenderSettings settings = ctx.project()->getHtmlUiRenderSettings();
+                    HtmlUiRenderSettings settings = ctx.project()->settings().getHtmlUiRenderSettings();
                     settings.imageCacheMiB = static_cast<int>(v);
-                    ctx.project()->setHtmlUiRenderSettings(settings);
+                    ctx.project()->settings().setHtmlUiRenderSettings(settings);
                 }
                 return true;
             };
@@ -2532,35 +2668,35 @@ std::vector<Setting> mcpSettingsTable() {
         add(boolSetting("graphics.html_ui_sdf_primitives",
                         "HTML/CSS UI: solid backgrounds, borders, outlines and box shadows drawn as antialiased shapes in batched "
                         "draws (no shadow textures or layers); false draws them as meshes.",
-                        [](Project& p) { return p.getHtmlUiRenderSettings().sdfPrimitives; },
+                        [](Project& p) { return p.settings().getHtmlUiRenderSettings().sdfPrimitives; },
                         [](Project& p, bool b) {
-                            HtmlUiRenderSettings settings = p.getHtmlUiRenderSettings();
+                            HtmlUiRenderSettings settings = p.settings().getHtmlUiRenderSettings();
                             settings.sdfPrimitives = b;
-                            p.setHtmlUiRenderSettings(settings);
+                            p.settings().setHtmlUiRenderSettings(settings);
                         }));
         add(boolSetting("graphics.html_ui_transform_aware_text",
                         "HTML/CSS UI: text rasterized at its on-screen size under scale transforms and fractional pixel ratios, "
                         "drawn from distance fields while that size animates; false keeps a bitmap at the document's scale.",
-                        [](Project& p) { return p.getHtmlUiRenderSettings().transformAwareText; },
+                        [](Project& p) { return p.settings().getHtmlUiRenderSettings().transformAwareText; },
                         [](Project& p, bool b) {
-                            HtmlUiRenderSettings settings = p.getHtmlUiRenderSettings();
+                            HtmlUiRenderSettings settings = p.settings().getHtmlUiRenderSettings();
                             settings.transformAwareText = b;
-                            p.setHtmlUiRenderSettings(settings);
+                            p.settings().setHtmlUiRenderSettings(settings);
                         }));
         // graphics.shadow_tier.<platform>: the shadow quality tier a scene of Quality Auto renders with
         for (int platform = 0; platform < ShadowTiers::PLATFORM_COUNT; platform++) {
             Setting s;
-            s.key = std::string("graphics.shadow_tier.") + Project::getShadowTierPlatformName(platform);
+            s.key = std::string("graphics.shadow_tier.") + ProjectSettings::getShadowTierPlatformName(platform);
             s.type = "enum";
             s.values = enumNames(shadowTiers);
-            s.description = std::string("Shadow quality tier of ") + Project::getShadowTierPlatformName(platform) +
+            s.description = std::string("Shadow quality tier of ") + ProjectSettings::getShadowTierPlatformName(platform) +
                             " builds (and of the editor on it) for scenes whose shadow Quality is Auto: low, medium, high, ultra "
                             "(default " + ShadowTiers::getName(ShadowTiers::defaultTier(platform)) + "; docs/rendering/shadows.md).";
-            s.get = [platform](SettingsContext& ctx) { return Json(enumName(shadowTiers, ctx.project()->getShadowTier(platform))); };
+            s.get = [platform](SettingsContext& ctx) { return Json(enumName(shadowTiers, ctx.project()->settings().getShadowTier(platform))); };
             s.set = [platform](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 ShadowTier tier;
                 if (!parseEnum(shadowTiers, value, tier, error)) return false;
-                if (apply) ctx.project()->setShadowTier(platform, tier);
+                if (apply) ctx.project()->settings().setShadowTier(platform, tier);
                 return true;
             };
             add(s);
@@ -2568,28 +2704,28 @@ std::vector<Setting> mcpSettingsTable() {
         // graphics.terrainQuality.<platform>: the terrain material's tier a terrain of Quality Auto draws with (T3 R51)
         for (int platform = 0; platform < terraincore::TerrainQualitySettings::PLATFORM_COUNT; platform++) {
             Setting s;
-            s.key = std::string("graphics.terrainQuality.") + Project::getShadowTierPlatformName(platform);
+            s.key = std::string("graphics.terrainQuality.") + ProjectSettings::getShadowTierPlatformName(platform);
             s.type = "enum";
             s.values = enumNames(terrainQualities);
-            s.description = std::string("Terrain Quality of ") + Project::getShadowTierPlatformName(platform) +
+            s.description = std::string("Terrain Quality of ") + ProjectSettings::getShadowTierPlatformName(platform) +
                             " builds (and of the editor on it) for terrains whose Quality is Auto: high, medium, low "
                             "(absent means high; docs/mcp/guide/terrain.md)";
-            s.get = [platform](SettingsContext& ctx) { return Json(enumName(terrainQualities, ctx.project()->getTerrainQualityTier(platform))); };
+            s.get = [platform](SettingsContext& ctx) { return Json(enumName(terrainQualities, ctx.project()->settings().getTerrainQualityTier(platform))); };
             s.set = [platform](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 terraincore::TerrainQuality tier;
                 if (!parseEnum(terrainQualities, value, tier, error)) return false;
                 if (apply) {
-                    ctx.project()->setTerrainQualityTier(platform, tier);
-                    ctx.project()->setTerrainQualityWritten(true);
+                    ctx.project()->settings().setTerrainQualityTier(platform, tier);
+                    ctx.project()->settings().setTerrainQualityWritten(true);
                 }
                 return true;
             };
             add(s);
         }
         add(boolSetting("graphics.ship_all_terrain_tiers", "Export the variants of all three terrain Quality tiers, for a game that changes them at runtime.",
-                        [](Project& p) { return p.isShipAllTerrainTiers(); }, [](Project& p, bool v) { p.setShipAllTerrainTiers(v); }));
+                        [](Project& p) { return p.settings().isShipAllTerrainTiers(); }, [](Project& p, bool v) { p.settings().setShipAllTerrainTiers(v); }));
         add(boolSetting("graphics.compress_terrain_layers", "Exports cook each terrain layer map as a compressed array slice, and the sources no longer ship.",
-                        [](Project& p) { return p.isCompressTerrainLayers(); }, [](Project& p, bool v) { p.setCompressTerrainLayers(v); }));
+                        [](Project& p) { return p.settings().isCompressTerrainLayers(); }, [](Project& p, bool v) { p.settings().setCompressTerrainLayers(v); }));
         // get_project_settings says what an export would ship (T3 R46); the tiers follow from the rows above
         {
             Setting s;
@@ -2601,7 +2737,7 @@ std::vector<Setting> mcpSettingsTable() {
             };
             s.description = "The terrain Quality tiers an export ships: the platforms' tiers, any component's own, all three when a script names them or Ship All is on.";
             s.get = [](SettingsContext& ctx) {
-                const uint32_t mask = ctx.project()->getShippedTerrainTiers();
+                const uint32_t mask = ctx.project()->cook().getShippedTerrainTiers();
                 std::string text;
                 for (int tier = 0; tier < terraincore::TERRAIN_QUALITY_COUNT; tier++) {
                     if (mask & (1u << tier)) text += (text.empty() ? "" : ",") + std::string(terraincore::terrainQualityName(static_cast<terraincore::TerrainQuality>(tier)));
@@ -2611,9 +2747,9 @@ std::vector<Setting> mcpSettingsTable() {
             add(s);
         }
         add(boolSetting("graphics.dynamic_batching", "Consecutive Sprites, small meshes and UI elements that share a material draw as one draw call (Unity's Dynamic Batching). The same image; off draws each one alone, for comparison.",
-                        [](Project& p) { return p.isDynamicBatching(); }, [](Project& p, bool v) { p.setDynamicBatching(v); }));
+                        [](Project& p) { return p.settings().isDynamicBatching(); }, [](Project& p, bool v) { p.settings().setDynamicBatching(v); }));
         add(boolSetting("graphics.runtime_shaders", "Builds carry the runtime shader compiler for variants not shipped precompiled (scripted meshes/materials). Off makes builds smaller and faster to compile.",
-                        [](Project& p) { return p.isRuntimeShadersEnabled(); }, [](Project& p, bool v) { p.setRuntimeShadersEnabled(v); }));
+                        [](Project& p) { return p.shaders().isRuntimeShadersEnabled(); }, [](Project& p, bool v) { p.shaders().setRuntimeShadersEnabled(v); }));
         // GPU Instancing (S55): draws of one mesh, material and shader drawn as one
         {
             Setting s;
@@ -2622,7 +2758,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "GPU Instancing: opaque Mesh draws of the same mesh, material and shader are drawn as one instanced draw "
                             "(the image is the same), constant uniforms are applied once, and passes sort their draws by state. "
                             "A Mesh opts out with Allow GPU Instancing. Off submits every draw alone, as before. Undoable (undo scope project).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getDrawSubmissionSettings().gpuInstancing); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getDrawSubmissionSettings().gpuInstancing); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 bool b;
                 if (!readBool(value, b, error)) return false;
@@ -2641,7 +2777,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "custom_axis: in 2D cameras, renderers of one Sorting Layer and Order in Layer draw by "
                             "graphics.transparency_sort_axis (a larger dot(axis, position) first). Undoable (undo scope project).";
             s.get = [](SettingsContext& ctx) {
-                return Json(SortingLayers::transparencySortModeToken(ctx.project()->getTransparencySortMode()));
+                return Json(SortingLayers::transparencySortModeToken(ctx.project()->settings().getTransparencySortMode()));
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 TransparencySortMode mode = TransparencySortMode::DEFAULT;
@@ -2661,7 +2797,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "list";
             s.description = "The Custom Axis, default [0, 1, 0] (a higher y draws first: top-down). Undoable (undo scope project).";
             s.get = [](SettingsContext& ctx) {
-                const Vector3 axis = ctx.project()->getTransparencySortAxis();
+                const Vector3 axis = ctx.project()->settings().getTransparencySortAxis();
                 return Json::array({axis.x, axis.y, axis.z});
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -2687,9 +2823,9 @@ std::vector<Setting> mcpSettingsTable() {
                 s.type = type;
                 s.values = std::move(values);
                 s.description = description + " Undoable (undo scope project).";
-                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->getTransitionDefaults()); };
+                s.get = [get](SettingsContext& ctx) { return get(ctx.project()->settings().getTransitionDefaults()); };
                 s.set = [set](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-                    TransitionDefaults changed = ctx.project()->getTransitionDefaults();
+                    TransitionDefaults changed = ctx.project()->settings().getTransitionDefaults();
                     if (!set(changed, value, error)) return false;
                     return setTransitionDefaults(ctx, [&changed](TransitionDefaults& settings) { settings = changed; }, apply);
                 };
@@ -2765,7 +2901,7 @@ std::vector<Setting> mcpSettingsTable() {
                 [](TransitionDefaults& t, const Json& v, std::string& e) { return readBool(v, t.coverUI, e); });
         }
         add(boolSetting("quality.vsync", "VSync in the built player.",
-                        [](Project& p) { return p.isVSyncEnabled(); }, [](Project& p, bool v) { p.setVSyncEnabled(v); }));
+                        [](Project& p) { return p.settings().isVSyncEnabled(); }, [](Project& p, bool v) { p.settings().setVSyncEnabled(v); }));
         // Project Settings > Localization (S87 R56, R64): the languages a game ships and its default
         {
             Setting s;
@@ -2776,7 +2912,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "[] ships every language.";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const std::string& code : ctx.project()->getLocalizationSettings().languages) list.push_back(code);
+                for (const std::string& code : ctx.project()->settings().getLocalizationSettings().languages) list.push_back(code);
                 return list;
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -2793,7 +2929,7 @@ std::vector<Setting> mcpSettingsTable() {
                     const std::string code = TitleArtLanguage::canonicalize(item.get<std::string>());
                     if (std::find(codes.begin(), codes.end(), code) == codes.end()) codes.push_back(code);
                 }
-                if (apply) ctx.project()->getLocalizationSettings().languages = codes;
+                if (apply) ctx.project()->settings().getLocalizationSettings().languages = codes;
                 return true;
             };
             add(s);
@@ -2804,7 +2940,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "string";
             s.description = "The language a game shows when none of the device's languages matches (\"\": the first of localization.languages, "
                             "else en); before a title's source language (TitleArt.setLanguage and the device come first).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getLocalizationSettings().defaultLanguage); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getLocalizationSettings().defaultLanguage); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_string()) {
                     error = "must be a language tag or \"\"";
@@ -2812,7 +2948,7 @@ std::vector<Setting> mcpSettingsTable() {
                 }
                 const std::string code = value.get<std::string>();
                 if (!code.empty() && !TitleArtLanguage::isValid(code, &error)) return false;
-                if (apply) ctx.project()->getLocalizationSettings().defaultLanguage = TitleArtLanguage::canonicalize(code);
+                if (apply) ctx.project()->settings().getLocalizationSettings().defaultLanguage = TitleArtLanguage::canonicalize(code);
                 return true;
             };
             add(s);
@@ -2820,8 +2956,8 @@ std::vector<Setting> mcpSettingsTable() {
         // game-ui-localization.md R30: Remember Language Choice and Language Fonts
         add(boolSetting("localization.remember_language",
                         "Localization.setLanguage's choice is remembered (UserSettings jasper.language) and comes before the device's languages at the next start.",
-                        [](Project& p) { return p.getLocalizationSettings().rememberLanguage; },
-                        [](Project& p, bool v) { p.getLocalizationSettings().rememberLanguage = v; }));
+                        [](Project& p) { return p.settings().getLocalizationSettings().rememberLanguage; },
+                        [](Project& p, bool v) { p.settings().getLocalizationSettings().rememberLanguage = v; }));
         {
             // D-15: the String Table a key without a namespace reads
             Setting s;
@@ -2829,7 +2965,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "string";
             s.description = "The String Table (its namespace) a key without one reads, so Localization.get(\"play\") works; \"\": the "
                             "project's only String Table, if it has one.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getLocalizationSettings().defaultTable); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getLocalizationSettings().defaultTable); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_string()) {
                     error = "must be a String Table's namespace or \"\"";
@@ -2848,7 +2984,7 @@ std::vector<Setting> mcpSettingsTable() {
                         return false;
                     }
                 }
-                if (apply) ctx.project()->getLocalizationSettings().defaultTable = ns;
+                if (apply) ctx.project()->settings().getLocalizationSettings().defaultTable = ns;
                 return true;
             };
             add(s);
@@ -2861,7 +2997,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "fallback faces, and a Text whose font is empty uses the first.";
             s.get = [](SettingsContext& ctx) {
                 Json fonts = Json::object();
-                for (const auto& [code, list] : ctx.project()->getLocalizationSettings().fonts) fonts[code] = list;
+                for (const auto& [code, list] : ctx.project()->settings().getLocalizationSettings().fonts) fonts[code] = list;
                 return fonts;
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -2885,7 +3021,7 @@ std::vector<Setting> mcpSettingsTable() {
                         list.push_back(path.get<std::string>());
                     }
                 }
-                if (apply) ctx.project()->getLocalizationSettings().fonts = std::move(fonts);
+                if (apply) ctx.project()->settings().getLocalizationSettings().fonts = std::move(fonts);
                 return true;
             };
             add(s);
@@ -2898,7 +3034,7 @@ std::vector<Setting> mcpSettingsTable() {
                 s.type = "list";
                 s.description = description;
                 s.get = [action](SettingsContext& ctx) {
-                    const DialogueSettings& d = ctx.project()->getDialogueSettings();
+                    const DialogueSettings& d = ctx.project()->settings().getDialogueSettings();
                     Json list = Json::array();
                     for (const DialogueSettings::Prefix& prefix : action ? d.actionPrefixes : d.conditionPrefixes) {
                         list.push_back({{"name", prefix.name}, {"description", prefix.description}, {"hint", prefix.hint}});
@@ -2926,7 +3062,7 @@ std::vector<Setting> mcpSettingsTable() {
                         }
                         list.push_back(prefix);
                     }
-                    if (apply) (action ? ctx.project()->getDialogueSettings().actionPrefixes : ctx.project()->getDialogueSettings().conditionPrefixes) = std::move(list);
+                    if (apply) (action ? ctx.project()->settings().getDialogueSettings().actionPrefixes : ctx.project()->settings().getDialogueSettings().conditionPrefixes) = std::move(list);
                     return true;
                 };
                 return s;
@@ -2941,7 +3077,7 @@ std::vector<Setting> mcpSettingsTable() {
                                     "reads first in Play and games; the lint warns on an undeclared one.";
             variables.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const DialogueSettings::Variable& v : ctx.project()->getDialogueSettings().variables) {
+                for (const DialogueSettings::Variable& v : ctx.project()->settings().getDialogueSettings().variables) {
                     list.push_back({{"name", v.name}, {"type", v.type}, {"default", v.defaultValue}, {"description", v.description}});
                 }
                 return list;
@@ -2970,7 +3106,7 @@ std::vector<Setting> mcpSettingsTable() {
                     v.description = item.value("description", std::string());
                     list.push_back(v);
                 }
-                if (apply) ctx.project()->getDialogueSettings().variables = std::move(list);
+                if (apply) ctx.project()->settings().getDialogueSettings().variables = std::move(list);
                 return true;
             };
             add(variables);
@@ -2981,7 +3117,7 @@ std::vector<Setting> mcpSettingsTable() {
                                    "speakers.<id> when a table has it.";
             speakers.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const DialogueSettings::Speaker& sp : ctx.project()->getDialogueSettings().speakers) list.push_back({{"id", sp.id}, {"display_key", sp.displayKey}});
+                for (const DialogueSettings::Speaker& sp : ctx.project()->settings().getDialogueSettings().speakers) list.push_back({{"id", sp.id}, {"display_key", sp.displayKey}});
                 return list;
             };
             speakers.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3003,7 +3139,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     list.push_back(sp);
                 }
-                if (apply) ctx.project()->getDialogueSettings().speakers = std::move(list);
+                if (apply) ctx.project()->settings().getDialogueSettings().speakers = std::move(list);
                 return true;
             };
             add(speakers);
@@ -3158,14 +3294,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = enumNames(atmosphereQualities);
             s.description = std::string("Atmosphere Quality (volumetric fog and clouds: off, low, medium, high) of ") + groups[group] + ".";
-            s.get = [group](SettingsContext& ctx) { return Json(enumName(atmosphereQualities, ctx.project()->getAtmosphereQuality()[group])); };
+            s.get = [group](SettingsContext& ctx) { return Json(enumName(atmosphereQualities, ctx.project()->settings().getAtmosphereQuality()[group])); };
             s.set = [group](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 AtmosphereQuality quality;
                 if (!parseEnum(atmosphereQualities, value, quality, error)) return false;
                 if (apply) {
-                    std::array<AtmosphereQuality, 3> all = ctx.project()->getAtmosphereQuality();
+                    std::array<AtmosphereQuality, 3> all = ctx.project()->settings().getAtmosphereQuality();
                     all[group] = quality;
-                    ctx.project()->setAtmosphereQuality(all);
+                    ctx.project()->settings().setAtmosphereQuality(all);
                 }
                 return true;
             };
@@ -3180,14 +3316,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "number";
             s.description = std::string("Foliage Distance (0-10) of ") + groups[group] +
                             ": multiplies every terrain foliage layer's Draw Distance and Min Draw Distance, and Tree Distance and Billboard Start; 0 draws none (Lua: Engine.foliageDistanceScale).";
-            s.get = [group](SettingsContext& ctx) { return Json(ctx.project()->getFoliageDistanceScale()[group]); };
+            s.get = [group](SettingsContext& ctx) { return Json(ctx.project()->settings().getFoliageDistanceScale()[group]); };
             s.set = [group](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 10.0, v, error)) return false;
                 if (apply) {
-                    std::array<float, 3> all = ctx.project()->getFoliageDistanceScale();
+                    std::array<float, 3> all = ctx.project()->settings().getFoliageDistanceScale();
                     all[group] = static_cast<float>(v);
-                    ctx.project()->setFoliageDistanceScale(all);
+                    ctx.project()->settings().setFoliageDistanceScale(all);
                 }
                 return true;
             };
@@ -3203,14 +3339,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.values = enumNames(foliageQualities);
             s.description = std::string("Foliage Quality (detail density, instance and draw caps, impostor blending: low, medium, high) of ") + groups[group] + ".";
-            s.get = [group](SettingsContext& ctx) { return Json(enumName(foliageQualities, ctx.project()->getFoliageQuality()[group])); };
+            s.get = [group](SettingsContext& ctx) { return Json(enumName(foliageQualities, ctx.project()->settings().getFoliageQuality()[group])); };
             s.set = [group](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 FoliageQuality quality;
                 if (!parseEnum(foliageQualities, value, quality, error)) return false;
                 if (apply) {
-                    std::array<FoliageQuality, 3> all = ctx.project()->getFoliageQuality();
+                    std::array<FoliageQuality, 3> all = ctx.project()->settings().getFoliageQuality();
                     all[group] = quality;
-                    ctx.project()->setFoliageQuality(all);
+                    ctx.project()->settings().setFoliageQuality(all);
                 }
                 return true;
             };
@@ -3224,7 +3360,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.description = "The lowest level the built game logs.";
             s.values = {"trace", "debug", "info", "warn", "error", "off"};
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getPlayerLogging().level); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getPlayerLogging().level); };
             s.set = [values = s.values](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::string text;
                 if (!readString(value, text, error)) return false;
@@ -3233,25 +3369,25 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    PlayerLoggingSettings logging = ctx.project()->getPlayerLogging();
+                    PlayerLoggingSettings logging = ctx.project()->settings().getPlayerLogging();
                     logging.level = text;
-                    ctx.project()->setPlayerLogging(logging);
+                    ctx.project()->settings().setPlayerLogging(logging);
                 }
                 return true;
             };
             add(std::move(s));
         }
         add(boolSetting("player.logging.file", "Desktop builds also write <userdata>/logs/player.log.",
-                        [](Project& p) { return p.getPlayerLogging().fileLog; },
-                        [](Project& p, bool v) { PlayerLoggingSettings l = p.getPlayerLogging(); l.fileLog = v; p.setPlayerLogging(l); }));
+                        [](Project& p) { return p.settings().getPlayerLogging().fileLog; },
+                        [](Project& p, bool v) { PlayerLoggingSettings l = p.settings().getPlayerLogging(); l.fileLog = v; p.settings().setPlayerLogging(l); }));
         add(boolSetting("player.logging.backtrace", "Errors in the built game record their call stack.",
-                        [](Project& p) { return p.getPlayerLogging().backtrace; },
-                        [](Project& p, bool v) { PlayerLoggingSettings l = p.getPlayerLogging(); l.backtrace = v; p.setPlayerLogging(l); }));
+                        [](Project& p) { return p.settings().getPlayerLogging().backtrace; },
+                        [](Project& p, bool v) { PlayerLoggingSettings l = p.settings().getPlayerLogging(); l.backtrace = v; p.settings().setPlayerLogging(l); }));
 
         // ---- player crash handling (docs/crash-diagnostics.md)
         auto crashBool = [&add](const std::string& key, const std::string& description, bool PlayerCrashSettings::* member) {
-            add(boolSetting(key, description, [member](Project& p) { return p.getPlayerCrash().*member; },
-                            [member](Project& p, bool v) { PlayerCrashSettings c = p.getPlayerCrash(); c.*member = v; p.setPlayerCrash(c); }));
+            add(boolSetting(key, description, [member](Project& p) { return p.settings().getPlayerCrash().*member; },
+                            [member](Project& p, bool v) { PlayerCrashSettings c = p.settings().getPlayerCrash(); c.*member = v; p.settings().setPlayerCrash(c); }));
         };
         crashBool("player.crash.enabled", "The built game writes crash reports (<user data>/crash/reports); none are sent.",
                   &PlayerCrashSettings::enabled);
@@ -3269,14 +3405,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.crash.journal_kib";
             s.type = "int";
             s.description = "Gameplay Journal (Journal.log) memory in KiB, saved with crash, hang and user reports; 0 turns it off.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getPlayerCrash().journalKiB); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getPlayerCrash().journalKiB); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, 0, PlayerCrashSettings::maxJournalKiB, v, error)) return false;
                 if (apply) {
-                    PlayerCrashSettings crash = ctx.project()->getPlayerCrash();
+                    PlayerCrashSettings crash = ctx.project()->settings().getPlayerCrash();
                     crash.journalKiB = static_cast<int>(v);
-                    ctx.project()->setPlayerCrash(crash);
+                    ctx.project()->settings().setPlayerCrash(crash);
                 }
                 return true;
             };
@@ -3287,14 +3423,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "player.crash.hang_seconds";
             s.type = "int";
             s.description = "The development build's hang threshold, seconds.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getPlayerCrash().hangSeconds); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getPlayerCrash().hangSeconds); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, PlayerCrashSettings::minHangSeconds, PlayerCrashSettings::maxHangSeconds, v, error)) return false;
                 if (apply) {
-                    PlayerCrashSettings crash = ctx.project()->getPlayerCrash();
+                    PlayerCrashSettings crash = ctx.project()->settings().getPlayerCrash();
                     crash.hangSeconds = static_cast<int>(v);
-                    ctx.project()->setPlayerCrash(crash);
+                    ctx.project()->settings().setPlayerCrash(crash);
                 }
                 return true;
             };
@@ -3307,11 +3443,35 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "particles.world_budget";
             s.type = "int";
             s.description = "Particles alive at once in a scene, sub-emitter children included (0: the platform's default); over it, lower priorities emit less. Applies at once.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getParticleWorldBudget()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getParticleWorldBudget()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
-                if (!readInt(value, 0, Project::maxParticleWorldBudget, v, error)) return false;
-                if (apply) ctx.project()->setParticleWorldBudget(static_cast<uint32_t>(v));
+                if (!readInt(value, 0, ProjectSettings::maxParticleWorldBudget, v, error)) return false;
+                if (apply) ctx.project()->settings().setParticleWorldBudget(static_cast<uint32_t>(v));
+                return true;
+            };
+            add(s);
+        }
+        // ---- runtime decals (docs/specs/scene-rendering-controls.md R36, R46; Project Settings > Graphics > Decals)
+        {
+            Setting s;
+            s.key = "decals.max_decals";
+            s.type = "int";
+            s.description = "Runtime decals (Decals.spawn, edit_decals) alive at once in a scene, 1..4096 (256); a full pool recycles the "
+                            "oldest non-permanent one. A Device Tier's max_decals caps it. Applies at once.";
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getMaxDecals()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                long long v;
+                if (!readInt(value, ProjectSettings::minMaxDecals, ProjectSettings::maxMaxDecals, v, error)) return false;
+                Project* p = ctx.project();
+                if (apply && static_cast<uint32_t>(v) != p->settings().getMaxDecals()) {
+                    auto* command = new MaxDecalsSettingsCmd(p, p->settings().getMaxDecals(), static_cast<uint32_t>(v));
+                    command->setNoMerge();
+                    if (!p->getProjectCommandHistory()->addCommand(command)) {
+                        error = "Max Decals could not be applied";
+                        return false;
+                    }
+                }
                 return true;
             };
             add(s);
@@ -3323,7 +3483,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = field.real ? "number" : "int";
             s.description = field.help;
             s.get = [&field](SettingsContext& ctx) {
-                const ParticleQaSettings& qa = ctx.project()->getParticleQaSettings();
+                const ParticleQaSettings& qa = ctx.project()->settings().getParticleQaSettings();
                 return field.real ? Json(qa.*field.real) : Json(qa.*field.whole);
             };
             s.set = [&field](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3333,10 +3493,10 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    ParticleQaSettings settings = ctx.project()->getParticleQaSettings();
+                    ParticleQaSettings settings = ctx.project()->settings().getParticleQaSettings();
                     if (field.real) settings.*field.real = value.get<float>();
                     else settings.*field.whole = value.get<int>();
-                    ctx.project()->setParticleQaSettings(settings);
+                    ctx.project()->settings().setParticleQaSettings(settings);
                 }
                 return true;
             };
@@ -3349,7 +3509,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = field.real ? "number" : "int";
             s.description = field.help;
             s.get = [&field](SettingsContext& ctx) {
-                const procmat::ProcMatQaSettings& qa = ctx.project()->getProcMatQaSettings();
+                const procmat::ProcMatQaSettings& qa = ctx.project()->settings().getProcMatQaSettings();
                 return field.real ? Json(qa.*field.real) : Json(qa.*field.whole);
             };
             s.set = [&field](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3358,12 +3518,17 @@ std::vector<Setting> mcpSettingsTable() {
                     error = "must be a number from " + std::to_string(field.minimum) + " to " + std::to_string(field.maximum);
                     return false;
                 }
-                if (apply) {
-                    procmat::ProcMatQaSettings settings = ctx.project()->getProcMatQaSettings();
-                    if (field.real) settings.*field.real = value.get<float>();
-                    else settings.*field.whole = value.get<int>();
-                    ctx.project()->setProcMatQaSettings(settings);
+                procmat::ProcMatQaSettings settings = ctx.project()->settings().getProcMatQaSettings();
+                if (field.real) settings.*field.real = value.get<float>();
+                else settings.*field.whole = value.get<int>();
+                // the Validate Albedo range keeps its minimum at or under its maximum
+                if (settings.validateAlbedoMin > settings.validateAlbedoMax) {
+                    error = "the Validate Albedo range would be empty (minimum " + std::to_string((int)settings.validateAlbedoMin) +
+                            " over maximum " + std::to_string((int)settings.validateAlbedoMax) +
+                            "): move the other end first";
+                    return false;
                 }
+                if (apply) ctx.project()->settings().setProcMatQaSettings(settings);
                 return true;
             };
             add(std::move(s));
@@ -3375,7 +3540,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = field.real ? "number" : "int";
             s.description = field.help;
             s.get = [&field](SettingsContext& ctx) {
-                const vfxedit::VfxQaSettings& qa = ctx.project()->getVfxQaSettings();
+                const vfxedit::VfxQaSettings& qa = ctx.project()->settings().getVfxQaSettings();
                 return field.real ? Json(qa.*field.real) : Json(qa.*field.whole);
             };
             s.set = [&field](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3385,10 +3550,10 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    vfxedit::VfxQaSettings settings = ctx.project()->getVfxQaSettings();
+                    vfxedit::VfxQaSettings settings = ctx.project()->settings().getVfxQaSettings();
                     if (field.real) settings.*field.real = value.get<float>();
                     else settings.*field.whole = value.get<int>();
-                    ctx.project()->setVfxQaSettings(settings);
+                    ctx.project()->settings().setVfxQaSettings(settings);
                 }
                 return true;
             };
@@ -3400,18 +3565,18 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "number";
             s.description = "Scales every Visual Effect Flash and Impact Frame in Play and in builds (0 removes them, 1 as authored); "
                             "a script's VisualEffect.reduceFlashing overrides it at run time.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getVfxReduceFlashing()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getVfxReduceFlashing()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 1.0, v, error)) return false;
-                if (apply) ctx.project()->setVfxReduceFlashing(static_cast<float>(v));
+                if (apply) ctx.project()->settings().setVfxReduceFlashing(static_cast<float>(v));
                 return true;
             };
             add(std::move(s));
         }
         // ---- physics
         add(boolSetting("physics.enabled", "3D physics (Jolt). Off leaves Rigidbodies and joints out of builds.",
-                        [](Project& p) { return p.isPhysics3DEnabled(); }, [](Project& p, bool v) { p.setPhysics3DEnabled(v); }));
+                        [](Project& p) { return p.settings().isPhysics3DEnabled(); }, [](Project& p, bool v) { p.settings().setPhysics3DEnabled(v); }));
         add(layerCollisionSetting("physics.layer_collision_matrix", true));
         // the 3D world capacity (worlds made from now on: the next Play, exported builds): upstream's
         // physics-3d keys (Project Settings > Physics > 3D World Capacity)
@@ -3426,14 +3591,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "int";
             s.description = capacity.description;
             unsigned int Physics3DWorldSettings::* field = capacity.field;
-            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getPhysics3DWorldSettings().*field); };
+            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getPhysics3DWorldSettings().*field); };
             s.set = [field](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, 16, 8388607, v, error)) return false;
                 if (apply) {
-                    Physics3DWorldSettings world = ctx.project()->getPhysics3DWorldSettings();
+                    Physics3DWorldSettings world = ctx.project()->settings().getPhysics3DWorldSettings();
                     world.*field = static_cast<unsigned int>(v);
-                    ctx.project()->setPhysics3DWorldSettings(world);
+                    ctx.project()->settings().setPhysics3DWorldSettings(world);
                 }
                 return true;
             };
@@ -3441,13 +3606,23 @@ std::vector<Setting> mcpSettingsTable() {
         }
         add(queriesHitTriggersSetting("physics.queries_hit_triggers", false));
         add(boolSetting("physics2d.enabled", "2D physics (Box2D). Off leaves Rigidbody2Ds and joints out of builds.",
-                        [](Project& p) { return p.isPhysics2DEnabled(); }, [](Project& p, bool v) { p.setPhysics2DEnabled(v); }));
+                        [](Project& p) { return p.settings().isPhysics2DEnabled(); }, [](Project& p, bool v) { p.settings().setPhysics2DEnabled(v); }));
         add(layerCollisionSetting("physics2d.layer_collision_matrix", false));
         add(queriesHitTriggersSetting("physics2d.queries_hit_triggers", true));
+        add(boolSetting("physics2d.new_scene_continuous_chains",
+                        "The Continuous Chains world setting a scene created in this project (in the editor or by a script at runtime) starts with (a new project: on; a "
+                        "project from before the setting: off, as its scenes). Existing scenes keep theirs: set_scene_settings.",
+                        [](Project& p) { return p.settings().getPhysics2DNewSceneSettings().continuousChains; },
+                        [](Project& p, bool v) { Physics2DNewSceneSettings n = p.settings().getPhysics2DNewSceneSettings(); n.continuousChains = v; p.settings().setPhysics2DNewSceneSettings(n); }));
+        add(boolSetting("physics2d.new_scene_continuous_pairs",
+                        "The Continuous Pairs world setting a scene created in this project (in the editor or by a script at runtime) starts with (a new project: on; a "
+                        "project from before the setting: off, as its scenes). Existing scenes keep theirs: set_scene_settings.",
+                        [](Project& p) { return p.settings().getPhysics2DNewSceneSettings().continuousPairs; },
+                        [](Project& p, bool v) { Physics2DNewSceneSettings n = p.settings().getPhysics2DNewSceneSettings(); n.continuousPairs = v; p.settings().setPhysics2DNewSceneSettings(n); }));
         // ---- navigation (S19; agent types and areas: Window > AI > Navigation, set_navigation_settings)
         add(boolSetting("navigation.include_in_builds", "Recast/Detour in exported builds. Off: navmesh bakes, queries and agents fail; grids still work.",
-                        [](Project& p) { return p.getNavigationSettings().includeInBuilds; },
-                        [](Project& p, bool v) { NavigationProjectSettings n = p.getNavigationSettings(); n.includeInBuilds = v; p.setNavigationSettings(n); }));
+                        [](Project& p) { return p.settings().getNavigationSettings().includeInBuilds; },
+                        [](Project& p, bool v) { NavigationProjectSettings n = p.settings().getNavigationSettings(); n.includeInBuilds = v; p.settings().setNavigationSettings(n); }));
         {
             struct NavCount {
                 const char* key;
@@ -3469,14 +3644,14 @@ std::vector<Setting> mcpSettingsTable() {
                 const auto field = count.field;
                 const int minimum = count.minimum;
                 const int maximum = count.maximum;
-                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getNavigationSettings().settings.*field); };
+                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getNavigationSettings().settings.*field); };
                 s.set = [field, minimum, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                     long long v;
                     if (!readInt(value, minimum, maximum, v, error)) return false;
                     if (apply) {
-                        NavigationProjectSettings n = ctx.project()->getNavigationSettings();
+                        NavigationProjectSettings n = ctx.project()->settings().getNavigationSettings();
                         n.settings.*field = static_cast<int>(v);
-                        ctx.project()->setNavigationSettings(n);
+                        ctx.project()->settings().setNavigationSettings(n);
                     }
                     return true;
                 };
@@ -3488,14 +3663,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "navigation.web_bake_budget_ms";
             s.type = "number";
             s.description = "Main-thread bake time per frame without worker threads (web), ms (0.5-50).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getNavigationSettings().settings.webBakeBudgetMs); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getNavigationSettings().settings.webBakeBudgetMs); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.5, 50.0, v, error)) return false;
                 if (apply) {
-                    NavigationProjectSettings n = ctx.project()->getNavigationSettings();
+                    NavigationProjectSettings n = ctx.project()->settings().getNavigationSettings();
                     n.settings.webBakeBudgetMs = static_cast<float>(v);
-                    ctx.project()->setNavigationSettings(n);
+                    ctx.project()->settings().setNavigationSettings(n);
                 }
                 return true;
             };
@@ -3504,8 +3679,8 @@ std::vector<Setting> mcpSettingsTable() {
 
         // ---- voxels (T6 R7): each lowers its target's limit, never raises it
         add(boolSetting("voxel.ignore_dimension_limits", "Voxel Volumes: an export goes on with a volume over its target's maximum dimension.",
-                        [](Project& p) { return p.getVoxelSettings().ignoreDimensionLimits; },
-                        [](Project& p, bool v) { VoxelProjectSettings n = p.getVoxelSettings(); n.ignoreDimensionLimits = v; p.setVoxelSettings(n); }));
+                        [](Project& p) { return p.settings().getVoxelSettings().ignoreDimensionLimits; },
+                        [](Project& p, bool v) { VoxelProjectSettings n = p.settings().getVoxelSettings(); n.ignoreDimensionLimits = v; p.settings().setVoxelSettings(n); }));
         {
             struct VoxelLimitRow {
                 const char* key;
@@ -3525,14 +3700,14 @@ std::vector<Setting> mcpSettingsTable() {
                 s.description = limitRow.description;
                 const auto field = limitRow.field;
                 const int maximum = limitRow.maximum;
-                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getVoxelSettings().*field); };
+                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getVoxelSettings().*field); };
                 s.set = [field, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                     long long v;
                     if (!readInt(value, 0, maximum, v, error)) return false;
                     if (apply) {
-                        VoxelProjectSettings n = ctx.project()->getVoxelSettings();
+                        VoxelProjectSettings n = ctx.project()->settings().getVoxelSettings();
                         n.*field = static_cast<int>(v);
-                        ctx.project()->setVoxelSettings(n);
+                        ctx.project()->settings().setVoxelSettings(n);
                     }
                     return true;
                 };
@@ -3542,17 +3717,17 @@ std::vector<Setting> mcpSettingsTable() {
         // ---- the Default Palette (S43 R4b): Snap to Palette, apply_palette without a palette, the
         // pixel-art tools' new art
         add(pathSetting("palettes.default", "The Default Palette: the .palette used where none is named (apply_palette, Snap to "
-                        "Palette, new pixel art).", [](Project& p) -> fs::path& { return p.getDefaultPalette(); }));
+                        "Palette, new pixel art).", [](Project& p) -> fs::path& { return p.settings().getDefaultPalette(); }));
 
         // ---- Project Settings > Pixel Art (S42 §6.2): Pixel Art Mode, its checks and defaults
         {
             // a copy edited and set back, so the mode's hooks follow every change
             auto pixelArtBool = [](const std::string& key, const std::string& description, bool pixelart::PixelArtSettings::*member) {
-                return boolSetting(key, description, [member](Project& p) { return p.getPixelArtSettings().*member; },
+                return boolSetting(key, description, [member](Project& p) { return p.settings().getPixelArtSettings().*member; },
                                    [member](Project& p, bool v) {
-                                       pixelart::PixelArtSettings settings = p.getPixelArtSettings();
+                                       pixelart::PixelArtSettings settings = p.settings().getPixelArtSettings();
                                        settings.*member = v;
-                                       p.setPixelArtSettings(settings);
+                                       p.settings().setPixelArtSettings(settings);
                                    });
             };
             add(pixelArtBool("pixel_art.enabled", "Pixel Art Mode: sprite images added while on import as pixel art, new 2D scenes get a Pixel Perfect "
@@ -3571,7 +3746,7 @@ std::vector<Setting> mcpSettingsTable() {
                 s.description = description;
                 s.get = [member](SettingsContext& ctx) {
                     Json list = Json::array();
-                    for (const std::string& item : ctx.project()->getPixelArtSettings().*member) list.push_back(item);
+                    for (const std::string& item : ctx.project()->settings().getPixelArtSettings().*member) list.push_back(item);
                     return list;
                 };
                 s.set = [member, valid](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3591,9 +3766,9 @@ std::vector<Setting> mcpSettingsTable() {
                         items.push_back(text);
                     }
                     if (apply) {
-                        pixelart::PixelArtSettings settings = ctx.project()->getPixelArtSettings();
+                        pixelart::PixelArtSettings settings = ctx.project()->settings().getPixelArtSettings();
                         settings.*member = items;
-                        ctx.project()->setPixelArtSettings(settings);
+                        ctx.project()->settings().setPixelArtSettings(settings);
                     }
                     return true;
                 };
@@ -3613,7 +3788,7 @@ std::vector<Setting> mcpSettingsTable() {
             upscale.type = "enum";
             upscale.values = {"integer", "integer_expand", "stretch_fill"};
             upscale.description = "The Upscale Mode a new Pixel Perfect Camera gets (Pixel Art Mode's new 2D scenes, the preset).";
-            upscale.get = [](SettingsContext& ctx) { return Json(pixelart::pixelUpscaleModeName(ctx.project()->getPixelArtSettings().upscaleMode)); };
+            upscale.get = [](SettingsContext& ctx) { return Json(pixelart::pixelUpscaleModeName(ctx.project()->settings().getPixelArtSettings().upscaleMode)); };
             upscale.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 PixelUpscaleMode mode;
                 if (!value.is_string() || !pixelart::pixelUpscaleModeFromName(value.get<std::string>(), mode)) {
@@ -3621,9 +3796,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    pixelart::PixelArtSettings settings = ctx.project()->getPixelArtSettings();
+                    pixelart::PixelArtSettings settings = ctx.project()->settings().getPixelArtSettings();
                     settings.upscaleMode = mode;
-                    ctx.project()->setPixelArtSettings(settings);
+                    ctx.project()->settings().setPixelArtSettings(settings);
                 }
                 return true;
             };
@@ -3634,14 +3809,14 @@ std::vector<Setting> mcpSettingsTable() {
             filter.values = {"bilinear", "point"};
             filter.description = "The filter every Texture a game makes at runtime starts with (Lua Sprite:setTexture), and what a "
                                  "reference starts with when a texture without its own Filter Mode is assigned. Saved references keep theirs.";
-            filter.get = [](SettingsContext& ctx) { return Json(textureFilterModeName(ctx.project()->getDefaultFilterMode())); };
+            filter.get = [](SettingsContext& ctx) { return Json(textureFilterModeName(ctx.project()->settings().getDefaultFilterMode())); };
             filter.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 TextureFilterMode mode;
                 if (!value.is_string() || !textureFilterModeFromName(value.get<std::string>(), mode) || mode == TextureFilterMode::Trilinear) {
                     error = "must be bilinear or point";
                     return false;
                 }
-                if (apply) ctx.project()->setDefaultFilterMode(mode);
+                if (apply) ctx.project()->settings().setDefaultFilterMode(mode);
                 return true;
             };
             add(filter);
@@ -3653,7 +3828,7 @@ std::vector<Setting> mcpSettingsTable() {
             // here goes into the asset's Input Manager map, as input.manager_actions does
             Setting s = pathSetting("input.actions", "The Input Actions asset Play and the game load at start (an .inputactions file in "
                                     "the assets directory). Also takes a list of Input Manager actions or \"defaults\" (input.manager_actions).",
-                                    [](Project& p) -> fs::path& { return p.getInputActionsAsset(); });
+                                    [](Project& p) -> fs::path& { return p.settings().getInputActionsAsset(); });
             auto setPath = s.set;
             s.set = [setPath](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (value.is_array() || (value.is_string() && value.get<std::string>() == "defaults"))
@@ -3676,7 +3851,7 @@ std::vector<Setting> mcpSettingsTable() {
                 "whole list (get it first to add one) and makes InputManager.inputactions when the project has no asset; "
                 "\"defaults\" restores Unity's 11. Undoable (undo scope project). Details: jasper://docs/input.";
             s.get = [](SettingsContext& ctx) {
-                return Json::parse(InputManagerFormat::actionsToJson(ctx.project()->getInputManagerActions()))["actions"];
+                return Json::parse(InputManagerFormat::actionsToJson(ctx.project()->settings().getInputManagerActions()))["actions"];
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 return setInputManagerActions(ctx, value, apply, error);
@@ -3688,11 +3863,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "input.deadzone";
             s.type = "number";
             s.description = "Default deadzone of AXIS and VECTOR2 actions (0..0.95).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getInputDeadzone()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getInputDeadzone()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
                 if (!readNumber(value, 0.0, 0.95, v, error)) return false;
-                if (apply) ctx.project()->setInputDeadzone(static_cast<float>(v));
+                if (apply) ctx.project()->settings().setInputDeadzone(static_cast<float>(v));
                 return true;
             };
             add(std::move(s));
@@ -3700,8 +3875,29 @@ std::vector<Setting> mcpSettingsTable() {
         add(boolSetting("input.simulate_touch_from_mouse",
                         "The mouse also acts as finger 0 (onTouchStart/Move/End with the mouse events; Engine.callTouchInMouseEvent) "
                         "in Play and in desktop and web builds. The Game view's Simulate Touch preference is per user.",
-                        [](Project& p) { return p.isSimulateTouchFromMouse(); },
-                        [](Project& p, bool v) { p.setSimulateTouchFromMouse(v); }));
+                        [](Project& p) { return p.settings().isSimulateTouchFromMouse(); },
+                        [](Project& p, bool v) { p.settings().setSimulateTouchFromMouse(v); }));
+
+        // ---- UI (#984)
+        {
+            Setting s;
+            s.key = "ui.default_font";
+            s.type = "string";
+            s.description = "Default Font: the .ttf/.otf (assets-relative) of every Text that names no font, after the game "
+                            "language's font; \"\" (default) the engine font. Applies to open scenes at once and ships in builds.";
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getUIDefaultFont()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                if (!value.is_string()) {
+                    error = "must be a font path string (\"\" for the engine font)";
+                    return false;
+                }
+                std::string path;
+                if (!ctx.project()->settings().normalizeUIDefaultFont(value.get<std::string>(), path, error)) return false;
+                if (apply) ctx.project()->settings().setUIDefaultFont(path);
+                return true;
+            };
+            add(std::move(s));
+        }
 
         // ---- time (Unity's Project Settings > Time, S95 REQ-13)
         {
@@ -3710,11 +3906,11 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "number";
             s.description = "Seconds per fixed step (onFixedUpdate, physics; default 1/60). Set before init in builds and at Play "
                             "start; a scene's fixed_timestep overrides it while that scene is the main scene.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getFixedTimestep()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getFixedTimestep()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
-                if (!readNumber(value, Project::minFixedTimestep, Project::maxFixedTimestep, v, error)) return false;
-                if (apply) ctx.project()->setFixedTimestep(v);
+                if (!readNumber(value, ProjectSettings::minFixedTimestep, ProjectSettings::maxFixedTimestep, v, error)) return false;
+                if (apply) ctx.project()->settings().setFixedTimestep(v);
                 return true;
             };
             add(std::move(s));
@@ -3724,11 +3920,26 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "time.maximum_delta_time";
             s.type = "number";
             s.description = "Longest frame delta in seconds (default 0.25): a longer frame is clamped (Time.maximumDeltaTime).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getMaximumDeltaTime()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getMaximumDeltaTime()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 double v;
-                if (!readNumber(value, Project::minFixedTimestep, Project::maxFixedTimestep, v, error)) return false;
-                if (apply) ctx.project()->setMaximumDeltaTime(v);
+                if (!readNumber(value, ProjectSettings::minFixedTimestep, ProjectSettings::maxFixedTimestep, v, error)) return false;
+                if (apply) ctx.project()->settings().setMaximumDeltaTime(v);
+                return true;
+            };
+            add(std::move(s));
+        }
+        {
+            Setting s;
+            s.key = "time.smooth_start_frames";
+            s.type = "int";
+            s.description = "Frames after each scene load whose delta is capped at the fixed step (Time.smoothStartFrames; "
+                            "default 0, off): a slow frame then is slow motion, not a jump.";
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getSmoothStartFrames()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                long long v;
+                if (!readInt(value, 0, ProjectSettings::maxSmoothStartFrames, v, error)) return false;
+                if (apply) ctx.project()->settings().setSmoothStartFrames(static_cast<int>(v));
                 return true;
             };
             add(std::move(s));
@@ -3742,14 +3953,14 @@ std::vector<Setting> mcpSettingsTable() {
                 s.key = std::string("input.gamepad_cursor.") + key;
                 s.type = "number";
                 s.description = description;
-                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getGamepadCursorSettings().*field); };
+                s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getGamepadCursorSettings().*field); };
                 s.set = [field, minimum, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                     double v;
                     if (!readNumber(value, minimum, maximum, v, error)) return false;
                     if (apply) {
-                        GamepadCursorSettings settings = ctx.project()->getGamepadCursorSettings();
+                        GamepadCursorSettings settings = ctx.project()->settings().getGamepadCursorSettings();
                         settings.*field = static_cast<float>(v);
-                        ctx.project()->setGamepadCursorSettings(settings);
+                        ctx.project()->settings().setGamepadCursorSettings(settings);
                     }
                     return true;
                 };
@@ -3766,7 +3977,7 @@ std::vector<Setting> mcpSettingsTable() {
                 s.key = "input.gamepad_cursor.graphic";
                 s.type = "string";
                 s.description = "Cursor texture, assets-relative; \"\" = the built-in arrow.";
-                s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getGamepadCursorSettings().graphic); };
+                s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getGamepadCursorSettings().graphic); };
                 s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                     std::string text;
                     if (!readString(value, text, error)) return false;
@@ -3775,9 +3986,9 @@ std::vector<Setting> mcpSettingsTable() {
                         return false;
                     }
                     if (apply) {
-                        GamepadCursorSettings settings = ctx.project()->getGamepadCursorSettings();
+                        GamepadCursorSettings settings = ctx.project()->settings().getGamepadCursorSettings();
                         settings.graphic = text;
-                        ctx.project()->setGamepadCursorSettings(settings);
+                        ctx.project()->settings().setGamepadCursorSettings(settings);
                     }
                     return true;
                 };
@@ -3789,7 +4000,7 @@ std::vector<Setting> mcpSettingsTable() {
                 s.type = "list";
                 s.description = "[x, y] CSS px of the graphic on the cursor's point.";
                 s.get = [](SettingsContext& ctx) {
-                    const Vector2 hot = ctx.project()->getGamepadCursorSettings().hotSpot;
+                    const Vector2 hot = ctx.project()->settings().getGamepadCursorSettings().hotSpot;
                     return Json::array({hot.x, hot.y});
                 };
                 s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3798,9 +4009,9 @@ std::vector<Setting> mcpSettingsTable() {
                         return false;
                     }
                     if (apply) {
-                        GamepadCursorSettings settings = ctx.project()->getGamepadCursorSettings();
+                        GamepadCursorSettings settings = ctx.project()->settings().getGamepadCursorSettings();
                         settings.hotSpot = Vector2(value[0].get<float>(), value[1].get<float>());
-                        ctx.project()->setGamepadCursorSettings(settings);
+                        ctx.project()->settings().setGamepadCursorSettings(settings);
                     }
                     return true;
                 };
@@ -3817,7 +4028,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "edit creates audio/Main.mixer there when unset. Guide: jasper://docs/audio.";
             s.get = [](SettingsContext& ctx) {
                 Project* p = ctx.project();
-                return Json(p->getAudioSettings().mixer.empty() ? std::string() : mcp::w4::projectRelative(p, p->getAudioMixerFile()));
+                return Json(p->settings().getAudioSettings().mixer.empty() ? std::string() : mcp::w4::projectRelative(p, p->settings().getAudioMixerFile()));
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_string()) {
@@ -3842,9 +4053,9 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                 }
                 if (apply) {
-                    AudioSettings settings = p->getAudioSettings();
+                    AudioSettings settings = p->settings().getAudioSettings();
                     settings.mixer = relative;
-                    p->setAudioSettings(settings);
+                    p->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3855,14 +4066,14 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = key;
             s.type = "int";
             s.description = description;
-            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().*field); };
+            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().*field); };
             s.set = [field, minimum, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v;
                 if (!readInt(value, minimum, maximum, v, error)) return false;
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.*field = static_cast<int>(v);
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3897,7 +4108,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = field.real ? "number" : "int";
             s.description = field.help;
             s.get = [&field](SettingsContext& ctx) {
-                const AudioQaSettings& qa = ctx.project()->getAudioSettings().qa;
+                const AudioQaSettings& qa = ctx.project()->settings().getAudioSettings().qa;
                 return field.real ? Json(qa.*field.real) : Json(qa.*field.whole);
             };
             s.set = [&field](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3907,10 +4118,10 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     if (field.real) settings.qa.*field.real = value.get<float>();
                     else settings.qa.*field.whole = value.get<int>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3921,16 +4132,16 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "audio.qa.music_group";
             s.type = "string";
             s.description = "The mixer group of the game's music, for the silence check.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().qa.musicGroup); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().qa.musicGroup); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_string()) {
                     error = "must be a group name";
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.qa.musicGroup = value.get<std::string>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3941,16 +4152,16 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "audio.capture_stems";
             s.type = "bool";
             s.description = "A capture also writes each mixer group's audio to its own WAV file.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().captureStems); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().captureStems); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_boolean()) {
                     error = "must be true or false";
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.captureStems = value.get<bool>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3963,7 +4174,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.values = {"auto", "22050", "44100", "48000"};
             s.description = "Output sample rate (auto = the device's).";
             s.get = [](SettingsContext& ctx) {
-                const int rate = ctx.project()->getAudioSettings().sampleRate;
+                const int rate = ctx.project()->settings().getAudioSettings().sampleRate;
                 return Json(rate == 0 ? std::string("auto") : std::to_string(rate));
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -3981,9 +4192,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.sampleRate = rate;
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -3994,7 +4205,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "audio.default_output_group";
             s.type = "string";
             s.description = "The mixer group new Audio Sources play through (\"\" = Master).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().defaultOutputGroup); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().defaultOutputGroup); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::string text;
                 if (!readString(value, text, error, 64)) return false;
@@ -4003,9 +4214,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.defaultOutputGroup = text;
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -4017,7 +4228,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "audio.music_group";
             s.type = "string";
             s.description = "The mixer group music plays through when neither Audio.playMusic nor its Sound Event names one (\"\" = Master).";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().musicGroup); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().musicGroup); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 std::string text;
                 if (!readString(value, text, error, 64)) return false;
@@ -4026,9 +4237,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.musicGroup = text;
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -4040,20 +4251,68 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = "audio.credits_file";
             s.type = "bool";
             s.description = "Exports write licenses/THIRD-PARTY-AUDIO.txt, the licences of the shipped clips with a provenance.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().creditsFile); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().creditsFile); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_boolean()) {
                     error = "true or false";
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.creditsFile = value.get<bool>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
             add(s);
+        }
+
+        // Import Defaults: how exports for a platform cook the clips that do not say (null: the built-in)
+        for (size_t p = 0; p < kAudioPlatformCount; p++) {
+            const std::string platform = audioPlatformName((AudioPlatform)p);
+            for (const std::string& cookKey : audioCookKeys()) {
+                Setting s;
+                s.key = "audio.defaults." + platform + "." + cookKey;
+                s.type = cookKey == "quality" || cookKey == "sample_rate" ? "int" : "enum";
+                if (cookKey == "compression_format") {
+                    s.values = {"", "original", "vorbis"};
+                    s.description = "How " + platform + " exports ship clips that do not say: original (as they are) or vorbis (re-encoded, never bigger).";
+                } else if (cookKey == "quality") {
+                    s.description = "Vorbis quality of " + platform + " exports, 0-100 (libvorbis's quality x 100; built-in 40).";
+                } else if (cookKey == "sample_rate_setting") {
+                    s.values = {"", "preserve", "optimize", "override"};
+                    s.description = "Sample Rate Setting of " + platform + " Vorbis cooks; optimize keeps the content, override takes sample_rate. Never raises a rate.";
+                } else {
+                    s.description = "Override Sample Rate of " + platform + " Vorbis cooks, Hz: 8000, 11025, 22050, 44100, 48000, 96000 or 192000.";
+                }
+                s.get = [p, cookKey](SettingsContext& ctx) {
+                    for (const auto& [key, text] : audioCookEntries(ctx.project()->settings().getAudioSettings().importDefaults[p])) {
+                        if (key != cookKey) continue;
+                        if (key == "quality" || key == "sample_rate") return Json(std::atoi(text.c_str()));
+                        return Json(text);
+                    }
+                    return Json(nullptr);
+                };
+                s.set = [p, cookKey](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
+                    AudioCookValues& values = settings.importDefaults[p];
+                    if (value.is_null() || (value.is_string() && value.get<std::string>().empty())) {
+                        resetAudioCookValue(values, cookKey);
+                    } else {
+                        std::string text;
+                        if (value.is_string()) text = value.get<std::string>();
+                        else if (value.is_number_integer()) text = std::to_string(value.get<long long>());
+                        else if (value.is_number()) text = std::to_string(value.get<double>());
+                        if (text.empty() || !setAudioCookValue(values, cookKey, text, error)) {
+                            if (error.empty()) error = cookKey + " must be a string or a number (null: the built-in)";
+                            return false;
+                        }
+                    }
+                    if (apply) ctx.project()->settings().setAudioSettings(settings);
+                    return true;
+                };
+                add(s);
+            }
         }
 
         auto audioNumber = [&add](const char* key, const char* description, float minimum, float maximum, float AudioSettings::*field) {
@@ -4061,7 +4320,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.key = key;
             s.type = "number";
             s.description = description;
-            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().*field); };
+            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().*field); };
             s.set = [field, minimum, maximum](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_number() || value.get<double>() < minimum || value.get<double>() > maximum) {
                     char text[64];
@@ -4070,9 +4329,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.*field = value.get<float>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -4087,7 +4346,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.description = description;
             s.values = names;
-            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->getAudioSettings().*field); };
+            s.get = [field](SettingsContext& ctx) { return Json(ctx.project()->settings().getAudioSettings().*field); };
             s.set = [field, names](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 if (!value.is_string() || std::find(names.begin(), names.end(), value.get<std::string>()) == names.end()) {
                     error = "must be one of:";
@@ -4095,9 +4354,9 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    AudioSettings settings = ctx.project()->getAudioSettings();
+                    AudioSettings settings = ctx.project()->settings().getAudioSettings();
                     settings.*field = value.get<std::string>();
-                    ctx.project()->setAudioSettings(settings);
+                    ctx.project()->settings().setAudioSettings(settings);
                 }
                 return true;
             };
@@ -4115,7 +4374,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             for (int v : cxxStandards) s.values.push_back(std::to_string(v));
             s.description = "C++ standard for scripts and builds (" + cxxStandardList() + "). The next Play/build uses it; never edit CMAKE_CXX_STANDARD in the generated CMakeLists.txt.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getCxxStandard()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getCxxStandard()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 long long v = 0;
                 if (value.is_string()) {
@@ -4129,7 +4388,7 @@ std::vector<Setting> mcpSettingsTable() {
                     error = "must be " + cxxStandardList();
                     return false;
                 }
-                if (apply) ctx.project()->setCxxStandard(static_cast<int>(v));
+                if (apply) ctx.project()->settings().setCxxStandard(static_cast<int>(v));
                 return true;
             };
             add(s);
@@ -4142,7 +4401,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "here can be passed back verbatim; a NEW entry must be an existing project-relative directory.";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const fs::path& dir : ctx.project()->getScriptDirs()) list.push_back(FileUtils::pathToGenericUtf8(dir));
+                for (const fs::path& dir : ctx.project()->settings().getScriptDirs()) list.push_back(FileUtils::pathToGenericUtf8(dir));
                 return list;
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -4151,7 +4410,7 @@ std::vector<Setting> mcpSettingsTable() {
                     error = "must be a list of project-relative directories";
                     return false;
                 }
-                const std::vector<fs::path>& configured = p->getScriptDirs();
+                const std::vector<fs::path>& configured = p->settings().getScriptDirs();
                 std::vector<fs::path> dirs;
                 for (const Json& item : value) {
                     if (!item.is_string()) {
@@ -4172,7 +4431,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) dirs.push_back(dir);
                 }
-                if (apply) p->setScriptDirs(dirs);
+                if (apply) p->settings().setScriptDirs(dirs);
                 return true;
             };
             add(s);
@@ -4184,14 +4443,30 @@ std::vector<Setting> mcpSettingsTable() {
             s.values = {"keep", "follow"};
             s.description = "A script property's default changed in code: keep leaves every stored value (Unity); follow moves the "
                             "values equal to the old default to the new one and logs each. Projects from before it follow.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->followsPropertyDefaults() ? "follow" : "keep"); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().followsPropertyDefaults() ? "follow" : "keep"); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 const std::string text = value.is_string() ? value.get<std::string>() : std::string();
                 if (text != "keep" && text != "follow") {
                     error = "must be keep or follow";
                     return false;
                 }
-                if (apply) ctx.project()->setChangedPropertyDefaults(text == "keep" ? ChangedPropertyDefaults::Keep : ChangedPropertyDefaults::Follow);
+                if (apply) ctx.project()->settings().setChangedPropertyDefaults(text == "keep" ? ChangedPropertyDefaults::Keep : ChangedPropertyDefaults::Follow);
+                return true;
+            };
+            add(s);
+        }
+        {
+            Setting s;
+            s.key = "scripting.shared_script_modules";
+            s.type = "bool";
+            s.description = ProjectSettings::sharedScriptModulesText;
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().isSharedScriptModules()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                if (!value.is_boolean()) {
+                    error = "must be true or false";
+                    return false;
+                }
+                if (apply) ctx.project()->settings().setSharedScriptModules(value.get<bool>());
                 return true;
             };
             add(s);
@@ -4204,7 +4479,7 @@ std::vector<Setting> mcpSettingsTable() {
                 ? "Root of Lua script references (lua://), project-relative directory (\".\" = project root). Changing it MOVES referenced files and rewrites references."
                 : "Root of asset references (textures, models, sounds, fonts), project-relative directory (\".\" = project root). Changing it MOVES referenced files and rewrites references.";
             s.get = [lua](SettingsContext& ctx) {
-                return Json(FileUtils::pathToGenericUtf8(lua ? ctx.project()->getLuaDir() : ctx.project()->getAssetsDir()));
+                return Json(FileUtils::pathToGenericUtf8(lua ? ctx.project()->settings().getLuaDir() : ctx.project()->settings().getAssetsDir()));
             };
             s.set = [lua](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 Project* p = ctx.project();
@@ -4232,8 +4507,8 @@ std::vector<Setting> mcpSettingsTable() {
                     error = "cannot change asset roots during Play";
                     return false;
                 }
-                const fs::path newAssets = lua ? p->getAssetsDir() : dir;
-                const fs::path newLua = lua ? dir : p->getLuaDir();
+                const fs::path newAssets = lua ? p->settings().getAssetsDir() : dir;
+                const fs::path newLua = lua ? dir : p->settings().getLuaDir();
                 // the preflight while validating (nothing is changed when it refuses), the move when applying;
                 // an agent's unsaved Code Editor buffers of moving files refuse instead of being saved
                 const AssetRootChange change = apply ? p->changeAssetRoots(newAssets, newLua, true)
@@ -4263,13 +4538,29 @@ std::vector<Setting> mcpSettingsTable() {
             add(s);
         }
         // Excluded Folders (docs/specs/excluded-folders.md): folders no editor scan enters
+        // Project Settings > Preset Manager (scene-check-presets-build-content R10, R21)
+        {
+            Setting s;
+            s.key = "editor.preset_manager";
+            s.type = "list";
+            s.description = "Default presets: [{component, preset, filter}]; Add Component and add_component apply the first row of the "
+                            "component whose filter (a name glob, optional) matches the GameObject.";
+            s.get = [](SettingsContext& ctx) { return presets::managerJson(ctx.project()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                std::vector<DefaultPreset> rows;
+                if (!presets::managerFromJson(ctx.project(), value, rows, error)) return false;
+                if (apply) ctx.project()->settings().setPresetManager(rows);
+                return true;
+            };
+            add(s);
+        }
         {
             Setting s;
             s.key = "editor.excluded_folders";
             s.type = "list";
             s.description = "Project-relative folders or globs (* ? **) the editor never scans, watches, indexes or exports (notes, "
                             "screenshots, tools). Their files get no asset identity; applies at once.";
-            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->getExcludedFolders()); };
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().getExcludedFolders()); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 const char* shape = "must be a list of project-relative folders or globs (\"docs\", \"tools/**\")";
                 if (!value.is_array()) {
@@ -4286,13 +4577,13 @@ std::vector<Setting> mcpSettingsTable() {
                     if (!buildglob::isValid(glob, error)) return false;
                     if (std::find(globs.begin(), globs.end(), glob) == globs.end()) globs.push_back(glob);
                 }
-                if (apply) ctx.project()->setExcludedFolders(globs);
+                if (apply) ctx.project()->settings().setExcludedFolders(globs);
                 return true;
             };
             add(s);
         }
         add(boolSetting("editor.version_control_files", "Write version-control metadata files (.gitignore etc.) with the project.",
-                        [](Project& p) { return p.hasVersionControlMetadata(); }, [](Project& p, bool v) { p.setVersionControlMetadata(v); }));
+                        [](Project& p) { return p.settings().hasVersionControlMetadata(); }, [](Project& p, bool v) { p.settings().setVersionControlMetadata(v); }));
         // ---- version control (S29): the project's choice, project.yaml versionControl
         {
             Setting s;
@@ -4300,7 +4591,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.type = "enum";
             s.description = "Version control: auto finds the nearest .git or .svn above the project; none turns it off.";
             s.values = {"auto", "git", "svn", "none"};
-            s.get = [](SettingsContext& ctx) { return Json(vcs::providerChoiceName(ctx.project()->getVcsProjectSettings().provider)); };
+            s.get = [](SettingsContext& ctx) { return Json(vcs::providerChoiceName(ctx.project()->settings().getVcsProjectSettings().provider)); };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
                 vcs::ProviderChoice choice;
                 if (!value.is_string() || !vcs::parseProviderChoice(value.get<std::string>(), choice)) {
@@ -4308,29 +4599,31 @@ std::vector<Setting> mcpSettingsTable() {
                     return false;
                 }
                 if (apply) {
-                    VcsProjectSettings settings = ctx.project()->getVcsProjectSettings();
+                    VcsProjectSettings settings = ctx.project()->settings().getVcsProjectSettings();
                     settings.provider = choice;
-                    ctx.project()->setVcsProjectSettings(settings);
+                    ctx.project()->settings().setVcsProjectSettings(settings);
                 }
                 return true;
             };
             add(s);
         }
         add(boolSetting("editor.vcs.lfs", "Version control: the generated .gitattributes stores binaries in Git LFS and makes them lockable.",
-                        [](Project& p) { return p.getVcsProjectSettings().lfs; },
-                        [](Project& p, bool v) { VcsProjectSettings settings = p.getVcsProjectSettings(); settings.lfs = v; p.setVcsProjectSettings(settings); }));
+                        [](Project& p) { return p.settings().getVcsProjectSettings().lfs; },
+                        [](Project& p, bool v) { VcsProjectSettings settings = p.settings().getVcsProjectSettings(); settings.lfs = v; p.settings().setVcsProjectSettings(settings); }));
         add(boolSetting("editor.vcs.lock_scenes", "Version control: scenes and prefabs lockable too (a lock on a non-LFS file depends on the server).",
-                        [](Project& p) { return p.getVcsProjectSettings().lockScenes; },
-                        [](Project& p, bool v) { VcsProjectSettings settings = p.getVcsProjectSettings(); settings.lockScenes = v; p.setVcsProjectSettings(settings); }));
+                        [](Project& p) { return p.settings().getVcsProjectSettings().lockScenes; },
+                        [](Project& p, bool v) { VcsProjectSettings settings = p.settings().getVcsProjectSettings(); settings.lockScenes = v; p.settings().setVcsProjectSettings(settings); }));
         // ---- version control: this user's (settings.yaml version_control)
-        auto vcsPreference = [&add](Setting s, std::function<bool(VersionControlSettings&, const Json&, std::string&)> apply) {
+        auto vcsPreference = [&add](Setting s, std::function<bool(VersionControlSettings&, const Json&, std::string&)> apply,
+                                    std::function<void()> written = nullptr) {
             s.preference = true;
-            s.set = [apply](SettingsContext& ctx, const Json& value, bool commit, std::string& error) {
+            s.set = [apply, written](SettingsContext& ctx, const Json& value, bool commit, std::string& error) {
                 VersionControlSettings settings = AppSettings::getVersionControlSettings();
                 if (!apply(settings, value, error)) return false;
                 if (commit) {
                     AppSettings::setVersionControlSettings(settings);
                     if (Project* project = ctx.project()) project->getVcs().applySettings(project->versionControlServiceSettings());
+                    if (written) written();
                 }
                 return true;
             };
@@ -4359,7 +4652,8 @@ std::vector<Setting> mcpSettingsTable() {
             Setting s;
             s.key = "editor.vcs.lock_on_edit";
             s.type = "enum";
-            s.description = "Version control: the first edit of a lockable file off, asks to lock it, or locks it (auto).";
+            s.description = "Version control: the first edit of a lockable file off, asks to lock it, or locks it (auto). A write "
+                            "forgets the prompt's answers for the session.";
             s.values = {"off", "ask", "auto"};
             s.get = [](SettingsContext&) {
                 const LockOnEdit mode = AppSettings::getVersionControlSettings().lockOnEdit;
@@ -4373,7 +4667,9 @@ std::vector<Setting> mcpSettingsTable() {
                 }
                 settings.lockOnEdit = text == "off" ? LockOnEdit::Off : text == "auto" ? LockOnEdit::Auto : LockOnEdit::Ask;
                 return true;
-            });
+            },
+            // the answers given for the session give way to the preference written (S29 R12)
+            [] { vcs::VcsUi::forgetLockAnswers(); });
         }
         auto vcsInt = [&vcsPreference](const char* key, const char* description, long long minimum, long long maximum, bool zeroOff,
                                        int VersionControlSettings::*field) {
@@ -4431,7 +4727,7 @@ std::vector<Setting> mcpSettingsTable() {
             s.description = "User tags (after the built-in Untagged, Respawn, Finish, EditorOnly, MainCamera, Player, GameController). Pass the complete list.";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const std::string& tag : ctx.project()->getTags()) list.push_back(tag);
+                for (const std::string& tag : ctx.project()->settings().getTags()) list.push_back(tag);
                 return list;
             };
             s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
@@ -4460,7 +4756,7 @@ std::vector<Setting> mcpSettingsTable() {
                     }
                     tags.push_back(tag);
                 }
-                if (apply) ctx.project()->setTagsAndLayers(tags, ctx.project()->getLayerNames());
+                if (apply) ctx.project()->settings().setTagsAndLayers(tags, ctx.project()->settings().getLayerNames());
                 return true;
             };
             add(s);
@@ -4474,7 +4770,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "listed index gets that name, \"\" unnames it, unlisted ones keep theirs. Reading returns every named layer, built-ins included.";
             s.get = [](SettingsContext& ctx) {
                 Json map = Json::object();
-                const std::vector<std::string>& names = ctx.project()->getLayerNames();
+                const std::vector<std::string>& names = ctx.project()->settings().getLayerNames();
                 for (int i = 0; i < MAX_LAYERS; i++) {
                     std::string name = TagManager::isBuiltinLayer(i) ? TagManager::getBuiltinLayerName(i)
                                                                      : (i < static_cast<int>(names.size()) ? names[i] : std::string());
@@ -4487,7 +4783,7 @@ std::vector<Setting> mcpSettingsTable() {
                     error = "must be an object {\"index\": \"name\"}";
                     return false;
                 }
-                std::vector<std::string> names = ctx.project()->getLayerNames();
+                std::vector<std::string> names = ctx.project()->settings().getLayerNames();
                 names.resize(MAX_LAYERS);
                 for (auto it = value.begin(); it != value.end(); ++it) {
                     int index = -1;
@@ -4515,7 +4811,7 @@ std::vector<Setting> mcpSettingsTable() {
                         return false;
                     }
                 }
-                if (apply) ctx.project()->setTagsAndLayers(ctx.project()->getTags(), names);
+                if (apply) ctx.project()->settings().setTagsAndLayers(ctx.project()->settings().getTags(), names);
                 return true;
             };
             add(s);
@@ -4532,7 +4828,7 @@ std::vector<Setting> mcpSettingsTable() {
                             "renderers draw on Default). Undoable (undo scope project).";
             s.get = [](SettingsContext& ctx) {
                 Json list = Json::array();
-                for (const SortingLayerInfo& layer : ctx.project()->getSortingLayers())
+                for (const SortingLayerInfo& layer : ctx.project()->settings().getSortingLayers())
                     list.push_back(Json{{"id", layer.id}, {"name", layer.name}});
                 return list;
             };
@@ -4648,8 +4944,26 @@ std::vector<Setting> mcpSettingsTable() {
             add(s);
         }
         {
+            Setting s;
+            s.key = "preferences.network.check_for_updates";
+            s.type = "bool";
+            s.preference = true;
+            s.description = "General: a published nightly editor says when a newer nightly is out (editor_status update).";
+            s.get = [](SettingsContext&) { return Json(AppSettings::getCheckForUpdates()); };
+            s.set = [](SettingsContext&, const Json& value, bool apply, std::string& error) {
+                bool b;
+                if (!readBool(value, b, error)) return false;
+                if (apply) {
+                    AppSettings::setCheckForUpdates(b);
+                    AppSettings::saveSettings();
+                }
+                return true;
+            };
+            add(s);
+        }
+        {
             Setting s = boolSetting("preferences.simulate_touch", "Play acts as a touch device: the mouse is one finger and isTouchDevice() is true.",
-                                    [](Project& p) { return p.isSimulateTouch(); }, [](Project& p, bool v) { p.setSimulateTouch(v); });
+                                    [](Project& p) { return p.settings().isSimulateTouch(); }, [](Project& p, bool v) { p.settings().setSimulateTouch(v); });
             s.preference = true;
             add(s);
         }
@@ -4924,6 +5238,8 @@ std::vector<Setting> mcpSettingsTable() {
         toolPreference("preferences.adb_path", "adb", "External Tools: adb of Build And Run on Android devices (\"\" = the Android SDK's platform-tools, then PATH).");
         toolPreference("preferences.steamcmd_path", "steamcmd", "External Tools: SteamCMD for Steam uploads (\"\" = STEAMCMD_HOME / PATH).");
         toolPreference("preferences.rcodesign_path", "rcodesign", "External Tools: rcodesign, which signs macOS builds on any computer (\"\" = PATH).");
+        toolPreference("preferences.signtool_path", "signtool", "External Tools: SignTool, which signs Windows builds on Windows (\"\" = PATH, then the Windows SDK).");
+        toolPreference("preferences.osslsigncode_path", "osslsigncode", "External Tools: osslsigncode, which signs Windows builds elsewhere (\"\" = PATH).");
         // S44 §6.8: settings.yaml externalTools.aseprite.path
         toolPreference("preferences.aseprite_path", "aseprite.path", "External Tools: the Aseprite executable Open in Aseprite starts (\"\" = JASPER_ASEPRITE, then the usual install places and PATH).");
         stringPreference("preferences.ffmpeg_path", "External Tools: ffmpeg for video imports and Recorder movies (\"\" = JASPER_FFMPEG / PATH).",
@@ -5031,6 +5347,7 @@ const Placement placements[] = {
     {"player.pause_on_focus_loss", "Player", "Resolution and Presentation", "Pause On Focus Loss", "pause menu focus lost background onPauseRequested"},
     {"player.target_frame_rate", "Player", "Resolution and Presentation", "Target Frame Rate", "fps frame rate"},
     {"player.allow_insecure_http", "Player", "Other Settings", "Allow Insecure HTTP", "http cleartext network"},
+    {"player.microphone_usage_description", "Player", "Other Settings", "Microphone Usage Description", "microphone record audio voice permission privacy"},
     {"player.saved_data.backups_kept", "Player", "Saved Data", "Backups Kept", "save game slots backups generations recovery"},
     {"player.saved_data.max_slot_size_mib", "Player", "Saved Data", "Max Slot Size (MiB)", "save game slots size cap too large"},
     {"player.window_icon", "Player", "Icon", "Default Icon", "icon window taskbar"},
@@ -5051,6 +5368,8 @@ const Placement placements[] = {
     {"player.crash.dump_with_heap", "Player", "Crash Handling", "Windows Dump Type", "crash minidump heap small"},
     {"player.crash.hang_watchdog", "Player", "Crash Handling", "Hang Watchdog In Development Builds", "hang freeze not responding"},
     {"player.crash.hang_seconds", "Player", "Crash Handling", "Hang Threshold (s)", "hang freeze seconds"},
+    {"player.crash.journal_kib", "Player", "Crash Handling", "Gameplay Journal (KiB)", "journal log events memory report"},
+    {"player.crash.journal_engine_events", "Player", "Crash Handling", "Journal Engine Events", "journal log events scene load pause report"},
     {"player.crash.web_overlay", "Player", "Crash Handling", "Web > Show Crash Overlay", "crash web reload overlay"},
     {"player.threading.workers", "Player", "Threading", "Worker Threads", "jobs threads"},
     {"player.threading.reserved_frame_workers", "Player", "Threading", "Reserved Frame Workers", "jobs threads"},
@@ -5066,6 +5385,10 @@ const Placement placements[] = {
     {"player.engine_library", "Player", "Publishing Settings", "Engine Library", "prebuilt engine library compile locally c++ scripts download"},
     {"player.pack_content", "Player", "Publishing Settings", "Content Pack", "jpak pack"},
     {"player.strip_engine_code", "Player", "Publishing Settings", "Strip Engine Code", "size modules variant smaller"},
+    {"player.always_include_modules", "Player", "Publishing Settings", "Always Include Modules", "modules keep force strip engine code video physics"},
+    {"player.protect_content", "Player", "Build", "Protect Content", "protect encrypt encryption obfuscate bytecode key content bundles"},
+    {"player.strip_lua_line_numbers", "Player", "Build", "Strip Lua Line Numbers", "lua bytecode line numbers protect content"},
+    {"player.bundles.apply_updates", "Player", "Bundles", "Apply Updates", "bundles dlc mount update hot reload restart next start"},
     {"player.size_budgets", "Player", "Publishing Settings", "Size Budgets", "size budget download limit megabytes build report"},
     {"player.size_budget_action", "Player", "Publishing Settings", "When Over Budget", "size budget download warn fail build"},
     {"player.asset_stripping", "Player", "Build", "Asset Stripping", "strip unused unreferenced assets size referenced only ship all"},
@@ -5075,8 +5398,11 @@ const Placement placements[] = {
     {"player.download_budget_mb.mobile", "Player", "Publishing Settings", "Download Budget MB (Mobile)", "build size budget android ios W-BUILD-OVER-BUDGET"},
     {"player.download_budget_mb.web", "Player", "Publishing Settings", "Download Budget MB (Web)", "build size budget gzip W-BUILD-OVER-BUDGET"},
     {"android.package_format", "Player", "Android", "Package Format", "android apk aab bundle abi universal split"},
+    {"android.debug_symbols", "Player", "Android", "Debug Symbols", "android debug symbols symbol table full none play crash native stack size"},
     {"android.keystore_path", "Player", "Android", "Keystore", "android signing key"},
     {"android.keystore_alias", "Player", "Android", "Key Alias", "android signing key"},
+    {"android.allowed_signing_certificates", "Player", "Android", "Allowed Signing Certificates",
+     "android signing certificate sha-256 digest play app signing repackaged apk protect content"},
     {"android.debug_package_suffix", "Player", "Android", "Debug Package Suffix", "android debug development applicationIdSuffix side by side install"},
     {"ios.team_id", "Player", "iOS", "Team ID", "ios signing apple developer"},
     {"ios.export_method", "Player", "iOS", "Export Method", "ios ipa app store ad hoc"},
@@ -5094,6 +5420,16 @@ const Placement placements[] = {
     {"windows.company_name", "Player", "Windows", "Company Name", "windows"},
     {"windows.file_version", "Player", "Windows", "File Version", "windows"},
     {"windows.product_version", "Player", "Windows", "Product Version", "windows"},
+    {"windows.signing.enabled", "Player", "Windows", "Code Signing", "windows code signing authenticode certificate smartscreen publisher signtool"},
+    {"windows.signing.method", "Player", "Windows", "Signing Method", "windows code signing pfx azure artifact trusted signing"},
+    {"windows.signing.certificate", "Player", "Windows", "Certificate", "windows code signing pfx p12 certificate"},
+    {"windows.signing.password_env", "Player", "Windows", "Password Variable", "windows code signing pfx password environment variable"},
+    {"windows.signing.endpoint", "Player", "Windows", "Endpoint", "windows code signing azure artifact signing endpoint region"},
+    {"windows.signing.account_name", "Player", "Windows", "Account Name", "windows code signing azure artifact signing account"},
+    {"windows.signing.certificate_profile", "Player", "Windows", "Certificate Profile", "windows code signing azure artifact signing profile"},
+    {"windows.signing.timestamp_url", "Player", "Windows", "Timestamp Server", "windows code signing timestamp rfc 3161"},
+    {"windows.signing.description", "Player", "Windows", "Description", "windows code signing description"},
+    {"windows.signing.description_url", "Player", "Windows", "Description URL", "windows code signing description url"},
     {"macos.application_name", "Player", "macOS", "App Name", "macos mac"},
     {"macos.bundle_identifier", "Player", "macOS", "Bundle Identifier", "macos mac"},
     {"macos.version_name", "Player", "macOS", "Version Name", "macos mac"},
@@ -5117,26 +5453,39 @@ const Placement placements[] = {
     {"android.adaptive_icon_background", "Player", "Android", "Adaptive Background", "android launcher icons adaptive icon"},
     {"android.min_sdk", "Player", "Android", "Min SDK", "android api level"},
     {"android.target_sdk", "Player", "Android", "Target SDK", "android api level"},
-    {"android.internet_access", "Player", "Android", "Internet Access", "android internet permission network http"},
+    {"android.internet_access", "Player", "Android", "Internet Access", "android internet permission network http websocket tcp udp"},
     {"android.abis", "Player", "Android", "Architectures", "android abi arm64 x86_64"},
-    {"android.permissions", "Player", "Android", "Permissions", "android"},
+    {"android.permissions", "Player", "Android", "Permissions", "android local network lan wifi multicast udp"},
     {"android.allow_backup", "Player", "Android", "Application Options", "android allow backup"},
     {"android.fullscreen", "Player", "Android", "Screen Options", "android fullscreen"},
+    {"android.end_process_on_quit", "Player", "Android", "End Process On Quit", "android quit exit kill process cached relaunch"},
     {"sprite_atlas.mode", "2D", "Sprite Atlas", "Mode", "sprite atlas packer pages enabled for builds"},
     {"graphics.canvas_width", "Graphics", "", "Canvas Width", "reference resolution base resolution pixel art"},
     {"graphics.canvas_height", "Graphics", "", "Canvas Height", "reference resolution base resolution pixel art"},
     {"graphics.scaling_mode", "Graphics", "", "Scaling Mode", "letterbox fit crop stretch integer pixel perfect"},
     {"graphics.pixels_per_unit", "Graphics", "", "Pixels Per Unit", "pixel art ppu sprite tilemap"},
-    {"graphics.ui_scale", "Graphics", "", "UI Scale", "canvas scaler ui scaling reference resolution match width height constant pixel physical size dpi"},
+    {"graphics.ui_scale", "Graphics", "UI", "UI Scale", "canvas scaler ui scaling reference resolution match width height constant pixel physical size dpi"},
     {"graphics.texture_strategy", "Graphics", "", "Texture Strategy", "power of two"},
-    {"graphics.mobile_pbr_tier", "Graphics", "", "Mobile PBR Tier", "clear coat iridescence anisotropy lit android ios web"},
-    {"graphics.light_mode", "Graphics", "", "Light Mode", "forward+ forward plus tiled clustered per object pixel lights max lights"},
-    {"graphics.html_ui_msaa_samples", "Graphics", "", "HTML UI MSAA", "anti-aliasing antialiasing multisampling"},
-    {"graphics.html_ui_glyph_atlas_mib", "Graphics", "", "HTML UI Glyph Atlas", "font text memory budget mib"},
-    {"graphics.html_ui_image_cache_mib", "Graphics", "", "HTML UI Image Cache", "images textures decode memory budget mib lru"},
-    {"graphics.html_ui_sdf_primitives", "Graphics", "", "HTML UI SDF Primitives", "batching shapes borders box shadows"},
-    {"graphics.html_ui_transform_aware_text", "Graphics", "", "HTML UI Transform-Aware Text", "sharp text scale msdf distance field"},
-    {"particles.world_budget", "Graphics", "", "World Particle Budget", "particles limit max effects sub-emitters"},
+    {"graphics.bitmap_text_cache_mib", "Graphics", "UI", "Bitmap Text Cache (MiB)", "pixel font outline shadow memory"},
+    {"graphics.shader_globals", "Graphics", "Shader Globals", "Shader Globals", "shader global uniform setglobal glsl"},
+    {"graphics.terrainQuality.windows", "Graphics", "Terrain", "Windows Terrain Quality", "terrain material layers tier"},
+    {"graphics.terrainQuality.linux", "Graphics", "Terrain", "Linux Terrain Quality", "terrain material layers tier"},
+    {"graphics.terrainQuality.macos", "Graphics", "Terrain", "macOS Terrain Quality", "terrain material layers tier"},
+    {"graphics.terrainQuality.web", "Graphics", "Terrain", "Web Terrain Quality", "terrain material layers tier"},
+    {"graphics.terrainQuality.android", "Graphics", "Terrain", "Android Terrain Quality", "terrain material layers tier"},
+    {"graphics.terrainQuality.ios", "Graphics", "Terrain", "iOS Terrain Quality", "terrain material layers tier"},
+    {"graphics.ship_all_terrain_tiers", "Graphics", "Terrain", "Ship All Terrain Tiers", "terrain quality variants export"},
+    {"graphics.shipped_terrain_tiers", "Graphics", "Terrain", "Shipped Terrain Tiers", "terrain quality variants export"},
+    {"graphics.compress_terrain_layers", "Graphics", "Terrain", "Compress Terrain Layers", "terrain layer maps array compression"},
+    {"graphics.mobile_pbr_tier", "Graphics", "Rendering", "Mobile PBR Tier", "clear coat iridescence anisotropy lit android ios web"},
+    {"graphics.light_mode", "Graphics", "Rendering", "Light Mode", "forward+ forward plus tiled clustered per object pixel lights max lights"},
+    {"graphics.html_ui_msaa_samples", "Graphics", "UI", "HTML UI MSAA", "anti-aliasing antialiasing multisampling"},
+    {"graphics.html_ui_glyph_atlas_mib", "Graphics", "UI", "HTML UI Glyph Atlas", "font text memory budget mib"},
+    {"graphics.html_ui_image_cache_mib", "Graphics", "UI", "HTML UI Image Cache", "images textures decode memory budget mib lru"},
+    {"graphics.html_ui_sdf_primitives", "Graphics", "UI", "HTML UI SDF Primitives", "batching shapes borders box shadows"},
+    {"graphics.html_ui_transform_aware_text", "Graphics", "UI", "HTML UI Transform-Aware Text", "sharp text scale msdf distance field"},
+    {"particles.world_budget", "Graphics", "Rendering", "World Particle Budget", "particles limit max effects sub-emitters"},
+    {"decals.max_decals", "Graphics", "Decals", "Max Decals", "decals runtime pool limit recycle impacts bullet holes footprints splats"},
     {"particles.qa.overdraw_mobile", "Graphics", "Particle Checks", "Overdraw Layers Mobile", "particles check overdraw fill rate"},
     {"particles.qa.overdraw_web", "Graphics", "Particle Checks", "Overdraw Layers Web", "particles check overdraw fill rate"},
     {"particles.qa.overdraw_desktop", "Graphics", "Particle Checks", "Overdraw Layers Desktop", "particles check overdraw fill rate"},
@@ -5155,6 +5504,8 @@ const Placement placements[] = {
     {"materials.qa.roughness_min_range", "Graphics", "Material Checks", "Roughness Min Range", "procedural material check roughness flat"},
     {"materials.qa.metallic_mid_percent", "Graphics", "Material Checks", "Metallic Mid (%)", "procedural material check metal"},
     {"materials.qa.fix_rounds", "Graphics", "Material Checks", "Fix Rounds", "procedural material check agent"},
+    {"materials.qa.validate_albedo_min_luminance", "Graphics", "Material Checks", "Validate Albedo Min Luminance", "scene view draw mode albedo dark luminance"},
+    {"materials.qa.validate_albedo_max_luminance", "Graphics", "Material Checks", "Validate Albedo Max Luminance", "scene view draw mode albedo bright luminance"},
     {"vfx.reduce_flashing", "Graphics", "Visual Effects", "Reduce Flashing", "visual effect vfx flash photosensitive epilepsy impact frame accessibility"},
     {"vfx.qa.overdraw_mobile", "Graphics", "Visual Effect Checks", "Overdraw Layers Mobile", "visual effect vfx check overdraw fill rate"},
     {"vfx.qa.overdraw_web", "Graphics", "Visual Effect Checks", "Overdraw Layers Web", "visual effect vfx check overdraw fill rate"},
@@ -5180,11 +5531,11 @@ const Placement placements[] = {
     {"graphics.shadow_tier.web", "Graphics", "Shadows", "Web Shadow Tier", "shadow quality"},
     {"graphics.shadow_tier.android", "Graphics", "Shadows", "Android Shadow Tier", "shadow quality"},
     {"graphics.shadow_tier.ios", "Graphics", "Shadows", "iOS Shadow Tier", "shadow quality"},
-    {"graphics.dynamic_batching", "Graphics", "", "Dynamic Batching", "batching batches draw calls saved by batching sprites"},
-    {"graphics.runtime_shaders", "Graphics", "", "Runtime Shader Compilation", "variants"},
-    {"graphics.gpu_instancing", "Graphics", "", "GPU Instancing", "batching instanced draw calls auto instancing"},
-    {"graphics.transparency_sort_mode", "Graphics", "", "Transparency Sort Mode", "2d sorting axis custom axis top-down"},
-    {"graphics.transparency_sort_axis", "Graphics", "", "Transparency Sort Axis", "2d sorting axis custom axis top-down"},
+    {"graphics.dynamic_batching", "Graphics", "Rendering", "Dynamic Batching", "batching batches draw calls saved by batching sprites"},
+    {"graphics.runtime_shaders", "Graphics", "Rendering", "Runtime Shader Compilation", "variants"},
+    {"graphics.gpu_instancing", "Graphics", "Rendering", "GPU Instancing", "batching instanced draw calls auto instancing"},
+    {"graphics.transparency_sort_mode", "Graphics", "Rendering", "Transparency Sort Mode", "2d sorting axis custom axis top-down"},
+    {"graphics.transparency_sort_axis", "Graphics", "Rendering", "Transparency Sort Axis", "2d sorting axis custom axis top-down"},
     // S48 R41
     {"graphics.screen_transitions.kind", "Graphics", "Screen Transitions", "Default Kind", "transition iris wipe fade scene change pixel"},
     {"graphics.screen_transitions.duration", "Graphics", "Screen Transitions", "Duration", "transition seconds"},
@@ -5195,6 +5546,9 @@ const Placement placements[] = {
     {"graphics.screen_transitions.cover_ui", "Graphics", "Screen Transitions", "Cover UI", "transition hud layer scenes"},
     {"quality.vsync", "Quality", "", "VSync", "vertical sync refresh"},
     {"localization.languages", "Localization", "", "Languages", "language locale translation"},
+    {"localization.remember_language", "Localization", "", "Remember Language Choice", "language menu saved start"},
+    {"localization.default_table", "Localization", "", "Default Table", "string table key namespace"},
+    {"localization.fonts", "Localization", "", "Language Fonts", "font per language han japanese chinese korean fallback"},
     {"localization.default_language", "Localization", "", "Default Language", "language locale translation"},
     {"dialogue.action_prefixes", "Dialogue", "", "Action Prefixes", "dialogue conversation handler action prefix quest shop"},
     {"dialogue.condition_prefixes", "Dialogue", "", "Condition Prefixes", "dialogue conversation handler condition prefix"},
@@ -5230,6 +5584,8 @@ const Placement placements[] = {
     {"physics2d.enabled", "Physics 2D", "", "2D Physics", "box2d rigidbody 2d"},
     {"physics2d.queries_hit_triggers", "Physics 2D", "", "Queries Hit Triggers", "raycast overlap cast trigger sensor querytriggerinteraction 2d"},
     {"physics2d.layer_collision_matrix", "Physics 2D", "Layer Collision Matrix", "Layer Collision Matrix", "layers collide"},
+    {"physics2d.new_scene_continuous_chains", "Physics 2D", "New Scenes", "Continuous Chains", "box2d new scene default continuous chain edge tilemap outline landing sweep"},
+    {"physics2d.new_scene_continuous_pairs", "Physics 2D", "New Scenes", "Continuous Pairs", "box2d new scene default continuous bullet pairs sweep"},
     {"animation.animation_entities", "Animation", "", "Animation Entities", "model clips animation player animator entities auto"},
     {"navigation.include_in_builds", "Navigation", "", "Include in Builds", "navmesh recast detour strip export"},
     {"navigation.crowd_max_agents", "Navigation", "", "Crowd Max Agents", "navmesh agents crowd"},
@@ -5243,8 +5599,10 @@ const Placement placements[] = {
     {"input.actions", "Input", "", "Default Actions Asset", "input actions bindings controls keyboard gamepad touch inputactions"},
     {"input.deadzone", "Input", "", "Default Deadzone", "input stick axis analog gamepad dead zone"},
     {"input.simulate_touch_from_mouse", "Input", "", "Simulate Touch From Mouse", "input touch mouse finger emulate simulate mobile"},
+    {"ui.default_font", "UI", "", "Default Font", "font text default typeface ttf otf tmp"},
     {"time.fixed_timestep", "Time", "", "Fixed Timestep", "time fixed step fixeddeltatime physics hz rate onfixedupdate"},
     {"time.maximum_delta_time", "Time", "", "Maximum Allowed Timestep", "time maximum delta frame cap clamp spiral"},
+    {"time.smooth_start_frames", "Time", "", "Smooth Start Frames", "time smooth start load scene hitch teleport delta cap frames"},
     {"input.gamepad_cursor.speed", "Input", "Gamepad Cursor", "Cursor Speed", "gamepad cursor pointer virtual mouse stick speed"},
     {"input.gamepad_cursor.acceleration_time", "Input", "Gamepad Cursor", "Acceleration Time", "gamepad cursor pointer acceleration ramp"},
     {"input.gamepad_cursor.slow_over_controls", "Input", "Gamepad Cursor", "Slow Over Controls", "gamepad cursor pointer slow buttons aim"},
@@ -5272,6 +5630,7 @@ const Placement placements[] = {
     {"audio.max_voices", "Audio", "", "Max Voices", "voices polyphony priority"},
     {"audio.unused_clip_cache", "Audio", "", "Unused Clip Cache (MiB)", "memory cache clips unload decode budget"},
     {"audio.sample_rate", "Audio", "", "Sample Rate", "hz 22050 44100 48000 output frequency"},
+    {"audio.credits_file", "Audio", "", "Audio Credits File", "credits licence attribution sounds"},
     {"audio.seed", "Audio", "", "Random Seed", "seed sound event random shuffle deterministic repeat"},
     {"audio.capture_max_seconds", "Audio", "Capture and QA", "Capture Max Seconds", "capture session length truncate"},
     {"audio.capture_keep", "Audio", "Capture and QA", "Capture Keep", "capture sessions kept delete oldest"},
@@ -5300,6 +5659,7 @@ const Placement placements[] = {
     {"scripting.script_dirs", "Scripting", "", "Script Directories", "c++ cpp"},
     {"scripting.cxx_standard", "Scripting", "", "C++ Standard", "cpp c++17 c++20 c++23"},
     {"scripting.changed_property_defaults", "Scripting", "", "Changed Property Defaults", "lua script property default keep follow serialized value"},
+    {"scripting.shared_script_modules", "Scripting", "", "Shared Script Modules", "lua require module chunk singleton local static shared state"},
     {"editor.version_control_files", "Editor", "Version Control", "Version Control Files", "git gitignore gitattributes vcs"},
     {"editor.vcs.provider", "Editor", "Version Control", "Provider", "git svn subversion vcs repository"},
     {"editor.vcs.lfs", "Editor", "Version Control", "Git LFS", "lfs large files lockable binaries"},
@@ -5314,6 +5674,7 @@ const Placement placements[] = {
     {"editor.vcs.code_editor_changes", "Version Control", "Code Editor", "Show Changes in Code Editor", "gutter markers diff lines"},
     {"editor.assets_dir", "Editor", "", "Assets Directory", "assets root"},
     {"editor.excluded_folders", "Editor", "", "Excluded Folders", "exclude ignore folders docs scan index meta watch"},
+    {"editor.preset_manager", "Preset Manager", "", "Default Presets", "presets default preset component values filter add component"},
     {"tags_and_layers.tags", "Tags and Layers", "Tags", "Tags", "tag"},
     {"tags_and_layers.layers", "Tags and Layers", "Layers", "Layers", "layer"},
     {"tags_and_layers.sorting_layers", "Tags and Layers", "Sorting Layers", "Sorting Layers", "sorting layer order 2d draw order"},
@@ -5343,6 +5704,7 @@ const Placement placements[] = {
     {"preferences.error_pause", "General", "Console", "Error Pause", "console"},
     {"preferences.simulate_touch", "General", "Game View", "Simulate Touch", "game view mouse finger"},
     {"preferences.network.offline", "General", "Network", "Offline", "network internet offline proxy lospec download http"},
+    {"preferences.network.check_for_updates", "General", "Network", "Check for Updates", "update updates new version nightly release download"},
     {"preferences.pixel_art.agent_edit_highlight", "Pixel Art", "", "Highlight Agent Edits", "sprite preview agent mcp outline changed pixels"},
     {"preferences.default_export_dir", "General", "", "Default Build Directory", "output export"},
     {"preferences.sound_browser_autoplay", "General", "Sound Browser", "Auto-play", "sound browser audition select play"},
@@ -5366,6 +5728,8 @@ const Placement placements[] = {
     {"preferences.adb_path", "External Tools", "Shipping", "adb", "android device emulator run device platform-tools"},
     {"preferences.steamcmd_path", "External Tools", "Shipping", "SteamCMD", "steam upload steampipe"},
     {"preferences.rcodesign_path", "External Tools", "Shipping", "rcodesign", "macos signing codesign"},
+    {"preferences.signtool_path", "External Tools", "Shipping", "SignTool", "windows code signing authenticode signtool smartscreen"},
+    {"preferences.osslsigncode_path", "External Tools", "Shipping", "osslsigncode", "windows code signing authenticode osslsigncode"},
     {"preferences.aseprite_path", "External Tools", "Aseprite", "Aseprite", "aseprite pixel art sprite editor executable"},
     {"preferences.logging.file_level", "Logging", "", "Log File Level", "editor log"},
     {"preferences.logging.backtrace_on_error", "Logging", "", "Capture Backtrace on Errors", "stack trace"},
@@ -5418,7 +5782,7 @@ bool deviceRowPlacement(const std::string& key, SettingRow& row) {
         row.page = "Quality";
         row.section = "Device Tiers";
         row.label = std::string(DeviceNames::tierLabel(tier)) + " (" + groupLabel(rest.substr(0, dot)) + ")";
-        row.keywords = "device tier gpu low medium high ultra render scale msaa shadows lod bias texture bloom ssao volumetrics frame rate lights particles";
+        row.keywords = "device tier gpu low medium high ultra render scale msaa shadows lod bias texture bloom ssao cortao ambient occlusion volumetrics frame rate lights particles";
         return true;
     }
     if (key.rfind(thermal, 0) == 0) {
@@ -5479,7 +5843,8 @@ void meshRowPlacement(const std::string& key, SettingRow& row) {
         {"generate_lods", "Generate LODs"}, {"lod_count", "LOD Count"}, {"lod_reduction", "Reduction"}, {"ship_source", "Ship Source Files"},
         {"cache_size_mb", "Cache Size (MB)"}, {"keep_cpu_data_for_scripts", "Keep CPU Data for Scripts"},
         {"triangles", "Triangle Budget"}, {"draw_calls", "Draw Call Budget"}, {"mesh_memory_mb", "Mesh Memory Budget (MB)"},
-        {"download_mb", "Download Budget (MB)"}, {"material_creation_mode", "Material Creation Mode"}};
+        {"download_mb", "Download Budget (MB)"}, {"material_creation_mode", "Material Creation Mode"},
+        {"collapse_single_root", "Collapse Single Root"}};
     static const std::map<std::string, const char*> platforms = {{"desktop", "Desktop"}, {"mobile", "Mobile"}, {"web", "Web"}};
     const std::string leaf = key.substr(key.rfind('.') + 1);
     auto label = labels.find(leaf);
@@ -5494,9 +5859,27 @@ void meshRowPlacement(const std::string& key, SettingRow& row) {
         row.keywords = "render budget triangles draw calls memory download check_render_budgets";
     } else {
         row.page = "Mesh";
-        row.section = key.rfind("mesh.defaults.", 0) == 0 || key == "mesh.material_creation_mode" ? "Defaults" : "Cache";
-        row.keywords = key == "mesh.material_creation_mode" ? "mesh model import fbx materials textures creation none" : "mesh model import cook";
+        const bool fbxDefault = key == "mesh.material_creation_mode" || key == "mesh.collapse_single_root";
+        row.section = key.rfind("mesh.defaults.", 0) == 0 || fbxDefault ? "Defaults" : "Cache";
+        row.keywords = key == "mesh.material_creation_mode" ? "mesh model import fbx materials textures creation none"
+                     : key == "mesh.collapse_single_root" ? "mesh model import fbx root hierarchy preserve unity collapse"
+                     : "mesh model import cook";
     }
+}
+
+// audio.defaults.<platform>.<setting>: Project Settings > Audio > Import Defaults
+void audioDefaultsRowPlacement(const std::string& key, SettingRow& row) {
+    static const std::map<std::string, const char*> labels = {{"compression_format", "Compression Format"}, {"quality", "Quality"},
+                                                              {"sample_rate_setting", "Sample Rate Setting"}, {"sample_rate", "Sample Rate"}};
+    const std::string leaf = key.substr(key.rfind('.') + 1);
+    const std::string platform = key.substr(std::string("audio.defaults.").size(), key.rfind('.') - std::string("audio.defaults.").size());
+    AudioPlatform which = AudioPlatform::Desktop;
+    audioPlatformFromName(platform, which);
+    const auto label = labels.find(leaf);
+    row.label = std::string(label != labels.end() ? label->second : leaf.c_str()) + " (" + audioPlatformLabel(which) + ")";
+    row.page = "Audio";
+    row.section = "Import Defaults";
+    row.keywords = "audio import compression vorbis ogg quality sample rate export cook mobile web desktop platform";
 }
 
 const Placement* placementOf(const std::string& key) {
@@ -5576,6 +5959,8 @@ void registerBuiltinSettings(SettingsRegistry& registry) {
         {"Localization", SettingsScope::Project, 20, "localization localisation language languages locale translation"},
         {"Dialogue", SettingsScope::Project, 21, "dialogue conversation npc dialog lines choices handlers prefixes variables speakers"},
         {"Time", SettingsScope::Project, 22, "time fixed timestep step physics rate maximum delta"},
+        {"Preset Manager", SettingsScope::Project, 23, "presets default preset component values filter add component"},
+        {"UI", SettingsScope::Project, 24, "ui default font text"},
         {"General", SettingsScope::Preference, 0, "editor auto save backup html ui"},
         {"Code Editor", SettingsScope::Preference, 1, "font"},
         {"Asset Pipeline", SettingsScope::Preference, 2, "refresh watcher hot reload"},
@@ -5625,6 +6010,8 @@ void registerBuiltinSettings(SettingsRegistry& registry) {
             shaderCreationRowPlacement(setting.key, row);
         } else if (setting.key.rfind("debug.", 0) == 0) {
             debugRowPlacement(setting.key, row);
+        } else if (setting.key.rfind("audio.defaults.", 0) == 0) {
+            audioDefaultsRowPlacement(setting.key, row);
         } else if (!deviceRowPlacement(setting.key, row)) {
             row.page = setting.preference ? "General" : "Editor";
             row.label = titleCase(setting.key);
@@ -5649,7 +6036,7 @@ void registerBuiltinSettings(SettingsRegistry& registry) {
         "shader warm-up warmup list entries clear recorded variants pipelines",
         [](SettingsContext& ctx) {
             // the file as saved (a recording in progress is merged into it when Play stops)
-            const std::filesystem::path path = ctx.project()->getShaderWarmupPath();
+            const std::filesystem::path path = ctx.project()->shaders().getShaderWarmupPath();
             size_t shaders = 0, pipelines = 0;
             std::ifstream file(path, std::ios::binary);
             if (file) {

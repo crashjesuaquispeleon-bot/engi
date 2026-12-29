@@ -6,12 +6,14 @@
 // cache that keeps an unchanged project from reading any, and the list every consumer shares.
 
 #include "Project.h"
+#include "project/ProjectImpl.h"
 
 #include "DocumentFile.h"
 #include "jobs/JobSystem.h"
 #include "LoadReport.h"
 #include "Out.h"
 #include "System.h"
+#include "players/ModuleUsage.h"
 #include "players/PlayerRuntimes.h"
 #include "pool/ShaderPool.h"
 #include "shader/ShaderVariantCollector.h"
@@ -43,9 +45,9 @@ namespace {
     // no key depends on, nor what a save writes next to a scene
     bool readsIntoShaderKeys(const std::string& path) {
         return editor::Util::isPrefabFile(path) || editor::Util::isModelFile(path) || editor::Util::isMaterialFile(path) ||
-               editor::Util::isScriptFile(path) || editor::Util::isShaderFile(path) || editor::Util::isHtmlFile(path) ||
+               editor::Util::isScriptFile(path) || editor::Util::isShaderFile(path) || editor::ModuleUsageDetector::isScriptDocument(path) ||
                editor::Util::isCssFile(path) || editor::Util::isVertexAnimationFile(path) ||
-               // a Visual Effect's variants (Project::collectRequiredShaderKeys), and its bake's index,
+               // a Visual Effect's variants (ProjectShaders::collectRequiredShaderKeys), and its bake's index,
                // which decides whether the Baked quad's variant ships (a bake leaves the .vfx as it was)
                fs::path(path).extension() == ".vfx" || path.ends_with(vfx::VFX_BAKE_JSON_SUFFIX);
     }
@@ -93,22 +95,23 @@ namespace {
 
 }
 
-fs::path editor::Project::shaderListCachePath() const {
-    return getProjectInternalPath() / "shader-lists.yaml";
+fs::path editor::Project::Impl::shaderListCachePath() const {
+    return facade().getProjectInternalPath() / "shader-lists.yaml";
 }
 
-void editor::Project::loadShaderListCache() {
-    if (shaderListCacheProject == getProjectPath()) {
+void editor::Project::Impl::loadShaderListCache() {
+    if (shaderListCacheProject == facade().getProjectPath()) {
         return;
     }
     shaderListWrite.wait();
     shaderListWrite.reset();
-    shaderListCacheProject = getProjectPath();
+    shaderListCacheProject = facade().getProjectPath();
     shaderListFailures.clear();
+    shaderListHashes.clear();
     shaderListCache.load(shaderListCachePath());
 }
 
-void editor::Project::writeShaderListCache() {
+void editor::Project::Impl::writeShaderListCache() {
     if (shaderListWrite.isValid()) {
         if (!shaderListWrite.isReady()) {
             return;
@@ -143,12 +146,18 @@ void editor::Project::writeShaderListCache() {
         }, options);
 }
 
-std::string editor::Project::shaderListContext() const {
+std::string editor::Project::Impl::shaderListContext() const {
     std::string text;
     // another editor can derive other keys from the same content
     text += PlayerRuntimes::editorVersion() + '\n';
     addFileStamp(text, FileUtils::pathToGenericUtf8(FileUtils::getExecutablePath()), FileUtils::getExecutablePath());
-    text += std::to_string(static_cast<int>(getMobilePbrTier())) + '\n';
+    text += std::to_string(static_cast<int>(facade().settings().getMobilePbrTier())) + '\n';
+    // Closed scenes must be reconsidered when the project's tier caps, effect switches
+    // or thermal response change, even if neither the scene nor a script was edited.
+    text += facade().settings().getDeviceSettings().toJson() + '\n';
+    // a terrain's variants are one per tier the build ships: the project's Terrain Quality per
+    // platform, Ship All Tiers, the running export's platforms and the open scenes' terrains
+    text += std::to_string(facade().cook().getShippedTerrainTiers()) + '\n';
 
     // the prefabs every scene can spawn start from these (collectAllPrefabs, which reads their files)
     std::vector<std::string> prefabs;
@@ -171,14 +180,14 @@ std::string editor::Project::shaderListContext() const {
     }
 
     for (const fs::path& file : findProjectFiles(readsIntoShaderKeys)) {
-        addFileStamp(text, FileUtils::pathToGenericUtf8(file), getProjectPath() / file);
+        addFileStamp(text, FileUtils::pathToGenericUtf8(file), facade().getProjectPath() / file);
     }
     // the asset and Lua folders a project keeps outside itself
     const auto outsideProject = [this](const fs::path& dir) {
-        const fs::path relative = dir.lexically_normal().lexically_relative(getProjectPath().lexically_normal());
+        const fs::path relative = dir.lexically_normal().lexically_relative(facade().getProjectPath().lexically_normal());
         return relative.empty() || *relative.begin() == "..";
     };
-    for (const fs::path& dir : {getAssetsPath(), getLuaPath()}) {
+    for (const fs::path& dir : {facade().getAssetsPath(), facade().getLuaPath()}) {
         if (outsideProject(dir)) addTreeStamps(text, dir, readsIntoShaderKeys);
     }
     // an FBX model draws from what the editor imported it into
@@ -189,9 +198,9 @@ std::string editor::Project::shaderListContext() const {
     return DocumentFiles::sha1(text);
 }
 
-void editor::Project::forgetPrefabsLoadedSince(const std::set<fs::path>& loadedBefore) {
+void editor::Project::Impl::forgetPrefabsLoadedSince(const std::set<fs::path>& loadedBefore) {
     for (auto it = prefabAssets.begin(); it != prefabAssets.end();) {
-        if (!loadedBefore.count(it->first) && it->second.instances.empty() && !isStandalonePrefab(it->first)) {
+        if (!loadedBefore.count(it->first) && it->second.instances.empty() && !facade().prefabs().isStandalonePrefab(it->first)) {
             it = prefabAssets.erase(it);
         } else {
             ++it;
@@ -199,21 +208,21 @@ void editor::Project::forgetPrefabsLoadedSince(const std::set<fs::path>& loadedB
     }
 }
 
-void editor::Project::setClosedScenePrefabs(SceneProject& sceneProject, const std::vector<std::string>& prefabs) const {
+void editor::Project::Impl::setClosedScenePrefabs(SceneProject& sceneProject, const std::vector<std::string>& prefabs) const {
     sceneProject.prefabs.clear();
     for (const std::string& path : prefabs) {
         PrefabSceneInfo info;
         info.prefabPath = FileUtils::pathFromUtf8(path);
-        info.guid = getPrefabGuid(info.prefabPath);
+        info.guid = facade().prefabs().getPrefabGuid(info.prefabPath);
         sceneProject.prefabs.push_back(std::move(info));
     }
 }
 
-bool editor::Project::readClosedSceneShaderKeys(SceneProject& sceneProject, ShaderListCache::Entry& entry, bool& prefabsChanged, std::string& error,
+bool editor::Project::Impl::readClosedSceneShaderKeys(SceneProject& sceneProject, ShaderListCache::Entry& entry, bool& prefabsChanged, std::string& error,
                                                const ShaderKeyPrefabs* prefabs) {
     fs::path fullPath = sceneProject.filepath;
     if (fullPath.is_relative()) {
-        fullPath = getProjectPath() / fullPath;
+        fullPath = facade().getProjectPath() / fullPath;
     }
 
     std::set<fs::path> loadedBefore;
@@ -224,7 +233,7 @@ bool editor::Project::readClosedSceneShaderKeys(SceneProject& sceneProject, Shad
     // other has, as a runtime copy of this scene in Play has its own instances of its prefabs
     SceneProject source;
     source.filepath = sceneProject.filepath;
-    source.id = allocateSceneId();
+    source.id = facade().allocateSceneId();
 
     std::unique_ptr<SceneProject> probe;
     bool read = false;
@@ -239,7 +248,7 @@ bool editor::Project::readClosedSceneShaderKeys(SceneProject& sceneProject, Shad
         entry.sha1 = document.sha1;
         probe.reset(createRuntimeCloneFromNode(&source, document.root));
         resolveScenePrefabInfos(*probe);
-        resolveSceneAssetRefs(*probe, true);
+        facade().resolveSceneAssetRefs(*probe, true);
         updateScenePrefabs(probe.get());
 
         // the keys read the prefabs of every scene, this one's as its file has them now
@@ -250,14 +259,14 @@ bool editor::Project::readClosedSceneShaderKeys(SceneProject& sceneProject, Shad
             setClosedScenePrefabs(sceneProject, entry.prefabs);
         }
         // (the prefabs gathered before, when this scene's file lists the ones it was known with)
-        collectSavedShaderKeys(probe.get(), entry.keys, prefabsChanged ? nullptr : prefabs);
+        facade().shaders().collectSavedShaderKeys(probe.get(), entry.keys, prefabsChanged ? nullptr : prefabs);
         read = true;
     } catch (const std::exception& e) {
         error = e.what();
     }
 
     if (probe) {
-        deleteSceneProject(probe.get());
+        facade().deleteSceneProject(probe.get());
     }
     for (auto& [path, prefab] : prefabAssets) {
         prefab.instances.erase(source.id);
@@ -266,13 +275,13 @@ bool editor::Project::readClosedSceneShaderKeys(SceneProject& sceneProject, Shad
     return read;
 }
 
-void editor::Project::rememberSavedShaderKeys(const SceneProject& sceneProject, const std::string& sha1) {
+void editor::Project::Impl::rememberSavedShaderKeys(const SceneProject& sceneProject, const std::string& sha1) {
     if (sceneProject.filepath.empty() || sha1.empty()) {
         return;
     }
     fs::path fullPath = sceneProject.filepath;
     if (fullPath.is_relative()) {
-        fullPath = getProjectPath() / fullPath;
+        fullPath = facade().getProjectPath() / fullPath;
     }
     std::error_code timeError;
     std::error_code sizeError;
@@ -292,10 +301,10 @@ void editor::Project::rememberSavedShaderKeys(const SceneProject& sceneProject, 
     shaderListCache.store(sceneCacheKey(sceneProject), std::move(entry));
 }
 
-editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const ShaderListLimit& limit) {
+editor::ShaderListStatus editor::ProjectShaders::refreshClosedSceneShaderKeys(const ShaderListLimit& limit) {
     ShaderListStatus status;
     const auto start = std::chrono::steady_clock::now();
-    loadShaderListCache();
+    impl->loadShaderListCache();
 
     struct ClosedScene {
         SceneProject* scene = nullptr;
@@ -308,13 +317,13 @@ editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const Sha
 
     // First what the files say, without reading what has not changed: the prefabs a known file lists
     // are part of the context every scene is checked against
-    for (SceneProject& sceneProject : scenes) {
+    for (SceneProject& sceneProject : impl->scenes) {
         if (sceneProject.filepath.empty() || sceneProject.scene) {
             continue;
         }
         fs::path fullPath = sceneProject.filepath;
         if (fullPath.is_relative()) {
-            fullPath = getProjectPath() / fullPath;
+            fullPath = facade().getProjectPath() / fullPath;
         }
         ClosedScene item;
         item.scene = &sceneProject;
@@ -334,24 +343,36 @@ editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const Sha
         item.writeTime = shaderListStamp(time);
         item.size = size;
 
-        const auto failure = shaderListFailures.find(item.key);
-        if (failure != shaderListFailures.end() && failure->second.writeTime == item.writeTime && failure->second.size == size) {
+        const auto failure = impl->shaderListFailures.find(item.key);
+        if (failure != impl->shaderListFailures.end() && failure->second.writeTime == item.writeTime && failure->second.size == size) {
             unreadable(failure->second.error);
             continue;
         }
-        const ShaderListCache::Entry* entry = shaderListCache.find(item.key);
+        const ShaderListCache::Entry* entry = impl->shaderListCache.find(item.key);
         const bool sameStamp = entry && entry->writeTime == item.writeTime && entry->size == size;
-        item.sha1 = sameStamp ? entry->sha1 : DocumentFiles::fileSha1(fullPath);
+        if (sameStamp) {
+            item.sha1 = entry->sha1;
+        } else if (const auto hashed = impl->shaderListHashes.find(item.key);
+                   hashed != impl->shaderListHashes.end() && hashed->second.writeTime == item.writeTime && hashed->second.size == size) {
+            item.sha1 = hashed->second.sha1;
+        } else {
+            item.sha1 = DocumentFiles::fileSha1(fullPath);
+            status.filesHashed++;
+            if (!item.sha1.empty()) {
+                impl->shaderListHashes[item.key] = {item.writeTime, size, item.sha1};
+            }
+        }
         if (item.sha1.empty()) {
             unreadable("the file cannot be read");
             continue;
         }
         if (entry && entry->sha1 == item.sha1) {
             if (!sameStamp) {
-                shaderListCache.updateStamp(item.key, item.writeTime, size);
+                impl->shaderListCache.updateStamp(item.key, item.writeTime, size);
+                impl->shaderListHashes.erase(item.key);
             }
             if (listedPrefabPaths(sceneProject) != entry->prefabs) {
-                setClosedScenePrefabs(sceneProject, entry->prefabs);
+                impl->setClosedScenePrefabs(sceneProject, entry->prefabs);
             }
         }
         closed.push_back(std::move(item));
@@ -365,10 +386,10 @@ editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const Sha
         return limit.maxMillis < 0 || elapsed < limit.maxMillis;
     };
 
-    std::string context = closed.empty() ? std::string() : shaderListContext();
+    std::string context = closed.empty() ? std::string() : impl->shaderListContext();
     std::set<std::string> failed;
     // every scene read here reads the same prefabs: gathered once, again after a scene changes the list
-    std::unique_ptr<ShaderKeyPrefabs, void (*)(ShaderKeyPrefabs*)> prefabs(nullptr, [](ShaderKeyPrefabs*) {});
+    std::unique_ptr<Project::ShaderKeyPrefabs, void (*)(Project::ShaderKeyPrefabs*)> prefabs(nullptr, [](Project::ShaderKeyPrefabs*) {});
     // A scene read may list other prefabs than its file did when last known: then what was
     // checked against the old list is checked again. A scene's list depends only on its file, so this
     // ends once every changed one has been read.
@@ -380,7 +401,7 @@ editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const Sha
             if (failed.count(item.key)) {
                 continue;
             }
-            const ShaderListCache::Entry* entry = shaderListCache.find(item.key);
+            const ShaderListCache::Entry* entry = impl->shaderListCache.find(item.key);
             if (entry && entry->sha1 == item.sha1 && entry->context == context) {
                 item.scene->shaderKeys = entry->keys;
                 continue;
@@ -395,48 +416,72 @@ editor::ShaderListStatus editor::Project::refreshClosedSceneShaderKeys(const Sha
             std::string error;
             status.scenesRead++;
             if (!prefabs) prefabs = gatherShaderKeyPrefabs();
-            if (!readClosedSceneShaderKeys(*item.scene, fresh, prefabsChanged, error, prefabs.get())) {
-                shaderListFailures[item.key] = {item.writeTime, item.size, error};
+            ShaderVariantCollector::takeModelsAwaitingImport();   // (what earlier reads met)
+            if (!impl->readClosedSceneShaderKeys(*item.scene, fresh, prefabsChanged, error, prefabs.get())) {
+                impl->shaderListFailures[item.key] = {item.writeTime, item.size, error};
                 failed.insert(item.key);
                 status.unreadableScenes.push_back({item.scene->name, item.key, error});
                 continue;
             }
-            shaderListFailures.erase(item.key);
+            impl->shaderListFailures.erase(item.key);
             if (prefabsChanged) {
-                context = shaderListContext();
+                context = impl->shaderListContext();
                 checkAgain = true;
                 prefabs.reset();
             }
+            // a model of it whose first import has not landed (a fresh clone): its variants are not
+            // known yet, so the scene is read again once the import is there (the context stamps
+            // the imports); one whose import failed is left out, and said so
+            std::vector<std::string> notImported;
+            const size_t awaiting = ShaderVariantCollector::takeModelsAwaitingImport(&notImported);
             item.sha1 = fresh.sha1;
+            item.scene->shaderKeys = fresh.keys;
+            if (awaiting > 0) {
+                status.pendingScenes.push_back(item.scene->name);
+                continue;
+            }
+            for (const std::string& model : notImported) {
+                status.unreadableScenes.push_back({item.scene->name, item.key, model + " could not be imported (the Console says why): "
+                                                   "its shaders are not in the list"});
+            }
             fresh.writeTime = item.writeTime;
             fresh.size = item.size;
             fresh.context = context;
-            item.scene->shaderKeys = fresh.keys;
-            shaderListCache.store(item.key, std::move(fresh));
+            impl->shaderListCache.store(item.key, std::move(fresh));
+            impl->shaderListHashes.erase(item.key);
+        }
+    }
+
+    // an open scene of the build whose FBX models' first imports have not landed: its keys are read
+    // live, without those models' variants until they do
+    for (SceneProject& sceneProject : impl->scenes) {
+        if (sceneProject.scene && sceneProject.inBuild && ShaderVariantCollector::waitsForModelImports(sceneProject.scene)) {
+            status.pendingScenes.push_back(sceneProject.name);
         }
     }
 
     // What the project lists and could not even load when it opened
-    for (const auto& [position, path] : getUnresolvedScenes()) {
+    for (const auto& [position, path] : facade().getUnresolvedScenes()) {
         std::error_code ec;
         const std::string shown = FileUtils::pathToGenericUtf8(path);
         status.unreadableScenes.push_back({FileUtils::pathToUtf8(path.stem()), shown,
-                                           fs::exists(getProjectPath() / path, ec) ? "the file did not load when the project opened" : "the file is missing"});
+                                           fs::exists(facade().getProjectPath() / path, ec) ? "the file did not load when the project opened" : "the file is missing"});
     }
 
     if (status.complete()) {
-        writeShaderListCache();
+        impl->writeShaderListCache();
     }
     return status;
 }
 
-void editor::Project::collectBuildShaderKeys(std::set<ShaderKey>& keys, std::set<std::string>* deadForks) const {
+void editor::ProjectShaders::collectBuildShaderKeys(std::set<ShaderKey>& keys, std::set<std::string>* deadForks,
+                                                    const std::set<uint32_t>* onlyScenes) const {
     // the generated main.cpp registers every scene stack, so any of them can be loaded; the
     // prefabs every scene's keys read are gathered once
-    std::unique_ptr<ShaderKeyPrefabs, void (*)(ShaderKeyPrefabs*)> prefabs(nullptr, [](ShaderKeyPrefabs*) {});
-    for (const SceneProject& sceneProject : scenes) {
+    std::unique_ptr<Project::ShaderKeyPrefabs, void (*)(Project::ShaderKeyPrefabs*)> prefabs(nullptr, [](Project::ShaderKeyPrefabs*) {});
+    for (const SceneProject& sceneProject : impl->scenes) {
         // a scene opened without being listed is in no build (S98 REQ-28)
-        if (!sceneProject.inBuild) {
+        if (!sceneProject.inBuild || (onlyScenes && !onlyScenes->count(sceneProject.id))) {
             continue;
         }
         std::set<ShaderKey> sceneKeys = sceneProject.shaderKeys;
@@ -453,8 +498,8 @@ void editor::Project::collectBuildShaderKeys(std::set<ShaderKey>& keys, std::set
     dropDeadForkKeys(keys, deadForks);
 }
 
-std::set<ShaderKey> editor::Project::finishBuildShaderKeys(const std::set<ShaderKey>& sceneKeys, const std::set<ShaderKey>& additions,
-                                                           const std::set<ShaderKey>& exclusions, std::set<std::string>* deadForks) const {
+std::set<ShaderKey> editor::ProjectShaders::finishBuildShaderKeys(const std::set<ShaderKey>& sceneKeys, const std::set<ShaderKey>& additions,
+                                                                  const std::set<ShaderKey>& exclusions, std::set<std::string>* deadForks) const {
     std::set<ShaderKey> keys = sceneKeys;
     // what every build ships (the FLATTEN Canvas Group composite), whatever the scenes hold
     std::set<ShaderKey> required;
@@ -491,7 +536,7 @@ std::set<ShaderKey> editor::Project::finishBuildShaderKeys(const std::set<Shader
     return keys;
 }
 
-std::set<ShaderKey> editor::Project::collectStandaloneShaderKeys() {
+std::set<ShaderKey> editor::ProjectShaders::collectStandaloneShaderKeys() {
     // runPlayStartup read what was stale a scene at a time: this is what changed since
     const ShaderListStatus status = refreshClosedSceneShaderKeys();
     for (const UnreadableScene& scene : status.unreadableScenes) {
@@ -503,7 +548,7 @@ std::set<ShaderKey> editor::Project::collectStandaloneShaderKeys() {
     return finishBuildShaderKeys(sceneKeys, overrides.additions, overrides.exclusions);
 }
 
-void editor::Project::addPlayShaderKeysToWarmup(const std::map<uint32_t, std::set<ShaderKey>>& discovered) {
+void editor::ProjectShaders::addPlayShaderKeysToWarmup(const std::map<uint32_t, std::set<ShaderKey>>& discovered) {
     // what the list has already costs no scene collection below
     std::set<ShaderKey> listed;
     {
@@ -535,7 +580,7 @@ void editor::Project::addPlayShaderKeysToWarmup(const std::map<uint32_t, std::se
         }
         // the scene's static collection, as a build gathers it: its file's keys and what its
         // content needs (an open scene's computed now it is back to its edit-time state)
-        if (const SceneProject* editorScene = getScene(sceneId)) {
+        if (const SceneProject* editorScene = facade().getScene(sceneId)) {
             std::set<ShaderKey> known = editorScene->shaderKeys;
             if (editorScene->scene) {
                 collectSceneShaderKeys(editorScene, known);
@@ -560,7 +605,7 @@ void editor::Project::addPlayShaderKeysToWarmup(const std::map<uint32_t, std::se
     }
 }
 
-bool editor::Project::mergeIntoShaderWarmup(const std::string& recorded, const std::set<ShaderKey>& variants) {
+bool editor::ProjectShaders::mergeIntoShaderWarmup(const std::string& recorded, const std::set<ShaderKey>& variants) {
     const fs::path path = getShaderWarmupPath();
     ShaderWarmup::clear();
     bool replace = false;

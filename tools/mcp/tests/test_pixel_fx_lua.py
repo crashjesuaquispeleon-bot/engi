@@ -46,6 +46,7 @@ async def test_setup(ed: Editor):
     texture.parent.mkdir(parents=True, exist_ok=True)
     texture.write_bytes(pngdiff.encode(16, 16, bytes([200, 80, 40, 255]) * 256))
     scene = (await ed.call("create_scene", name="PixelFx", type="2D"))["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="camera", name="Main Camera", select=False)  # no-camera spec: its own camera
     S["scene"] = scene
     value = {"path": TEXTURE, "min_filter": "nearest", "mag_filter": "nearest"}
     for i, name in enumerate(("Hero", "Plain", "Linked")):
@@ -90,6 +91,7 @@ async def test_batched_sprite_uses_its_fx_slots(ed: Editor):
     """AC20, S52: three `@batchable` library:sprite sprites stay one Dynamic Batching run while one of them plays a
     flash (its amount through the per-sprite FX slot, not a uniform that would break the batch) and it ends at 0."""
     scene = (await ed.call("create_scene", name="PixelFxBatch", type="2D"))["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="camera", name="Main Camera", select=False)  # no-camera spec: its own camera
     await ed.call("select_scene", scene=scene)
     value = {"path": TEXTURE, "min_filter": "nearest", "mag_filter": "nearest"}
     for i in range(3):
@@ -97,7 +99,8 @@ async def test_batched_sprite_uses_its_fx_slots(ed: Editor):
                              values={"mesh": {M + "baseColorTexture": value}, "sprite": {"pivotPreset": "center", "width": 16, "height": 16}})
         await ed.call("set_properties", scene=scene, entity=made["entity_id"], values={"mesh": {M + "shader": "library:sprite", M + "shaderFeatures": ["FLASH"]}})
     await ed.call("save_scene", scene=scene, path="scenes/PixelFxBatch")
-    await ed.call("play", action="start", scene=scene)
+    # game time: on a slow machine the flash's 0.6 s of real time are over before its amount is read
+    await ed.call("play", action="start", scene=scene, fixed_fps=60, auto_pause=True)
     try:
         await ed.call("wait", frames=30)
         before = (await ed.call("get_render_stats", view="game")).get("batching", {})
@@ -119,7 +122,7 @@ async def test_batched_sprite_uses_its_fx_slots(ed: Editor):
         after = (await ed.call("get_render_stats", view="game")).get("batching", {})
         ed.check_eq(after.get("batches"), 1, f"one run after it ends: {after}")
     finally:
-        await ed.call("play", action="stop")
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)
         await ed.call("select_scene", scene=S["scene"])
 
 
@@ -199,7 +202,6 @@ async def test_set_hit_stop_and_errors(ed: Editor):
                              (f"PixelFX.play({go('Hero')}, 'flash', 1, {{embers = 'ember'}})", "dissolve"),
                              (f"PixelFX.set({go('Hero')}, 'melt', 1)", "channel")):
             r = await ed.call_raw("eval_lua", {"code": code})
-            ed.check(r.is_error or needle in r.text, f"{code}: an error naming {needle!r}: {r.text}")
-            ed.check_in(needle, r.text)
+            ed.check(r.is_error and needle in r.text, f"{code}: an error naming {needle!r}: {r.text}")
     finally:
         await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)

@@ -12,11 +12,14 @@
 #include "Scene.h"
 #include "manager/SceneManager.h"
 #include "Project.h"
+#include "Stream.h"
 #include "System.h"
+#include "Workspace.h"
 #include "cook/GameConfig.h"
 #include "debug/ConsoleCommands.h"
 #include "net/Http.h"
 #include "player/GameRunner.h"
+#include "audio/Microphone.h"
 #include "player/PlayerConfig.h"
 #include "registry/PhysicsLayers.h"
 #include "render/LightingTiers.h"
@@ -25,6 +28,13 @@
 #include "subsystem/GamepadCursor.h"
 
 #include <string>
+
+#include "yaml-cpp/yaml.h"
+#include "SaveGameSettings.h"
+#include "Generator.h"
+#include "DebugSettings.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
 
 namespace GameConfigTest_cpp {
 
@@ -123,39 +133,39 @@ TEST(GameConfig, CarriesWhatTheGeneratedInitSet) {
     Project project;
     DrawSubmissionSettings draw;
     draw.gpuInstancing = false;
-    project.setDrawSubmissionSettings(draw);
-    project.setLightMode(LightMode::TILED);
-    project.setDynamicBatching(false);
+    project.settings().setDrawSubmissionSettings(draw);
+    project.settings().setLightMode(LightMode::TILED);
+    project.settings().setDynamicBatching(false);
     HtmlUiRenderSettings htmlUi;
     htmlUi.glyphAtlasMiB = 24;
     htmlUi.sdfPrimitives = false;
     htmlUi.imageCacheMiB = 16;   // S93 R56
-    project.setHtmlUiRenderSettings(htmlUi);
-    project.setParticleWorldBudget(1000);
+    project.settings().setHtmlUiRenderSettings(htmlUi);
+    project.settings().setParticleWorldBudget(1000);
     CanvasScalerSettings scaler;
     scaler.mode = UIScaleMode::ScaleWithScreenSize;
     scaler.referenceResolution = Vector2(1280.0f, 720.0f);
-    project.setUIScale(scaler);
+    project.settings().setUIScale(scaler);
     Physics3DWorldSettings world;
     world.maxBodies = 4096;
-    project.setPhysics3DWorldSettings(world);
+    project.settings().setPhysics3DWorldSettings(world);
     ShaderCreationProjectSettings creation;
     creation.asyncCreation = false;
     creation.mainThreadBudgetMs = 4.0f;
-    project.setShaderCreationSettings(creation);
+    project.shaders().setShaderCreationSettings(creation);
     ShaderGlobalDecl fog;
     fog.name = "FogTint";
     fog.type = ShaderGlobalType::Color;
     fog.defaultValue = {Vector4(0.5f, 0.25f, 1.0f, 1.0f)};
-    project.setShaderGlobals({fog});
+    project.shaders().setShaderGlobals({fog});
     DebugSettings debug;
     debug.overlay = DebugSettings::Mode::AllBuilds;
     debug.statsKey = "f4";
     debug.logBufferSize = 900;
-    project.setDebugSettings(debug);
-    project.getPresentationSettings().targetFrameRate = 30;
-    project.getPresentationSettings().keepScreenOn = false;
-    project.getApplicationSettings().allowInsecureHttp = true;
+    project.settings().setDebugSettings(debug);
+    project.settings().getPresentationSettings().targetFrameRate = 30;
+    project.settings().getPresentationSettings().keepScreenOn = false;
+    project.settings().getApplicationSettings().allowInsecureHttp = true;
 
     editor::cook::GameConfigTarget target;
     target.fallbackName = "game";
@@ -187,6 +197,29 @@ TEST(GameConfig, CarriesWhatTheGeneratedInitSet) {
     EXPECT_TRUE(game.nativePlatformOnly.empty());
 }
 
+// script-debugging R16 (AC6): Debug Draw and Log Events reach a game; their defaults are not written
+TEST(GameConfig, CarriesDebugDrawAndLogEvents) {
+    Project project;
+    editor::cook::GameConfigTarget target;
+    target.fallbackName = "game";
+    const player::PlayerConfig defaults = throughJson(editor::cook::makeGameConfig(project, target));
+    EXPECT_EQ(defaults.debugDrawMode, player::PlayerConfig::BuildMode::Development);
+    EXPECT_FALSE(defaults.logEvents);
+    EXPECT_FALSE(editor::cook::makeGameConfig(project, target).toJson()["debug"].contains("draw"));
+    EXPECT_FALSE(editor::cook::makeGameConfig(project, target).toJson()["debug"].contains("logEvents"));
+
+    DebugSettings debug;
+    debug.draw = DebugSettings::Mode::AllBuilds;
+    debug.logEvents = true;
+    project.settings().setDebugSettings(debug);
+    const player::PlayerConfig game = throughJson(editor::cook::makeGameConfig(project, target));
+    EXPECT_EQ(game.debugDrawMode, player::PlayerConfig::BuildMode::Always);
+    EXPECT_TRUE(game.logEvents);
+    debug.draw = DebugSettings::Mode::Never;
+    project.settings().setDebugSettings(debug);
+    EXPECT_EQ(throughJson(editor::cook::makeGameConfig(project, target)).debugDrawMode, player::PlayerConfig::BuildMode::Never);
+}
+
 // S94 F5: Transparency Sort Mode reaches a game as data, every mode (Perspective, the mode older
 // projects migrate to, and Orthographic too), where the generated main.cpp once set it
 TEST(GameConfig, CarriesTheTransparencySortMode) {
@@ -197,7 +230,7 @@ TEST(GameConfig, CarriesTheTransparencySortMode) {
     target.fallbackName = "game";
     for (TransparencySortMode mode : {TransparencySortMode::PERSPECTIVE, TransparencySortMode::ORTHOGRAPHIC,
                                       TransparencySortMode::CUSTOM_AXIS, TransparencySortMode::DEFAULT}) {
-        project.setTransparencySort(mode, axis);
+        project.settings().setTransparencySort(mode, axis);
         EXPECT_EQ(throughJson(editor::cook::makeGameConfig(project, target)).transparencySortMode, mode)
             << SortingLayers::transparencySortModeToken(mode);
     }
@@ -237,6 +270,36 @@ TEST(GameConfig, AnOlderGameJsonKeepsTheEngineDefaults) {
     EXPECT_EQ(budget.toJson()["htmlUi"]["imageCacheMiB"], 0);
 }
 
+// Player > Microphone Usage Description reaches a game as audio.microphone, written only when set: a
+// game.json without it (an older editor's, or a game that declares no microphone) has no microphone,
+// and applying it declares nothing (docs/specs/microphone-capture.md R16)
+TEST(GameConfig, CarriesTheMicrophoneDeclarationOnlyWhenSet) {
+    Project project;
+    editor::cook::GameConfigTarget target;
+    target.fallbackName = "game";
+    const player::PlayerConfig undeclared = editor::cook::makeGameConfig(project, target);
+    EXPECT_FALSE(undeclared.toJson()["audio"].contains("microphone"));
+    EXPECT_FALSE(throughJson(undeclared).audioMicrophone);
+    player::applyAudio(throughJson(undeclared));
+    EXPECT_FALSE(Microphone::isDeclared());
+    EXPECT_EQ(Microphone::getPermission(), MicrophonePermission::NotDeclared);
+
+    // project.yaml: an optional key, absent by default (no version bump)
+    const YAML::Node plain = Stream::encodeProject(&project);
+    EXPECT_FALSE(plain["application"] && plain["application"]["microphoneUsageDescription"]);
+    project.settings().getApplicationSettings().microphoneUsageDescription = "The pet repeats what you say.";
+    {
+        Project loaded;
+        Stream::decodeProject(&loaded, YAML::Load(YAML::Dump(Stream::encodeProject(&project))), Workspace());
+        EXPECT_EQ(loaded.settings().getApplicationSettings().microphoneUsageDescription, "The pet repeats what you say.");
+    }
+    const player::PlayerConfig declared = throughJson(editor::cook::makeGameConfig(project, target));
+    EXPECT_TRUE(declared.audioMicrophone);
+    player::applyAudio(declared);
+    EXPECT_TRUE(Microphone::isDeclared());
+    Microphone::setDeclared(false);
+}
+
 TEST(GameConfig, ASourceExportNamesNativePluginsPerTarget) {
     player::PlayerConfig game;
     game.nativePlatformOnlyByTarget["web"] = {{"Pay", "runs only on Android"}};
@@ -254,21 +317,21 @@ TEST(GameConfig, CarriesTheCraftsmanSettings) {
     Project project;
     GamepadCursorSettings cursor;
     cursor.speed = 1500.0f;
-    project.setGamepadCursorSettings(cursor);
-    project.getPresentationSettings().pauseOnFocusLoss = true;
+    project.settings().setGamepadCursorSettings(cursor);
+    project.settings().getPresentationSettings().pauseOnFocusLoss = true;
     PhysicsQuerySettings queries;
     queries.hitTriggers3D = false;
-    project.setPhysicsQuerySettings(queries);
+    project.settings().setPhysicsQuerySettings(queries);
     SaveGameSettings saves;
     saves.backups = 5;
-    project.setSaveGameSettings(saves);
+    project.settings().setSaveGameSettings(saves);
     DebugSettings debug;
     debug.consoleCommands = DebugSettings::AllowLua::Never;
-    project.setDebugSettings(debug);
-    PlayerCrashSettings crash = project.getPlayerCrash();
+    project.settings().setDebugSettings(debug);
+    PlayerCrashSettings crash = project.settings().getPlayerCrash();
     crash.journalKiB = 64;
     crash.journalEngineEvents = false;
-    project.setPlayerCrash(crash);
+    project.settings().setPlayerCrash(crash);
 
     editor::cook::GameConfigTarget target;
     target.fallbackName = "game";
@@ -285,7 +348,7 @@ TEST(GameConfig, CarriesTheCraftsmanSettings) {
 
     // a Build Profile's snapshot: its settings, not the open project's
     const std::shared_ptr<Project> snapshot = Project::makeSettingsSnapshot(project);
-    snapshot->getPresentationSettings().pauseOnFocusLoss = false;
+    snapshot->settings().getPresentationSettings().pauseOnFocusLoss = false;
     target.settings = snapshot.get();
     EXPECT_FALSE(editor::cook::makeGameConfig(project, target).pauseOnFocusLoss);
     EXPECT_EQ(editor::cook::makeGameConfig(project, target).saveGame.backups, 5);
@@ -312,6 +375,38 @@ TEST(GameConfig, ApplySettingsAppliesTheCraftsmanSettings) {
     EXPECT_FALSE(Engine::isPauseOnFocusLoss());
     EXPECT_TRUE(Physics::getQueriesHitTriggers());
     EXPECT_EQ(savegame::settings().backups, savegame::SaveSettings().backups);
+}
+
+// physics2d-new-scene-defaults: a project's Physics 2D > New Scenes reach every player (game.json,
+// player::applySettings, which the prebuilt player and a Compile build both run), so a scene a game
+// script makes at runtime starts with them; a game.json without them (an old project) makes scenes off,
+// and a scene loaded from its file keeps the file's. Red: main before it (no such keys, scenes off)
+TEST(GameConfig, NewSceneSweepsReachTheRuntimeScenes) {
+    Project project;
+    editor::cook::GameConfigTarget target;
+    target.fallbackName = "game";
+    EXPECT_EQ(editor::cook::makeGameConfig(project, target).toJson().count("new_scene_continuous_chains"), 0u)
+        << "an old project writes nothing";
+    project.settings().setPhysics2DNewSceneSettings({true, true});
+    const player::PlayerConfig game = throughJson(editor::cook::makeGameConfig(project, target));
+    EXPECT_TRUE(game.newSceneContinuousChains);
+    EXPECT_TRUE(game.newSceneContinuousPairs);
+    // the editor's own project is closed in between: the player alone decides
+    Physics2D::setNewSceneSweeps(false, false);
+
+    player::applySettings(game);
+    {
+        Scene made;
+        EXPECT_TRUE(made.isPhysics2DContinuousChains()) << "a scene a script makes at runtime";
+        EXPECT_TRUE(made.isPhysics2DContinuousPairs());
+    }
+    player::applySettings(throughJson(player::PlayerConfig()));
+    {
+        Scene made;
+        EXPECT_FALSE(made.isPhysics2DContinuousChains()) << "a game.json without them";
+        EXPECT_FALSE(made.isPhysics2DContinuousPairs());
+    }
+    Physics2D::setNewSceneSweeps(false, false);
 }
 
 namespace {

@@ -20,6 +20,7 @@ from pathlib import Path
 import build_cache
 import pngdiff
 from harness import Editor, skip
+from job_result import wait_job
 
 REPO = Path(__file__).resolve().parents[3]
 CI = True
@@ -62,16 +63,6 @@ return NoCompiler
 """
 
 
-async def wait_job(ed: Editor, job: dict, timeout: float) -> dict:
-    deadline = asyncio.get_event_loop().time() + timeout
-    while job["status"] == "running":
-        if asyncio.get_event_loop().time() > deadline:
-            ed.fail(f"job {job['job_id']} still running: {job}")
-        await asyncio.sleep(2)
-        job = await ed.call("get_job", job_id=job["job_id"], log_lines=10)
-    return job
-
-
 async def test_a_baked_animation_plays_in_the_exported_player(ed: Editor):
     if os.environ.get("JASPER_SLOW_BUILD", "") in ("", "0"):
         skip("set JASPER_SLOW_BUILD=1 to build and run a real prebuilt player (the run builds its runtime once)")
@@ -106,8 +97,8 @@ async def test_a_baked_animation_plays_in_the_exported_player(ed: Editor):
 
     runtime = await build_cache.player_runtime(ed, "glcore", "release")
     out = ed.scratch.root / "export-title-anim"
-    job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=900)
-    job = await wait_job(ed, job, TIMEOUT - 300)
+    job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(ed, job)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq(job["result"]["player_id"], runtime.name, f"{job}")
     ed.check_eq(job["result"]["method_used"], "prebuilt", f"{job}")
@@ -149,8 +140,8 @@ async def test_a_baked_animation_plays_in_the_exported_player(ed: Editor):
     await ed.call("create_script", kind="lua", name="NoCompiler", content=NO_COMPILER, entity="Logo", scene=sid)
     await ed.call("save_scene", scene=sid)
     out = ed.scratch.root / "export-title-anim-no-compiler"
-    job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=900)
-    job = await wait_job(ed, job, 600)
+    job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(ed, job)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     t = 0.25
     shot = ed.scratch.root / "player_no_compiler.png"
@@ -166,6 +157,28 @@ async def test_a_baked_animation_plays_in_the_exported_player(ed: Editor):
     ed.check_eq(run.returncode, 0, f"the player ran and logged no error: {log[-2000:]}")
     fraction, offset, worst = pngdiff.centre_match(pngdiff.decode(shot.read_bytes()), editor_frames[t], TOLERANCE)
     ed.check(fraction <= MAX_FRACTION, f"t={t} without the compiler: {fraction:.4f} over tolerance at {offset} (worst {worst})")
+
+
+# frames a Play's draw counts may take to hold still: a pass of its first frames (a blit, an HTML UI
+# post pass, #1382) is not the cost the twins compare
+SETTLE_FRAMES = 120
+
+
+async def settled_stats(ed: Editor) -> dict:
+    """get_render_stats once two frames in a row report the same draw_calls and passes."""
+    last = now = await ed.call("get_render_stats")
+    seen = [(last["frame"], last["draw_calls"], last["passes"])]
+    for _ in range(SETTLE_FRAMES):
+        await ed.call("wait", frames=1)
+        now = await ed.call("get_render_stats")
+        if now["frame"] == last["frame"]:
+            continue
+        seen.append((now["frame"], now["draw_calls"], now["passes"]))
+        if now["drawn"] and (now["draw_calls"], now["passes"]) == (last["draw_calls"], last["passes"]):
+            print(f"draw counts held still (frame, draw_calls, passes): {seen}")
+            return now
+        last = now
+    ed.fail(f"the draw counts did not hold still in {SETTLE_FRAMES} frames {seen}: {last} then {now}")
 
 
 async def test_a_baked_title_costs_no_extra_draws(ed: Editor):
@@ -184,13 +197,14 @@ async def test_a_baked_title_costs_no_extra_draws(ed: Editor):
     await ed.call("save_scene", scene=sid)
     await ed.call("play", action="start", scene=sid)
     await ed.call("wait", frames=10)
-    twin = await ed.call("get_render_stats")
+    twin = await settled_stats(ed)
     await ed.call("play", action="stop")
     await ed.call("add_component", scene=sid, entity="Twin", component="titleart")
     await ed.call("set_properties", scene=sid, entity="Twin", values={"titleart": {"title": path, "playAutomatically": True}})
     await ed.call("save_scene", scene=sid)
     await ed.call("play", action="start", scene=sid)
     await ed.call("wait", frames=20)
-    title = await ed.call("get_render_stats")
+    title = await settled_stats(ed)
     await ed.call("play", action="stop")
-    ed.check_eq(title.get("draw_calls"), twin.get("draw_calls"), f"the Baked title draws like its Image twin: {title} vs {twin}")
+    ed.check(twin.get("draw_calls", 0) > 0, f"the plain Image drew in Play: {twin}")
+    ed.check_eq(title.get("draw_calls"), twin["draw_calls"], f"the Baked title draws like its Image twin: {title} vs {twin}")

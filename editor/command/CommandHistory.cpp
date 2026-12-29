@@ -8,12 +8,16 @@
 #include "UndoTimeline.h"
 #include "Out.h"
 #include "util/BackgroundRelease.h"
+#include "util/FileUtils.h"
 #include "util/SafeWrite.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <optional>
+#include <unordered_set>
+#include <utility>
 
 using namespace jasperengine;
 
@@ -61,6 +65,23 @@ namespace {
         std::optional<editor::safewrite::Scope> scope;
     };
 
+    editor::CommandHistory::Answered& answeredNow(){
+        static editor::CommandHistory::Answered answer;
+        return answer;
+    }
+
+    bool isAnswered(uint64_t step){
+        const std::vector<uint64_t>& steps = answeredNow().steps;
+        return std::find(steps.begin(), steps.end(), step) != steps.end();
+    }
+
+    int quietChangedFiles = 0;
+
+    editor::CommandHistory::ChangedFiles& changedFilesNow(){
+        static editor::CommandHistory::ChangedFiles changed;
+        return changed;
+    }
+
     uint64_t changes = 0;
 
     void notifyChanged(){
@@ -75,6 +96,7 @@ namespace {
 std::function<void(size_t, bool)> editor::CommandHistory::onSceneModified = nullptr;
 std::function<void(size_t)> editor::CommandHistory::onUndoPastSave = nullptr;
 std::function<void(size_t)> editor::CommandHistory::beforeStep = nullptr;
+std::function<std::string(const std::filesystem::path&)> editor::CommandHistory::fileName = nullptr;
 std::function<bool(std::string&)> editor::CommandHistory::beforeMutation = nullptr;
 std::function<bool(size_t, editor::CommandHistory::Change)> editor::CommandHistory::beforeChange = nullptr;
 editor::CommandHistory::SelectionHooks editor::CommandHistory::selectionHooks;
@@ -220,6 +242,19 @@ void editor::CommandHistory::markSaved(){
     if (index > 0){
         list[index - 1].cmd->setNoMerge();
     }
+    changedBy.clear();
+}
+
+std::string editor::CommandHistory::notChangedOnlyBy(const std::string& who, std::vector<std::string>* names) const{
+    if (changedBy.empty()){
+        return "untracked";
+    }
+    std::string why;
+    for (const auto& [key, label] : changedBy){
+        if (names) names->push_back(label);
+        if (key != who) why = "others_changes";
+    }
+    return why;
 }
 
 uint64_t editor::CommandHistory::peekNextId(){
@@ -328,8 +363,14 @@ void editor::CommandHistory::captureName(UndoEntry& entry) const{
     entry.cmd->label = CommandNames::clip(name);
 }
 
-void editor::CommandHistory::notifyModified(bool structural, bool selectionOnly) const{
+void editor::CommandHistory::notifyModified(bool structural, bool selectionOnly){
     // a selection change modifies no scene (and starts no prefab stage Auto Save)
+    // Play's steps go at Stop with the play state; a selection changes nothing in the file
+    if (!selectionOnly && !inPlaySession){
+        const UndoOrigin& origin = UndoOriginScope::current();
+        const std::string key = undoEditorKey(origin);
+        changedBy[key] = key == kUndoEditorUser ? std::string("the editor's user") : origin.whoLabel;
+    }
     if (onSceneModified && !selectionOnly){
         onSceneModified(sceneId, structural);
     }
@@ -341,6 +382,26 @@ void editor::CommandHistory::restoreSelection(const UndoEntry& entry, bool after
     }
     Applying applying;
     selectionHooks.restore(sceneId, after ? entry.info.selectionAfter : entry.info.selectionBefore);
+}
+
+size_t editor::CommandHistory::stepsUpTo(size_t position) const{
+    const auto after = std::upper_bound(list.begin(), list.end(), position, [](size_t value, const UndoEntry& entry){
+        return value < entry.position;
+    });
+    return static_cast<size_t>(after - list.begin());
+}
+
+size_t editor::CommandHistory::stepsSince(size_t mark) const{
+    const size_t before = stepsUpTo(mark);
+    return index > before ? index - before : 0;
+}
+
+void editor::CommandHistory::appendTail(std::vector<UndoEntry>& tail){
+    for (UndoEntry& entry : tail){
+        entry.position = std::max(entry.position, (list.empty() ? trimmedCount : list.back().position) + 1);
+        list.push_back(std::move(entry));
+    }
+    tail.clear();
 }
 
 void editor::CommandHistory::cutRedoTail(){
@@ -432,6 +493,7 @@ void editor::CommandHistory::recordEntry(std::unique_ptr<Command> cmd, const Sel
         UndoEntry older = std::move(list.back());
         list.pop_back();
         entry.info.id = older.info.id;
+        entry.position = older.position;
         entry.info.savedApplied = older.info.savedApplied;
         entry.info.linkId = older.info.linkId;
         entry.info.selectionBefore = older.info.selectionBefore;
@@ -440,6 +502,7 @@ void editor::CommandHistory::recordEntry(std::unique_ptr<Command> cmd, const Sel
         merged = true;
     }else{
         entry.info.id = nextEntryId++;
+        entry.position = std::max(position(), droppedPosition) + 1;
     }
 
     stamp(cmd.get());
@@ -514,13 +577,15 @@ bool editor::CommandHistory::insertCommand(Command* raw){
 
     // The scene Stop restores was captured with this step applied, so in Play it is an
     // edit-time step: below the floor. An open drag keeps collecting above it.
-    size_t position = this->position();
+    size_t position = std::max(this->position(), droppedPosition);
+    size_t local = index;
     if (inPlaySession){
         position = playFloor;
+        local = undoFloor();
     }else if (interactive.open){
         position = interactive.start;
+        local = stepsUpTo(position);
     }
-    const size_t local = position - trimmedCount;
 
     UndoEntry entry;
     entry.info.id = nextEntryId++;
@@ -529,10 +594,17 @@ bool editor::CommandHistory::insertCommand(Command* raw){
     entry.info.bytes = cmd->memoryBytes();
     const bool structural = cmd->affectsStructure();
     entry.cmd = std::move(cmd);
+    entry.position = position + 1;
     captureName(entry);
     const uint64_t id = entry.info.id;
     list.insert(list.begin() + local, std::move(entry));
     index++;
+    for (size_t i = local + 1; i < list.size(); i++){
+        list[i].position = std::max(list[i].position, list[i - 1].position) + 1;
+    }
+    if (droppedPosition > position){
+        droppedPosition++;
+    }
     if (inPlaySession){
         playFloor++;
     }
@@ -550,7 +622,58 @@ bool editor::CommandHistory::insertCommand(Command* raw){
     return true;
 }
 
+const editor::CommandHistory::ChangedFiles& editor::CommandHistory::lastChangedFiles(){
+    return changedFilesNow();
+}
+
+editor::CommandHistory::AnsweredScope::AnsweredScope(Answered answer): previous(std::exchange(answeredNow(), std::move(answer))){
+}
+
+editor::CommandHistory::AnsweredScope::~AnsweredScope(){
+    answeredNow() = std::move(previous);
+}
+
+editor::CommandHistory::QuietChangedFiles::QuietChangedFiles(){
+    quietChangedFiles++;
+}
+
+editor::CommandHistory::QuietChangedFiles::~QuietChangedFiles(){
+    quietChangedFiles--;
+}
+
+bool editor::CommandHistory::changedFilesRefuse(const std::vector<const UndoEntry*>& steps, bool undoing){
+    changedFilesNow() = ChangedFiles();
+    std::vector<StepFile> files;
+    ChangedFiles changed;
+    for (const UndoEntry* step : steps){
+        if (isAnswered(step->info.id)) continue;
+        std::vector<StepFile> some = step->cmd->stepFiles(undoing);
+        files.insert(files.end(), std::make_move_iterator(some.begin()), std::make_move_iterator(some.end()));
+        changed.steps.push_back(step->info.id);
+    }
+    if (files.empty()) return false;
+    changed.files = changedStepFiles(files);
+    if (changed.files.empty()) return false;
+    changed.undoing = undoing;
+    changed.removes = undoing && std::all_of(changed.files.begin(), changed.files.end(), [&files](const std::filesystem::path& path){
+        return std::any_of(files.begin(), files.end(), [&path](const StepFile& file){ return file.made && file.path == path; });
+    });
+    changed.name = steps.front()->name();
+    std::string names;
+    for (const std::filesystem::path& file : changed.files){
+        names += (names.empty() ? "\"" : ", \"") + (fileName ? fileName(file) : FileUtils::pathToGenericUtf8(file)) + "\"";
+    }
+    const bool one = changed.files.size() == 1;
+    refusal = names + " changed on disk after \"" + changed.name + "\": " + (undoing ? "undoing" : "redoing") + " it would lose " +
+              (one ? "that change" : "those changes") + ", so nothing was changed. Edit the file" + (one ? "" : "s") + " instead, or ask the user to " +
+              (undoing ? "undo" : "redo") + " it in the editor, which asks them first.";
+    changedFilesNow() = std::move(changed);
+    if (quietChangedFiles == 0) safewrite::warn(std::string(undoing ? "Undo" : "Redo") + " not applied: " + refusal);
+    return true;
+}
+
 bool editor::CommandHistory::undo(){
+    changedFilesNow() = ChangedFiles();
     refusal.clear();
     undoProblemText.clear();
     // a Physics Placement gesture still running is cancelled instead
@@ -578,6 +701,7 @@ bool editor::CommandHistory::undo(){
             return false;
         }
     }
+    if (changedFilesRefuse({&entry}, true)) return false;
     refusedSerial = 0;
     if (beforeStep){
         beforeStep(sceneId);
@@ -587,7 +711,8 @@ bool editor::CommandHistory::undo(){
     {
         Applying applying;
         StepScope scope(entry.cmd.get());
-        entry.cmd->undo();
+        const Command::LeaveFiles leave(answeredNow().leaveFiles && isAnswered(entry.info.id));
+        if (!entry.cmd->isLeft()) entry.cmd->undo();
     }
     // a file it could not put back after its check passed (a link planted since; a write the
     // write scope refused inside it): said
@@ -610,6 +735,7 @@ bool editor::CommandHistory::undo(){
 }
 
 bool editor::CommandHistory::redo(){
+    changedFilesNow() = ChangedFiles();
     refusal.clear();
     undoProblemText.clear();
     if (beforeChange && !beforeChange(sceneId, Change::Redo)){
@@ -633,6 +759,7 @@ bool editor::CommandHistory::redo(){
             return false;
         }
     }
+    if (changedFilesRefuse({&entry}, false)) return false;
     refusedSerial = 0;
     if (beforeStep){
         beforeStep(sceneId);
@@ -642,7 +769,8 @@ bool editor::CommandHistory::redo(){
     {
         Applying applying;
         StepScope scope(entry.cmd.get());
-        executed = entry.cmd->execute();
+        const Command::LeaveFiles leave(answeredNow().leaveFiles && isAnswered(entry.info.id));
+        executed = entry.cmd->isLeft() || entry.cmd->execute();
     }
     // a step that could not be done again and says why (its failure, or a write the write
     // scope refused in it) is not taken; one that just found nothing to do (the GameObjects it
@@ -737,6 +865,7 @@ void editor::CommandHistory::clear(){
     releaseEntries(all);
     index = 0;
     trimmedCount = 0;
+    droppedPosition = 0;
     playFloor = 0;
     playStartId = 0;
     inPlaySession = false;
@@ -746,24 +875,40 @@ void editor::CommandHistory::clear(){
 }
 
 size_t editor::CommandHistory::dropSteps(const std::function<bool(Command&)>& matches){
+    return dropChainedSteps([&matches](){ return matches; });
+}
+
+size_t editor::CommandHistory::dropChainedSteps(const std::function<std::function<bool(Command&)>()>& chain){
+    std::unordered_set<const Command*> going;
+    const auto look = [&going](const std::function<bool(Command&)>& matches, UndoEntry& entry){
+        if (matches(*entry.cmd)) going.insert(entry.cmd.get());
+    };
+    const std::function<bool(Command&)> undoSteps = chain();
+    for (size_t i = index; i-- > 0;) look(undoSteps, list[i]);
+    const std::function<bool(Command&)> redoSteps = chain();
+    for (size_t i = index; i < list.size(); i++) look(redoSteps, list[i]);
+    for (std::vector<UndoEntry>* aside : {&editRedo, &interactive.redoAside}){
+        const std::function<bool(Command&)> asideSteps = chain();
+        for (UndoEntry& entry : *aside) look(asideSteps, entry);
+    }
+
     std::vector<UndoEntry> dropped;
     for (size_t i = list.size(); i-- > 0;){
-        if (!matches(*list[i].cmd)){
+        if (going.count(list[i].cmd.get()) == 0){
             continue;
         }
-        const size_t position = i + trimmedCount;
-        for (TrimHold& hold : trimHolds){
-            if (hold.position > position) hold.position--;
+        if (index > i){
+            index--;
+            droppedPosition = std::max(droppedPosition, list[i].position);
+            // (a mark right after it kept the next step from merging into it: into this one neither)
+            if (i > 0) list[i - 1].cmd->setNoMerge();
         }
-        if (playFloor > position) playFloor--;
-        if (interactive.open && interactive.start > position) interactive.start--;
-        if (index > i) index--;
         dropped.push_back(std::move(list[i]));
         list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
     }
     for (std::vector<UndoEntry>* aside : {&editRedo, &interactive.redoAside}){
         for (size_t i = aside->size(); i-- > 0;){
-            if (matches(*(*aside)[i].cmd)){
+            if (going.count((*aside)[i].cmd.get()) > 0){
                 dropped.push_back(std::move((*aside)[i]));
                 aside->erase(aside->begin() + static_cast<std::ptrdiff_t>(i));
             }
@@ -821,7 +966,7 @@ bool editor::CommandHistory::isPlayStep(uint64_t id) const{
     if (!inPlaySession){
         return false;
     }
-    for (size_t i = playFloor - trimmedCount; i < list.size(); i++){
+    for (size_t i = undoFloor(); i < list.size(); i++){
         if (list[i].info.id == id) return true;
     }
     return false;
@@ -879,6 +1024,7 @@ void editor::CommandHistory::fold(size_t localStart, const std::string& label, b
     const UndoEntry& first = list[localStart];
     const UndoEntry& last = list.back();
     entry.info = first.info;
+    entry.position = first.position;
     entry.info.time = last.info.time;
     entry.info.selectionAfter = last.info.selectionAfter;
     entry.info.selectionOnly = true;
@@ -905,8 +1051,9 @@ bool editor::CommandHistory::groupSince(size_t mark, const std::string& label){
     if (mark < trimmedCount){
         return false;
     }
-    const size_t local = mark - trimmedCount;
-    if (local < undoFloor() || local > index || index != list.size() || interactive.open){
+    const size_t local = stepsUpTo(mark);
+    // (a mark after the newest step: undone past, or the steps right before it were dropped)
+    if (local < undoFloor() || mark > std::max(position(), droppedPosition) || index != list.size() || interactive.open){
         return false;
     }
     if (index - local < 2){
@@ -932,15 +1079,14 @@ bool editor::CommandHistory::trimmable(size_t localIndex, uint64_t keepId) const
     if (entry.info.id == keepId){
         return false;       // the step just pushed
     }
-    const size_t absolute = trimmedCount + localIndex;
-    if (inPlaySession && absolute >= playFloor){
+    if (inPlaySession && entry.position > playFloor){
         return false;       // Play steps go with the session
     }
-    if (interactive.open && absolute >= interactive.start){
+    if (interactive.open && entry.position > interactive.start){
         return false;
     }
     for (const TrimHold& hold : trimHolds){
-        if (absolute >= hold.position) return false;
+        if (entry.position > hold.position) return false;
     }
     return true;
 }
@@ -949,7 +1095,7 @@ void editor::CommandHistory::trimFront(){
     UndoEntry entry = std::move(list.front());
     list.erase(list.begin());
     index--;
-    trimmedCount++;
+    trimmedCount = entry.position;
     heldBytes -= std::min(heldBytes, entry.info.bytes);
     releaseCommand(std::move(entry.cmd), entry.info.bytes);
 }
@@ -1045,7 +1191,7 @@ void editor::CommandHistory::commitInteractive(uint64_t serial, bool warnForgott
     Interactive edit = std::move(interactive);
     interactive = Interactive{};
 
-    const size_t local = edit.start - trimmedCount;
+    const size_t local = stepsUpTo(edit.start);
     bool kept = false;
     if (index > local){
         fold(local, list.size() - local == 1 ? std::string() : edit.name, true);
@@ -1071,9 +1217,7 @@ void editor::CommandHistory::commitInteractive(uint64_t serial, bool warnForgott
         releaseEntries(edit.redoAside);
         UndoTimeline::freePartnerRedo(*this);
     }else{
-        for (UndoEntry& entry : edit.redoAside){
-            list.push_back(std::move(entry));
-        }
+        appendTail(edit.redoAside);
     }
     recount();
     if (kept){
@@ -1089,7 +1233,7 @@ void editor::CommandHistory::cancelInteractive(uint64_t serial){
     Interactive edit = std::move(interactive);
     interactive = Interactive{};
 
-    const size_t local = edit.start - trimmedCount;
+    const size_t local = stepsUpTo(edit.start);
     std::vector<UndoEntry> collected;
     bool structural = false;
     bool pastSave = false;
@@ -1114,9 +1258,7 @@ void editor::CommandHistory::cancelInteractive(uint64_t serial){
     for (UndoEntry& entry : collected){
         releaseCommand(std::move(entry.cmd), entry.info.bytes);
     }
-    for (UndoEntry& entry : edit.redoAside){
-        list.push_back(std::move(entry));
-    }
+    appendTail(edit.redoAside);
     index = local;
     recount();
     if (pastSave && onUndoPastSave){
@@ -1152,7 +1294,7 @@ void editor::CommandHistory::endPlaySession(bool rolledBack){
     }
     commitInteractive();
     inPlaySession = false;
-    const size_t floor = playFloor - trimmedCount;
+    const size_t floor = stepsUpTo(playFloor);
 
     if (!rolledBack && list.size() > floor){
         // play-time commands stay, and like any new command they end the old redo tail
@@ -1168,10 +1310,7 @@ void editor::CommandHistory::endPlaySession(bool rolledBack){
     }
     list.erase(list.begin() + floor, list.end());
     releaseEntries(played);
-    for (UndoEntry& entry : editRedo){
-        list.push_back(std::move(entry));
-    }
-    editRedo.clear();
+    appendTail(editRedo);
     index = floor;
     recount();
     notifyChanged();

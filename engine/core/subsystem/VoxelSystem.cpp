@@ -21,6 +21,7 @@
 #include "io/ResourcePack.h"
 #include "jobs/JobSystem.h"
 #include "subsystem/TerrainRenderInfo.h"
+#include "subsystem/TransformPropagation.h"
 #include "terrain/TerrainQuality.h"
 #include "object/GameObject.h"
 #include "object/navigation/NavMeshSurface.h"
@@ -189,6 +190,11 @@ std::shared_ptr<VoxelAsset> VoxelAssets::create(const std::string& path, const v
     std::lock_guard<std::mutex> lock(assetMutex);
     assetCache[path] = asset;
     return asset;
+}
+
+void VoxelAssets::put(const std::shared_ptr<VoxelAsset>& asset){
+    std::lock_guard<std::mutex> lock(assetMutex);
+    assetCache[asset->path] = asset;
 }
 
 void VoxelAssets::forget(const std::string& path){
@@ -378,6 +384,7 @@ void VoxelSystem::syncVolumes(){
         if (!component || !component->enabled || (transform && !transform->visible)) gone.push_back(item.first);
     }
     for (Entity owner : gone) removeState(owner);
+    bool added = false;
     for (size_t i = 0; i < volumes->size(); i++){
         const Entity owner = volumes->getEntity(i);
         VoxelVolumeComponent& component = volumes->getComponentFromIndex(i);
@@ -387,8 +394,13 @@ void VoxelSystem::syncVolumes(){
         if (!slot){
             slot = std::make_unique<VolumeState>();
             slot->owner = owner;
+            added = true;
         }
     }
+    // This runs before the frame's world transforms (RenderSystem), and a GameObject made since the last
+    // frame (a script's instantiate) has none yet: a new volume would start at the origin and stay there in
+    // Play (R1), and choose its first LOD set around a focus at the origin
+    if (added) updateWorldTransforms(*scene);
 }
 
 void VoxelSystem::removeState(Entity owner){
@@ -746,6 +758,9 @@ void VoxelSystem::pollActivations(VolumeState& state){
         }
         state.firstSetActive = true;
     }
+    // An activation starts the LOD set that waited for it (a quality or radius change while a set was
+    // in flight): its builds go now, as nothing else asks for them until the focus moves
+    if (state.scheduler.hasRequests()) flushRequests(state);
 }
 
 void VoxelSystem::updateVolume(VolumeState& state, VoxelVolumeComponent& component, double dt){
@@ -1105,6 +1120,18 @@ std::vector<std::shared_ptr<const voxel::MeshOut>> VoxelSystem::getVisibleMeshes
 std::map<voxel::BlockKey, voxel::MeshId> VoxelSystem::getVisibleBlocks(Entity owner) const{
     const VolumeState* state = stateOf(owner);
     return state ? state->scheduler.visible() : std::map<voxel::BlockKey, voxel::MeshId>{};
+}
+
+bool VoxelSystem::hasPendingWork() const{
+    if (states.empty()) return false;
+    if (queue && (queue->queued() > 0 || queue->inFlight() > 0)) return true;
+    for (const auto& item : states){
+        const voxel::ChangeSetScheduler& scheduler = item.second->scheduler;
+        if (!item.second->uploadQueue.empty() || scheduler.hasRequests()) return true;
+        // an edit set went on screen: the next update asks for the LOD set again (updateFocus)
+        if (item.second->store && scheduler.wantsLodRefresh() && scheduler.inFlight() == 0) return true;
+    }
+    return false;
 }
 
 void VoxelSystem::finishPendingWork(){

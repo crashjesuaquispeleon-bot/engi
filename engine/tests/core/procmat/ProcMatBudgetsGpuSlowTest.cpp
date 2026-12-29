@@ -117,7 +117,7 @@ namespace {
         const auto start = ProcMatBudgetsClock::now();
         uint64_t finished = 0;
         bool waiting = true;
-        while (waiting && std::chrono::duration<double>(ProcMatBudgetsClock::now() - start).count() < 600.0) {
+        while (waiting) {
             thumbs.setRequests(requests);
             const auto call = ProcMatBudgetsClock::now();
             // the window's share of its 4 ms frame budget (ProceduralMaterialWindow::update)
@@ -158,8 +158,7 @@ TEST(ProcMatBudgetsGpuSlow, SliderDragOnTheDevice) {
     session.setRoots(materialBakeRoots(file), 0.0);
     session.setGraph(file, 0.0);
     double now = 0.0;
-    const auto first = ProcMatBudgetsClock::now();
-    while ((session.isStale() || session.isRebuildPending()) && session.error().empty() && procMatBudgetsMsSince(first) < 120000.0) {
+    while ((session.isStale() || session.isRebuildPending()) && session.error().empty()) {
         now += 1.0 / 60.0;
         session.update(now, 2.0);
         GpuEnvironment::drawFrames(1);
@@ -177,7 +176,7 @@ TEST(ProcMatBudgetsGpuSlow, SliderDragOnTheDevice) {
         session.setGraph(file, now);
         setGraphMs.push_back(procMatBudgetsMsSince(edit));
         work += setGraphMs.back();
-        while (session.isStale() && session.error().empty() && procMatBudgetsMsSince(edit) < 10000.0) {
+        while (session.isStale() && session.error().empty()) {
             const auto frame = ProcMatBudgetsClock::now();
             now += 1.0 / 60.0;
             const auto call = ProcMatBudgetsClock::now();
@@ -224,7 +223,9 @@ TEST(ProcMatBudgetsGpuSlow, ThumbnailsOnTheCpu) {
 }
 
 // R25: a 1024² bake of every output, on the device (prepare and compile included, then again with the
-// programs compiled) and on the CPU tier through the bake's own entry point (R39)
+// programs compiled) and on the CPU tier through the bake's own entry point (R39). Only the CPU
+// tier's budget needs its 1024²: without JASPER_TEST_PERF_SLACK it bakes at 256², the same passes over
+// fewer pixels
 TEST(ProcMatBudgetsGpuSlow, ABakeOf1024OnTheDeviceAndOnTheCpu) {
     JASPER_REQUIRE_GPU();
     const auto library = budgetsLibrary();
@@ -239,7 +240,7 @@ TEST(ProcMatBudgetsGpuSlow, ABakeOf1024OnTheDeviceAndOnTheCpu) {
         std::string failure;
         EXPECT_TRUE(evaluator.prepare(plan, failure)) << failure;
         EvaluationResult result;
-        while (!evaluator.advance(8.0, result) && procMatBudgetsMsSince(start) < 120000.0) GpuEnvironment::drawFrames(1);
+        while (!evaluator.advance(8.0, result)) GpuEnvironment::drawFrames(1);
         EXPECT_TRUE(result.ok) << result.error;
         return procMatBudgetsMsSince(start);
     };
@@ -247,13 +248,16 @@ TEST(ProcMatBudgetsGpuSlow, ABakeOf1024OnTheDeviceAndOnTheCpu) {
     const double cold = onDevice(evaluator);
     const double warm = onDevice(evaluator);
 
+    const double slack = testsupport::perfSlack();
+    const int cpuSize = slack > 0.0 ? 1024 : 256;
+    PassPlan cpuPlan;
+    ASSERT_TRUE(planGraph(file, library, materialBakeRoots(file), procMatBudgetsSized(cpuSize), cpuPlan, error)) << error;
     const auto start = ProcMatBudgetsClock::now();
     EvaluationResult result;
-    ASSERT_TRUE(evaluateOnCpu(plan, result)) << result.error;
+    ASSERT_TRUE(evaluateOnCpu(cpuPlan, result)) << result.error;
     const double cpu = procMatBudgetsMsSince(start);
-    std::printf("[bench] ProcMat bake 1024² (30 nodes, %zu passes, 4 outputs): %s %.0f ms (%.0f ms compiled), cpu %.1f s on %d workers\n",
-                plan.passes.size(), evaluator.deviceName().c_str(), cold, warm, cpu / 1000.0, jobs::system().getWorkerCount());
-    const double slack = testsupport::perfSlack();
+    std::printf("[bench] ProcMat bake 1024² (30 nodes, %zu passes, 4 outputs): %s %.0f ms (%.0f ms compiled), cpu at %d² %.1f s on %d workers\n",
+                plan.passes.size(), evaluator.deviceName().c_str(), cold, warm, cpuSize, cpu / 1000.0, jobs::system().getWorkerCount());
     if (slack > 0.0) {
         EXPECT_LE(cold, 5000.0 * slack) << "R25, tier 2";
         EXPECT_LE(cpu, 300000.0 * slack) << "R25, tier 3";

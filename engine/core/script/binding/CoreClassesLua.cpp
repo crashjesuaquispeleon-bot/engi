@@ -4,11 +4,15 @@
 #include "component/TerrainComponent.h"
 #include "terrain/TerrainQuality.h"
 #include "object/GameObject.h"
+// complete where Scene:setCamera takes it (LuaBridge change 12)
+#include "object/Camera.h"
 #include "LuaBinding.h"
+#include "pixelart/BitmapFont.h"
 #include <optional>
 #include "log/Logger.h"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 
 #include "lua.hpp"
@@ -43,6 +47,8 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include "System.h"
 #include "render/SystemRender.h"
 #include "player/RunControl.h"
@@ -70,6 +76,7 @@
 #include "subsystem/MeshSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "subsystem/RenderSystem.h"
+#include "render/PostProcessingResolve.h"
 #include "subsystem/UISystem.h"
 #include "pool/ShaderPool.h"
 #include "render/ObjectRender.h"
@@ -77,6 +84,8 @@
 #include "shader/ShaderWarmup.h"
 #include "shader/ShaderManifest.h"
 #include "texture/Framebuffer.h"
+#include "texture/Texture.h"
+#include "math/Vector4.h"
 #include "shader/ShaderUniforms.h"
 #include "shader/ShaderGlobals.h"
 #include "util/Color.h"
@@ -1405,6 +1414,8 @@ namespace{
                 Entity entity = NULL_ENTITY;
                 if (!luaMeshRaycastEntity(L, -1, entity)){
                     lua_pop(L, 1);
+                    // (its buffer first: luaL_error longjmps over the vector's destructor)
+                    std::vector<Entity>().swap(entities);
                     return luaL_error(L, "%s: entities[%d] is not an entity", function, (int)i);
                 }
                 entities.push_back(entity);
@@ -1556,6 +1567,16 @@ namespace {
         return 0;
     }
 
+    // DebugOverlay.consoleTab = "console" / "variables" (no other value)
+    int luaDebugOverlaySetConsoleTab(lua_State* L){
+        const char* tab = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
+        const bool variables = std::strcmp(tab, "variables") == 0;
+        if (!variables && std::strcmp(tab, "console") != 0)
+            return luaL_argerror(L, 1, "DebugOverlay.consoleTab takes \"console\" or \"variables\"");
+        DebugOverlay::setConsoleTab(variables ? DebugOverlay::ConsoleTab::Variables : DebugOverlay::ConsoleTab::Console);
+        return 0;
+    }
+
     // DebugOverlay.getStats(): DebugStatsSnapshot's fields, camelCase
     int luaDebugOverlayGetStats(lua_State* L){
         const DebugStatsSnapshot s = DebugStats::sample();
@@ -1582,6 +1603,7 @@ namespace {
         integer("luaMemoryBytes", s.luaMemoryBytes);
         integer("audioVoices", s.audioVoices);
         integer("audioVoicesMax", s.audioVoicesMax);
+        integer("audioVoiceTails", s.audioVoiceTails);
         integer("bodies2D", s.bodies2D);
         integer("bodies3D", s.bodies3D);
         integer("entities", s.entities);
@@ -1635,7 +1657,15 @@ namespace {
                 break;
             if (std::strcmp(name, "self") == 0 && lua_istable(L, -1))
                 self = lua_topointer(L, -1);
+            // A parameter always has its name, unless the chunk shipped without local names
+            // (protected content, engine/libs/lua/PATCHES.md 4), where every one reads
+            // "(temporary)": a method's self is then its first parameter
+            const bool unnamedFirstParameter = i == 1 && name[0] == '(' && lua_getinfo(L, "u", &ar) && ar.nparams > 0;
+            if (unnamedFirstParameter && lua_istable(L, -1))
+                self = lua_topointer(L, -1);
             lua_pop(L, 1);
+            if (unnamedFirstParameter)
+                break;
             if (self || std::strcmp(name, "self") == 0)
                 break;
         }
@@ -2157,6 +2187,335 @@ namespace {
         return 1;
     }
 
+    // ---- console variables (docs/specs/console-variables-and-remote-console.md R14): a handle is a
+    // userdata holding the variable's name (its user value); every access looks the variable up,
+    // so a handle of a removed variable reads nil
+    const char* const consoleVariableMeta = "jasperengine.ConsoleVariable";
+
+    // a Lua value as a variable's typed text (number, boolean, string, Vector3); false for another
+    bool luaVariableText(lua_State* L, int index, std::string& out){
+        switch (lua_type(L, index)){
+            case LUA_TNUMBER: {
+                char text[64];
+                if (lua_isinteger(L, index))
+                    std::snprintf(text, sizeof(text), "%lld", static_cast<long long>(lua_tointeger(L, index)));
+                else
+                    std::snprintf(text, sizeof(text), "%.17g", static_cast<double>(lua_tonumber(L, index)));
+                out = text;
+                return true;
+            }
+            case LUA_TBOOLEAN:
+                out = lua_toboolean(L, index) ? "true" : "false";
+                return true;
+            case LUA_TSTRING: {
+                size_t length = 0;
+                const char* text = lua_tolstring(L, index, &length);
+                out.assign(text, length);
+                return true;
+            }
+            case LUA_TUSERDATA: {
+                if (!luabridge::isInstance<Vector3>(L, index))
+                    return false;
+                const Vector3 v = luabridge::get<Vector3>(L, index).value();
+                char text[96];
+                std::snprintf(text, sizeof(text), "%.9g,%.9g,%.9g", static_cast<double>(v.x), static_cast<double>(v.y), static_cast<double>(v.z));
+                out = text;
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    // pushes the name the handle at 1 holds (raises when 1 is not a handle)
+    void pushVariableName(lua_State* L){
+        luaL_checkudata(L, 1, consoleVariableMeta);
+        lua_getiuservalue(L, 1, 1);
+    }
+
+    std::string stackString(lua_State* L, int index){
+        size_t length = 0;
+        const char* text = lua_tolstring(L, index, &length);
+        return text ? std::string(text, length) : std::string();
+    }
+
+    void pushVariableValue(lua_State* L, const console::ArgValue* value){
+        if (value)
+            pushArgValue(L, *value);
+        else
+            lua_pushnil(L);
+    }
+
+    int luaConsoleVariableReset(lua_State* L){
+        pushVariableName(L);
+        {
+            const std::string name = stackString(L, -1);
+            if (const console::ArgValue* fallback = console::variableDefault(name))
+                console::setVariable(name, console::valueText(*fallback));
+        }
+        return 0;
+    }
+
+    int luaConsoleVariableIsDefault(lua_State* L){
+        pushVariableName(L);
+        bool same = false;
+        {
+            const std::string name = stackString(L, -1);
+            const console::ArgValue* value = console::variable(name);
+            const console::ArgValue* fallback = console::variableDefault(name);
+            same = value && fallback && console::valueJson(*value) == console::valueJson(*fallback);
+        }
+        lua_pushboolean(L, same);
+        return 1;
+    }
+
+    // handle.value, handle.name, handle.default, handle:reset(), handle:isDefault()
+    int luaConsoleVariableIndex(lua_State* L){
+        pushVariableName(L);
+        const char* key = luaL_checkstring(L, 2);
+        if (std::strcmp(key, "name") == 0){
+            lua_pushvalue(L, -1);
+            return 1;
+        }
+        if (std::strcmp(key, "reset") == 0){
+            lua_pushcfunction(L, &luaConsoleVariableReset);
+            return 1;
+        }
+        if (std::strcmp(key, "isDefault") == 0){
+            lua_pushcfunction(L, &luaConsoleVariableIsDefault);
+            return 1;
+        }
+        const bool wantsDefault = std::strcmp(key, "default") == 0;
+        if (!wantsDefault && std::strcmp(key, "value") != 0){
+            lua_pushnil(L);
+            return 1;
+        }
+        {
+            const std::string name = stackString(L, -1);
+            pushVariableValue(L, wantsDefault ? console::variableDefault(name) : console::variable(name));
+        }
+        return 1;
+    }
+
+    // handle.value = x: DebugOverlay.setVariable (a refused value raises with the console's reason)
+    CORE_LUA_OUT_OF_LINE int setVariableFromLua(lua_State* L, int nameIndex, int valueIndex){
+        std::string text;
+        if (!luaVariableText(L, valueIndex, text)){
+            lua_pushliteral(L, "a console variable takes a number, a boolean, a string or a Vector3");
+            return ADD_COMMAND_RAISE;
+        }
+        const console::Result result = console::setVariable(stackString(L, nameIndex), text);
+        if (!result.ok()){
+            lua_pushlstring(L, result.error.data(), result.error.size());
+            return ADD_COMMAND_RAISE;
+        }
+        return 0;
+    }
+
+    int luaConsoleVariableNewIndex(lua_State* L){
+        pushVariableName(L);
+        const char* key = luaL_checkstring(L, 2);
+        if (std::strcmp(key, "value") != 0)
+            return luaL_error(L, "a console variable's handle sets only .value (got .%s)", key);
+        if (setVariableFromLua(L, lua_gettop(L), 3) == ADD_COMMAND_RAISE)
+            return lua_error(L);
+        return 0;
+    }
+
+    void pushVariableHandle(lua_State* L, const std::string& name){
+        lua_newuserdatauv(L, 0, 1);
+        lua_pushlstring(L, name.data(), name.size());
+        lua_setiuservalue(L, -2, 1);
+        if (luaL_newmetatable(L, consoleVariableMeta)){
+            lua_pushcfunction(L, &luaConsoleVariableIndex);
+            lua_setfield(L, -2, "__index");
+            lua_pushcfunction(L, &luaConsoleVariableNewIndex);
+            lua_setfield(L, -2, "__newindex");
+        }
+        lua_setmetatable(L, -2);
+    }
+
+    // onChanged(value, previous): a Lua error is logged; the value stays set
+    void callVariableChanged(const std::shared_ptr<LuaCommandFunction>& function, const std::string& name, const console::ArgValue& value,
+                             const console::ArgValue& previous){
+        lua_State* L = function->L;
+        if (!L || LuaBinding::getLuaState() != L || function->ref == LUA_NOREF)
+            return;
+        const int top = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, function->ref);
+        pushArgValue(L, value);
+        pushArgValue(L, previous);
+        if (LuaBinding::pcallWithTraceback(L, 2, 0) != LUA_OK)
+            Log::error("Lua Error: console variable '%s' onChanged: %s", name.c_str(), LuaBinding::getLuaStackErrorString(L, -1).c_str());
+        lua_settop(L, top);
+    }
+
+    // DebugOverlay.addVariable{name, type, default, min, max, choices, description, cheat, onChanged,
+    // owner}: the handle, or nil and the reason; ADD_COMMAND_RAISE for a malformed table
+    CORE_LUA_OUT_OF_LINE int addVariableImpl(lua_State* L){
+        if (!lua_istable(L, 1)){
+            lua_pushliteral(L, "DebugOverlay.addVariable takes a table {name, type, default, min, max, choices, description, cheat, onChanged, owner}");
+            return ADD_COMMAND_RAISE;
+        }
+        console::VariableSpec spec;
+        bool wrong = false;
+        std::string problem;
+        spec.name = fieldText(L, 1, "name", wrong);
+        spec.description = fieldText(L, 1, "description", wrong);
+        const std::string type = fieldText(L, 1, "type", wrong);
+        if (wrong)
+            problem = "DebugOverlay.addVariable: name, type and description are strings";
+        else if (!type.empty() && !console::parseType(type, spec.type))
+            problem = "DebugOverlay.addVariable: type '" + type + "' is not string, int, float, bool, enum or vector3";
+        if (problem.empty() && coreRawField(L, 1, "default") != LUA_TNIL && !luaVariableText(L, -1, spec.defaultValue))
+            problem = "DebugOverlay.addVariable: default is a number, a boolean, a string or a Vector3";
+        lua_pop(L, 1);
+        if (problem.empty()){
+            if (coreRawField(L, 1, "min") == LUA_TNUMBER) spec.min = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            if (coreRawField(L, 1, "max") == LUA_TNUMBER) spec.max = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            if (coreRawField(L, 1, "cheat") != LUA_TNIL) spec.cheat = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            if (!fieldStrings(L, 1, "choices", spec.choices))
+                problem = "DebugOverlay.addVariable: choices is a list of strings";
+        }
+        if (type.empty() && problem.empty()){
+            // the type the default says (a number: float)
+            const int defaultType = coreRawField(L, 1, "default");
+            spec.type = defaultType == LUA_TBOOLEAN ? console::ArgType::Bool : defaultType == LUA_TSTRING ? console::ArgType::String
+                      : defaultType == LUA_TUSERDATA ? console::ArgType::Vector3 : !spec.choices.empty() ? console::ArgType::Enum : console::ArgType::Float;
+            lua_pop(L, 1);
+        }
+        std::shared_ptr<LuaCommandFunction> changed;
+        if (problem.empty()){
+            const int changedType = coreRawField(L, 1, "onChanged");
+            if (changedType == LUA_TFUNCTION){
+                changed = std::make_shared<LuaCommandFunction>();
+                changed->L = L;
+                changed->ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            }else{
+                lua_pop(L, 1);
+                if (changedType != LUA_TNIL)
+                    problem = "DebugOverlay.addVariable: onChanged must be a function(value, previous)";
+            }
+        }
+        const void* owner = nullptr;
+        if (problem.empty()){
+            const int ownerType = coreRawField(L, 1, "owner");
+            if (ownerType == LUA_TTABLE)
+                owner = lua_topointer(L, -1);
+            lua_pop(L, 1);
+            if (ownerType != LUA_TNIL && ownerType != LUA_TTABLE)
+                problem = "DebugOverlay.addVariable: owner must be a script table";
+        }
+        if (!problem.empty()){
+            lua_pushlstring(L, problem.data(), problem.size());
+            return ADD_COMMAND_RAISE;
+        }
+        if (!owner)
+            owner = callerSelf(L);
+        const std::string name = spec.name;
+        if (changed){
+            spec.onChanged = [changed, name](const console::ArgValue& value, const console::ArgValue& previous){
+                callVariableChanged(changed, name, value, previous);
+            };
+        }
+        // without an owner a Lua variable still goes with the Lua state (Play stop, quit)
+        spec.ownerTag = owner ? "_" + std::to_string(reinterpret_cast<std::uintptr_t>(owner)) + "_" : std::string("lua");
+        std::string refusal;
+        const bool added = console::addVariable(std::move(spec), &refusal);
+        if (!added){
+            lua_pushnil(L);
+            lua_pushlstring(L, refusal.data(), refusal.size());
+            return 2;
+        }
+        if (owner)
+            SubscriptionOwnerIndex::add(ownerKeyOf(owner), debugCommandOwners(), ownerKeyOf(owner));
+        pushVariableHandle(L, name);
+        return 1;
+    }
+
+    int luaDebugOverlayAddVariable(lua_State* L){
+        const int results = addVariableImpl(L);
+        if (results == ADD_COMMAND_RAISE)
+            return lua_error(L);
+        return results;
+    }
+
+    // DebugOverlay.getVariable(name): the value, nil when no such variable
+    int luaDebugOverlayGetVariable(lua_State* L){
+        luaL_checkstring(L, 1);
+        {
+            const std::string name = stackString(L, 1);
+            pushVariableValue(L, console::variable(name));
+        }
+        return 1;
+    }
+
+    // DebugOverlay.setVariable(name, value): the result table (the game's own call: silent, not gated)
+    CORE_LUA_OUT_OF_LINE int setVariableImpl(lua_State* L){
+        std::string text;
+        if (!luaVariableText(L, 2, text)){
+            lua_pushliteral(L, "DebugOverlay.setVariable: the value is a number, a boolean, a string or a Vector3");
+            return ADD_COMMAND_RAISE;
+        }
+        const console::Result result = console::setVariable(stackString(L, 1), text);
+        pushConsoleResult(L, result);
+        return 1;
+    }
+
+    int luaDebugOverlaySetVariable(lua_State* L){
+        luaL_checkstring(L, 1);
+        const int results = setVariableImpl(L);
+        if (results == ADD_COMMAND_RAISE)
+            return lua_error(L);
+        return results;
+    }
+
+    // DebugOverlay.removeVariable(name): true when a variable went
+    int luaDebugOverlayRemoveVariable(lua_State* L){
+        luaL_checkstring(L, 1);
+        bool removed = false;
+        {
+            // names are lower case (the console's lookups fold the case; remove matches exactly)
+            std::string name = stackString(L, 1);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+            if (console::variable(name)){
+                console::remove(name);
+                removed = !console::variable(name);
+            }
+        }
+        lua_pushboolean(L, removed);
+        return 1;
+    }
+
+    // DebugOverlay.getVariables(): help's entries of the variables, by name
+    int luaDebugOverlayGetVariables(lua_State* L){
+        {
+            nlohmann::json list = nlohmann::json::array();
+            for (const console::CommandSpec* spec : console::variables())
+                list.push_back(console::describe(*spec));
+            LuaJson::push(L, list);
+        }
+        return 1;
+    }
+
+    // DebugOverlay.differences(): {name, value, default, cheat} of each variable off its default
+    int luaDebugOverlayDifferences(lua_State* L){
+        {
+            nlohmann::json list = nlohmann::json::array();
+            for (const console::CommandSpec* spec : console::variables()){
+                const nlohmann::json entry = console::describe(*spec);
+                const nlohmann::json& variable = entry["variable"];
+                if (variable["value"] != variable["default"])
+                    list.push_back({{"name", spec->name}, {"value", variable["value"]}, {"default", variable["default"]}, {"cheat", spec->cheat}});
+            }
+            LuaJson::push(L, list);
+        }
+        return 1;
+    }
+
     // DebugOverlay.getCommands(): {name, description, usage, aliases, cheat, builtIn, args} each, by name
     int luaDebugOverlayGetCommands(lua_State* L){
         {
@@ -2168,6 +2527,242 @@ namespace {
         return 1;
     }
 
+    // A Scene Lua keeps (engine/libs/luabridge3/PATCHES.md, change 12): stale once unloaded
+    // (ScriptRuntime::unloadScenes, after its onDestroy calls), as a GameObject handle is
+    const luabridge::detail::PointerTokenKind sceneTokenKind = {
+        [](const void* scene) { return static_cast<const Scene*>(scene)->getUnloadCount(); },
+        "Scene no longer exists: it was unloaded (a Scene kept across a scene load); test scene.exists first",
+        "Scene no longer exists: it was deleted (a Scene kept across a scene load); test scene.exists first",
+        "a Scene that was unloaded (kept across a scene load; test scene.exists first)",
+        "a Scene that was deleted (kept across a scene load; test scene.exists first)",
+    };
+
+    // scene.exists: false for a Scene kept past its unload or deletion, read from its token alone
+    int luaSceneExists(lua_State* L){
+        lua_pushboolean(L, luabridge::detail::Userdata::pointerState(L, 1) == luabridge::detail::PointerState::Live);
+        return 1;
+    }
+
+}
+
+void jasperengine::luabridgePointerToken(const Scene* scene, luabridge::detail::PointerToken& token){
+    token.life = scene->getLifetime();
+    token.kind = &sceneTokenKind;
+    token.stamp = scene->getUnloadCount();
+}
+
+// an EntityRegistry pushed as itself carries no token: only its members' check on a Scene
+void jasperengine::luabridgePointerToken(const EntityRegistry*, luabridge::detail::PointerToken&){
+}
+
+namespace {
+    // Texture pixel calls (docs/specs/texture-pixel-writes.md). Arguments are checked before any
+    // C++ object with a destructor exists (luaL_check* raise); the work runs in helpers that copy
+    // their error into a fixed buffer, raised once they returned (Lua is built as C: luaL_error
+    // longjmps past destructors)
+    using TexturePixelErrorText = char[768];
+
+    void texturePixelError(TexturePixelErrorText& error, const char* function, const std::string& reason){
+        std::snprintf(error, sizeof(TexturePixelErrorText), "Texture:%s: %s", function, reason.c_str());
+    }
+
+    Texture* texturePixelSelf(lua_State* L, const char* function){
+        auto self = luabridge::get<Texture*>(L, 1);
+        if (!self || !*self)
+            luaL_error(L, "Texture:%s: call it with ':' on a Texture", function);
+        return *self;
+    }
+
+    // a Vector4 at `index`, or r, g, b [, a] numbers from there (alpha 1)
+    Vector4 texturePixelColor(lua_State* L, int index, const char* function){
+        if (lua_type(L, index) == LUA_TNUMBER){
+            return Vector4((float)luaL_checknumber(L, index), (float)luaL_checknumber(L, index + 1),
+                           (float)luaL_checknumber(L, index + 2), (float)luaL_optnumber(L, index + 3, 1.0));
+        }
+        if (!luabridge::isInstance<Vector4>(L, index))
+            luaL_error(L, "Texture:%s: the colour is a Vector4 or r, g, b [, a] numbers", function);
+        return luabridge::Stack<Vector4>::get(L, index).value();
+    }
+
+    // reused between calls: a bulk call allocates nothing once they have grown
+    std::vector<float>& texturePixelValues(){
+        static thread_local std::vector<float> values;
+        return values;
+    }
+
+    bool texturePixelCreateRun(lua_State* L, int width, int height, const char* id, TexturePixelErrorText& error){
+        Texture texture;
+        std::string reason;
+        if (!texture.createPixels(width, height, id ? id : "", &reason)){
+            std::snprintf(error, sizeof(TexturePixelErrorText), "Texture.create: %s", reason.c_str());
+            return false;
+        }
+        if (!luabridge::push(L, texture)){
+            std::snprintf(error, sizeof(TexturePixelErrorText), "Texture.create: the texture could not be handed to Lua");
+            return false;
+        }
+        return true;
+    }
+
+    // Texture.create(width, height [, id]) -> Texture
+    int texturePixelCreate(lua_State* L){
+        const int width = (int)luaL_checkinteger(L, 1);
+        const int height = (int)luaL_checkinteger(L, 2);
+        const char* id = luaL_optstring(L, 3, nullptr);
+        TexturePixelErrorText error;
+        if (!texturePixelCreateRun(L, width, height, id, error))
+            return luaL_error(L, "%s", error);
+        return 1;
+    }
+
+    bool texturePixelSetRun(Texture* texture, int x, int y, const Vector4& color, TexturePixelErrorText& error){
+        std::string reason;
+        if (texture->setPixel(x, y, color, &reason))
+            return true;
+        texturePixelError(error, "setPixel", reason);
+        return false;
+    }
+
+    // texture:setPixel(x, y, color) or (x, y, r, g, b [, a])
+    int texturePixelSet(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "setPixel");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        const Vector4 color = texturePixelColor(L, 4, "setPixel");
+        TexturePixelErrorText error;
+        if (!texturePixelSetRun(texture, x, y, color, error))
+            return luaL_error(L, "%s", error);
+        return 0;
+    }
+
+    bool texturePixelGetRun(Texture* texture, int x, int y, Vector4& color, const char* function, TexturePixelErrorText& error){
+        std::string reason;
+        if (texture->getPixel(x, y, color, &reason))
+            return true;
+        texturePixelError(error, function, reason);
+        return false;
+    }
+
+    // texture:getPixel(x, y) -> Vector4
+    int texturePixelGet(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "getPixel");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        Vector4 color;
+        TexturePixelErrorText error;
+        if (!texturePixelGetRun(texture, x, y, color, "getPixel", error))
+            return luaL_error(L, "%s", error);
+        if (!luabridge::push(L, color))
+            lua_pushnil(L);
+        return 1;
+    }
+
+    // texture:getPixelRGBA(x, y) -> r, g, b, a (no garbage)
+    int texturePixelGetRGBA(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "getPixelRGBA");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        Vector4 color;
+        TexturePixelErrorText error;
+        if (!texturePixelGetRun(texture, x, y, color, "getPixelRGBA", error))
+            return luaL_error(L, "%s", error);
+        lua_pushnumber(L, color.x);
+        lua_pushnumber(L, color.y);
+        lua_pushnumber(L, color.z);
+        lua_pushnumber(L, color.w);
+        return 4;
+    }
+
+    bool texturePixelSetManyRun(lua_State* L, Texture* texture, int x, int y, int width, int height, TexturePixelErrorText& error){
+        std::vector<float>& values = texturePixelValues();
+        const size_t count = (size_t)lua_rawlen(L, 6);
+        values.resize(count);
+        for (size_t i = 0; i < count; i++){
+            lua_rawgeti(L, 6, (lua_Integer)i + 1);
+            int isNumber = 0;
+            const lua_Number value = lua_tonumberx(L, -1, &isNumber);
+            lua_pop(L, 1);
+            if (!isNumber){
+                texturePixelError(error, "setPixels", "values[" + std::to_string(i + 1) + "] is not a number");
+                return false;
+            }
+            values[i] = (float)value;
+        }
+        std::string reason;
+        if (texture->setPixels(x, y, width, height, values, &reason))
+            return true;
+        texturePixelError(error, "setPixels", reason);
+        return false;
+    }
+
+    // texture:setPixels(x, y, w, h, values): r, g, b, a a texel, rows from the bottom up
+    int texturePixelSetMany(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "setPixels");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        const int width = (int)luaL_checkinteger(L, 4);
+        const int height = (int)luaL_checkinteger(L, 5);
+        luaL_checktype(L, 6, LUA_TTABLE);
+        TexturePixelErrorText error;
+        if (!texturePixelSetManyRun(L, texture, x, y, width, height, error))
+            return luaL_error(L, "%s", error);
+        return 0;
+    }
+
+    bool texturePixelGetManyRun(Texture* texture, int x, int y, int width, int height, TexturePixelErrorText& error){
+        std::string reason;
+        if (texture->getPixels(x, y, width, height, texturePixelValues(), &reason))
+            return true;
+        texturePixelError(error, "getPixels", reason);
+        return false;
+    }
+
+    // texture:getPixels(x, y, w, h [, out]) -> the values, in `out` when given
+    int texturePixelGetMany(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "getPixels");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        const int width = (int)luaL_checkinteger(L, 4);
+        const int height = (int)luaL_checkinteger(L, 5);
+        const bool out = !lua_isnoneornil(L, 6);
+        if (out)
+            luaL_checktype(L, 6, LUA_TTABLE);
+        TexturePixelErrorText error;
+        if (!texturePixelGetManyRun(texture, x, y, width, height, error))
+            return luaL_error(L, "%s", error);
+        const std::vector<float>& values = texturePixelValues();
+        if (out)
+            lua_pushvalue(L, 6);
+        else
+            lua_createtable(L, (int)values.size(), 0);
+        for (size_t i = 0; i < values.size(); i++){
+            lua_pushnumber(L, values[i]);
+            lua_rawseti(L, -2, (lua_Integer)i + 1);
+        }
+        return 1;
+    }
+
+    bool texturePixelFillRun(Texture* texture, int x, int y, int width, int height, const Vector4& color, TexturePixelErrorText& error){
+        std::string reason;
+        if (texture->fillRect(x, y, width, height, color, &reason))
+            return true;
+        texturePixelError(error, "fillRect", reason);
+        return false;
+    }
+
+    // texture:fillRect(x, y, w, h, color) or (x, y, w, h, r, g, b [, a]), clipped to the texture
+    int texturePixelFill(lua_State* L){
+        Texture* texture = texturePixelSelf(L, "fillRect");
+        const int x = (int)luaL_checkinteger(L, 2);
+        const int y = (int)luaL_checkinteger(L, 3);
+        const int width = (int)luaL_checkinteger(L, 4);
+        const int height = (int)luaL_checkinteger(L, 5);
+        const Vector4 color = texturePixelColor(L, 6, "fillRect");
+        TexturePixelErrorText error;
+        if (!texturePixelFillRun(texture, x, y, width, height, color, error))
+            return luaL_error(L, "%s", error);
+        return 0;
+    }
 }
 
 void LuaBinding::registerCoreClasses(lua_State *L){
@@ -2264,6 +2859,14 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticFunction("canvasToUI", &UIStatics::canvasToUI)
         .addStaticFunction("uiToCanvas", &UIStatics::uiToCanvas)
         .addStaticProperty("reducedMotion", &UISystem::isReducedMotion, &UISystem::setReducedMotion)
+        // Project Settings > UI > Default Font at runtime (#984; not saved): the TrueType/OpenType
+        // font of every Text that names none, "" the engine font
+        .addStaticProperty("defaultFont", +[]() -> std::string { return UISystem::getDefaultFont(); },
+                           +[](const std::string& path, lua_State* L) {
+            if (pixelart::isBitmapFontPath(path))
+                luaL_error(L, "UI.defaultFont: %s is a bitmap font; the default is a TrueType or OpenType font (name a bitmap font on each Text)", path.c_str());
+            UISystem::setDefaultFont(path);
+        })
         // ui-components: the scene's selection (Unity's EventSystem.currentSelectedGameObject):
         // a GameObject or nil
         .addStaticFunction("getSelected", +[](Scene* scene) -> std::optional<GameObject> {
@@ -2789,6 +3392,31 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addVariable("HIGH", LitQuality::HIGH)
         .endNamespace();
 
+    // Choose the screen space ambient occlusion algorithm with Scene.ssaoMethod.
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("SSAOMethod")
+        .addVariable("CLASSIC", SSAOMethod::CLASSIC)
+        .addVariable("CORTAO", SSAOMethod::CORTAO)
+        .endNamespace();
+
+    // CORTAO geometry samples per pixel for Scene.ssaoQuality.
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("SSAOQuality")
+        // 8 samples
+        .addVariable("LOW", SSAOQuality::LOW)
+        // 12 samples
+        .addVariable("MEDIUM", SSAOQuality::MEDIUM)
+        // 16 samples
+        .addVariable("HIGH", SSAOQuality::HIGH)
+        .endNamespace();
+
+    // How Scene.ssaoCombine merges screen, material and vertex occlusion.
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("SSAOCombine")
+        .addVariable("MULTIPLY", SSAOCombine::MULTIPLY)
+        .addVariable("MINIMUM", SSAOCombine::MINIMUM)
+        .endNamespace();
+
     // Environment Lighting > Source (Scene.ambientMode)
     luabridge::getGlobalNamespace(L)
         .beginNamespace("AmbientMode")
@@ -3071,6 +3699,10 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticFunction("getPendingShaderCount", &ShaderPool::getPendingShaderCount)
         .addStaticFunction("getPendingPipelineCount", &ShaderPool::getPendingPipelineCount)
         .addStaticFunction("isGpuCreationIdle", &ShaderPool::isGpuCreationIdle)
+        .addStaticFunction("getCreatedShaderCount", &ShaderPool::getCreatedShaderCount)
+        .addStaticFunction("getShaderCreationTotal", &ShaderPool::getShaderCreationTotal)
+        .addStaticFunction("getCachedShaderCount", &ShaderPool::getCachedShaderCount)
+        .addStaticFunction("clearShaderCache", &ShaderPool::clearShaderCache)
         .addStaticFunction("isRuntimeCompilationSupported", &ShaderPool::isRuntimeCompilationSupported)
         .addStaticProperty("runtimeCompilation", &ShaderPool::isRuntimeCompilationEnabled, &ShaderPool::setRuntimeCompilationEnabled)
         .addStaticProperty("asyncCompilation", &ShaderPool::isAsyncCompilation, &ShaderPool::setAsyncCompilation)
@@ -3250,7 +3882,9 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticProperty("maxDeltatime", &Engine::getMaxDeltatime, &Engine::setMaxDeltatime)
         .addStaticProperty("systemTime", &Engine::getSystemTime)
         .addStaticProperty("timeScale", &Engine::getTimeScale, &Engine::setTimeScale)
-        .addStaticProperty("fixedDeltatime", &Engine::getFixedDeltatime, &Engine::setFixedDeltatime)
+        // the capture frame time (Time.captureDeltaTime), 0 in a game: NOT the fixed step (Time.fixedDeltaTime).
+        // A read warns once per Play
+        .addStaticProperty("fixedDeltatime", &Engine::getScriptFixedDeltatime, &Engine::setFixedDeltatime)
         .addStaticProperty("gameTime", &Engine::getGameTime)
         // a shipped game run with --headless, and the end of a run with its exit code (S30 R19)
         .addStaticFunction("isHeadless", &Engine::isHeadless)
@@ -3852,7 +4486,9 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addFunction("setPath", &Texture::setPath)
         .addFunction("setData", &Texture::setData)
         .addFunction("setId", &Texture::setId)
+        // one face by index: 0 +X (right), 1 -X (left), 2 +Y (up), 3 -Y (down), 4 +Z (front), 5 -Z (back)
         .addFunction("setCubePath", &Texture::setCubePath)
+        // six faces in the order front (+Z), back (-Z), left (-X), right (+X), up (+Y), down (-Y)
         .addFunction("setCubePaths", &Texture::setCubePaths)
         .addFunction("setFramebuffer", &Texture::setFramebuffer)
         .addFunction("load", &Texture::load)
@@ -3894,6 +4530,17 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addProperty("wrapV", &Texture::getWrapV, &Texture::setWrapV)
         .addProperty("svgScale", &Texture::getSvgScale, &Texture::setSvgScale)
         .addProperty("alphaBorder", &Texture::getAlphaBorder, &Texture::setAlphaBorder)
+        // pixel writes (docs/specs/texture-pixel-writes.md)
+        .addStaticFunction("create", &texturePixelCreate)
+        .addFunction("setPixel", &texturePixelSet)
+        .addFunction("getPixel", &texturePixelGet)
+        .addFunction("getPixelRGBA", &texturePixelGetRGBA)
+        .addFunction("setPixels", &texturePixelSetMany)
+        .addFunction("getPixels", &texturePixelGetMany)
+        .addFunction("fillRect", &texturePixelFill)
+        .addFunction("apply", &Texture::apply)
+        // (a getter takes a const Texture; asking may load a file texture's pixels)
+        .addProperty("writable", +[](const Texture* self) -> bool { return const_cast<Texture*>(self)->isWritable(); })
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -4001,7 +4648,8 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addFunction("setShaderTexture", +[](MaterialPass* self, const std::string& name, const std::string& path) {
             ShaderLibraryValues::setTexture(self->shaderTextures, name, path);
         })
-        // a cube map (a @texture ... cube uniform): one image of the six faces, or six images
+        // a cube map (a @texture ... cube uniform): one image of the six faces, or six images in the
+        // order front (+Z), back (-Z), left (-X), right (+X), up (+Y), down (-Y)
         .addFunction("setShaderCubeTexture",
             luabridge::overload<MaterialPass*, const std::string&, const std::string&>(+[](MaterialPass* self, const std::string& name, const std::string& path) {
                 ShaderLibraryValues::setCubeTexture(self->shaderTextures, name, path);
@@ -4185,7 +4833,8 @@ void LuaBinding::registerCoreClasses(lua_State *L){
             luabridge::overload<Material*, const std::string&, const Texture&>(+[](Material* self, const std::string& name, const Texture& texture) {
                 ShaderLibraryValues::setTexture(self->shaderTextures, name, texture);
             }))
-        // a cube map (a @texture ... cube uniform): one image of the six faces, or six images
+        // a cube map (a @texture ... cube uniform): one image of the six faces, or six images in the
+        // order front (+Z), back (-Z), left (-X), right (+X), up (+Y), down (-Y)
         .addFunction("setShaderCubeTexture",
             luabridge::overload<Material*, const std::string&, const std::string&>(+[](Material* self, const std::string& name, const std::string& path) {
                 ShaderLibraryValues::setCubeTexture(self->shaderTextures, name, path);
@@ -4291,6 +4940,7 @@ void LuaBinding::registerCoreClasses(lua_State *L){
     luabridge::getGlobalNamespace(L)
         .deriveClass<Scene, EntityRegistry>("Scene")
         .addConstructor <void (*) (void), void (*) (EntityPool)> ()
+        .addProperty("exists", &luaSceneExists)
         .addFunction("load", &Scene::load)
         .addFunction("destroy", &Scene::destroy)
         .addFunction("draw", &Scene::draw)
@@ -4380,9 +5030,27 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addProperty("physics3DSleepThreshold", &Scene::getPhysics3DSleepThreshold, &Scene::setPhysics3DSleepThreshold)
         .addProperty("physics3DSpeculativeDistance", &Scene::getPhysics3DSpeculativeDistance, &Scene::setPhysics3DSpeculativeDistance)
         .addProperty("physics3DCollisionSteps", &Scene::getPhysics3DCollisionSteps, &Scene::setPhysics3DCollisionSteps)
+        // Request screen space ambient occlusion. The device tier can disable it.
         .addProperty("ssaoEnabled", &Scene::isSSAOEnabled, &Scene::setSSAOEnabled)
+        // Screen space method. Defaults to SSAOMethod.CLASSIC. Set ssaoEnabled separately.
+        .addProperty("ssaoMethod", &Scene::getSSAOMethod, &Scene::setSSAOMethod)
+        // Requested CORTAO quality. Defaults to SSAOQuality.MEDIUM. The device tier can cap it.
+        .addProperty("ssaoQuality", &Scene::getSSAOQuality, &Scene::setSSAOQuality)
+        // Multiply visibility by default. SSAOCombine.MINIMUM keeps the darkest of overlapping AO sources.
+        .addProperty("ssaoCombine", &Scene::getSSAOCombine, &Scene::setSSAOCombine)
+        // Use CORTAO bent normals for directional ambient lighting.
+        .addProperty("ssaoBentNormals", &Scene::isSSAOBentNormals, &Scene::setSSAOBentNormals)
+        // Accumulate CORTAO across frames to reduce noise.
+        .addProperty("ssaoTemporal", &Scene::isSSAOTemporal, &Scene::setSSAOTemporal)
+        // Evaluate CORTAO at half width and height.
+        .addProperty("ssaoHalfResolution", &Scene::isSSAOHalfResolution, &Scene::setSSAOHalfResolution)
+        // Sample coarser depth levels for distant CORTAO taps.
+        .addProperty("ssaoDepthPyramid", &Scene::isSSAODepthPyramid, &Scene::setSSAODepthPyramid)
+        // Occlusion radius in world units for either method.
         .addProperty("ssaoRadius", &Scene::getSSAORadius, &Scene::setSSAORadius)
+        // Strength of the screen space occlusion for either method.
         .addProperty("ssaoIntensity", &Scene::getSSAOIntensity, &Scene::setSSAOIntensity)
+        // Classic only. Switching to CORTAO preserves this setting.
         .addProperty("ssaoBias", &Scene::getSSAOBias, &Scene::setSSAOBias)
         .addProperty("meshLodEnabled", &Scene::isMeshLodEnabled, &Scene::setMeshLodEnabled)
         .addProperty("meshLodThreshold", &Scene::getMeshLodThreshold, &Scene::setMeshLodThreshold)
@@ -4428,6 +5096,15 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addProperty("waterWakeFade", &Scene::getWaterWakeFade, &Scene::setWaterWakeFade)
         // a copy (edit it and assign it back, which applies it)
         .addProperty("postProcessing", [] (const Scene* self) { return PostProcessingSettings(self->getPostProcessing()); }, &Scene::setPostProcessing)
+        // read-only: what the renderer's last resolve gave the passes (the Post-processing Volumes
+        // at the main camera), the scene's own settings when none ran (a copy; scene-rendering-controls R13)
+        .addProperty("resolvedPostProcessing", [] (const Scene* self) {
+            std::shared_ptr<RenderSystem> render = const_cast<Scene*>(self)->findSystem<RenderSystem>();
+            if (const PostProcessingResolve* resolve = render ? render->getPostProcessingResolve() : nullptr)
+                return PostProcessingSettings(resolve->resolved);
+            return PostProcessingSettings(self->getPostProcessing());
+        })
+        // Preview filtered visibility on Lit surfaces. The scene file omits this preview.
         .addProperty("ssaoDebug", &Scene::isSSAODebug, &Scene::setSSAODebug)
         .addProperty("ssrEnabled", &Scene::isSSREnabled, &Scene::setSSREnabled)
         .addProperty("ssrMaxDistance", &Scene::getSSRMaxDistance, &Scene::setSSRMaxDistance)
@@ -4630,6 +5307,10 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticFunction("toggleConsole", &DebugOverlay::toggleConsole)
         .addStaticProperty("consoleVisible", &DebugOverlay::isConsoleVisible)
         .addStaticProperty("statsMode", &DebugOverlay::getStatsMode, static_cast<lua_CFunction>(&luaDebugOverlaySetStatsMode))
+        // the console's tab: "console" or "variables"
+        .addStaticProperty("consoleTab", [] () -> std::string {
+                               return DebugOverlay::getConsoleTab() == DebugOverlay::ConsoleTab::Variables ? "variables" : "console";
+                           }, static_cast<lua_CFunction>(&luaDebugOverlaySetConsoleTab))
         .addStaticProperty("STATS_OFF", [] () -> int { return (int)DebugOverlaySettings::Stats::Off; })
         .addStaticProperty("STATS_FPS", [] () -> int { return (int)DebugOverlaySettings::Stats::Fps; })
         .addStaticProperty("STATS_FULL", [] () -> int { return (int)DebugOverlaySettings::Stats::Full; })
@@ -4639,6 +5320,13 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticFunction("executeCommand", &luaDebugOverlayExecuteCommand)
         .addStaticFunction("completeCommand", &luaDebugOverlayCompleteCommand)
         .addStaticFunction("getCommands", &luaDebugOverlayGetCommands)
+        // console variables: typed runtime values the console reads and sets by name, never saved
+        .addStaticFunction("addVariable", &luaDebugOverlayAddVariable)
+        .addStaticFunction("getVariable", &luaDebugOverlayGetVariable)
+        .addStaticFunction("setVariable", &luaDebugOverlaySetVariable)
+        .addStaticFunction("removeVariable", &luaDebugOverlayRemoveVariable)
+        .addStaticFunction("getVariables", &luaDebugOverlayGetVariables)
+        .addStaticFunction("differences", &luaDebugOverlayDifferences)
         // Project Settings > Debug > Console Commands: the command field, agents and --command
         // (a game may turn them on after a secret code)
         .addStaticProperty("commandsEnabled", [] () -> bool { return console::commandsEnabled(); },
@@ -4882,6 +5570,14 @@ void LuaBinding::registerCoreClasses(lua_State *L){
             if (name.empty()) return std::nullopt;
             return name;
         })
+        // what the user's keyboard prints on a key, by name or code: getKeyLabel("w") is "Z" on a French one
+        .addStaticFunction("getKeyLabel",
+            +[](int key) { return Input::getKeyLabel(key); },
+            +[](const std::string& name) -> std::optional<std::string> {
+                InputControl control;
+                if (!luaInputControl(name, control) || control.device != InputDevice::Key) return std::nullopt;
+                return Input::getKeyLabel(control.code);
+            })
         .addStaticFunction("getMouseDelta", &Input::getMouseDelta)
         .addStaticFunction("getMouseScrollDelta", &Input::getMouseScrollDelta)
         // the same as properties (Unity): canvas px this frame, y down; wheel steps (y up)
@@ -4975,6 +5671,17 @@ void LuaBinding::registerCoreClasses(lua_State *L){
         .addStaticFunction("findTouchIndex", &Input::findTouchIndex)
         // Unity's Input.deviceOrientation (platform services)
         .addStaticProperty("deviceOrientation", &Input::getDeviceOrientation)
+        // Unity's Input.acceleration: Vector3 in g (x right, y up, z toward you; face up (0, 0, -1)),
+        // turned with the screen while compensateSensors. The first read starts the sensor and
+        // reads (0, 0, 0) until its first sample: calibrate once accelerationEventCount > 0.
+        // (0, 0, 0) where hasAccelerometer is false
+        .addStaticProperty("acceleration", +[]() { return Input::getAcceleration(); })
+        // accelerometer samples this frame (starts the sensor as acceleration does)
+        .addStaticProperty("accelerationEventCount", +[]() { return Input::getAccelerationEventCount(); })
+        // the device has an accelerometer (false on desktops and the web until a sample comes)
+        .addStaticProperty("hasAccelerometer", +[]() { return Input::hasAccelerometer(); })
+        // Unity's Input.compensateSensors: acceleration turned with the screen orientation (default true)
+        .addStaticProperty("compensateSensors", &Input::getCompensateSensors, &Input::setCompensateSensors)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
@@ -5140,6 +5847,9 @@ void LuaBinding::registerCoreClasses(lua_State *L){
             [] () { return Screen::getAutorotate(ScreenOrientation::LandscapeRight); },
             [] (bool allowed) { Screen::setAutorotate(ScreenOrientation::LandscapeRight, allowed); })
         .addStaticProperty("sleepTimeout", &Screen::getSleepTimeout, &Screen::setSleepTimeout)
+        // Unity's Screen.width / height: the view's pixels, read now (the canvas is Engine.canvasWidth)
+        .addStaticProperty("width", &Screen::getWidth)
+        .addStaticProperty("height", &Screen::getHeight)
         .addStaticProperty("dpi", &Screen::getDpi)
         .addStaticProperty("refreshRate", &Screen::getRefreshRate)
         .addStaticProperty("safeArea", &Screen::getSafeArea)

@@ -51,6 +51,8 @@ check python3 tools/check-pollers.py --self-test
 check python3 tools/check-pollers.py
 check python3 tools/check_event_clears.py --self-test
 check python3 tools/check_event_clears.py
+check python3 tools/check_job_names.py --self-test
+check python3 tools/check_job_names.py
 check python3 tools/check_text_encoding.py --self-test
 check python3 tools/check_text_encoding.py
 check python3 tools/check_unity_scope.py --self-test
@@ -59,24 +61,33 @@ check python3 tools/unity_wrap.py --self-test
 check cmake -P tools/tests/check_toolchain_floor.cmake
 check cmake -P tools/tests/cxx-standard-check/run.cmake
 check cmake -P tools/tests/enginelib-fingerprint/run.cmake
+check cmake -P tools/tests/embedded-file-list/run.cmake
+check cmake -P tools/tests/box2d-simd/run.cmake
 # data safety (docs/data-safety.md)
 check python3 tools/check_raw_writes.py --self-test
 check python3 tools/check_raw_writes.py
+# content reads go through the read interface a mounted bundle stands behind (content bundles R26)
+check python3 tools/check_content_reads.py --self-test
+check python3 tools/check_content_reads.py
 check python3 tools/check_stream_keys.py
 # editor keys live in the command catalog
 check python3 tools/ci/check-hardcoded-shortcuts.py --self-test
 check python3 tools/ci/check-hardcoded-shortcuts.py
+# release binaries have no symbols (docs/specs/content-bundles.md R60): the check the player and package
+# lanes run on what they build, against its fixtures and the Android version script
+check python3 -I tools/ci/check_stripped.py --self-test
 # contributor docs, notices, the MCP CI suite's classification, the Xcode project's sources
 check python3 tools/check_agent_docs.py
 check python3 tools/ci/check-notices.py
 check python3 tools/ci/check-mcp-ci-suite.py
-for sync in tools/xcode_sync_*.py; do
+for sync in tools/xcode_sync_*.py tools/*/xcode_sync_*.py; do
     check python3 "$sync" --check
 done
 
 # the tooling's own tests (python3 -I, as tools/check-changed runs them)
 check python3 -I tools/test_check_changed.py
 check python3 -I tools/test_check_fanout.py
+check python3 -I tools/test_jpak.py
 check python3 -I tools/test_xcode_sync_sources.py
 check python3 -I tools/mcp/test_shard.py
 check python3 -I tools/mcp/test_build_cache.py

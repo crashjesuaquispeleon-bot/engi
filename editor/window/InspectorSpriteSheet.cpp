@@ -8,6 +8,9 @@
 // with Convert to Sprite Sheet.
 
 #include "InspectorWindow.h"
+#include "util/TextFit.h"
+#include "InspectorNotes.h"
+#include "InspectorRows.h"
 
 #include "Backend.h"
 #include "Out.h"
@@ -31,6 +34,7 @@
 #include "util/UIProbe.h"
 
 #include "imgui.h"
+#include "util/AssetDatabase.h"
 
 #include <algorithm>
 #include <cctype>
@@ -79,12 +83,13 @@ void editor::InspectorWindow::drawSheetFramePicker(ComponentType cpType, ScenePr
     };
 
     beginTable(cpType, getLabelSize("Frame"), "sheet_sprite");
-    propertyHeader("Frame");
+    propertyHeader("Frame", -1, false, false, false, 13.0f * ImGui::GetFontSize());
     frameImage(sheet.frames[static_cast<size_t>(current)], ImGui::GetFrameHeight());
     ImGui::SameLine();
     const std::string label = std::to_string(current) + ": " + sheet.frames[static_cast<size_t>(current)].name;
-    ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() * 3.0f);
-    if (ImGui::BeginCombo("##sheet_frame", label.c_str(), ImGuiComboFlags_HeightLarge)) {
+    ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() * 2.5f);
+    const std::string shownLabel = textfit::line(label, ImGui::CalcItemWidth() - ImGui::GetFrameHeight() - 2.0f * ImGui::GetStyle().FramePadding.x);
+    if (inspectorrow::beginCombo("##sheet_frame", shownLabel, ImGuiComboFlags_HeightLarge)) {
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::InputTextWithHint("##frame_search", "Search frames", sheetFrameSearch, sizeof(sheetFrameSearch));
@@ -112,42 +117,49 @@ void editor::InspectorWindow::drawSheetFramePicker(ComponentType cpType, ScenePr
         ImGui::EndCombo();
     }
     UIProbe::item("inspector.sprite.framePicker");
+    ImGui::SetItemTooltip("%s", label.c_str());
     ImGui::SameLine();
     int index = current;
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::InputInt("##frame_index", &index, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue) && index >= 0 && index < count && index != current) pick(index);
+    ImGui::SetItemTooltip("Go to a frame by its number");
     endTable();
 
     // Sliced needs a border
     if (sprite.drawMode == SpriteDrawMode::SLICED && !spriteFrameHasBorder(sheet.frames[static_cast<size_t>(current)])) {
-        ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION " Frame \"%s\" has no border: it draws Simple",
+        editor::inspectornotes::colored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION " Frame \"%s\" has no border: it draws Simple",
                            sheet.frames[static_cast<size_t>(current)].name.c_str());
         ImGui::SetItemTooltip("Give the frame a border in the texture's Slicer (or a 9-patch slice in Aseprite)");
         UIProbe::item("inspector.sprite.slicedWarning");
     }
 }
 
-void editor::InspectorWindow::drawSpriteNativeSize(ComponentType cpType, SceneProject* sceneProject, Entity entity) {
-    const SpriteComponent& sprite = sceneProject->scene->getComponent<SpriteComponent>(entity);
-    bool native = sprite.width == 0 && sprite.height == 0;
+void editor::InspectorWindow::drawSpriteNativeSize(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities) {
+    // #1006: Unity's Simple sprite (width and height 0, each texture and frame at its own size)
+    bool native = !entities.empty();
+    for (Entity entity : entities) native = native && sceneProject->scene->getComponent<SpriteComponent>(entity).isNativeSize();
     beginTable(cpType, getLabelSize("Texture Scale"), "sprite_native_size");
     propertyHeader("Native Size");
     if (ImGui::Checkbox("##native_size", &native)) {
-        unsigned int w = 0, h = 0;
-        if (!native && sprite.sheetData && !sprite.sheetData->frames.empty()) {
-            const SpriteFrame& f = sprite.sheetData->frames[static_cast<size_t>(std::clamp(sprite.frame, 0, sprite.sheetData->frameCount() - 1))];
-            w = static_cast<unsigned int>(std::max(1.0f, f.sourceSize.x));
-            h = static_cast<unsigned int>(std::max(1.0f, f.sourceSize.y));
-        } else if (!native) {
-            w = h = 1;
-        }
         auto* multi = new MultiPropertyCmd();
-        multi->addPropertyCmd<unsigned int>(project, sceneProject->id, entity, cpType, "width", w);
-        multi->addPropertyCmd<unsigned int>(project, sceneProject->id, entity, cpType, "height", h);
+        for (Entity entity : entities) {
+            unsigned int w = 0, h = 0;
+            if (!native) {
+                // off: the size it draws at now, its own from here on
+                const Vector2 drawn = MeshSystem::spriteDrawnPixels(sceneProject->scene->getComponent<SpriteComponent>(entity),
+                                                                    sceneProject->scene->findComponent<MeshComponent>(entity));
+                w = std::max(1u, static_cast<unsigned int>(drawn.x));
+                h = std::max(1u, static_cast<unsigned int>(drawn.y));
+            }
+            multi->addPropertyCmd<unsigned int>(project, sceneProject->id, entity, cpType, "width", w);
+            multi->addPropertyCmd<unsigned int>(project, sceneProject->id, entity, cpType, "height", h);
+        }
         multi->setNoMerge();
         CommandHandle::get(sceneProject->id)->addCommand(multi);
     }
-    ImGui::SetItemTooltip("Width and Height 0: each frame at its own size (Sliced draws the sprite at Width x Height)");
+    UIProbe::item("inspector.sprite.nativeSize");
+    ImGui::SetItemTooltip("Width and Height 0: each texture and frame at its own size (Unity's Simple sprite; Sliced draws at Width x Height). "
+                          "Off keeps the size drawn now.");
     endTable();
 }
 
@@ -212,7 +224,7 @@ void editor::InspectorWindow::drawLegacyFramesHeader(ComponentType cpType, Scene
     (void)cpType;
     const SpriteComponent& sprite = sceneProject->scene->getComponent<SpriteComponent>(entity);
     separatorText("Inline Frames (legacy)");
-    ImGui::TextDisabled("%u frame(s) stored in this Sprite", sprite.numFramesRect);
+    editor::inspectornotes::dim("%u frame(s) stored in this Sprite", sprite.numFramesRect);
     ImGui::BeginDisabled(sprite.numFramesRect == 0);
     if (ImGui::Button(ICON_FA_ARROW_RIGHT_ARROW_LEFT " Convert to Sprite Sheet", ImVec2(-FLT_MIN, 0))) {
         sprite::LegacySprite legacy;
@@ -237,5 +249,5 @@ void editor::InspectorWindow::drawLegacyFramesHeader(ComponentType cpType, Scene
     UIProbe::item("inspector.sprite.convertToSheet");
     ImGui::SetItemTooltip("Moves these frames into the texture's Sprite Mode (Multiple, names and order kept); every sprite of the project "
                           "using the texture with the same frames converts too, one undo step");
-    if (!legacyConvertError.empty()) ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION " %s", legacyConvertError.c_str());
+    if (!legacyConvertError.empty()) editor::inspectornotes::colored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION " %s", legacyConvertError.c_str());
 }

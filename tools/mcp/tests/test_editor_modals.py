@@ -12,8 +12,8 @@ does not. test_sites_table_is_complete reads the sources, so a new modal must be
 
 from __future__ import annotations
 
-import asyncio
 import functools
+import json
 import re
 import shutil
 from pathlib import Path
@@ -43,13 +43,15 @@ SITES = {
     ("window/ReduceKeysDialog.cpp", "Reduce Keys###ReduceKeys"): "not driven: test_animation_quality_ui.py drives it (a clip with a rig); optimize_animation does the same for agents",
     ("window/dialog/ShaderForkDialog.cpp", "popupName"): "test_shader_fork",
     ("window/dialog/ExportWindowShipping.cpp", "Keystore Passwords##ExportKeystore"): "not driven: needs a signing keystore and the Android SDK",
+    ("window/dialog/ExportWindowShipping.cpp", "Certificate Password##ExportSigning"): "not driven: needs a Windows player runtime and a code-signing certificate",
     ("window/dialog/ExportWindowShipping.cpp", "Upload to Steam##PublishUpload"): "not driven: needs a release folder and SteamCMD",
+    ("window/dialog/BundlesPane.cpp", "Create Bundle Signing Key##CreateBundleKey"): "not driven: here; test_build_profiles' test_build_settings_bundles_pane answers it (refused inside the project, then the key is made)",
     ("window/dialog/ExportWindow.cpp", "Build Settings##ExportModal"): "test_em1_build_settings, test_export_completes",
     ("window/dialog/ExportWindow.cpp", "Directory Not Empty##ExportOverwrite"): "test_export_asks_before_overwriting",
     ("window/dialog/ExportWindow.cpp", "Add Shader##AddShaderModal"): "test_add_shader_nested",
     ("window/AudioMixerWindow.cpp", "Expose Parameter##AudioMixer"): "not driven: opens from a parameter's context menu in the Mixer window; edit_audio_mixer exposes for agents",
     ("window/AudioMixerWindow.cpp", "Delete Group##AudioMixer"): "not driven: from a group's context menu in the Mixer window; edit_audio_mixer removes for agents",
-    ("window/ProjectWindowSound.cpp", "Placeholder Sound"): "not driven: Assets > Create > Placeholder Sound... (S36) draws its own widgets; generate_sound makes the same clips for agents",
+    ("window/ProjectWindowSound.cpp", "Placeholder Sound"): "not driven: Assets > Create > Placeholder Sound... (S36): respond_dialog answers it; generate_sound makes the same clips for agents",
     ("window/ImporterFields.cpp", "Unapplied Import Settings##importer_prompt"): "not driven: the Model Import inspector asks it on leaving unapplied settings; set_model_import_settings applies them for agents",
     ("window/ProjectWindow.cpp", "Delete Confirmation"): "test_em2_delete_confirmation_no, test_em3_delete_confirmation_yes",
     ("window/ProjectWindow.cpp", "New Folder / Lua Script / C++ ... / HTML Document###ProjectNewItem"): "test_create_folder_prompt",
@@ -72,7 +74,6 @@ SITES = {
     ("window/PoseAnimationWindow.cpp", "Map Bones###PoseMapBones"): "not driven: needs a skinned model (test_pose_animation_window opens it)",
     ("window/CodeEditor.cpp", "Files Changed###FilesChanged"): "not driven: needs an unsaved buffer and an external change at once; code_editor resolves it for agents",
     ("htmlui/HtmlUiImportPanel.cpp", "Remove unused imports##htmlui"): "not driven: its button shows on a document with imports (network fixture); the HTML UI tools remove them for agents",
-    ("window/LoadingWindow.cpp", "Loading"): "not driven: Role::Progress, never reported (EditorModalTest); that it no longer closes a dialog: test_save_template_fields, EditorModalLoadingTest",
     ("window/AvatarWindow.cpp", "Unsaved Avatar###AvatarClose"): "not driven: needs a humanoid model with edits in the Avatar window",
     ("window/PoseAnimationWindowTemplates.cpp", "New Pose Animation from Template###PoseTemplateCreate"): "not driven: from a card of the Pose window's template panel, which needs a bound rig",
     ("window/PoseAnimationWindowTemplates.cpp", "Delete Template###PoseTemplateDelete"): "not driven: as above",
@@ -127,20 +128,25 @@ SITES = {
     ("window/TestRunnerWindow.cpp", "Create Test Script##TestRunner"): "not driven: the Test Runner window's Create menu opens it; an agent writes Tests/<name>.test.lua as a file",
     ("lighting/LightingWindow.cpp", "Clear Baked Data?##lighting"): "not driven: the Lighting window's Bake menu opens it when the scene has baked data; bake_lighting mode clear does the same for agents",
 }
-# InspectorWindow's error boxes share one shape: they open when a file picker's answer is refused
-INSPECTOR_BOXES = 11
+# The Inspector's error boxes open when a file picker's answer is refused.
+INSPECTOR_BOXES = {
+    "window/InspectorWindow.cpp": 5,
+    "window/InspectorWindowPropertyRow.cpp": 3,
+    "window/InspectorWindowComponents.cpp": 2,
+    "window/InspectorWindowRenderers.cpp": 1,
+}
 
 
 async def dialog(ed: Editor):
     return (await ed.call("editor_status")).get("dialog")
 
 
-async def wait_dialog(ed: Editor, title: str | None = None, seconds: float = 20.0):
-    for _ in range(int(seconds / 0.25)):
+async def wait_dialog(ed: Editor, title: str | None = None):
+    for _ in range(80):
         d = await dialog(ed)
         if d and (title is None or d.get("title") == title):
             return d
-        await asyncio.sleep(0.25)
+        await ui_input.frames(ed, 2)
     return None
 
 
@@ -205,7 +211,7 @@ async def test_sites_table_is_complete(ed: Editor):
     listed: dict[str, int] = {}
     for (rel, _title) in SITES:
         listed[rel] = listed.get(rel, 0) + 1
-    listed["window/InspectorWindow.cpp"] = INSPECTOR_BOXES
+    listed.update(INSPECTOR_BOXES)
     ed.check_eq(dict(sorted(found.items())), dict(sorted(listed.items())), "every modal site is in the table, with its count")
     # the spec's 71 sites, S36's Placeholder Sound and the Model Import prompt (73); the project
     # window's folder prompt and its three nested boxes became one name dialog (errors inline), and
@@ -219,8 +225,10 @@ async def test_sites_table_is_complete(ed: Editor):
     # Model and Bake to Texture, and the project test runner's Save Snapshot and Create Test Script: 99;
     # S103's Android SDK Licence and New Plugin Folder (#659, the latter an ImGui modal before): 101; S106's
     # Create Tilemap and Choose Tileset, and the Tile Rules window's four: 107; the Lighting window's Clear
-    # Baked Data? (an ImGui modal before, which the lint refused): 108
-    ed.check_eq(sum(found.values()), 108, "the 108 sites")
+    # Baked Data? (an ImGui modal before, which the lint refused): 108; the Loading progress, a status bar
+    # segment now (owner decision 2026-12-05): 107; Build Settings > Windows > Code Signing's Certificate
+    # Password: 108; the Bundles pane's Create Bundle Signing Key (content bundles R27): 109
+    ed.check_eq(sum(found.values()), 109, "the 109 sites")
     for site, how in SITES.items():
         if not how.startswith("not driven"):
             for name in how.split(", "):
@@ -280,6 +288,29 @@ async def test_focus_window_drives_preferences_under_itself(ed: Editor):
     ed.check(not r.is_error, f"close: {r.text[:300]}")
     await ed.call("find_ui_item", label="##frame pacer")
     ed.check_eq(await dialog(ed), None, "closed")
+
+
+@clean
+async def test_a_background_build_leaves_the_keys_where_they_are(ed: Editor):
+    """Owner decision 2026-12-05: assets preparing in the background show on the status bar, not as a
+    modal that took the keys (and focus_window said "Focused" meanwhile)"""
+    build = "ResourceProgress.%s(0x53690000 + 7%s)"
+    await ed.call("eval_lua", code=build % ("startBuild", ", ResourceType.Shader, 'modals_probe'"), allow_edit_mode=True)
+    try:
+        await ui_input.frames(ed, 4)
+        r = await ed.call("focus_window", window="console")
+        await ui_input.frames(ed)
+        focused = (await ed.call("editor_status"))["windows"]["focused"]
+        ed.check_eq(focused, "Console", f"the Console has the keys while an asset builds: {r}")
+        ed.check(r.get("focused", True) and "next" not in r, f"focus_window says what editor_status says: {r}")
+        # a real shortcut meanwhile: Ctrl+K opens Search All
+        helper = ui(ed)
+        await helper.key("ctrl+k")
+        palette = (await ed.call("editor_status"))["ui"]["search_palette"]
+        ed.check(palette["open"], f"Ctrl+K reached the editor while an asset builds: {palette}")
+        await helper.key("Escape")
+    finally:
+        await ed.call("eval_lua", code=build % ("completeBuild", ""), allow_edit_mode=True)
 
 
 @clean
@@ -461,7 +492,7 @@ async def test_export_completes(ed: Editor):
         message = (d or {}).get("message", "")
         if d and ("done" in message or "failed" in message):
             break
-        await asyncio.sleep(0.5)
+        await ui_input.frames(ed, 4)
     ed.check("done" in message, f"the export finished: {d}")
     await ed.call("respond_dialog", choice="ok")
     ed.check_eq(await dialog(ed), None, "Close closed it")
@@ -628,6 +659,43 @@ async def test_file_picker_from_a_command(ed: Editor):
 
 
 @clean
+async def test_unity_import_mirror_checkbox(ed: Editor):
+    """#986: Assets > Import Unity Animation... asks first, with a Mirror X checkbox (on) an agent sees in the
+    dialog; turned off with a real click, the clip comes in with Unity's X (a 2D rig's)"""
+    walk = REPO / "editor" / "tests" / "fixtures" / "unity" / "Project" / "Assets" / "Animations" / "Walk.anim"
+    label = "Mirror X (convert Unity's left-handed 3D)"
+    r = await ed.call("run_command", id="assets.importUnityAnimation")
+    ed.check_eq(r["dialog"]["kind"], "file_picker", f"the menu opens a picker: {r}")
+    await ed.call("respond_dialog", values={"path": str(walk)})
+    d = await wait_dialog(ed, "Import Unity Animation")
+    ed.check(d and d["kind"] == "alert", f"then the confirm: {d}")
+    ed.check_in(f'"{label}": on', d["message"], "the checkbox and its value")
+    ed.check_in("mirror_x", d["message"], "how an agent chooses the other value")
+    # No copies the files as they are: Escape and Cancel must do neither
+    ed.check_eq(set(d["choices"]), {"yes", "no", "cancel"}, "Import, Copy As Is and Cancel")
+    ui(ed).xdo("key", "Escape")
+    await ui(ed).frames(6)
+    ed.check_eq(await dialog(ed), None, "Escape closes the question")
+    ed.check_eq([p for p in ed.project.rglob("Walk.anim") if ".jasperengine" not in p.parts], [], "and copies nothing into the project")
+    await ed.call("run_command", id="assets.importUnityAnimation")
+    await ed.call("respond_dialog", values={"path": str(walk)})
+    await wait_dialog(ed, "Import Unity Animation")
+    await ui(ed).click_item(label)
+    d = await frame_dialog(ed, "Import Unity Animation")
+    ed.check(d and f'"{label}": off' in d["message"], f"the click turned it off: {d}")
+    await ed.call("respond_dialog", choice="yes")
+    await ed.call("find_ui_item", label="##frame pacer")
+    found = [p for p in ed.project.rglob("Walk.anim") if ".jasperengine" not in p.parts]
+    ed.check_eq(len(found), 1, f"imported once: {found}")
+    tracks = json.loads(found[0].read_text())["tracks"]
+    hips = [t for t in tracks if t.get("path") == "Hips" and t.get("channel") == "position"]
+    ed.check_eq(len(hips), 1, tracks)
+    ed.check_eq(round(max(k["value"][0] for k in hips[0]["keys"]), 4), 1.0, "Unity's X, not mirrored")
+    await ed.call("undo", scope="project")
+    ed.check(not found[0].exists(), "one project undo step")
+
+
+@clean
 async def test_file_picker_from_a_click(ed: Editor):
     """R5: a real click on a Browse button: pickers opened by the window's own code report the same"""
     helper = ui(ed)
@@ -648,7 +716,6 @@ async def test_file_picker_from_a_click(ed: Editor):
         d = (r.structured or {}).get("dialog")
         if d and d["kind"] == "file_picker":
             break
-        await asyncio.sleep(0.25)
     ed.check(d and d["kind"] == "file_picker", f"the picker: {d}")
     ed.check_eq(d["title"], "Choose Folder", "a folder")
     folder = ed.scratch.root / "picked"
@@ -850,13 +917,14 @@ async def test_alert_keeps_its_kind(ed: Editor):
 async def test_headless_modal_is_answerable_after_idling(ed: Editor):
     """R7: an editor with its own Xvfb, idle for a while: a modal is drawn, reported and answered without
     any input to wake it"""
-    async with Editor(create=True, name="ModalsHeadless") as other:
-        await asyncio.sleep(3.0)
+    async with Editor(create=True, name="ModalsHeadless", env={"JASPER_TEST_REPORT_IDLE": "1"}, stderr_events=True) as other:
+        await ui_input.wait_for_idle(other)
+        before_open = len(other.stderr_text())
         await other.call("focus_window", window="preferences")
         status = await other.call("editor_status")
         ed.check(status.get("dialog"), f"reported right after it opened: {status.get('dialog')}")
         ed.check_eq(status["dialog"]["title"], "Preferences", "the modal")
-        await asyncio.sleep(3.0)
+        await ui_input.wait_for_idle(other, after=before_open)
         r = await other.call("respond_dialog", choice="cancel")
         ed.check("dialog" not in r, f"answered after idling: {r}")
         ed.check((await other.call("editor_status")).get("dialog") is None, "closed")
@@ -872,7 +940,7 @@ async def imported_aseprite(ed: Editor, name: str) -> None:
         state = info.get("aseprite", info).get("import_state")
         if state in ("imported", "failed"):
             break
-        await ed.call("wait", seconds=0.1)
+        await ui_input.frames(ed)
     ed.check_eq(state, "imported", f"{name} imports")
 
 
@@ -930,7 +998,7 @@ async def test_aseprite_extract_clips(ed: Editor):
     for _ in range(40):
         if all(c.exists() for c in clips):
             break
-        await ed.call("wait", seconds=0.1)
+        await ui_input.frames(ed)
     ed.check(all(c.exists() for c in clips), f"ok writes the tag clips: {root_entries(ed)}")
 
 
@@ -957,7 +1025,8 @@ async def test_sprite_conversion_dialog(ed: Editor):
     answered by agents: Convert All and Close (cancel), cancel closes it, nothing converted"""
     d = await open_modal(ed, "assets.convertInlineSpriteFrames", None)
     ed.check(d and "Convert Inline Sprite Frames" in d.get("title", ""), f"the dialog: {d}")
-    ed.check({"convert_all", "cancel"} <= set(d.get("choices", [])), f"Convert All and Close: {d}")
+    # this project has none: Convert All is listed, greyed out
+    ed.check("cancel" in d.get("choices", []) and "convert_all" in d.get("disabled_choices", []), f"Close, and Convert All with nothing to convert: {d}")
     ed.check("legacy sprite" in d.get("message", ""), f"says what it lists: {d}")
     await ed.call("respond_dialog", choice="cancel")
     ed.check_eq(await frame_dialog(ed), None, "cancel closes it")

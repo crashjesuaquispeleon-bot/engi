@@ -47,6 +47,7 @@ const ToolModule TOOL_MODULES[] = {
     {registerSoundTools, "Sound files", "audio"},   // S36
     {registerAudioSessionTools, "Audio captures", "audio"},   // S35
     {registerScriptTools, "Scripts", ""},
+    {registerScriptDebugTools, "Script debugging", "scripting"},   // script-debugging.md
     {registerAssetTools, "Assets, materials and shaders", ""},
     {registerSynthesisTools, "Texture synthesis", "assets_pipeline"},   // upstream (texture synthesis)
     {registerSpriteNormalsTools, "Sprite normal maps", "assets_pipeline"},   // upstream (sprite normals)
@@ -71,6 +72,7 @@ const ToolModule TOOL_MODULES[] = {
     {registerEcsTools, "ECS: statistics, system schedule and queries", "diagnostics"},   // S07
     {registerDiagnosticsTools, "Crash and hang diagnostics", "diagnostics"},   // S28
     {registerAtmosphereTools, "Atmosphere: fog and clouds", "rendering_fx"},   // S12
+    {registerDecalTools, "Runtime decals", "rendering_fx"},   // scene-rendering-controls.md R45
     {registerLightingTools, "Lighting: light presets, effects and baked lighting", "lighting"},   // S105
     {registerProfilerTools, "Profiling and render diagnostics", "profiling"},   // S15
     {registerMeshLodTools, "Meshes: import, cook and detail levels", "meshes"},   // S53, S54
@@ -91,7 +93,7 @@ const ToolModule TOOL_MODULES[] = {
     {registerParticleTools, "Particles: effects and playback", "particles"},   // S20
     {registerTilesetTools, "Tilemaps: tilesets and map import", "tilemaps"},   // S50
     {registerTileRulesTools, "Tilemaps: Tile Rules", "tilemaps"},   // S106
-    {registerLevelCheckTools, "Tilemaps: level checks", "tilemaps"},   // S106
+    {registerLevelCheckTools, "Scene Check", ""},   // S106; scene-check-presets-build-content R18 moved it to core
     {registerPaletteTools, "Pixel art: palettes", "pixel_art"},   // S43
     {registerPixelArtTools, "Pixel art: the validator", "pixel_art"},   // S42
     {registerPixelFxTools, "Pixel art: effect contact sheets and checks", "pixel_art"},   // S48

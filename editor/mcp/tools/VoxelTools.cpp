@@ -49,6 +49,7 @@
 #include "window/SceneWindow.h"
 
 #include "stb_image_write.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1183,7 +1184,8 @@ void pollGeneration(McpContext* ctx, std::shared_ptr<VoxelGenerationTask> task, 
             return;
         }
         busyVolumes().erase(assetPath);
-        if (job->cancelRequested()) {
+        // the poll's result says whether the cancel won, not the job's flag read now
+        if (result.error == "cancelled") {
             job->markCancelled("Cancelled; the volume is as it was.");
             return;
         }
@@ -1248,7 +1250,7 @@ void editVoxelsTool(const CallPtr& call) {
         if (!parseCreate(call, target, args["create"], request)) return;
         std::shared_ptr<VoxelAsset> asset = VoxelAssets::create(request.assetPath, request.desc, request.generator, static_cast<int>(request.materials.size()));
         int64_t memory = 0;
-        Json targets = createEstimateJson(request, call->ctx().project()->getVoxelSettings(), memory);
+        Json targets = createEstimateJson(request, call->ctx().project()->settings().getVoxelSettings(), memory);
         // project-relative, as every path a tool takes
         const std::string assetFile = FileUtils::pathToUtf8((call->ctx().project()->getAssetsPath() / FileUtils::pathFromUtf8(request.assetPath)).lexically_relative(call->ctx().project()->getProjectPath()));
         Json data = {{"asset", assetFile}, {"dimensions", intsJson(request.desc.dimensions)}, {"voxel_size", request.desc.voxelSize},
@@ -1312,7 +1314,7 @@ void editVoxelsTool(const CallPtr& call) {
         if (hasOps) {
             std::string opsText;
             if (!applyOps(call, target, parsed, false, wantHash, data, opsText)) {
-                while (history->position() > mark && history->canUndo()) history->undo();
+                while (history->position() > mark && history->canUndo() && history->undo()) {}
                 return;
             }
             history->groupSince(mark, "Create Voxel Volume");
@@ -1542,7 +1544,7 @@ void sampleStats(const CallPtr& call, Target& target, Project* project) {
     const BuildPlatform targets[] = {BuildPlatform::Linux, BuildPlatform::Android, BuildPlatform::Web};
     const char* names[] = {"desktop", "mobile", "web"};
     for (size_t i = 0; i < 3; i++) {
-        const VoxelLimits limits = lowerVoxelLimits(voxelTargetLimits(targets[i]), project->getVoxelSettings());
+        const VoxelLimits limits = lowerVoxelLimits(voxelTargetLimits(targets[i]), project->settings().getVoxelSettings());
         budgets[names[i]] = {{"max_dimension", limits.maxDimension}, {"cpu_budget", limits.cpuBudget}, {"mesh_budget", limits.meshBudget},
                              {"cpu_over", memory.total() > limits.cpuBudget}, {"mesh_over", stats.meshBytes > limits.meshBudget}};
     }
@@ -1556,6 +1558,8 @@ void sampleStats(const CallPtr& call, Target& target, Project* project) {
         {"chunks", stats.chunks},
         {"draws", stats.draws},
         {"jobs_pending", stats.jobsPending},
+        // the counts are the final set's: nothing more for this focus and tier is on its way
+        {"settled", target.system->isVolumeSettled(target.entity)},
         {"collision_bodies", stats.collisionBodies},
         {"last_mesh_ms", stats.lastMeshMs},
         {"last_latency_frames", stats.lastLatencyFrames},

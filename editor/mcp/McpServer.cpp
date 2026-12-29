@@ -22,14 +22,18 @@
 #include "Out.h"
 #include "Platform.h"
 #include "window/EditorFilePicker.h"
+#include "window/vcs/VcsUi.h"
 #include "thread/ResourceProgress.h"
 #include "Project.h"
+#include "asset/EditedAssetFiles.h"
 #include "McpModelImport.h"
 #include "util/ProjectFileWrites.h"
 #include "profiler/Profile.h"
 #include "profiler/FrameTimes.h"
+#include "reload/HotReloadService.h"
 #include "util/FileUtils.h"
 #include "util/StringUtils.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +72,8 @@ const char* const LEGACY_PROTOCOL_VERSIONS[] = {
 
 constexpr const char* META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 constexpr const char* META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
+// The name a client gives itself on a tools/call (`call --client`): Play start's saves (#598)
+constexpr const char* META_DECLARED_CLIENT = "jasper/client";
 constexpr const char* META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 constexpr const char* META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 
@@ -291,7 +297,8 @@ void McpServer::stop() {
     pending.swap(deferred);
     for (Deferred& item : pending) {
         item.call->requestCancel();
-        item.call->fail("The editor is shutting down.");
+        item.call->fail(shutdownReason.empty() ? std::string("The editor is shutting down.")
+                                               : "The editor is shutting down: " + shutdownReason + ".");
     }
     // Answers still waiting for their settle go out now; what completes after this answers at once
     {
@@ -1114,6 +1121,10 @@ void McpServer::handleToolsCall(const SessionPtr& session, const Json& id, const
         return true;
     });
     call->setClient(McpUndo::clientName(clientName), id.dump());
+    if (params.contains("_meta") && params["_meta"].is_object()) {
+        const Json& declared = params["_meta"].value(META_DECLARED_CLIENT, Json());
+        if (declared.is_string()) call->setDeclaredClient(declared.get<std::string>());
+    }
     call->setChangesGated(gated);
 
     if (params.contains("_meta") && params["_meta"].is_object() && params["_meta"].contains("progressToken")) {
@@ -1351,6 +1362,19 @@ std::string McpServer::blockingDialogMessage() const {
 
 namespace {
 
+// A hint the agent must see: the text and next (clients show only part of each)
+void addAgentHint(ToolResult& result, const std::string& hint) {
+    result.text += "\n" + hint;
+    if (result.structured.is_null()) result.structured = Json::object();
+    if (!result.structured.is_object()) return;
+    auto next = result.structured.find("next");
+    if (next != result.structured.end() && next->is_string() && !next->get<std::string>().empty()) {
+        *next = next->get<std::string>() + " " + hint;
+    } else if (next == result.structured.end() || next->is_null() || next->is_string()) {
+        result.structured["next"] = hint;
+    }
+}
+
 // The play state a tool that needs Edit mode meets, for its refusal
 std::string playStateText(const Project& project) {
     for (const SceneProject& scene : project.getScenes()) {
@@ -1545,7 +1569,8 @@ void McpServer::execute(const CallPtr& call, const ToolDef& def) {
     if (refuseIfBusy(call, effectiveActivity(def))) return;
 
     // An info alert (or an error box) left from earlier only needs OK; anything else needs an
-    // answer first, except a modal window built to keep concurrent edits (Project Settings)
+    // answer first, except a modal window built to keep concurrent edits (Project Settings) and a
+    // question about edits already made (lock-on-edit's prompts: blocksEdits)
     std::string notes;
     EditorDialogInfo dialog;
     if (!def.annotations.readOnly && app.getOpenDialog(dialog) && dialog.blocksEdits) {
@@ -1575,33 +1600,30 @@ void McpServer::execute(const CallPtr& call, const ToolDef& def) {
         origin.callId = call->requestId();
         origin.tool = def.name;
         origin.call = call->serial();
+        const McpUndo::CallClient who = McpUndo::callClient(*call);
+        origin.who = who.key;
+        origin.whoLabel = who.label;
         call->setUndoOrigin(std::move(origin));
     }
 
     // Alerts raised by the tool are part of its answer: the agent can't see the window
     const uint64_t alertSerial = app.getAlertSerial();
+    const uint64_t refusedProjectSaves = app.getProject() ? app.getProject()->getRefusedProjectFileSaves() : 0;
+    const uint64_t refusedPrefabSaves = app.getProject() ? app.getProject()->prefabs().getRefusedPrefabFileSaves() : 0;
+    const uint64_t refusedChangedSaves = app.getProject() ? app.getProject()->getRefusedChangedSaves() : 0;
+    const uint64_t refusedAssetFiles = EditedAssetFiles::get().refusals();
     const std::string toolTitle = def.title.empty() ? def.name : def.title;
     std::weak_ptr<McpCall> weakCall = call;
-    call->setFinalizer([this, alertSerial, notes, toolTitle, weakCall, schema = &def.inputSchema](ToolResult& result) {
+    call->setFinalizer([this, alertSerial, refusedProjectSaves, refusedPrefabSaves, refusedChangedSaves, refusedAssetFiles, notes, toolTitle, weakCall, schema = &def.inputSchema](ToolResult& result) {
         // (the registry's definitions live as long as the server)
         if (result.isError) {
             if (CallPtr done = weakCall.lock()) McpRegistry::suggestNearestNames(*schema, done->args(), result.text);
         }
         result.text += notes;
         if (CallPtr done = weakCall.lock(); done && !result.isError && !done->resolveNotes().empty()) {
-            // a hint the agent must see: the text and next (clients show only part of each)
             std::string refNotes;
             for (const std::string& note : done->resolveNotes()) refNotes += (refNotes.empty() ? "" : " ") + note;
-            result.text += "\n" + refNotes;
-            if (result.structured.is_null()) result.structured = Json::object();
-            if (result.structured.is_object()) {
-                auto next = result.structured.find("next");
-                if (next != result.structured.end() && next->is_string() && !next->get<std::string>().empty()) {
-                    *next = next->get<std::string>() + " " + refNotes;
-                } else if (next == result.structured.end() || next->is_null() || next->is_string()) {
-                    result.structured["next"] = refNotes;
-                }
-            }
+            addAgentHint(result, refNotes);
         }
         if (CallPtr done = weakCall.lock(); done && done->saveWait() > 0.0) {
             const long long ms = std::llround(done->saveWait());
@@ -1618,6 +1640,51 @@ void McpServer::execute(const CallPtr& call, const ToolDef& def) {
             }
         }
         App& app = *appPtr;
+        // lock-on-edit's prompts refuse nothing, so the call that made the edit says it asks (S29 R12);
+        // a batch says it once for all its steps (one prompt for their files)
+        CallPtr finished = weakCall.lock();
+        if (vcs::VcsUi* vcsUi = app.getVcsUi(); vcsUi && !(finished && finished->nested())) {
+            const std::string lockNotes = vcsUi->takeLockNotices();
+            if (!lockNotes.empty()) addAgentHint(result, lockNotes);
+        }
+        // many tools save project.yaml with what they do: any that found another program's there says so
+        // (a batch once), unless the call took the way out itself (open_project, allow_data_loss)
+        if (const Project* project = app.getProject(); project && !(finished && finished->nested()) &&
+            project->getRefusedProjectFileSaves() != refusedProjectSaves && project->isProjectFileReplaced()) {
+            addAgentHint(result, "project.yaml was not written: another program changed it since the editor read it. open_project with "
+                                 "this project's path reads it again; save_project {allow_data_loss: true} writes over it.");
+        }
+        if (const Project* project = app.getProject(); project && !(finished && finished->nested()) &&
+            project->prefabs().getRefusedPrefabFileSaves() != refusedPrefabSaves && !project->prefabs().getReplacedPrefabs().empty()) {
+            std::string names;
+            for (const std::filesystem::path& path : project->prefabs().getReplacedPrefabs())
+                names += (names.empty() ? "" : ", ") + FileUtils::pathToGenericUtf8(path);
+            addAgentHint(result, names + " was not written: it has unsaved changes and another program changed its file. open_scene with a "
+                                 "scene that uses it and unsaved: \"discard\" takes the file; save_scene {allow_data_loss: true} writes "
+                                 "over it.");
+        }
+        if (EditedAssetFiles& files = EditedAssetFiles::get(); !(finished && finished->nested()) && files.refusals() != refusedAssetFiles) {
+            std::string names;
+            for (const std::filesystem::path& file : files.waiting())
+                names += (names.empty() ? "" : ", ") + FileUtils::pathToGenericUtf8(app.getProject() ? app.getProject()->normalizeToProjectRelative(file) : file);
+            if (!names.empty()) {
+                addAgentHint(result, names + " was not written: it has unsaved changes and another program changed its file. open_scene with the "
+                                     "scene that edits it and unsaved: \"discard\" takes the file; save_scene {allow_data_loss: true} writes over it.");
+            }
+        }
+        if (Project* project = app.getProject(); project && !(finished && finished->nested()) &&
+            project->getRefusedChangedSaves() != refusedChangedSaves) {
+            for (const SceneProject* open : project->getScenesAndPrefabStages()) {
+                if (!HotReloadService::get().hasExternalChange(open->id)) continue;
+                const PrefabStage* stage = project->prefabs().getPrefabStage(open->id);
+                const std::filesystem::path& file = stage ? stage->assetPath : open->filepath;
+                addAgentHint(result, FileUtils::pathToGenericUtf8(project->normalizeToProjectRelative(file)) +
+                                     " was not written: another program changed its file. " +
+                                     (stage ? HotReloadService::prefabFileCalls(*project, *stage) + "; prefab_mode {action: \"save\", "
+                                            : "open_scene with unsaved: \"discard\" takes the file; save_scene {") +
+                                     "allow_data_loss: true} writes over it.");
+            }
+        }
         EditorDialogInfo raised;
         if (app.getAlertSerial() == alertSerial || !app.getOpenDialog(raised) || raised.kind != "alert") return;
         if (raised.choices.size() == 1) {
@@ -1805,7 +1872,7 @@ void McpServer::tick() {
     if (ctx) McpAutoSync::get().prepare(*ctx);
     // the FBX import batch's job follows the queue (editor_status, get_job)
     if (ctx) syncModelImportJob(*ctx);
-    // and the cook pass of the scenes (Project::updateGeneratedSources)
+    // and the cook pass of the scenes (ProjectCook::updateGeneratedSources)
     if (ctx) syncCookScenesJob(*ctx);
     if (instanceRecord.active()) instanceRecord.projectChanged(currentProjectPath());
     if (deferred.empty()) return;

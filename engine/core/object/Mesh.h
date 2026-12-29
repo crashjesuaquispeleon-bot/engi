@@ -10,6 +10,7 @@
 #include "ecs/ComponentFwd.h"
 #include <vector>
 #include "texture/Material.h"
+#include "lighting/LightingTypes.h"
 
 namespace jasperengine{
 
@@ -37,13 +38,21 @@ namespace jasperengine{
         // Unity's Mesh.vertices / normals / uv / colors / triangles (MeshSystem::createMesh): the
         // mesh's geometry from per-vertex arrays, one triangle submesh; empty arrays take
         // computed normals, uv (0, 0), white, the vertices in order. False with `error` when they
-        // do not fit together
+        // do not fit together. Pass a reserve on each dynamic update to reuse GPU buffers while
+        // the data fits and the index format stays the same. When data exceeds the capacity, the buffer
+        // grows by half or enough to fit the data and reserve, whichever is larger.
         bool setGeometry(const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, const std::vector<Vector2>& uvs,
-                         const std::vector<Vector4>& colors, const std::vector<uint32_t>& indices, bool dynamic, std::string& error);
+                         const std::vector<Vector4>& colors, const std::vector<uint32_t>& indices, bool dynamic, std::string& error,
+                         unsigned int reserveVertices = 0, unsigned int reserveIndices = 0);
 
         void setTexture(const std::string& path);
         void setTexture(const std::string& id, TextureData data);
         void setTexture(Framebuffer* framebuffer);
+        // a Texture as it is (one a script writes: Texture::setPixel); its sampler with it
+        void setTexture(const Texture& texture);
+        // what submesh 0 shows as its main texture (setTexture's): the very image a Sprite draws, so
+        // a script's pixel writes into it show (a file a Sprite shows is its alpha-border-fixed entry)
+        Texture getTexture() const;
 
         // the normal map (tangent-space, OpenGL green up) of submesh 0 / of a submesh; "" removes
         // it. On sprites, tilemaps and polygons it answers Light 2Ds whose height is above 0;
@@ -121,6 +130,10 @@ namespace jasperengine{
         // editor: a contributor to the scene's bake, and its Scale In Lightmap
         bool isContributeBakedLighting() const;
         float getLightmapScale() const;
+        // Light Probes (docs/specs/baked-probes-and-indirect.md R16, R57): Blend Probes or Off; a
+        // change picks the mesh's lights and ambient again
+        void setLightProbeUsage(LightProbeUsage usage);
+        LightProbeUsage getLightProbeUsage() const;
 
         void setLodEnabled(bool lodEnabled);
         bool isLodEnabled() const;

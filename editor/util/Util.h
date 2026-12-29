@@ -15,6 +15,11 @@
 #include "shader/ShaderVariantCompiler.h"
 
 namespace jasperengine::editor{
+    struct CustomShaderPaths {
+        std::string vert;  // project-relative, with extension (empty if customShader empty)
+        std::string frag;
+    };
+
     class Util{
 
     private:
@@ -96,10 +101,7 @@ namespace jasperengine::editor{
         // All stored paths are project-relative.
         static constexpr char customShaderSeparator = '|';
 
-        struct CustomShaderPaths {
-            std::string vert;  // project-relative, with extension (empty if customShader empty)
-            std::string frag;
-        };
+        using CustomShaderPaths = editor::CustomShaderPaths;
 
         // Resolves a customShader value into its concrete .vert/.frag project-relative paths.
         // The engine resolves them the same way when it compiles a fork at runtime.
@@ -230,6 +232,11 @@ namespace jasperengine::editor{
             return fileExtension(path) == ".fogprofile";
         }
 
+        // Post-processing Profiles (docs/specs/scene-rendering-controls.md R2)
+        inline static bool isPostProcessingProfileFile(const std::string& path) {
+            return fileExtension(path) == ".postprofile";
+        }
+
         // Visual Effects (docs/specs/VFX-visual-effects.md R105)
         inline static bool isVfxFile(const std::string& path) {
             return fileExtension(path) == ".vfx";
@@ -267,6 +274,10 @@ namespace jasperengine::editor{
         // a Procedural Material's node graph (S90): editor-only, its bakes are what ships
         inline static bool isProceduralMaterialFile(const std::string& path) {
             return fileExtension(path) == ".procmat";
+        }
+        // a component Preset (scene-check-presets-build-content R33): editor-only, no build ships it
+        inline static bool isPresetFile(const std::string& path) {
+            return fileExtension(path) == ".preset";
         }
 
         // a dialogue graph (dialogue-graphs.md R30): a graph file with its GUID in its JSON

@@ -7,6 +7,9 @@
 // permission.
 
 #include "TitleLibraryApply.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/titleart/LookMaskControl.h"
+#endif
 
 #include "TitleLibraryImports.h"
 #include "TitleSfx.h"
@@ -38,8 +41,6 @@ namespace fs = std::filesystem;
 using titleart::TitleArtDoc;
 
 namespace {
-
-    bool dropMasksForTesting = false;
 
     // a preview in progress (R11): no import, the pack files read in place
     struct PreviewScope {
@@ -461,7 +462,9 @@ namespace {
         }
         layer["effects"] = transferEffects(look->member("effects"), k, origin, ctx, false);
         changes["replaced"].push_back("effects");
-        if (dropMasksForTesting) layer["masks"] = Json::array();
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        if (editor::test::dropLookMasks) layer["masks"] = Json::array();
+#endif
         for (const auto& [name, id] : linkIds) {
             if (!ctx.doc.root.contains("material_links") || !ctx.doc.root["material_links"].is_object()) ctx.doc.root["material_links"] = Json::object();
             const Json& links = look->member("links");
@@ -1136,10 +1139,6 @@ namespace {
 
 // ---- public ----
 
-void titlelibrary::setDropMasksForTesting(bool drop) {
-    dropMasksForTesting = drop;
-}
-
 void titlelibrary::registerTitleLibraryOps() {
     static bool done = false;
     if (done) return;
@@ -1465,7 +1464,7 @@ namespace {
 
     // a material's fill colour sampled where a solid would be: the gradient's middle or the colour
     titleart::TitleColor fillColor(const Json& material) {
-        const Json& fill = material.contains("fill") ? material["fill"] : Json::object();
+        const Json& fill = material.contains("fill") ? material["fill"] : titleart::emptyJsonObject();
         if (str(fill, "kind", "solid") != "solid" && fill.contains("gradient")) {
             const titleart::TitleGradient g = titleart::decodeGradient(fill["gradient"]);
             if (!g.stops.empty()) return g.stops[g.stops.size() / 2].color;
@@ -1562,7 +1561,7 @@ bool titlelibrary::extractColorScheme(const TitleArtDoc& doc, const std::string&
     s.glint = s.faceGlow;
     // the light ramp: the face's gradient stops, the glow and the shadow by luma (§6.9.1)
     std::vector<titleart::TitleColor> ramp;
-    const Json& faceFill = s.face.fill.is_object() ? s.face.fill : Json::object();
+    const Json& faceFill = s.face.fill.is_object() ? s.face.fill : titleart::emptyJsonObject();
     if (faceFill.contains("gradient")) for (const titleart::TitleGradientStop& st : titleart::decodeGradient(faceFill["gradient"]).stops) ramp.push_back(st.color);
     else ramp.push_back(colorOf(faceFill));
     titleart::TitleColor g, sh;

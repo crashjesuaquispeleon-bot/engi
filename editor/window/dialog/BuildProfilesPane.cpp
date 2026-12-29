@@ -17,6 +17,10 @@
 #include "window/EditorModal.h"
 
 #include "imgui.h"
+#include "util/AssetDatabase.h"
+#include "command/CommandHistory.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -50,17 +54,44 @@ namespace {
     void beginPaneRow(const char* label) {
         ImGui::TableNextRow(ImGuiTableRowFlags_None, ImGui::GetFrameHeight());
         ImGui::TableNextColumn();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(label);
-        ImGui::TableNextColumn();
+        if (!settingsui::rowsStacked()) ImGui::AlignTextToFramePadding();
+        textfit::text(label, ImGui::GetContentRegionAvail().x);
+        settingsui::valueColumn();
         ImGui::SetNextItemWidth(-FLT_MIN);
     }
 
     bool beginPaneTable(const char* id) {
-        if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp)) return false;
-        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed, Theme::dpi(150.0f));
-        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        if (!settingsui::beginRowTable(id)) return false;
         return true;
+    }
+
+    // `onto` with what an edit changed between `from` and `to`, field by field
+    BuildProfile carryEdit(const BuildProfile& from, const BuildProfile& to, BuildProfile onto) {
+        const auto carry = [&](auto field) {
+            if (!(from.*field == to.*field)) onto.*field = to.*field;
+        };
+        carry(&BuildProfile::platform);
+        carry(&BuildProfile::productName);
+        carry(&BuildProfile::identifier);
+        carry(&BuildProfile::versionSuffix);
+        carry(&BuildProfile::icon);
+        carry(&BuildProfile::store);
+        carry(&BuildProfile::storeTitle);
+        carry(&BuildProfile::backend);
+        carry(&BuildProfile::outputDir);
+        carry(&BuildProfile::development);
+        carry(&BuildProfile::scenes);
+        carry(&BuildProfile::startScene);
+        carry(&BuildProfile::defines);
+        carry(&BuildProfile::excludeLabels);
+        carry(&BuildProfile::excludePaths);
+        for (const auto& [key, value] : from.overrides)
+            if (!to.overrides.count(key)) onto.overrides.erase(key);
+        for (const auto& [key, value] : to.overrides) {
+            const auto before = from.overrides.find(key);
+            if (before == from.overrides.end() || before->second != value) onto.overrides[key] = value;
+        }
+        return onto;
     }
 
     std::string sceneGuidOf(Project* project, const SceneProject& scene) {
@@ -129,9 +160,22 @@ bool BuildProfilesPane::writeFiles(Project* project, const std::string& step, st
 
 bool BuildProfilesPane::commit(Project* project, const BuildProfile& next, const std::string& mergeKey) {
     const fs::path file = BuildProfileFile::pathOf(project->getProjectPath(), next.name);
-    if (!writeFiles(project, "Edit Build Profile '" + next.name + "'", {{file, BuildProfileFile::encode(next)}}, {}, next.name + ":" + mergeKey))
+    BuildProfile inFile;
+    std::string error;
+    if (!BuildProfileFile::read(file, inFile, error)) {
+        message = "The Build Profile changed on disk and cannot be read: " + error;
+        buildprofiles::touch();
         return false;
-    working = next;
+    }
+    // another program changed the file since the pane read it: the edit goes on the file as it is
+    // now, as a step of its own (undoing the typing before it must not take that change back)
+    const bool changedOnDisk = BuildProfileFile::encode(inFile) != BuildProfileFile::encode(working);
+    const BuildProfile written = changedOnDisk ? carryEdit(working, next, std::move(inFile)) : next;
+    if (!writeFiles(project, "Edit Build Profile '" + next.name + "'", {{file, BuildProfileFile::encode(written)}}, {},
+                    changedOnDisk ? std::string() : next.name + ":" + mergeKey))
+        return false;
+    if (changedOnDisk) load(written);
+    else working = written;
     loadedRevision = buildprofiles::revision();
     return true;
 }
@@ -232,7 +276,7 @@ void BuildProfilesPane::drawList(Project* project, float height) {
             }
             ImGui::PopID();
         }
-        if (view.entries.empty()) ImGui::TextDisabled("No Build Profiles: a platform builds the project as it is.");
+        if (view.entries.empty()) textfit::wrappedDisabled("No Build Profiles: a platform builds the project as it is.");
     }
     ImGui::EndChild();
 
@@ -285,7 +329,7 @@ void BuildProfilesPane::drawIdentity(Project* project, BuildProfile& next, bool&
             key = name;
         }
     };
-    if (!ImGui::CollapsingHeader("Identity", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Identity", ImGuiTreeNodeFlags_DefaultOpen)) return;
     if (!beginPaneTable("##identity")) return;
     text("Product Name", "profile_product_name", "product_name", productName, sizeof(productName), next.productName);
     text("Identifier", "profile_identifier", "identifier", identifier, sizeof(identifier), next.identifier);
@@ -300,7 +344,7 @@ void BuildProfilesPane::drawIdentity(Project* project, BuildProfile& next, bool&
 }
 
 void BuildProfilesPane::drawStore(BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Store", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Store", ImGuiTreeNodeFlags_DefaultOpen)) return;
     if (!beginPaneTable("##store")) return;
     beginPaneRow("Store");
     std::vector<std::string> stores = buildprofiles::storeNames();
@@ -350,7 +394,7 @@ void BuildProfilesPane::drawStore(BuildProfile& next, bool& changed, std::string
 }
 
 void BuildProfilesPane::drawBuild(Project* project, BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Build", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Build", ImGuiTreeNodeFlags_DefaultOpen)) return;
     if (!beginPaneTable("##build")) return;
     beginPaneRow("Graphics API");
     std::vector<std::string> apis = {""};
@@ -372,7 +416,7 @@ void BuildProfilesPane::drawBuild(Project* project, BuildProfile& next, bool& ch
     }
     beginPaneRow("Development Build");
     int development = !next.development ? 0 : *next.development ? 1 : 2;
-    const std::vector<std::string> developmentOptions = {std::string("Build Settings' (") + (project->isDevelopmentBuild() ? "on" : "off") + ")", "On", "Off"};
+    const std::vector<std::string> developmentOptions = {std::string("Build Settings' (") + (project->settings().isDevelopmentBuild() ? "on" : "off") + ")", "On", "Off"};
     if (EditorModal::combo("##profile_development", "profile_development", &development, developmentOptions)) {
         next.development = development == 0 ? std::nullopt : std::optional<bool>(development == 1);
         changed = true;
@@ -388,7 +432,7 @@ void BuildProfilesPane::drawBuild(Project* project, BuildProfile& next, bool& ch
 }
 
 void BuildProfilesPane::drawSceneList(Project* project, BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Scene List", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Scene List", ImGuiTreeNodeFlags_DefaultOpen)) return;
     bool overrideScenes = next.scenes.has_value();
     if (EditorModal::checkbox("Override Scenes In Build", "profile_override_scenes", &overrideScenes)) {
         if (overrideScenes) {
@@ -438,7 +482,7 @@ void BuildProfilesPane::drawSceneList(Project* project, BuildProfile& next, bool
         for (const SceneProject& scene : project->getScenes()) {
             if (sceneGuidOf(project, scene) != scenes[i].guid) continue;
             std::vector<uint32_t> involved;
-            project->collectInvolvedScenesForExport(scene.id, involved);
+            project->cook().collectInvolvedScenesForExport(scene.id, involved);
             for (uint32_t id : involved) {
                 if (id == scene.id) continue;
                 const SceneProject* child = project->getScene(id);
@@ -487,7 +531,7 @@ void BuildProfilesPane::drawSceneList(Project* project, BuildProfile& next, bool
 }
 
 void BuildProfilesPane::drawDefines(BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Scripting Define Symbols", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Scripting Define Symbols", ImGuiTreeNodeFlags_DefaultOpen)) return;
     int remove = -1;
     for (size_t i = 0; i < next.defines.size(); i++) {
         ImGui::PushID(static_cast<int>(i));
@@ -501,7 +545,7 @@ void BuildProfilesPane::drawDefines(BuildProfile& next, bool& changed, std::stri
         changed = true;
         key = "defines";
     }
-    ImGui::SetNextItemWidth(Theme::dpi(200.0f));
+    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(200.0f), ImGui::GetFrameHeightWithSpacing()));
     const bool entered = EditorModal::inputTextWithHint("##profile_new_define", "profile_new_define", "DEMO", newDefine, sizeof(newDefine),
                                                         ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
@@ -515,7 +559,7 @@ void BuildProfilesPane::drawDefines(BuildProfile& next, bool& changed, std::stri
 }
 
 void BuildProfilesPane::drawContent(Project* project, BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Content", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Content", ImGuiTreeNodeFlags_DefaultOpen)) return;
     ImGui::TextUnformatted("Exclude Labels");
     int remove = -1;
     for (size_t i = 0; i < next.excludeLabels.size(); i++) {
@@ -535,7 +579,7 @@ void BuildProfilesPane::drawContent(Project* project, BuildProfile& next, bool& 
         changed = true;
         key = "exclude_labels";
     }
-    ImGui::SetNextItemWidth(Theme::dpi(160.0f));
+    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(160.0f), ImGui::GetFrameHeightWithSpacing()));
     if (ImGui::BeginCombo("##add_label", "Add Label...")) {
         for (const AssetLabels::LabelInfo& label : project->getAssetLabels().labels()) {
             const bool listed = std::any_of(next.excludeLabels.begin(), next.excludeLabels.end(),
@@ -562,7 +606,7 @@ void BuildProfilesPane::drawContent(Project* project, BuildProfile& next, bool& 
         changed = true;
         key = "exclude_paths";
     }
-    ImGui::SetNextItemWidth(Theme::dpi(260.0f));
+    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(260.0f), ImGui::GetFrameHeightWithSpacing()));
     const bool entered = EditorModal::inputTextWithHint("##profile_new_path", "profile_new_path", "music/full/", newPath, sizeof(newPath),
                                                         ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
@@ -576,7 +620,7 @@ void BuildProfilesPane::drawContent(Project* project, BuildProfile& next, bool& 
 }
 
 void BuildProfilesPane::drawOverrides(Project* project, BuildProfile& next, bool& changed, std::string& key) {
-    if (!ImGui::CollapsingHeader("Player Settings Overrides", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!Theme::foldoutHeader("Player Settings Overrides", ImGuiTreeNodeFlags_DefaultOpen)) return;
     const std::vector<std::string> categories = buildprofiles::allowedCategories(next.platform);
     SettingsContext ctx;
     ctx.projectPtr = project;
@@ -644,7 +688,7 @@ void BuildProfilesPane::drawOverrides(Project* project, BuildProfile& next, bool
         key = "overrides";
     }
     // Add Override...: a search over the allowed keys (the settings search)
-    ImGui::SetNextItemWidth(Theme::dpi(260.0f));
+    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(260.0f), ImGui::GetFrameHeightWithSpacing()));
     if (ImGui::BeginCombo("##add_override", "Add Override...", ImGuiComboFlags_HeightLarge)) {
         ImGui::SetNextItemWidth(-FLT_MIN);
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
@@ -689,8 +733,12 @@ bool BuildProfilesPane::drawPane(Project* project) {
 
     const bool active = buildprofiles::find({*entry}, view.activeName) != nullptr;
     const int platformIndex = static_cast<int>(entry->profile.platform);
-    settingsui::boldText((entry->name + " \xe2\x80\x94 " + kProfilePlatformLabels[std::clamp(platformIndex, 0, 5)]).c_str(), 1.15f);
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - Theme::dpi(120.0f));
+    const std::string title = entry->name + " \xe2\x80\x94 " + kProfilePlatformLabels[std::clamp(platformIndex, 0, 5)];
+    const float switchWidth = Theme::dpi(120.0f);
+    // the button beside the name while both fit, else under it
+    const bool beside = ImGui::CalcTextSize(title.c_str()).x * 1.15f + switchWidth + ImGui::GetStyle().ItemSpacing.x * 2.0f <= ImGui::GetContentRegionAvail().x;
+    settingsui::boldText(beside ? title.c_str() : textfit::line(title, ImGui::GetContentRegionAvail().x / 1.15f).c_str(), 1.15f);
+    if (beside) ImGui::SameLine(ImGui::GetContentRegionMax().x - switchWidth);
     if (active) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("Active");

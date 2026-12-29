@@ -8,6 +8,7 @@
 #if JASPERENGINE_TERRAIN_WORLD
 
 #include "Scene.h"
+#include "support/JobsTestUtil.h"
 #include "component/TerrainWorldComponent.h"
 #include "object/Terrain.h"
 #include "script/LuaBinding.h"
@@ -62,6 +63,7 @@ namespace {
     // A scene with a Terrain GameObject, a Terrain World on it unless asked not to, and the Lua
     // globals testScene, testEntity and testTerrain
     struct LuaWorld {
+        testsupport::SingleBackgroundSlot background;
         std::unique_ptr<Scene> scene;
         std::unique_ptr<Terrain> terrain;
         Entity entity = NULL_ENTITY;
@@ -98,6 +100,10 @@ namespace {
             terrain.reset();
             scene.reset();
             TerrainWorldSystem::setHost(TerrainWorldSystem::Host());
+            // The one-tile world's overview assembles on a Background asset job. Wait
+            // for its cancelled read to return before another test can use the service.
+            background.drain();
+            EXPECT_EQ(jobs::system().getAssetJobCount(), 0u);
         }
 
         std::string run(const std::string& code) {

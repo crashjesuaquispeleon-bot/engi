@@ -1,6 +1,6 @@
 name: CI
 # an advisory run names the commit it tests; the next one plans from there (tools/ci/plan_lanes.py ADVISORY_TITLE)
-run-name: ${{ inputs.advisory && format('Advisory tests of {0} at {1}', github.ref_name, github.sha) || '' }}
+run-name: ${{ (inputs.advisory || github.event_name == 'schedule') && format('Advisory tests of {0} at {1}', github.ref_name, github.sha) || '' }}
 
 # The gate (docs/superpowers/specs/2026-11-12-ci-design.md). `changes` plans the lanes from the diff
 # (tools/ci/plan_lanes.py over tools/check-changed); each lane runs one repository script, the same command
@@ -12,8 +12,12 @@ run-name: ${{ inputs.advisory && format('Advisory tests of {0} at {1}', github.r
 #   drops an older waiting one), and a push run steps aside when a newer push that builds lands within
 #   ADMISSION_SECONDS. It dispatches the advisory run (workflow_dispatch with advisory): the tests of the
 #   advisory lanes the queue left out, one advisory run at a time, the newest waiting, each over what
-#   changed since the last one; its failures keep the advisory-red issue open.
+#   changed since the last one; its failures keep the advisory-red issue open. Its unit tests (not htmlui) run
+#   shuffled, seeded by the commit (tools/ci/unit_split.py order); every other event keeps googletest's order.
 #   workflow_dispatch with full: everything, the whole MCP CI suite included, on any branch.
+# - The website (website/, deployed by .github/workflows/website.yml): the website lane alone, and only for the
+#   site or the lane's own definition (tools/ci/plan_lanes.py WEBSITE_PATHS); never on a push to main, which
+#   the site alone does not even start (paths-ignore), nor in the advisory run.
 # - The test lanes in ADVISORY_LANES report but do not fail Check until main is green through CI (D2, §14.1
 #   phase 7); Check does not wait for them (only report needs them) and the merge queue does not run them
 #   (tools/ci/plan_lanes.py --advisory). Lint and every platform build lane block.
@@ -21,6 +25,9 @@ run-name: ${{ inputs.advisory && format('Advisory tests of {0} at {1}', github.r
 #   merge queue they run tools/check-changed's selection and block though ADVISORY_LANES names them (lanes.json
 #   blocking), so Check needs them; the advisory run and the nightly run the whole suites. The repository
 #   variable AFFECTED_TESTS=off is the rollback (docs/testing.md "What each event runs").
+# - A pull request's merge-only update (a merge of main into a head that passed Check, with no hand-resolved
+#   code: tools/ci/merge_only.py) runs changes, lint and Check only; the merge queue runs the full plan.
+#   PR_MERGE_ONLY=off is the rollback.
 # - Caches (§10.2): PRs and the queue restore; push to main saves, and the caches job keeps one entry each.
 on:
   pull_request:
@@ -29,6 +36,12 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
+    # (the site alone: no lane to build, .github/workflows/website.yml deploys it)
+    paths-ignore: ["website/**", ".github/workflows/website.yml"]
+  # Catch-up advisory runs every ~4h (skipping the 03:17 UTC Nightly window) so commits whose push
+  # throttled advisory dispatch are always tested; a no-op (<1 min) when main did not move.
+  schedule:
+    - cron: '15 0,7,11,15,19,23 * * *'
   workflow_dispatch:
     inputs:
       full:
@@ -52,7 +65,7 @@ concurrency:
     ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)
     || github.event_name == 'merge_group' && format('ci-mq-{0}', github.ref)
     || github.event_name == 'push' && 'ci-main-push'
-    || inputs.advisory && format('ci-advisory-{0}', github.ref)
+    || (inputs.advisory || github.event_name == 'schedule') && format('ci-advisory-{0}', github.ref)
     || format('ci-dispatch-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -65,7 +78,8 @@ env:
   # land 1-4 min apart: 3 of 20 gaps, 2026-11-15..20) supersedes it first (tools/ci/plan_lanes.py --newest)
   ADMISSION_SECONDS: 300
   # main's stages after the merge queue (push, advisory run) repeat no check the queue ran
-  MAIN_STAGE: ${{ github.event_name == 'push' || inputs.advisory == true }}
+  ADVISORY_STAGE: ${{ inputs.advisory == true || github.event_name == 'schedule' }}
+  MAIN_STAGE: ${{ github.event_name == 'push' || inputs.advisory == true || github.event_name == 'schedule' }}
   # every compile error of a run, not the first one (tools/build.sh and tools/ci/platform-common.sh)
   KEEP_GOING: 1
   # no precompiled headers (tools/build.sh, tools/ci/macos.sh): a GCC one is not the same bytes twice, so
@@ -89,19 +103,8 @@ jobs:
   # ------------------------------------------------------------- Planning ---
   changes:
     name: changes
-    # the planner too can overflow (docs/testing.md "Overflow runners"): tools/ci/runner_dispatch.py names a
-    # Linux overflow runner in SELF_HOSTED_PLANNER while hosted Linux is saturated and it is online (or
-    # ubuntu-latest while Namespace's Linux runners are down), and a run reads `vars` as it is created, as
-    # this job is queued. Not a push (it waits ADMISSION_SECONDS), a fork's pull request or a rerun (the
-    # watchdog's, when the runner went away). Else Namespace's (NAMESPACE_RUNNERS on or naming linux,
-    # docs/testing.md "Namespace runners"), on the same terms but a push's
-    runs-on: >-
-      ${{ github.event_name != 'push' && github.run_attempt == 1 && vars.SELF_HOSTED_PLANNER
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && vars.SELF_HOSTED_PLANNER
-      || github.run_attempt == 1 && (vars.NAMESPACE_RUNNERS == 'on' || contains(vars.NAMESPACE_RUNNERS, 'linux'))
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && 'nscloud-ubuntu-24.04-amd64-4x8' || 'ubuntu-latest' }}
+    # Runs on GitHub's idle ubuntu-latest pool (~6s queue wait, zero Namespace vCPU usage).
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -112,6 +115,7 @@ jobs:
       full: ${{ steps.plan.outputs.full }}
       run_lint: ${{ steps.plan.outputs.run_lint }}
       run_linux: ${{ steps.plan.outputs.run_linux }}
+      run_linux-project: ${{ steps.plan.outputs.run_linux-project }}
       run_unit: ${{ steps.plan.outputs.run_unit }}
       run_asan: ${{ steps.plan.outputs.run_asan }}
       run_htmlui: ${{ steps.plan.outputs.run_htmlui }}
@@ -124,21 +128,26 @@ jobs:
       run_ios: ${{ steps.plan.outputs.run_ios }}
       run_linux-clang: ${{ steps.plan.outputs.run_linux-clang }}
       run_prebuilt-enginelib-linux: ${{ steps.plan.outputs.run_prebuilt-enginelib-linux }}
+      run_website: ${{ steps.plan.outputs.run_website }}
       unit_run_core: ${{ steps.plan.outputs.unit_run_core }}
       unit_run_editor: ${{ steps.plan.outputs.unit_run_editor }}
       unit_jobs: ${{ steps.plan.outputs.unit_jobs }}
       asan_jobs: ${{ steps.plan.outputs.asan_jobs }}
       windows_parts: ${{ steps.plan.outputs.windows_parts }}
+      windows_ahead: ${{ steps.plan.outputs.windows_ahead }}
       asan_filter_core: ${{ steps.plan.outputs.asan_filter_core }}
       asan_filter_editor: ${{ steps.plan.outputs.asan_filter_editor }}
       unit_filter_core: ${{ steps.plan.outputs.unit_filter_core }}
       unit_filter_editor: ${{ steps.plan.outputs.unit_filter_editor }}
+      unit_ctest: ${{ steps.plan.outputs.unit_ctest }}
       htmlui_filter: ${{ steps.plan.outputs.htmlui_filter }}
+      htmlui_jobs: ${{ steps.plan.outputs.htmlui_jobs }}
       mcp_shards: ${{ steps.plan.outputs.mcp_shards }}
       build_only: ${{ steps.plan.outputs.build_only }}
       unbuilt: ${{ steps.plan.outputs.unbuilt }}
       macos_full: ${{ steps.plan.outputs.macos_full }}
       dispatch_advisory: ${{ steps.plan.outputs.dispatch_advisory }}
+      gtest_order: ${{ steps.order.outputs.gtest_order }}
       engine_libs_override: ${{ steps.plan.outputs.engine_libs_override }}
       runs_on: ${{ steps.plan.outputs.runs_on }}
     steps:
@@ -163,7 +172,7 @@ jobs:
           restore-keys: mcp-timings-
 
       # plan_lanes.py lists the MCP suite with run_tests.py --list, which runs under uv (64 tests are made at run time)
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Plan the lanes
         id: plan
@@ -187,14 +196,25 @@ jobs:
           PR_ADVISORY: ${{ vars.PR_ADVISORY_LANES }}
           # off: the affected tests (unit, htmlui, mcp) stay advisory on a pull request and in the merge queue
           AFFECTED: ${{ vars.AFFECTED_TESTS }}
+          # off: a pull request's merge-only update runs its full plan too (tools/ci/merge_only.py)
+          MERGE_ONLY: ${{ vars.PR_MERGE_ONLY }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           SELF_HOSTED: ${{ inputs.self_hosted }}
         run: |
           case "$EVENT" in
-              # the checked-out merge commit: base..HEAD is exactly the PR, and no scratch checkout is needed
-              pull_request) event=pull_request base="$PR_BASE" head="$(git rev-parse HEAD)" ;;
-              merge_group) event=merge_group base="$MQ_BASE" head="$MQ_HEAD" ;;
+              # the checked-out merge commit: its first parent..HEAD is exactly the PR, and no scratch checkout is
+              # needed. Not pull_request.base.sha: GitHub keeps the main of the PR's last base sync there while it
+              # recomputes the merge commit on the newest main, so main's own later commits would be planned too
+              # (PR #820, run 47716622172: a website-only change planned every engine lane)
+              pull_request)
+                  event=pull_request head="$(git rev-parse HEAD)" base="$PR_BASE"
+                  if git rev-parse -q --verify 'HEAD^2' >/dev/null; then base="$(git rev-parse 'HEAD^1')" pr_head="$(git rev-parse 'HEAD^2')"; fi ;;
+              # the whole group against main, not the previous entry (merge_group.base_sha): an entry's
+              # run is what lands every PR ahead of it once the queue merges on the head's result
+              merge_group) event=merge_group head="$MQ_HEAD"
+                  base="$(git merge-base origin/main "$MQ_HEAD" 2>/dev/null || echo "$MQ_BASE")" ;;
               push) event=push base="$PUSH_BEFORE" head="$GITHUB_SHA" ;;
+              schedule) event=advisory base="$GITHUB_SHA" head="$GITHUB_SHA" ;;
               *)
                   event=workflow_dispatch
                   [[ "$ADVISORY_RUN" == true ]] && event=advisory
@@ -212,14 +232,21 @@ jobs:
           # (R17: the clean nightlies of the engine library archive path, which its override waits for)
           [[ -f build/ci-inputs/enginelib-gate.json ]] && args+=(--engine-libs-gate build/ci-inputs/enginelib-gate.json)
           [[ "$FULL_SELECTION" == true ]] && args+=(--full-selection)
+          # a merge of main into a head that passed Check, with no hand-resolved code, runs light (tools/ci/merge_only.py)
+          [[ -n "${pr_head:-}" ]] && args+=(--pr-head "$pr_head" --merge-only "${MERGE_ONLY:-on}")
           if [[ "$event" == push ]]; then
               # the admission delay: a newer push that builds supersedes this one before it takes a runner
               sleep "$ADMISSION_SECONDS"
               git fetch -q origin "$GITHUB_REF" && args+=(--newest "$(git rev-parse FETCH_HEAD)")
-          fi
-          if [[ "$event" == push || "$event" == advisory ]]; then
-              # planned against the last run of its kind that finished (a waiting one a newer one replaced never ran)
-              gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$GITHUB_REF_NAME" --event "$EVENT" --limit 50 \
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$GITHUB_REF_NAME" --event push --limit 50 \
+                  --json databaseId,headSha,status,conclusion,createdAt,displayTitle > "$RUNNER_TEMP/runs.json" \
+                  && args+=(--previous-runs "$RUNNER_TEMP/runs.json" --run-id "$GITHUB_RUN_ID")
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$GITHUB_REF_NAME" --limit 50 \
+                  --json databaseId,headSha,status,conclusion,createdAt,displayTitle > "$RUNNER_TEMP/advisory-runs.json" \
+                  && args+=(--previous-advisory "$RUNNER_TEMP/advisory-runs.json")
+          elif [[ "$event" == advisory ]]; then
+              # planned against the last advisory run (dispatched or scheduled) that finished
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$GITHUB_REF_NAME" --limit 50 \
                   --json databaseId,headSha,status,conclusion,createdAt,displayTitle > "$RUNNER_TEMP/runs.json" \
                   && args+=(--previous-runs "$RUNNER_TEMP/runs.json" --run-id "$GITHUB_RUN_ID")
           fi
@@ -228,6 +255,15 @@ jobs:
           { git fetch -q --depth 1 origin ci-runner-state && git show FETCH_HEAD:state.json; } > "$RUNNER_TEMP/runner-state.json" \
               || echo "no runner state: every job on GitHub's runners"
           tools/ci/logged.sh plan "python3 tools/ci/plan_lanes.py $(printf '%q ' "${args[@]}")"
+
+      # the advisory run's unit tests run shuffled, in an order the commit fixes, so a test that passes only
+      # after another shows up off the merge path; every other run keeps googletest's order
+      - name: Unit test order
+        id: order
+        if: (inputs.advisory || github.event_name == 'schedule') && !inputs.full
+        run: |
+          order="$(python3 -I tools/ci/unit_split.py order --sha "$GITHUB_SHA")"
+          echo "gtest_order=$order" >> "$GITHUB_OUTPUT"
 
       # what each test lane runs and why (owner, dependency, policy, smoke; a whole suite: full or fallback)
       - name: Test selection
@@ -277,7 +313,18 @@ jobs:
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      # a whole tree is 270 MB in about 10 s, but now and then GitHub sends one over 9 to 26 min: git gives up on
+      # a download under 1 MB/s for 30 s, and the action fetches again (up to 3 times)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: &checkout-guard
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 30
+      # three slow downloads in a row (2 of 4,899 checkouts): the last try takes as long as it needs
+      - &checkout-last
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.checkout.outcome == 'failure'
 
       # downloads go through tools/ci/retry.sh: a one-off network failure is not a red lane
       - name: Install actionlint
@@ -311,11 +358,15 @@ jobs:
       contents: read
       actions: write  # ccache-save deletes the lane's older entry as soon as it saved the new one (push)
     env:
-      JASPER_CI_REPRO: WERROR=1 tools/build.sh linux
+      JASPER_CI_REPRO: SKIP_ENGINE=1 WERROR=1 tools/build.sh linux
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 30
@@ -327,11 +378,12 @@ jobs:
         with:
           lane: linux
           max-size: 0.95G
-          volume-max-size: 1.6G
+          volume-max-size: 4.0G
           toolchain: ${{ steps.image.outputs.tag }}
 
-      - name: Build the editor and the engine sample project
-        run: tools/ci/logged.sh linux-build 'WERROR=1 tools/build.sh linux'
+      # (the engine sample project is linux-project's: the lanes that take the install do not wait for its link)
+      - name: Build the editor
+        run: tools/ci/logged.sh linux-build 'SKIP_ENGINE=1 WERROR=1 tools/build.sh linux'
 
       - name: Warnings
         if: always()
@@ -351,6 +403,22 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
+      # the install is stripped: what names the frames of a crash report in an MCP shard's results, kept as
+      # long as those (tools/ci/report.py names it)
+      - name: The editor's symbols
+        run: tools/build.sh exec linux tools/ci/editor_install.sh symbols build/linux/editor-install build/linux/editor build/editor-symbols.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: editor-symbols
+          path: build/editor-symbols.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+      # the editor tree's ninja deps, before the HTML UI tests add their units to it (docs/testing.md "Build speed")
+      - name: Header fan-out limits
+        if: env.ADVISORY_STAGE != 'true'
+        run: tools/ci/logged.sh linux-fanout 'tools/build.sh exec linux python3 -I tools/check_fanout.py'
 
       - name: Third-party notices in the install
         if: env.MAIN_STAGE != 'true'
@@ -363,14 +431,9 @@ jobs:
           uv run --no-project --with-requirements tools/mcp/requirements.txt python tools/mcp/tool_budget.py
           --check tools/mcp/budget.json'
 
-      - name: Cooked-texture runtime size (S14 R21, native Release)
-        if: env.MAIN_STAGE != 'true'
-        run: >-
-          tools/ci/logged.sh linux-texture-runtime-size 'python3 tools/textures/runtime_size.py
-          --binary build/linux/engine/jasperengine-project --json build/test-results/texture-runtime-size.json'
-
-      # in the editor tree just built (build/linux/editor); main's stages build them for the cache only
+      # in the editor tree just built (build/linux/editor); main's push builds them for the cache only; advisory skips
       - name: HTML UI editor tests
+        if: env.ADVISORY_STAGE != 'true'
         env:
           BUILD_ONLY: ${{ env.MAIN_STAGE == 'true' && 'RUN=0 ' || '' }}
         run: tools/ci/logged.sh htmlui-editor "${BUILD_ONLY}WERROR=1 tools/build.sh htmlui-editor-tests"
@@ -381,19 +444,86 @@ jobs:
           lane: linux
           prune: 'true'
           status: ${{ job.status }}
+          advisory-seed: ${{ env.ADVISORY_STAGE }}
       - uses: ./.github/actions/report
         if: always()
         with:
           lane: linux
           status: ${{ job.status }}
 
+  # The engine sample project (engine/project), optimized as a game's player is: its link alone is about 2 min of
+  # one core, which mcp, smoke and prebuilt-enginelib-linux waited for while it was a step of linux. Planned with
+  # linux (tools/ci/plan_lanes.py); the advisory run builds only the editor.
+  linux-project:
+    name: linux-project
+    needs: changes
+    if: needs.changes.outputs.run_linux-project == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)['linux-project'] || 'ubuntu-latest' }}
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: write  # ccache-save deletes the lane's older entry as soon as it saved the new one (push)
+    env:
+      JASPER_CI_REPRO: SKIP_EDITOR=1 WERROR=1 tools/build.sh linux
+    steps:
+      - name: Start
+        run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
+      - uses: ./.github/actions/free-disk
+        with:
+          need: 30
+      - uses: ./.github/actions/image
+        id: image
+        with:
+          target: linux
+      - uses: ./.github/actions/ccache-restore
+        with:
+          lane: project-linux
+          max-size: 0.4G
+          volume-max-size: 2.0G
+          toolchain: ${{ steps.image.outputs.tag }}
+
+      - name: Build the engine sample project
+        run: tools/ci/logged.sh linux-project-build 'SKIP_EDITOR=1 WERROR=1 tools/build.sh linux'
+
+      - name: Warnings
+        if: always()
+        run: |
+          if [[ -f build/test-results/linux-project-build.log ]]; then
+              python3 tools/ci/warning-summary.py build/test-results/linux-project-build.log >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Cooked-texture runtime size (S14 R21, native Release)
+        if: env.MAIN_STAGE != 'true'
+        run: >-
+          tools/ci/logged.sh linux-texture-runtime-size 'python3 tools/textures/runtime_size.py
+          --binary build/linux/engine/jasperengine-project --json build/test-results/texture-runtime-size.json'
+
+      - uses: ./.github/actions/ccache-save
+        if: always()
+        with:
+          lane: project-linux
+          prune: 'true'
+          status: ${{ job.status }}
+      - uses: ./.github/actions/report
+        if: always()
+        with:
+          lane: linux-project
+          status: ${{ job.status }}
+
   # ----------------------------------------------------------------- Unit ---
-  # One job per test binary, side by side, the editor's in two parts (tools/ci/plan_lanes.py UNIT_PARTS):
-  # its build is most of its time (runs 43737549764 and 43773511699: 110 and 137 of 123 and 141 min).
+  # One job per test binary, side by side, each in two parts (tools/ci/plan_lanes.py UNIT_PARTS): the
+  # editor's build is most of its time (runs 43737549764 and 43773511699: 110 and 137 of 123 and 141 min),
+  # the core tests' run most of theirs (48 of 64 min, run 48820313378).
   # Each part compiles half the objects and uploads them as ccache files, takes the other part's
   # (tools/ci/unit_split.py wait: it compiles them itself when that part has not started, failed or is
-  # slower), links, and runs half the suites. The first part (the lead) saves the cache. A push runs no
-  # test and builds each binary in one job (tools/ci/plan_lanes.py UNIT_PARTS), which saves the cache.
+  # slower), links, and runs half the suites (the core's by their recorded seconds). The first part (the
+  # lead) saves the cache and runs the core's other checks. A push runs no test and builds each binary in
+  # one job (tools/ci/plan_lanes.py UNIT_PARTS), which saves the cache.
   unit:
     name: unit (${{ matrix.job }})
     needs: changes
@@ -410,7 +540,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.unit_jobs) }}
     env:
-      JASPER_CI_REPRO: ${{ matrix.part && format('UNIT_SHARD={0} ', matrix.part) || '' }}UNIT_SUITE=${{ matrix.suite }} WERROR=1 tools/build.sh unit-tests
+      JASPER_CI_REPRO: >-
+        ${{ matrix.part && format('UNIT_SHARD={0} ', matrix.part) || '' }}UNIT_SUITE=${{ matrix.suite }}
+        ${{ matrix.suite == 'core' && (matrix.part == '' || startsWith(matrix.part, '1/')) && needs.changes.outputs.unit_ctest && format('UNIT_CTEST={0} ', needs.changes.outputs.unit_ctest) || '' }}${{ needs.changes.outputs.gtest_order && format('UNIT_TEST_ARGS=''{0}'' ', needs.changes.outputs.gtest_order) || '' }}WERROR=1 tools/build.sh unit-tests
       UNIT_LEAD: ${{ matrix.part == '' || startsWith(matrix.part, '1/') }}
       # false on a push to main that builds only (the merge queue ran the tests)
       UNIT_TESTS: ${{ !contains(fromJSON(needs.changes.outputs.build_only), 'unit') }}
@@ -418,6 +550,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 60
@@ -430,11 +566,11 @@ jobs:
         with:
           lane: unit-${{ matrix.suite }}
           max-size: ${{ matrix.suite == 'core' && '0.5G' || '1.0G' }}
-          volume-max-size: ${{ matrix.suite == 'core' && '0.7G' || '1.4G' }}
+          volume-max-size: ${{ matrix.suite == 'core' && '3.0G' || '4.5G' }}
           toolchain: ${{ steps.image.outputs.tag }}
 
       - name: CMake presets and option errors
-        if: env.UNIT_TESTS == 'true' && matrix.suite == 'core'
+        if: env.UNIT_TESTS == 'true' && matrix.suite == 'core' && env.UNIT_LEAD == 'true'
         run: tools/ci/logged.sh unit-presets 'tools/build.sh exec linux tools/ci/check-presets.sh'
 
       # a part: this part's objects, as the ccache files they added, for the other part. Only a speed-up:
@@ -501,8 +637,9 @@ jobs:
               echo "no download: this job compiles part ${{ matrix.other }}'s objects"
           fi
 
-      # the planned suites with their filter ('' = all), a part's shard of them; a push builds the tree
-      # for the cache and the deps dumps
+      # the planned suites with their filter ('' = all), a part's shard of them, and in the core lead the
+      # CTest tests of the planned label (the crash ctests: whenever it runs every core test, or the change
+      # selects them); a push builds the tree for the cache and the deps dumps
       - name: jasperengine-${{ matrix.suite }}-tests
         # under the job's limit: a step past its own timeout fails (advisory), where the job's timeout
         # cancels it, and Check counts a cancelled lane red even while it is advisory
@@ -515,13 +652,24 @@ jobs:
           FILTER_CORE: ${{ needs.changes.outputs.unit_filter_core }}
           FILTER_EDITOR: ${{ needs.changes.outputs.unit_filter_editor }}
           BUILD_ONLY: ${{ github.event_name == 'push' && 'RUN=0 ' || '' }}
+          # the advisory run's shuffled order (changes' Unit test order); a shard shuffles its own tests
+          ORDER: ${{ needs.changes.outputs.gtest_order }}
+          CTEST: ${{ matrix.suite == 'core' && env.UNIT_LEAD == 'true' && needs.changes.outputs.unit_ctest || '' }}
         run: |
           filter_var="FILTER_${SUITE^^}"
           FILTER="${!filter_var}"
+          test_args="${FILTER:+--gtest_filter=$FILTER}"
+          [[ -n "$ORDER" ]] && test_args="${test_args:+$test_args }$ORDER"
           args=""
-          [[ -n "$FILTER" ]] && args="UNIT_TEST_ARGS=$(printf %q "--gtest_filter=$FILTER") "
+          [[ -n "$test_args" ]] && args="UNIT_TEST_ARGS='$test_args' "
           [[ -n "$SHARD" ]] && args="UNIT_SHARD=$SHARD $args"
-          tools/ci/logged.sh "unit-$SUITE" "${BUILD_ONLY}UNIT_SUITE=$SUITE ${args}WERROR=1 tools/build.sh unit-tests"
+          [[ -n "$CTEST" ]] && args="UNIT_CTEST=$CTEST $args"
+          [[ -z "$BUILD_ONLY" ]] && args="UNIT_PARALLEL=4 $args"
+          command="${BUILD_ONLY}UNIT_SUITE=$SUITE ${args}WERROR=1 tools/build.sh unit-tests"
+          if [[ -n "$ORDER" ]]; then
+              printf "Test order: shuffled (\`%s\`); the same order again: \`%s\`\n\n" "$ORDER" "$command" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tools/ci/logged.sh "unit-$SUITE" "$command"
 
       # plan inputs for PRs (tools/ci/plan_lanes.py --deps-from): the plan-inputs job publishes them
       - name: Ninja deps dumps
@@ -538,7 +686,7 @@ jobs:
       # S26 AC2: the picking suites again on the scalar slab test (the run above took the CPU's AVX2);
       # its XML goes beside the core run's instead of over it
       - name: Picking on the scalar path
-        if: ${{ !cancelled() && env.UNIT_TESTS == 'true' && matrix.suite == 'core' }}
+        if: ${{ !cancelled() && env.UNIT_TESTS == 'true' && matrix.suite == 'core' && env.UNIT_LEAD == 'true' }}
         run: |
           [[ -f build/test-results/core.xml ]] && mv build/test-results/core.xml build/test-results/core.main.xml
           status=0
@@ -557,7 +705,7 @@ jobs:
 
       # one entry per binary: the lead's build holds both parts' objects
       - uses: ./.github/actions/ccache-save
-        # the lead of each suite only (both editor parts hold the same objects)
+        # the lead of each suite only (both parts hold the same objects)
         if: always() && env.UNIT_LEAD == 'true'
         with:
           lane: unit-${{ matrix.suite }}
@@ -594,6 +742,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 80
@@ -608,7 +760,7 @@ jobs:
         with:
           lane: asan-${{ matrix.suite }}
           max-size: ${{ matrix.suite == 'core' && '1.0G' || '2.2G' }}
-          volume-max-size: ${{ matrix.suite == 'core' && '1.3G' || '2.8G' }}
+          volume-max-size: ${{ matrix.suite == 'core' && '4.0G' || '6.5G' }}
           toolchain: ${{ steps.image.outputs.tag }}
       # GPU suites included: they run under Xvfb on Mesa (tools/sanitizers/lsan.supp); the unit lane's filters,
       # or none when the lane's own settings changed (tools/ci/plan_lanes.py asan_filter)
@@ -629,7 +781,12 @@ jobs:
           f="${!filter}"
           [[ -n "$f" ]] || f="*"
           if [[ "$f" == *-* ]]; then f="$f:*GpuSlow*"; else f="$f-*GpuSlow*"; fi
-          tools/ci/logged.sh "asan-$SUITE" "${BUILD_ONLY}SANITIZE=address,undefined UNIT_SUITE=$SUITE UNIT_TEST_ARGS=$(printf %q "--gtest_filter=$f") tools/build.sh unit-tests"
+          # ASan runs one process at a time on 16 GiB VMs (4 parallel ASan processes OOM'd asan-core in run
+          # 49240569770), the editor's tests in two, one after the other: in one, its memory grew over the whole
+          # suite to 16.5 GB (run 51967046838), and the kernel killed it (run 51954302377)
+          processes=""
+          [[ "$SUITE" != editor ]] || processes="UNIT_PROCESSES=2 "
+          tools/ci/logged.sh "asan-$SUITE" "${BUILD_ONLY}SANITIZE=address,undefined UNIT_SUITE=$SUITE ${processes}UNIT_TEST_ARGS=$(printf %q "--gtest_filter=$f") tools/build.sh unit-tests"
       # the editor tests' binary is the largest we link: past 2 GiB from its first loaded section to its
       # last, x86-64's 32-bit PC-relative relocations no longer reach and the link fails
       - name: Relocation reach of the test binary
@@ -648,22 +805,34 @@ jobs:
           lane: asan-${{ matrix.job }}
           status: ${{ job.status }}
 
+  # The performance tests in two jobs beside the other tests' (tools/ci/plan_lanes.py htmlui_jobs), each alone
+  # on its machine: on one machine they ran after the others, for 13 to 17 of the job's 25 min. Each job builds
+  # the tree from the lane's cache and runs its part (tools/build.sh HTMLUI_SHARD); the first saves the cache.
+  # A push runs no test and builds in one job, as does a change that does not reach the performance tests.
   htmlui:
-    name: htmlui
+    name: ${{ matrix.job }}
     needs: changes
     if: needs.changes.outputs.run_htmlui == 'true'
-    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)['htmlui'] || 'ubuntu-latest' }}
+    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)[matrix.job] || 'ubuntu-latest' }}
     # a cold build (an image change, a lost entry) and the tests ran past 240
     timeout-minutes: 330
     permissions:
       contents: read
       actions: write  # ccache-save deletes the lane's older entry as soon as it saved the new one (push)
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.htmlui_jobs) }}
     env:
-      JASPER_CI_REPRO: JASPER_HTMLUI_PERF_SLACK=3 tools/build.sh htmlui-tests
+      JASPER_CI_REPRO: ${{ matrix.shard && format('HTMLUI_SHARD={0} ', matrix.shard) || '' }}JASPER_HTMLUI_PERF_SLACK=3 WERROR=1 tools/build.sh htmlui-tests
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 30
@@ -676,7 +845,7 @@ jobs:
         with:
           lane: htmlui
           max-size: 1.0G
-          volume-max-size: 1.4G
+          volume-max-size: 4.0G
           toolchain: ${{ steps.image.outputs.tag }}
       # the performance tests' targets on a shared 4-vCPU runner (compat/PerfFixtures.h)
       - name: jasperengine-htmlui-tests (OpenGL)
@@ -685,11 +854,14 @@ jobs:
         timeout-minutes: 300
         env:
           FILTER: ${{ needs.changes.outputs.htmlui_filter }}
+          SHARD: ${{ matrix.shard }}
           BUILD_ONLY: ${{ github.event_name == 'push' && 'RUN=0 ' || '' }}
         run: |
           args=""
           [[ -n "$FILTER" ]] && args="HTMLUI_TEST_ARGS=$(printf %q "--gtest_filter=$FILTER") "
-          tools/ci/logged.sh htmlui "${BUILD_ONLY}JASPER_HTMLUI_PERF_SLACK=3 ${args}tools/build.sh htmlui-tests"
+          [[ -n "$SHARD" ]] && args="HTMLUI_SHARD=$SHARD $args"
+          [[ -z "$BUILD_ONLY" ]] && args="HTMLUI_PARALLEL=4 $args"
+          tools/ci/logged.sh htmlui "${BUILD_ONLY}JASPER_HTMLUI_PERF_SLACK=3 ${args}WERROR=1 tools/build.sh htmlui-tests"
 
       - name: Ninja deps dumps
         if: github.event_name == 'push'
@@ -705,13 +877,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: golden-diffs-htmlui
+          name: golden-diffs-${{ matrix.job }}
           path: build/linux/htmlui-tests-glcore/tests/htmlui/htmlui-test-output/
           retention-days: 14
           if-no-files-found: ignore
 
+      # one entry: the jobs build the same tree, the first saves it
       - uses: ./.github/actions/ccache-save
-        if: always()
+        if: always() && (matrix.shard == '' || matrix.shard == 'tests')
         with:
           lane: htmlui
           prune: 'true'
@@ -719,7 +892,7 @@ jobs:
       - uses: ./.github/actions/report
         if: always()
         with:
-          lane: htmlui
+          lane: ${{ matrix.job }}
           status: ${{ job.status }}
 
   # ------------------------------------------------------------------ MCP ---
@@ -746,6 +919,13 @@ jobs:
       # the tested commit's parents too: test_docs.py's title golden ledger compares the merge commit
       # with its first parent, the base (tools/titleart/check_golden_ledger.py)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+        with:
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.checkout.outcome == 'failure'
         with:
           fetch-depth: 2
       - uses: ./.github/actions/free-disk
@@ -807,12 +987,17 @@ jobs:
         SMOKE_METHOD=compile SMOKE_DIR=build/smoke-post-processing tools/smoke-test.sh tools/fixtures/post-processing
         SMOKE_METHOD=compile SMOKE_DIR=build/smoke-ecs-collision tools/smoke-test.sh tools/fixtures/ecs-collision
         PLAYER_VARIANTS=full PLAYER_BACKENDS=glcore PLAYER_FLAVOURS=release tools/build.sh players
+        python3 -I tools/ci/check_stripped.py build/players/linux-x64-glcore-release
         SMOKE_METHOD=prebuilt SMOKE_DIR=build/smoke-unified-lighting tools/smoke-test.sh tools/fixtures/unified-lighting
         SMOKE_METHOD=prebuilt tools/ci/smoke-templates.sh
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 55
@@ -831,7 +1016,7 @@ jobs:
         with:
           lane: smoke
           max-size: 0.5G
-          volume-max-size: 3.5G
+          volume-max-size: 6.0G
           toolchain: ${{ steps.image.outputs.tag }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -844,6 +1029,9 @@ jobs:
       - name: Player runtime (Linux, OpenGL, full, release)
         id: players
         run: tools/ci/logged.sh smoke-players 'PLAYER_VARIANTS=full PLAYER_BACKENDS=glcore PLAYER_FLAVOURS=release tools/build.sh players'
+      # docs/specs/content-bundles.md R60 (the Compile builds below are held to it by the editor's own check)
+      - name: Release player without symbols (R60)
+        run: tools/ci/logged.sh smoke-players-stripped 'python3 -I tools/ci/check_stripped.py build/players/linux-x64-glcore-release'
 
       - name: Compile smoke test, post-processing
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -914,6 +1102,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 35
@@ -925,7 +1117,7 @@ jobs:
         with:
           lane: web
           max-size: 0.7G
-          volume-max-size: 0.95G
+          volume-max-size: 3.0G
           toolchain: ${{ steps.image.outputs.tag }}
 
       - name: Web presets and option errors
@@ -997,6 +1189,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 65
@@ -1008,7 +1204,7 @@ jobs:
         with:
           lane: android
           max-size: 1.0G
-          volume-max-size: 1.35G
+          volume-max-size: 4.0G
           toolchain: ${{ steps.image.outputs.tag }}
       # Gradle's distribution and dependencies (tools/build.sh sets GRADLE_USER_HOME=build/.cache/gradle):
       # on the lane's Namespace cache volume when it has one (ccache-restore), else the Actions cache
@@ -1079,7 +1275,7 @@ jobs:
       PART: ${{ matrix.part }}
       # whether the leg compiles: every run's editor; an engine leg in all but the advisory run, which
       # runs no engine leg's test (on push, for the leg's ccache entry)
-      COMPILES: ${{ matrix.part == 'editor' || inputs.advisory != true }}
+      COMPILES: ${{ matrix.part == 'editor' || (inputs.advisory != true && github.event_name != 'schedule') }}
     steps:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -1088,9 +1284,13 @@ jobs:
       - name: LF checkout
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       # a second try when the first fails: on a cache miss the action downloads the installer, and its
       # HEAD check of the URL has no retry of its own
-      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+      - uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         id: vulkan-sdk
         if: matrix.part == 'engine-vulkan'
         continue-on-error: true
@@ -1099,7 +1299,7 @@ jobs:
           install_runtime: false
           cache: true
           cache_save_if: ${{ github.event_name == 'push' }}
-      - uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+      - uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         if: steps.vulkan-sdk.outcome == 'failure'
         with:
           vulkan_version: 1.3.296.0
@@ -1119,7 +1319,7 @@ jobs:
         with:
           lane: windows-${{ matrix.part }}
           max-size: ${{ fromJSON('{"editor":"0.95G","engine-glcore":"1.6G","engine-d3d11":"0.4G","engine-vulkan":"0.4G"}')[matrix.part] }}
-          volume-max-size: ${{ fromJSON('{"editor":"1.4G","engine-glcore":"2.3G","engine-d3d11":"0.55G","engine-vulkan":"0.55G"}')[matrix.part] }}
+          volume-max-size: ${{ fromJSON('{"editor":"5.0G","engine-glcore":"5.5G","engine-d3d11":"3.0G","engine-vulkan":"3.0G"}')[matrix.part] }}
 
       # the merge queue builds no editor-tests binary (lanes.json unbuilt): their run is advisory there, and
       # the binary was a quarter of the step's 110 min (run 45291112468); the advisory run on main builds it
@@ -1151,6 +1351,7 @@ jobs:
         env:
           CI_RESULTS: build/test-results-editor-tests
           TEST_TIMEOUT: 3600
+          TEST_PARALLEL: 4
         run: TEST_SUITES=editor tools/ci/windows.sh tests
       - uses: ./.github/actions/report
         if: ${{ always() && steps.editor-tests.outcome != 'skipped' && steps.editor-tests.outcome != '' }}
@@ -1161,14 +1362,11 @@ jobs:
       - name: Call CLI without an editor
         if: matrix.part == 'editor' && env.MAIN_STAGE != 'true'
         run: tools/ci/windows.sh check-cli
-      # windows-compile's editor (on push too: its build there saves the Compile build's entry)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.part == 'editor' && (github.event_name == 'push' || env.MAIN_STAGE != 'true')
-        with:
-          name: windows-editor-install
-          path: instdir/
-          retention-days: 1
-          if-no-files-found: error
+      # Compile build of a fixture with the editor install already on disk (merged from the former
+      # windows-compile job: avoids a second Windows VM, artifact transfer, and waiting on engine legs)
+      - name: Compile build of post-processing
+        if: matrix.part == 'editor' && env.ADVISORY_STAGE != 'true'
+        run: tools/ci/windows.sh compile-smoke tools/fixtures/post-processing
 
       # (the OpenGL tree runs the core tests, whose crash and hang reports name frames: debug information)
       - name: Engine
@@ -1178,6 +1376,8 @@ jobs:
         run: tools/ci/windows.sh engine "${PART#engine-}"
       - name: Core unit tests (CPU suites)
         if: matrix.part == 'engine-glcore' && env.MAIN_STAGE != 'true'
+        env:
+          TEST_PARALLEL: 4
         run: TEST_SUITES=core tools/ci/windows.sh tests glcore
 
       # not a cancelled job's: what it had not reached yet would be evicted from the entry it saved (a
@@ -1194,56 +1394,37 @@ jobs:
           lane: windows-${{ matrix.part }}
           status: ${{ job.status }}
 
-  # Every leg above, then the Compile build with the editor job's install, through its own ccache entry
-  # (cold 24 min, 875 compiles: PR 176's run 45274919394); on push for that entry, in the advisory run
-  # nothing to do (the queue ran it), but the job runs so Check sees the lane whole
-  windows-compile:
-    name: windows (compile)
-    needs: [changes, windows]
-    if: ${{ !cancelled() && needs.changes.outputs.run_windows == 'true' }}
-    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)['windows-compile'] || 'windows-latest' }}
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      actions: write  # ccache-save deletes the lane's older entry as soon as it saved the new one (push)
-    env:
-      JASPER_CI_REPRO: tools/ci/windows.sh compile-smoke tools/fixtures/post-processing
-      # all but the advisory run (on push, for the entry)
-      BUILD: ${{ inputs.advisory != true }}
+  # A cold editor build's second machine: it compiles the editor job's objects from the last to the first into
+  # the cache both share, and that job finds them there (tools/ci/plan_lanes.py windows_ahead). Speed only: no
+  # job needs it and Check does not know it, so late, failed or cancelled it leaves the editor job as it is.
+  # It ends by itself: what the editor job has compiled is a cache hit here.
+  windows-editor-ahead:
+    name: windows (editor, ahead)
+    needs: changes
+    if: needs.changes.outputs.windows_ahead == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)['windows-editor-ahead'] || 'windows-latest' }}
+    continue-on-error: true
+    timeout-minutes: 60
     steps:
-      - name: Start
-        run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - name: LF checkout
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.BUILD == 'true'
-        with:
-          name: windows-editor-install
-          path: instdir
-      # its working set 425 MiB (the same run)
+      # the editor job's volume, whose labels on a pull request commit nothing, and no ccache-save. Not
+      # read-only: that would keep the objects from the shared cache too
       - uses: ./.github/actions/ccache-restore
-        if: env.BUILD == 'true'
         with:
-          lane: windows-compile
-          max-size: 0.5G
-      - name: Compile build of post-processing
-        if: env.BUILD == 'true'
-        run: tools/ci/windows.sh compile-smoke tools/fixtures/post-processing
-      - uses: ./.github/actions/ccache-save
-        if: ${{ !cancelled() && env.BUILD == 'true' }}
-        with:
-          lane: windows-compile
-          prune: 'true'
-          status: ${{ job.status }}
-      - uses: ./.github/actions/report
-        if: always()
-        with:
-          lane: windows-compile
-          status: ${{ job.status }}
+          lane: windows-editor
+          max-size: 0.95G
+          volume-max-size: 5.0G
+      - name: Compile from the last object
+        run: tools/ci/windows.sh editor-ahead
 
   # ---------------------------------------------------------------- Apple ---
   # Two macOS jobs per run at most (5 concurrent macOS jobs per organization): macos is the arm64 editor
@@ -1267,19 +1448,26 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       # NASM: dav1d's x86-64 asm (the x86_64 slices of universal and simulator builds); Subversion:
       # the version control tests' svn and svnadmin (the Linux image has them); ccache: ccache-restore's.
-      # One brew call: 10 s against 19 s for one each (Namespace 8x14, NS probe run 46478579543)
+      # One brew call: 10 s against 19 s for one each (Namespace 8x14, NS probe run 46478579543). `brew update`
+      # first (24 s): the image's Homebrew 5.0.16 reads the live formula API, and pouring ca-certificates' current
+      # `all` bottle (a dependency of subversion and ccache) fails there with "undefined method '[]' for nil"
+      # (its tab has no built_on); Homebrew 7 pours it
       - name: Ninja, NASM, Subversion and ccache
         run: |
           missing=()
           for tool in ninja nasm svnadmin:subversion ccache; do command -v "${tool%%:*}" > /dev/null || missing+=("${tool#*:}"); done
-          if (( ${#missing[@]} )); then tools/ci/retry.sh brew install "${missing[@]}"; fi
+          if (( ${#missing[@]} )); then tools/ci/retry.sh brew update; tools/ci/retry.sh brew install "${missing[@]}"; fi
       - uses: ./.github/actions/ccache-restore
         with:
           lane: macos
-          max-size: 0.9G
-          volume-max-size: 1.4G
+          max-size: 1.1G
+          volume-max-size: 4.5G
 
       - name: Editor (arm64)
         run: tools/ci/macos.sh editor
@@ -1290,6 +1478,8 @@ jobs:
       - name: Unit tests (CPU suites)
         if: github.event_name != 'push' || needs.changes.outputs.macos_full == 'true'
         timeout-minutes: 60
+        env:
+          TEST_PARALLEL: 4
         run: tools/ci/macos.sh tests
       - name: Call CLI without an editor
         if: github.event_name != 'push' || needs.changes.outputs.macos_full == 'true'
@@ -1329,11 +1519,23 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       # dav1d's x86-64 asm: the simulator build has an x86_64 slice
       - name: NASM
         run: command -v nasm > /dev/null || tools/ci/retry.sh brew install nasm
       - uses: ./.github/actions/xcode-cache-restore
+      # the iOS SDK App Store Connect requires (Xcode 27.0, the release's iOS pin: S102 R19)
+      - name: Xcode 27.0 (R19)
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+          XCODE_PIN_FOR: ios
+        run: tools/ci/xcode_pin.sh
       - name: Xcode project (iOS)
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
         run: tools/ci/macos.sh xcode ios
       - name: Xcode project (macOS)
         if: ${{ !cancelled() }}
@@ -1365,6 +1567,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 40
@@ -1378,7 +1584,7 @@ jobs:
         with:
           lane: linux-clang
           max-size: 0.6G
-          volume-max-size: 1.0G
+          volume-max-size: 3.0G
           toolchain: ${{ steps.image.outputs.tag }}
       - name: The full Linux player with the pinned Clang, warnings as errors
         run: tools/ci/logged.sh linux-clang-build 'WERROR=1 tools/ci/linux_clang.sh'
@@ -1425,6 +1631,10 @@ jobs:
       - name: Start
         run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: ./.github/actions/free-disk
         with:
           need: 45
@@ -1438,7 +1648,7 @@ jobs:
         with:
           lane: prebuilt-enginelib-linux
           max-size: 0.8G
-          volume-max-size: 1.4G
+          volume-max-size: 4.0G
           toolchain: ${{ steps.image.outputs.tag }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1474,6 +1684,63 @@ jobs:
         if: always()
         with:
           lane: prebuilt-enginelib-linux
+          status: ${{ job.status }}
+
+  # -------------------------------------------------------------- Website ---
+  # website/, the project's site (.github/workflows/website.yml deploys it from main): its lint, type check,
+  # tests and build, for the site and the lane's own definition only (tools/ci/plan_lanes.py WEBSITE_PATHS).
+  # The npm cache is restored here and saved by the deploy on main, as the build lanes' caches
+  website:
+    name: website
+    needs: changes
+    if: needs.changes.outputs.run_website == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.runs_on)['website'] || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    env:
+      JASPER_CI_REPRO: cd website && npm ci && npm run check && npm run build
+    steps:
+      - name: Start
+        run: echo "JASPER_CI_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      # the site, and the report's scripts and action
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            website
+            tools/ci
+            .github/actions
+      # a tree from before the site (a full run of an older branch) has nothing to check
+      - name: Find the site
+        id: site
+        run: |
+          if [[ -f website/package.json ]]; then
+              echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "::notice::no website/package.json in this tree: nothing to check"
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.site.outputs.present == 'true'
+        with:
+          node-version-file: website/.nvmrc
+          package-manager-cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.site.outputs.present == 'true'
+        with:
+          path: ~/.npm
+          key: website-npm-${{ runner.os }}-${{ hashFiles('website/package-lock.json') }}
+          restore-keys: website-npm-${{ runner.os }}-
+      - name: Install
+        if: steps.site.outputs.present == 'true'
+        run: tools/ci/logged.sh website-install 'cd website && npm ci'
+      - name: Lint, type check and tests
+        if: steps.site.outputs.present == 'true'
+        run: tools/ci/logged.sh website-check 'cd website && npm run check'
+      - name: Build
+        if: steps.site.outputs.present == 'true'
+        run: tools/ci/logged.sh website-build 'cd website && npm run build'
+      - uses: ./.github/actions/report
+        if: always()
+        with:
+          lane: website
           status: ${{ job.status }}
 
   # --------------------------------------------------------------- Shadow ---
@@ -1530,6 +1797,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: *checkout-guard
+      - *checkout-last
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
@@ -1553,7 +1824,7 @@ jobs:
   # a lane: Check skips it.
   caches:
     name: caches
-    needs: [linux, unit, asan, htmlui, smoke, web, android, windows, windows-compile, macos, linux-clang, prebuilt-enginelib-linux]
+    needs: [linux, linux-project, unit, asan, htmlui, smoke, web, android, windows, macos, linux-clang, prebuilt-enginelib-linux]
     if: always() && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1564,17 +1835,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for prefix in gradle- ccache-linux- ccache-web- ccache-android- ccache-windows-editor- \
+          for prefix in gradle- ccache-linux- ccache-project-linux- ccache-web- ccache-android- ccache-windows-editor- \
                         ccache-windows-engine-glcore- ccache-windows-engine-d3d11- ccache-windows-engine-vulkan- \
                         ccache-windows-compile- ccache-macos- ccache-unit-core- ccache-unit-editor- ccache-asan-core- \
-                        ccache-asan-editor- ccache-htmlui- ccache-smoke- ccache-linux-clang- ccache-prebuilt-enginelib-linux-; do
+                        ccache-asan-editor- ccache-htmlui- ccache-smoke- ccache-linux-clang- ccache-prebuilt-enginelib-linux- \
+                        website-npm-; do
+              # (gh lists by prefix, and ccache-linux- also starts linux-clang's keys: a lane's whole
+              # <toolchain>-<run>-<attempt>)
+              rest=''
+              [[ "$prefix" == ccache-* ]] && rest='[^-]+-[0-9]+-[0-9]+$'
               gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$prefix" --sort created_at \
-                  --order desc --limit 100 --json id,key --jq '.[1:][] | "\(.id) \(.key)"' |
+                  --order desc --limit 100 --json id,key \
+                  --jq "[.[] | select(.key | test(\"^$prefix$rest\"))][1:][] | \"\(.id) \(.key)\"" |
                   while read -r id key; do
                       echo "delete $key"
                       gh cache delete --repo "$GITHUB_REPOSITORY" "$id"
                   done
           done
+          # an entry no run has read for a week: its image or compiler is an old one, or its lane saves none
+          # now (asan's, smoke's on Namespace). GitHub kept them past its 7 days while it refused new entries
+          # over the cache's budget
+          gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache- --limit 100 \
+              --json id,key,lastAccessedAt \
+              --jq '.[] | select(now - (.lastAccessedAt | sub("\\.[0-9]+"; "") | fromdateiso8601) > 7 * 86400) | "\(.id) \(.key)"' |
+              while read -r id key; do
+                  echo "delete $key (not read for 7 days)"
+                  gh cache delete --repo "$GITHUB_REPOSITORY" "$id"
+              done
           # a lane that gave its entry up (docs/testing.md "CI"): its last one would hold the budget 7 days;
           # the plan inputs moved to the ci-plan-inputs branch
           for prefix in plan-inputs- coverage-map-; do
@@ -1592,7 +1879,7 @@ jobs:
   # run's advisory-red issue. It needs Check, so it knows the verdict; Check does not need it.
   report:
     name: report
-    needs: [changes, lint, linux, unit, asan, htmlui, mcp, smoke, web, android, windows, windows-compile, macos, ios, linux-clang, prebuilt-enginelib-linux, check]
+    needs: [changes, lint, linux, linux-project, unit, asan, htmlui, mcp, smoke, web, android, windows, macos, ios, linux-clang, prebuilt-enginelib-linux, website, check]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -1608,7 +1895,7 @@ jobs:
       # each needed job's result only: toJSON(needs) carries the changes job's filters, over Linux's 128 KiB
       # limit on one environment string (MAX_ARG_STRLEN) when a plan selects every unit test (run 45088926257).
       # One entry per job of needs (tools/ci/test_check_gate.py WorkflowEnv)
-      NEEDS: ${{ format('{{"changes":"{0}","lint":"{1}","linux":"{2}","unit":"{3}","asan":"{4}","htmlui":"{5}","mcp":"{6}","smoke":"{7}","web":"{8}","android":"{9}","windows":"{10}","windows-compile":"{11}","macos":"{12}","ios":"{13}","linux-clang":"{14}","prebuilt-enginelib-linux":"{15}","check":"{16}"}}', needs.changes.result, needs.lint.result, needs.linux.result, needs.unit.result, needs.asan.result, needs.htmlui.result, needs.mcp.result, needs.smoke.result, needs.web.result, needs.android.result, needs.windows.result, needs.windows-compile.result, needs.macos.result, needs.ios.result, needs.linux-clang.result, needs.prebuilt-enginelib-linux.result, needs.check.result) }}
+      NEEDS: ${{ format('{{"changes":"{0}","lint":"{1}","linux":"{2}","linux-project":"{3}","unit":"{4}","asan":"{5}","htmlui":"{6}","mcp":"{7}","smoke":"{8}","web":"{9}","android":"{10}","windows":"{11}","macos":"{12}","ios":"{13}","linux-clang":"{14}","prebuilt-enginelib-linux":"{15}","website":"{16}","check":"{17}"}}', needs.changes.result, needs.lint.result, needs.linux.result, needs.linux-project.result, needs.unit.result, needs.asan.result, needs.htmlui.result, needs.mcp.result, needs.smoke.result, needs.web.result, needs.android.result, needs.windows.result, needs.macos.result, needs.ios.result, needs.linux-clang.result, needs.prebuilt-enginelib-linux.result, needs.website.result, needs.check.result) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1647,22 +1934,34 @@ jobs:
         if: github.event_name == 'merge_group' && needs.check.result != 'success'
         run: python3 tools/ci/report.py post --pr-from-ref "$GITHUB_REF" --body comment.md
 
-      # and comments on the PR that landed the commit, linking the issue
-      - name: Open or update the ci-red issue
-        if: github.event_name == 'push' && needs.check.result != 'success'
-        run: python3 tools/ci/report.py issue --label ci-red --title "main is red" --body comment.md --commit "$GITHUB_SHA"
+      # a red push to main opens or comments on the ci-red issue, and comments on the PR that landed the commit,
+      # linking the issue; a green one closes it with a link to its run. Not a push a newer one superseded within
+      # the admission delay: it built nothing (plan_lanes.py superseded_by), so it cannot tell main is green
+      - name: Open, update or close the ci-red issue
+        if: github.event_name == 'push'
+        env:
+          GREEN: ${{ needs.check.result == 'success' }}
+        run: |
+          if [[ "$GREEN" != true ]]; then
+              python3 tools/ci/report.py issue --label ci-red --title "main is red" --body comment.md --commit "$GITHUB_SHA"
+          elif python3 -c 'import json, sys; sys.exit(json.load(open("plan/lanes.json")).get("superseded_by") is not None)'; then
+              printf "main is green again: CI passed on \`%s\`, %s\n" "${GITHUB_SHA::7}" "$RUN_URL" > green.md
+              python3 tools/ci/report.py issue --label ci-red --close --body green.md
+          fi
 
       # the advisory run of main (Check stays green on an advisory failure): one standing issue while any of
       # its jobs fails, is cancelled or leaves no report, commented on by each run and closed by a green one
+      # that ran tests. One over no changed file plans every lane off: it cannot tell that a failure is gone
       - name: Open, update or close the advisory-red issue
-        if: inputs.advisory && github.ref == 'refs/heads/main'
+        if: env.ADVISORY_STAGE == 'true' && github.ref == 'refs/heads/main'
         env:
           GREEN: ${{ needs.check.result == 'success' && steps.render.outputs.failing == '0' }}
+          TESTED: ${{ steps.render.outputs.tested }}
         run: |
-          if [[ "$GREEN" == true ]]; then
-              python3 tools/ci/report.py issue --label advisory-red --close --body comment.md
-          else
+          if [[ "$GREEN" != true ]]; then
               python3 tools/ci/report.py issue --label advisory-red --title "Advisory tests fail on main" --body comment.md
+          elif [[ "${TESTED:-0}" != 0 ]]; then
+              python3 tools/ci/report.py issue --label advisory-red --close --body comment.md
           fi
 
   # ---------------------------------------------------------------- Check ---
@@ -1674,7 +1973,7 @@ jobs:
   # and count it (tools/ci/test_check_gate.py WorkflowEnv pins the set)
   check:
     name: Check
-    needs: [changes, lint, linux, unit, htmlui, mcp, web, android, windows, windows-compile, macos, ios, linux-clang]
+    needs: [changes, lint, linux, linux-project, unit, htmlui, mcp, web, android, windows, macos, ios, linux-clang, website]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -1696,7 +1995,7 @@ jobs:
       - name: Gate
         env:
           # each needed job's result only, as the report job's NEEDS
-          NEEDS: ${{ format('{{"changes":"{0}","lint":"{1}","linux":"{2}","unit":"{3}","htmlui":"{4}","mcp":"{5}","web":"{6}","android":"{7}","windows":"{8}","windows-compile":"{9}","macos":"{10}","ios":"{11}","linux-clang":"{12}"}}', needs.changes.result, needs.lint.result, needs.linux.result, needs.unit.result, needs.htmlui.result, needs.mcp.result, needs.web.result, needs.android.result, needs.windows.result, needs.windows-compile.result, needs.macos.result, needs.ios.result, needs.linux-clang.result) }}
+          NEEDS: ${{ format('{{"changes":"{0}","lint":"{1}","linux":"{2}","linux-project":"{3}","unit":"{4}","htmlui":"{5}","mcp":"{6}","web":"{7}","android":"{8}","windows":"{9}","macos":"{10}","ios":"{11}","linux-clang":"{12}","website":"{13}"}}', needs.changes.result, needs.lint.result, needs.linux.result, needs.linux-project.result, needs.unit.result, needs.htmlui.result, needs.mcp.result, needs.web.result, needs.android.result, needs.windows.result, needs.macos.result, needs.ios.result, needs.linux-clang.result, needs.website.result) }}
         run: |
           printf '%s\n' "$NEEDS" > needs.json
           python3 tools/ci/check_gate.py --needs needs.json --lanes plan/lanes.json --reports reports \

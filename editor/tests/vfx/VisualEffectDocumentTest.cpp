@@ -26,6 +26,7 @@
 #include "asset/AssetTypes.h"
 #include "command/CommandHistory.h"
 #include "command/type/RenameFileCmd.h"
+#include "io/AtomicFile.h"
 #include "util/AssetDatabase.h"
 #include "vfx/VfxCodec.h"
 #include "vfx/VfxDocumentOps.h"
@@ -40,12 +41,15 @@
 #include "vfx/VisualEffectDocument.h"
 
 #include "support/PosixCompat.h"
+#include "project/ProjectSettings.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace VisualEffectDocumentTest_cpp {
@@ -424,8 +428,8 @@ TEST_F(VisualEffectDocumentTest, IndexFindsEveryAssetFieldKind) {
         {"layers.sparks.effect", "assets/refs/sparks.particles", AssetType::ParticleEffect},
         {"layers.blade.patternTexture", "assets/refs/noise.png", AssetType::Texture},
         {"layers.word.title", "assets/refs/zan.titleart", AssetType::TitleArt},
-        {"layers.card.source", "assets/refs/burst.webm", AssetType::Unknown},
-        {"layers.hit.shakePreset", "assets/refs/hit.shake", AssetType::Unknown},
+        {"layers.card.source", "assets/refs/burst.webm", AssetType::Video},
+        {"layers.hit.shakePreset", "assets/refs/hit.shake", AssetType::ShakePreset},
     };
     for (const Expected& e : expected) {
         const DepEdge* edge = edgeOf(e.field);
@@ -590,27 +594,50 @@ TEST_F(VisualEffectDocumentTest, RenameRewritesThePathsItHolds) {
     ASSERT_TRUE(fs::exists(vfxRoot() / dir / "tex" / "noise.png"));
     EXPECT_EQ(vfxReadAll(file), before) << "undo names the old folder again";
     EXPECT_EQ(pathsOf(document->doc())[0], "relink/tex/noise.png");
+
+    // another program saves the effect between the rename's read of it and its write (#1713)
+    vfx::VfxDocument theirs;
+    ASSERT_TRUE(vfx::VfxCodec::read(before, theirs, issues));
+    vfx::Layer named = *theirs.layers.find("shell");
+    named.name = "Theirs";
+    theirs.layers.set(named.id, named);
+    int saves = 0;
+    io::setAtomicFileFaultInjector([&](std::string_view step, const fs::path& path) {
+        if (step == "write" && saves == 0 && path.filename().string().find("fx.vfx") != std::string::npos) {
+            saves++;
+            vfxWriteAll(file, vfx::VfxCodec::write(theirs));
+        }
+        return std::error_code();
+    });
+    const bool redone = vfxHistory()->redo();
+    io::setAtomicFileFaultInjector(nullptr);
+    ASSERT_TRUE(redone) << vfxHistory()->lastRefusal();
+    EXPECT_EQ(saves, 1);
+    ASSERT_TRUE(vfx::VfxCodec::read(vfxReadAll(file), moved, issues));
+    EXPECT_EQ(moved.layers.find("shell")->name, "Theirs");
+    EXPECT_EQ(pathsOf(moved), expected);
+    ASSERT_TRUE(vfxHistory()->undo()) << vfxHistory()->lastRefusal();
 }
 
 // R35: project.yaml's visualEffects.reduceFlashing round-trips, is written only below 1, and an
 // older project reads as 1 (flashes as authored)
 TEST(VfxReduceFlashingSetting, RoundTripsInProjectYaml) {
     Project project;
-    project.setVfxReduceFlashing(0.25f);
+    project.settings().setVfxReduceFlashing(0.25f);
     const YAML::Node encoded = YAML::Load(YAML::Dump(Stream::encodeProject(&project)));
     ASSERT_TRUE(encoded["visualEffects"]["reduceFlashing"].IsDefined());
     EXPECT_FLOAT_EQ(encoded["visualEffects"]["reduceFlashing"].as<float>(), 0.25f);
     Project loaded;
     Stream::decodeProject(&loaded, encoded, Workspace());
-    EXPECT_FLOAT_EQ(loaded.getVfxReduceFlashing(), 0.25f);
+    EXPECT_FLOAT_EQ(loaded.settings().getVfxReduceFlashing(), 0.25f);
 
     Project older;
-    older.setVfxReduceFlashing(0.5f);
+    older.settings().setVfxReduceFlashing(0.5f);
     Stream::decodeProject(&older, YAML::Load("vsync: true\n"), Workspace());
-    EXPECT_FLOAT_EQ(older.getVfxReduceFlashing(), 1.0f);
+    EXPECT_FLOAT_EQ(older.settings().getVfxReduceFlashing(), 1.0f);
     EXPECT_FALSE(Stream::encodeProject(&older)["visualEffects"].IsDefined()) << "the default is not written";
-    older.setVfxReduceFlashing(7.0f);
-    EXPECT_FLOAT_EQ(older.getVfxReduceFlashing(), 1.0f) << "clamped to 0..1";
+    older.settings().setVfxReduceFlashing(7.0f);
+    EXPECT_FLOAT_EQ(older.settings().getVfxReduceFlashing(), 1.0f) << "clamped to 0..1";
 }
 
 // R38, AC52: the checks of an effect in a project read the project's module selection

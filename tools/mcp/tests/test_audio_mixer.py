@@ -7,12 +7,14 @@ remembered volume comes back on the next Play. Also get_play_state's audio block
 keys and the undo of an edit.
 """
 
+import json
 import math
+import re
 import struct
 
 from harness import Editor
 
-EDITOR = {"create": True, "name": "Audio Mixer"}
+EDITOR = {"create": True, "name": "Audio Mixer", "env": {"JASPERENGINE_AUDIO_BACKEND": "deterministic"}}
 CI = True
 TIMEOUT = 900
 
@@ -42,12 +44,12 @@ async def meter(ed: Editor, group: str) -> float:
 
 
 async def start(ed: Editor) -> None:
-    await ed.call("play", action="start", auto_pause=False)
-    await ed.call("wait", seconds=0.5)
+    await ed.call("play", action="start", fixed_fps=20, auto_pause=True)
+    await ed.call("wait", frames=10)
 
 
 async def stop(ed: Editor) -> None:
-    await ed.call("play", action="stop")
+    await ed.call("play", action="stop", auto_pause=False, fixed_fps=0)
 
 
 async def test_setup_and_build_the_mixer(ed: Editor):
@@ -119,20 +121,20 @@ async def test_meters_mute_and_transitions_in_play(ed: Editor):
 
         # VolumeController: mute by the exposed volume
         ed.check_eq(await lua(ed, "return AudioMixer.setFloat('MusicVolume', -80)"), [True], "setFloat")
-        await ed.call("wait", seconds=0.3)
+        await ed.call("wait", frames=6)
         ed.check(await meter(ed, "Music") < -79, "muted")
         ed.check_eq(await lua(ed, "return AudioMixer.getFloat('MusicVolume')"), [-80], "getFloat")
 
         # MinigameSongs: the snapshot sweep moves the exposed cutoff over time
         ed.check_eq(await lua(ed, "return AudioMixer.getFloat('lowPassCutoff')"), [22000], "the start snapshot")
         await lua(ed, "AudioMixer.transitionTo('Gameplay', 1.0, {unscaled = true})")
-        samples = []
+        samples = [22000]
         for _ in range(4):
-            await ed.call("wait", seconds=0.2)
+            await ed.call("wait", frames=4)
             samples.append((await lua(ed, "return AudioMixer.getFloat('lowPassCutoff')"))[0])
-        await ed.call("wait", seconds=0.5)
+        await ed.call("wait", frames=10)
         final = (await lua(ed, "return AudioMixer.getFloat('lowPassCutoff')"))[0]
-        ed.check(all(a >= b for a, b in zip(samples, samples[1:])) and samples[0] < 22000, f"monotonic: {samples}")
+        ed.check(all(a > b for a, b in zip(samples, samples[1:] + [final])), f"monotonic: {samples}")
         ed.check(abs(final - 525) < 1, f"reaches the snapshot: {final}")
         ed.check_eq(await lua(ed, "return AudioMixer.getCurrentSnapshot()"), ["Gameplay"], "current snapshot")
     finally:
@@ -147,7 +149,7 @@ async def test_remembered_volume_comes_back_next_play(ed: Editor):
         stored = await ed.call("user_settings", action="get", key="audio.mixer.MusicVolume")
         ed.check(stored.get("exists"), f"in UserSettings: {stored}")
         await lua(ed, "AudioMixer.clearFloat('MusicVolume')")
-        await ed.call("wait", seconds=0.3)
+        await ed.call("wait", frames=6)
         ed.check(await meter(ed, "Music") > -40, "heard again")
     finally:
         await stop(ed)
@@ -162,7 +164,9 @@ async def test_an_edit_is_one_undo_step(ed: Editor):
         {"op": "add_effect", "group": "SFX", "type": "limiter"},
     ])
     ed.check_eq([g.get("mute", False) for g in r["groups"]], [False, True, False], "mute set")
-    ed.check((ed.project / MIXER).read_text() != before, "written")
+    saved = {g["name"]: g for g in json.loads((ed.project / MIXER).read_text())["groups"]}
+    ed.check_eq((saved["Music"].get("mute"), saved["Music"]["volume"]), (True, -6), "Music on disk")
+    ed.check_eq([e["type"] for e in saved["SFX"].get("effects", [])], ["limiter"], "SFX on disk")
     await ed.call("undo", scope="project")
     ed.check_eq((ed.project / MIXER).read_text(), before, "undo restores the file")
     got = await ed.call("audio_mixer", action="get")
@@ -200,3 +204,54 @@ async def test_create_audio_source_spatial_blend(ed: Editor):
         ed.check_eq(values[0], [False, 0, True], "sound3D, spatialBlend, getGameObject")
     finally:
         await stop(ed)
+
+
+async def test_pitch_shifter_group(ed: Editor):
+    """S97 REQ-48, REQ-51, REQ-53: Unity's Pitch Shifter as a group effect: its pitch, the average delay it adds in
+    latency_ms (none at pitch 1), the valid parameters in an error, and one undo step per edit."""
+    before = (ed.project / MIXER).read_text()
+    r = await ed.call("audio_mixer", action="edit", ops=[
+        {"op": "add_group", "name": "Demon"},
+        {"op": "add_effect", "group": "Demon", "type": "Pitch Shifter", "params": {"pitch": 0.75}},
+    ])
+    demon = [g for g in r["groups"] if g["name"] == "Demon"][0]
+    ed.check_eq([e["type"] for e in demon["effects"]], ["pitchshift"], "Unity's name adds a pitchshift")
+    ed.check_eq(demon["effects"][0]["params"]["pitch"], 0.75, "its pitch")
+    ed.check(15 <= demon["latency_ms"] <= 25, f"its average delay: {demon['latency_ms']} ms")
+    error = await ed.check_error("audio_mixer", action="edit", ops=[
+        {"op": "set_effect", "group": "Demon", "type": "pitchshift", "params": {"semitones": -5}}])
+    ed.check(re.search(r"\bpitch\b", error), f"the valid parameters: {error}")
+    r = await ed.call("audio_mixer", action="edit", ops=[
+        {"op": "set_effect", "group": "Demon", "type": "pitchshift", "params": {"pitch": 1}}])
+    demon = [g for g in r["groups"] if g["name"] == "Demon"][0]
+    ed.check_eq(demon["latency_ms"], 0, "at pitch 1 it is off: no delay")
+    await ed.call("undo", scope="project")
+    await ed.call("undo", scope="project")
+    ed.check_eq((ed.project / MIXER).read_text(), before, "two undos restore the file")
+
+
+async def test_chorus_after_pitch_shifter(ed: Editor):
+    before = (ed.project / MIXER).read_text()
+    group = "RAD_VOICE"
+    settings = {"wet1": 1, "wet2": 0.708, "wet3": 1, "delayMs": 54.2, "rate": 7.4, "depth": 0.39, "feedback": 0.09}
+    initial = await ed.call("audio_mixer", action="edit", ops=[
+        {"op": "add_group", "name": group},
+        {"op": "add_effect", "group": group, "type": "pitchshift", "params": {"pitch": 0.75}}])
+    latency = next(g["latency_ms"] for g in initial["groups"] if g["name"] == group)
+    await ed.call("audio_mixer", action="edit", ops=[{"op": "add_effect", "group": group, "type": "chorus"}])
+    await ed.check_error("audio_mixer", action="edit", contains="delayMs", ops=[
+        {"op": "set_effect", "group": group, "type": "chorus", "params": {"delay": 54.2}}])
+    await ed.call("audio_mixer", action="edit", ops=[
+        {"op": "set_effect", "group": group, "type": "chorus", "params": settings}])
+    await ed.call("undo", scope="project")
+    await ed.call("redo", scope="project")
+    saved = await ed.call("audio_mixer", action="get")
+    voice = next(g for g in saved["groups"] if g["name"] == group)
+    ed.check_eq([e["type"] for e in voice["effects"]], ["pitchshift", "chorus"], "shift then double")
+    ed.check_eq(voice["latency_ms"], latency, "the direct signal has no extra delay")
+    params = voice["effects"][1]["params"]
+    for key, value in settings.items():
+        ed.check(abs(params[key] - value) < 1e-5, f"{key} after redo {params}")
+    for _ in range(3):
+        await ed.call("undo", scope="project")
+    ed.check_eq((ed.project / MIXER).read_text(), before, "the original mixer is restored")

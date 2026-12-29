@@ -20,9 +20,9 @@ unit and MCP tests that can see it; the full gate is CI's (the merge queue and t
    build/.rb-changes.json, which this reads when its own git cannot name the base.
 2. The builds: the Linux editor (SKIP_ENGINE=1 tools/build.sh linux) for engine/, editor/ and what
    the editor embeds (EDITOR_INPUTS), the unit test binaries for their C++ and shaders, the HTML UI
-   tests for its code, web for engine/ code and its CMake, Android for its own platform code;
-   everything for the root CMake, docker/, tools/build.sh, the toolchain and the lockfiles
-   (ALL_TRIGGERS); nothing for a change that builds nothing (docs). This tool's and the harness's
+   tests for any C++ (they link the whole engine) and their data, web for engine/ code and its
+   CMake, Android for its own platform code; everything for the root CMake, docker/, tools/build.sh,
+   the toolchain and the lockfiles (ALL_TRIGGERS); nothing for a change that builds nothing (docs). This tool's and the harness's
    own Python run their self-tests (SELF_TESTS). Navigation's runtime, Recast/Detour and the
    engine's CMake also build the engine with navigation OFF and run its stub tests
    (NAVIGATION_OFF_PATHS: tools/check-navigation-off.sh).
@@ -35,13 +35,14 @@ unit and MCP tests that can see it; the full gate is CI's (the merge queue and t
    each test file's editors executed a function of, recorded by a full run of a coverage-instrumented
    editor): the files that executed the functions the diff's hunks touch (the whole file when a changed
    line is outside every function, a header then also through its .cpp; only new lines outside them
-   touch nothing old; a function nearly every editor runs, the 10 quickest files that run it), the changed test
+   touch nothing old, and select what runs the rest of the file; a function nearly every editor runs,
+   the 10 quickest files that run it a PR shard runs), the changed test
    files, the tests of a changed MCP tool (by its tool names), of a changed fixture, Lua, shader or
    asset (by path; a shader also test_shader_library.py and the CI suite), the files that run a
    prebuilt game when the engine changes, and those that compile a game when what the compile
    path reads changes (COMPILE_PATHS), and the guard of what a save writes when serialization or
    code generation changes (SAVED_OUTPUT_PATHS, spec S63). Fallbacks: no map, a
-   map older than MAP_MAX_AGE_DAYS or MAP_MAX_COMMITS, or a changed source the map does not know
+   map older than MAP_MAX_AGE_DAYS or MAP_MAX_MERGES, or a changed source the map does not know
    (new) or file no test names add the CI suite; a harness change runs the whole suite.
 5. A pass is cached (build/.cache/check-changed.json) by a hash of the base, the diff, the
    untracked files, the build images' Dockerfiles, the map's version and this script; the same
@@ -99,17 +100,23 @@ CORE_TREE = ROOT / "build" / "linux" / "core-tests"
 EDITOR_TEST_TREE = ROOT / "build" / "linux" / "editor-tests"
 EDITOR_TREE = ROOT / "build" / "linux" / "editor"
 HTMLUI_TREE = ROOT / "build" / "linux" / "htmlui-tests-glcore"
-COMMON_SHARE = 0.8      # of the files with an editor: a function that many execute is any editor's
+# of the files with an editor: a function that many execute is any editor's (at 0.60, >= ~313 of 522
+# files, catching every scene/frame-opening helper without sampling feature-specific code below 0.50)
+COMMON_SHARE = 0.6
 COMMON_SAMPLE = 10      # the quickest of those that a change of such a function selects
-MAP_MAX_AGE_DAYS = 14
-MAP_MAX_COMMITS = 400
+# a map is remade every night: these let one nightly fail. Merges on main, not commits: a merge brings
+# about ten, so a count of commits passed a limit after one missed nightly. The age catches what the
+# count misses: a branch that merged main in (main's merges are off its first-parent line) and a map
+# commit the clone does not have
+MAP_MAX_AGE_DAYS = 3
+MAP_MAX_MERGES = 60
 GAP = ("coverage gap: this is the change's own selection; the full gate is CI's: a pull request's Check and "
        "the merge queue (every build, and this selection's unit, HTML UI and MCP tests), then main's advisory run "
        "and the nightly (the whole suites)")
 
 # a change here builds and runs everything
 ALL_TRIGGERS = ("CMakeLists.txt", "CMakePresets.json", "CopyEditorEngine.cmake", "docker/*", "tools/build.sh",
-                "tools/with-xvfb.sh", "tools/ci/gtest-gate.py", "tools/mcp/requirements.txt", "engine/cmake/*",
+                "tools/with-xvfb.sh", "tools/llvmpipe-guard.sh", "tools/ci/gtest-gate.py", "tools/mcp/requirements.txt", "engine/cmake/*",
                 "*.lock", "uv.lock", "package-lock.json", "pnpm-lock.yaml")
 # a change here runs the whole MCP suite (the harness every test goes through)
 MCP_ALL_TRIGGERS = ("tools/mcp/harness.py", "tools/mcp/run_tests.py", "tools/mcp/run-tests.sh",
@@ -122,6 +129,9 @@ SELF_TESTS = {"tools/check_changed.py": "tools/test_check_changed.py", "tools/ch
               "tools/mcp/build_cache.py": "tools/mcp/test_build_cache.py", "tools/mcp/test_build_cache.py": "tools/mcp/test_build_cache.py",
               "tools/mcp/call_profile.py": "tools/mcp/test_call_profile.py", "tools/mcp/test_call_profile.py": "tools/mcp/test_call_profile.py",
               "tools/check_fanout.py": "tools/test_check_fanout.py", "tools/test_check_fanout.py": "tools/test_check_fanout.py",
+              "tools/check_stream_keys.py": "tools/test_check_stream_keys.py",
+              "tools/test_check_stream_keys.py": "tools/test_check_stream_keys.py",
+              "tools/jpak.py": "tools/test_jpak.py", "tools/test_jpak.py": "tools/test_jpak.py",
               "tools/xcode_sync_sources.py": "tools/test_xcode_sync_sources.py",
               "tools/test_xcode_sync_sources.py": "tools/test_xcode_sync_sources.py",
               "tools/check_shader_lod.py": "tools/ci/test_check_shader_lod.py",
@@ -134,10 +144,20 @@ SELF_TESTS = {"tools/check_changed.py": "tools/test_check_changed.py", "tools/ch
               "tools/ci/shadow.py": "tools/ci/test_shadow.py", "tools/ci/test_shadow.py": "tools/ci/test_shadow.py",
               "tools/ci/mcp_gate.py": "tools/ci/test_mcp_gate.py", "tools/ci/test_mcp_gate.py": "tools/ci/test_mcp_gate.py",
               "tools/ci/pr-evidence.sh": "tools/ci/test_pr_evidence.py", "tools/ci/test_pr_evidence.py": "tools/ci/test_pr_evidence.py"}
+# the eval's cases (tools/mcp/eval/cases.py, case_areas/): the grader's self-test loads and checks every case
+EVAL_CASES_TEST = "tools/mcp/eval/test_grade.py"
 # tools/<dir>/test_<x>.py beside a changed tools/<dir>/<x>.py is its owner test, unless it needs what
 # only its lane has (it takes arguments)
-SELF_TESTS_ELSEWHERE = {"tools/crash/test_symbolicate.py": "takes the built jasperengine-crash-test",
+SELF_TESTS_ELSEWHERE = {"tools/crash/test_symbolicate.py": "takes the built jasperengine-crash-test (the crash ctests run it)",
                         "tools/ci/test_player_cli.py": "needs a built editor and the runtime image (the smoke lane)"}
+# the crash diagnostics' child-process tests: the core tree's CTest tests labelled crash
+# (engine/tests/core/CMakeLists.txt), which tools/build.sh runs after the core gtests with UNIT_CTEST.
+# A change of the crash handler, its tests or tools/crash selects them, with the gtest suites of
+# CRASH_GTESTS; so does a change that a source of jasperengine-crash-test (CRASH_TEST_SOURCES) includes
+CRASH_CTEST_LABEL = "crash"
+CRASH_CTEST_PATHS = ("engine/core/diag/*", "engine/tests/crash/*", "tools/crash/*")
+CRASH_TEST_SOURCES = "engine/tests/crash/"
+CRASH_GTESTS = "engine/tests/core/diag"
 # the shader lint, with its own tests, when an engine shader changes (.claude/rules/rendering.md)
 SHADER_LINT_TEST = "tools/ci/test_check_shader_lod.py"
 # an MCP test file, or what classifies it, changes: every file must stay classified for the CI suite
@@ -152,9 +172,9 @@ GPU_VENDOR_LINT = "tools/check_gpu_vendor_branches.py"
 GPU_VENDOR_TRIGGERS = ("engine/renders/*", "engine/core/render/*", "engine/shaderlib/*", "engine/core/device/gpu_tiers.json",
                        GPU_VENDOR_LINT, "tools/gpu_vendor_branches_allowlist.txt")
 # the area lints (AGENTS.md, Test), each run when a path it reads changes, before the builds: the
-# paths it scans (its own skips: tests, libraries), its allow-list. lint -> (the paths it reads, the
-# fixtures of its --self-test, None when it has none): a change of the lint or of those fixtures also
-# runs its --self-test
+# paths it scans (its own skips: tests, libraries; None: a check of build output, never run on the tree),
+# its allow-list. lint -> (the paths it reads, the fixtures of its --self-test, None when it has none): a
+# change of the lint or of those fixtures also runs its --self-test
 LINT_SKIPPED_DIRS = {"tests", "libs", "external"}
 
 
@@ -166,14 +186,25 @@ AREA_LINTS = {
     "tools/check_raw_writes.py": (
         lambda f: _scans(f, ("editor/", "engine/core/"), (".cpp", ".h", ".hpp", ".cc", ".mm"))
         or f == "tools/raw_writes_allowlist.txt", ()),
+    "tools/check_content_reads.py": (
+        lambda f: _scans(f, ("engine/core/",), (".cpp", ".h", ".hpp", ".cc", ".mm"))
+        or f == "tools/content_reads_allowlist.txt", ()),
     "tools/check_stream_keys.py": (lambda f: match(f, ("editor/Stream*.cpp", "editor/reflect/components/*")), None),
     EVENT_CLEARS_LINT: (lambda f: f.startswith("engine/") and f.endswith(CXX) and not f.startswith(EVENT_CLEARS_SKIPPED), ()),
+    # every job an engine or editor source queues has a name of its own
+    "tools/check_job_names.py": (
+        lambda f: _scans(f, ("editor/", "engine/"), (".cpp", ".h", ".hpp", ".cc", ".mm", ".inl"))
+        and not f.startswith("engine/workspaces/"), ()),
     "tools/check_text_encoding.py": (
         lambda f: _scans(f, ("editor/", "engine/"), (".cpp", ".h", ".hpp", ".cc", ".mm", ".m", ".c", ".inl"))
         or f == "tools/text_encoding_allowlist.txt", ()),
     "tools/ci/check-hardcoded-shortcuts.py": (
         lambda f: f.startswith("editor/") and f.endswith((".cpp", ".h", ".mm")) and not f.startswith("editor/tests/"),
         ("tools/ci/fixtures/hardcoded-shortcuts/",)),
+    # (no paths: it checks built binaries, in the lanes that make them; its --self-test reads the export
+    # list, the Android version script it must agree with and the fixtures BinarySymbolsTest shares)
+    "tools/ci/check_stripped.py": (None, ("engine/platform/release-exports.txt", "engine/platform/android/exports.map",
+                                          "editor/tests/fixtures/binary-symbols/")),
 }
 # the engine with every optional module off: a header's include can reach a source only through a
 # module's code, and the editor's engine, which has them all, never shows it
@@ -203,7 +234,16 @@ DEPS_DUMPS = ("core-tests", "editor-tests", "htmlui-tests")
 # outside engine/ and editor/, compiled into the editor or embedded in it (CMakeLists.txt): the
 # vendored libraries, the MCP guide and the HTML UI example library, the Lua API tools
 EDITOR_INPUTS = ("libs/*", "docs/mcp/guide/*", "docs/unity-glossary.md", "tools/lua_api/*")
-HTMLUI_PATHS = ("engine/tests/htmlui/*", "engine/core/htmlui/*", "engine/libs/rmlui/*", "engine/libs/lexbor/*")
+# each test tree's own test sources (a new one no dependency database has yet runs in its tree)
+TEST_DIRS = {"core": "engine/tests/", "editor": "editor/tests/", "htmlui": "engine/tests/htmlui/"}
+# the Lua API tools/lua_api generates at build time (CMakeLists.txt, "The engine's Lua API"): from
+# the binding sources, their stub fragments, every engine/core header and its own scripts. The
+# headers below embed it as data; the units that include one, or the header of the source that
+# includes one, read it (LuaApiData for the jasper://lua-api JSON, which ModuleUsageTest's
+# ShaderNeutralApi hashes; the code editor's completion), and no include ties them to the bindings.
+# Not engine_lua_stubs.h: only Generator.cpp includes it, to write the stubs into a project, and
+# Generator.h is in half the editor test units, none of which reads them (the MCP tests do)
+LUA_API_DATA_HEADERS = ("lua_api_data.h", "engine_api_suggestions.h")
 WEB_DIRS = ("engine/platform/web/*", "engine/platform/emscripten/*", "tools/web/*")
 ANDROID_DIRS = ("engine/platform/android/*", "engine/project/android/*", "tools/android-*", "tools/ci/android_*")
 # what a JASPERENGINE_NAVIGATION=OFF build compiles differently: tools/check-navigation-off.sh
@@ -235,6 +275,15 @@ def match(path: str, patterns) -> bool:
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
 
 
+def lua_api_input(path: str) -> bool:
+    """What tools/lua_api reads (CMakeLists.txt's globs: BINDING_FILES, BINDING_STUB_FRAGMENTS,
+    ENGINE_HEADERS, LUA_API_SCRIPTS)."""
+    parent, _, name = path.rpartition("/")
+    return (parent == "engine/core/script/binding" and name.endswith(".cpp")) or \
+        (parent == "engine/core/script/binding/stubs" and name.endswith(".lua")) or \
+        (parent == "tools/lua_api" and name.endswith(".py")) or (path.startswith("engine/core/") and name.endswith(".h"))
+
+
 def ci_reads_nothing(path: str) -> bool:
     return match(path, CI_NOTHING_READS) or ("/" not in path and match(path, CI_NOTHING_READS_ROOT))
 
@@ -261,6 +310,114 @@ class Changes:
     hunks: dict[str, list[list[int]]] = field(default_factory=dict)
     map_commit: str = ""
     map_diff: dict[str, list[list[int]]] = field(default_factory=dict)
+    # CMakeLists.txt / *.cmake files whose diff only adds/removes source/header paths inside a source list
+    source_only_cmake: list[str] = field(default_factory=list)
+
+
+# A changed CMake line that only names a source or header file inside a source-list command
+CMAKE_SOURCE_LINE_RE = re.compile(
+    r'^\s*"?(?:\$\{[A-Za-z0-9_]+\}/)?[A-Za-z0-9_./-]+\.(?:cpp|cc|cxx|c|h|hh|hpp|hxx|inl|ipp|mm|m)"?\s*(?:#.*)?$'
+)
+# A variable a source-list command may fill: CMAKE_* and the engine's JASPERENGINE_* settings (flags, the
+# PCH header, the manifest, ...) change how everything builds even when a line names a file, so of those
+# only the engine's own source lists (JASPERENGINE_SRCS, JASPERENGINE_EDITOR_SOURCES, ...) count
+_CMAKE_SOURCE_VAR = (r"(?:JASPERENGINE_(?:[A-Za-z0-9_]*_)?(?:SRCS|SOURCES)\b|"
+                     r"(?!CMAKE_|JASPERENGINE_)[A-Za-z_][A-Za-z0-9_]*\b)")
+CMAKE_SOURCE_CMD_RE = re.compile(
+    rf"^\s*(?:set\s*\(\s*{_CMAKE_SOURCE_VAR}|"
+    rf"list\s*\(\s*APPEND\s+{_CMAKE_SOURCE_VAR}|"
+    r"target_sources\s*\(|"
+    r"add_library\s*\(|"
+    r"add_executable\s*\()",
+    re.I,
+)
+
+
+def _cmake_code_lines(text: str) -> list[str]:
+    """Each line of a CMake file without its comments and its quoted arguments' contents (which may span
+    lines), so a "(" or "#" in a string ("#pragma once\\n") neither opens a command nor ends the line."""
+    out: list[str] = []
+    quoted = False
+    for line in text.splitlines():
+        code: list[str] = []
+        escaped = False
+        for ch in line:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = not quoted
+            elif quoted:
+                pass
+            elif ch == "#":
+                break
+            else:
+                code.append(ch)
+        out.append("".join(code))
+    return out
+
+
+def _cmake_enclosing_cmds(text: str) -> list[str]:
+    """Maps each 0-based line index of a CMake file to the opening line of its enclosing command."""
+    lines = text.splitlines()
+    codes = _cmake_code_lines(text)
+    out: list[str] = []
+    start, depth = 0, 0
+    for i, line in enumerate(lines):
+        if depth == 0:
+            start = i
+        depth = max(0, depth + codes[i].count("(") - codes[i].count(")"))
+        if depth == 0:
+            out += [lines[start]] * (i + 1 - start)
+    if len(out) < len(lines):
+        out += [lines[start]] * (len(lines) - len(out))
+    return out
+
+
+def cmake_source_list_only(root: Path, base: str, path: str) -> bool:
+    """True when the diff of a CMake file against base only adds/removes source or header paths inside
+    set(<VAR> ...), list(APPEND <VAR> ...) (<VAR>: _CMAKE_SOURCE_VAR), target_sources(...), add_library(...)
+    or add_executable(...), or edits comments/blank lines. Fails open (False) whenever the diff or either
+    version cannot be read."""
+    if not (path.endswith("CMakeLists.txt") or path.endswith(".cmake")):
+        return False
+    r = subprocess.run(["git", "diff", "-U0", "--no-renames", base, "--", path], cwd=str(root),
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return False
+    changed_lines = [line[1:] for line in r.stdout.splitlines()
+                     if line[:1] in "+-" and not line.startswith(("+++", "---"))]
+    non_comment = [line for line in changed_lines if line.strip() and not line.lstrip().startswith("#")]
+    if not non_comment:
+        return bool(changed_lines)
+    if not all(CMAKE_SOURCE_LINE_RE.match(line) for line in non_comment):
+        return False
+    hunks = parse_hunks(r.stdout).get(path)
+    if not hunks:
+        return False
+    old_r = subprocess.run(["git", "show", f"{base}:{path}"], cwd=str(root),
+                           capture_output=True, text=True, errors="replace")
+    if old_r.returncode != 0 or not (root / path).is_file():
+        return False
+    try:
+        new_text = (root / path).read_text(errors="replace")
+    except OSError:
+        return False
+    old_lines, new_lines = old_r.stdout.splitlines(), new_text.splitlines()
+    old_cmds, new_cmds = _cmake_enclosing_cmds(old_r.stdout), _cmake_enclosing_cmds(new_text)
+    for o_first, o_count, n_first, n_count in hunks:
+        for i in range(o_first, o_first + o_count):
+            if 0 < i <= len(old_lines):
+                s = old_lines[i - 1].strip()
+                if s and not s.startswith("#") and not CMAKE_SOURCE_CMD_RE.match(old_cmds[i - 1]):
+                    return False
+        for i in range(n_first, n_first + n_count):
+            if 0 < i <= len(new_lines):
+                s = new_lines[i - 1].strip()
+                if s and not s.startswith("#") and not CMAKE_SOURCE_CMD_RE.match(new_cmds[i - 1]):
+                    return False
+    return True
 
 
 def find_base(explicit: str | None, cwd: Path = ROOT) -> tuple[str, str]:
@@ -284,8 +441,12 @@ def git_changes(explicit_base: str | None, cwd: Path = ROOT) -> Changes:
         if kind.startswith("D"):
             deleted.append(path)
     untracked = [p for p in git("ls-files", "--others", "--exclude-standard", cwd=cwd).splitlines() if p]
-    return Changes(base, how, sorted(set(files + untracked)), sorted(deleted), sorted(untracked), "git",
-                   parse_hunks(git("diff", "-U0", "--no-renames", base, cwd=cwd)))
+    all_files = sorted(set(files + untracked))
+    source_only = [f for f in all_files if (f.endswith("CMakeLists.txt") or f.endswith(".cmake"))
+                   and f not in deleted and f not in untracked and cmake_source_list_only(cwd, base, f)]
+    return Changes(base, how, all_files, sorted(deleted), sorted(untracked), "git",
+                   parse_hunks(git("diff", "-U0", "--no-renames", base, cwd=cwd)),
+                   source_only_cmake=source_only)
 
 
 def parse_hunks(diff: str) -> dict[str, list[list[int]]]:
@@ -364,6 +525,7 @@ class Plan:
     self_tests: list[str] = field(default_factory=list)      # tools' own Python tests
     lints: list[str] = field(default_factory=list)           # area lints: "<script> [--self-test]"
     unit_notes: list[str] = field(default_factory=list)
+    unit_ctest: str = ""                                     # why the crash ctests run (CRASH_CTEST_PATHS)
     mcp_all: bool = False
     mcp_ci: bool = False
     mcp_files: list[str] = field(default_factory=list)
@@ -405,9 +567,10 @@ def owner_test(path: str) -> str | None:
     return rel if (ROOT / rel).is_file() and rel not in SELF_TESTS_ELSEWHERE else None
 
 
-def plan_builds(files: list[str], plan: Plan) -> None:
+def plan_builds(files: list[str], plan: Plan, source_only_cmake=()) -> None:
+    source_only = set(source_only_cmake)
     for f in files:
-        test = SELF_TESTS.get(f) or owner_test(f)
+        test = SELF_TESTS.get(f) or owner_test(f) or (EVAL_CASES_TEST if match(f, ("tools/mcp/eval/*.py",)) else None)
         if test and test not in plan.self_tests:
             plan.self_tests.append(test)
         if match(f, CI_SUITE_GUARD_TRIGGERS) and CI_SUITE_GUARD not in plan.self_tests:
@@ -415,7 +578,7 @@ def plan_builds(files: list[str], plan: Plan) -> None:
         if match(f, GPU_VENDOR_TRIGGERS) and GPU_VENDOR_LINT not in plan.self_tests:
             plan.self_tests.append(GPU_VENDOR_LINT)
     for lint, (reads, fixtures) in AREA_LINTS.items():
-        if any(reads(f) or f == lint for f in files):
+        if reads is not None and any(reads(f) or f == lint for f in files):
             plan.lints.append(lint)
         if fixtures is not None and any(f == lint or f.startswith(fixtures) for f in files):
             plan.lints.append(f"{lint} --self-test")
@@ -423,7 +586,7 @@ def plan_builds(files: list[str], plan: Plan) -> None:
     if any(f.startswith("engine/") and f.endswith(CXX) for f in files) or "engine/workspaces/xcode/ios/PrivacyInfo.xcprivacy" in files:
         if APPLE_PRIVACY_CHECK not in plan.self_tests:
             plan.self_tests.append(APPLE_PRIVACY_CHECK)
-    everything = [f for f in files if match(f, ALL_TRIGGERS)]
+    everything = [f for f in files if match(f, ALL_TRIGGERS) and f not in source_only]
     plan.modules_off = next((f for f in files if f in ("engine/CMakeLists.txt", MODULES_OFF_CHECK)
                              or (f.startswith("engine/core/") and f.endswith(HEADER))), everything[0] if everything else "")
     if everything:
@@ -433,6 +596,9 @@ def plan_builds(files: list[str], plan: Plan) -> None:
         plan.mcp_all = True
         plan.widen(plan.mcp_notes, f"{everything[0]} changed: the whole MCP suite")
         return
+    if "CMakeLists.txt" in source_only:
+        plan.add_build("linux", "CMakeLists.txt changed (source list only)")
+        plan.add_build("unit-tests", "CMakeLists.txt changed (source list only)")
     cxx = [f for f in files if f.startswith(("engine/", "editor/", "libs/")) and (f.endswith(CXX) or "CMakeLists" in f
                                                                                  or f.endswith(".cmake"))]
     engine = [f for f in files if f.startswith("engine/")]
@@ -442,17 +608,21 @@ def plan_builds(files: list[str], plan: Plan) -> None:
     shaders = [f for f in engine if f.startswith(("engine/shaders/", "engine/shaderlib/"))]
     if [f for f in shaders if f.startswith("engine/shaderlib/")] and SHADER_LINT_TEST not in plan.self_tests:
         plan.self_tests.append(SHADER_LINT_TEST)
-    # (a test's data: a golden, a fixture; no dependency database sees it)
+    # (a test's data: a golden, a fixture; no dependency database sees it; CMake files are handled in plan_units)
     test_data = [f for f in files if f.startswith(("engine/tests/", "editor/tests/")) and not f.endswith(CXX)
+                 and not f.endswith(("CMakeLists.txt", ".cmake"))
                  and not f.startswith("engine/tests/htmlui/")]
-    if cxx or shaders or test_data:
-        plan.add_build("unit-tests", f"{(cxx or shaders or test_data)[0]} changed")
+    lua_api = [f for f in files if lua_api_input(f)]
+    if cxx or shaders or test_data or lua_api:
+        plan.add_build("unit-tests", f"{(cxx or shaders or test_data or lua_api)[0]} changed")
     if test_data:
         plan.unit_all = True
         plan.widen(plan.unit_notes, f"{test_data[0]} changed (a unit test's data): every unit test")
-    if [f for f in files if match(f, HTMLUI_PATHS) and f.endswith(CXX)] or \
-            [f for f in files if f.startswith("engine/tests/htmlui/")]:
-        plan.add_build("htmlui-tests", f"{[f for f in files if match(f, HTMLUI_PATHS)][0]} changed")
+    # the HTML UI test binary compiles the whole engine (its Lua, Scene, render code) and the test
+    # support headers, not only the HTML UI: its dependency database picks the suites, as the unit trees'
+    htmlui = cxx + [f for f in files if f.startswith("engine/tests/htmlui/") and f not in cxx]
+    if htmlui:
+        plan.add_build("htmlui-tests", f"{htmlui[0]} changed")
     android = [f for f in files if match(f, ANDROID_DIRS)]
     web = [f for f in files if match(f, WEB_DIRS)] + \
         [f for f in engine if f not in android and (f.endswith(CXX) or "CMakeLists" in f or f.endswith(".cmake"))
@@ -461,6 +631,10 @@ def plan_builds(files: list[str], plan: Plan) -> None:
         plan.add_build("web", f"{web[0]} changed (the engine's web build)")
     if android:
         plan.add_build("android", f"{android[0]} changed (Android's own code)")
+    crash = [f for f in files if match(f, CRASH_CTEST_PATHS)]
+    if crash:
+        plan.add_build("unit-tests", f"{crash[0]} changed (the crash diagnostics' ctests)")
+        plan.unit_ctest = f"{crash[0]} changed"
     navigation = [f for f in files if match(f, NAVIGATION_OFF_PATHS)]
     if navigation:
         plan.add_build("navigation-off", f"{navigation[0]} changed (the engine without Recast/Detour: NavStubTest)")
@@ -547,6 +721,28 @@ CONSUMER_STEPS = 6   # include steps nearest_consumers walks before it gives up
 VENDORED = ("engine/libs/", "editor/libs/", "libs/")
 
 
+def vendored_library(path: str) -> str:
+    """The directory of the vendored library a path is in (libs/vorbis/), or ""."""
+    for prefix in VENDORED:
+        if path.startswith(prefix) and "/" in path[len(prefix):]:
+            return prefix + path[len(prefix):].split("/", 1)[0] + "/"
+    return ""
+
+
+def library_consumers(library: str, deps: dict[str, list[str]]) -> dict[str, str]:
+    """The sources outside the vendored libraries that include a file of this one, each with the first
+    such file: what the tree runs of the library's code, without a walk through its insides (CI's
+    compacted dumps keep the library's headers in its consumers' dependencies, not its own)."""
+    found = {}
+    for paths in deps.values():
+        if not paths or paths[0].startswith(VENDORED):
+            continue
+        included = next((p for p in paths[1:] if p.startswith(library)), None)
+        if included:
+            found.setdefault(paths[0], included)
+    return found
+
+
 def nearest_consumers(path: str, deps: dict[str, list[str]]) -> tuple[list[str], dict[str, str], int]:
     """A changed source the tree links but no test unit includes: the test units that include its
     nearest consumers (a source of the tree that includes it, through that source's own header, then
@@ -603,24 +799,104 @@ def dumped_deps(directory: Path, name: str, plan: Plan) -> str | None:
     return text
 
 
+def select_tree(changes: Changes, plan: Plan, name: str, text: str, tree: Path) -> None:
+    """The suites of one test tree (core, editor, htmlui) that see the change, from its `ninja -t deps`."""
+    cxx = _code(changes.files)
+    deps = parse_ninja_deps(text, tree)
+    known = {p for paths in deps.values() for p in paths}
+    why = {}
+    units, suites = select_units(cxx, deps, why=why)
+    # a new test source no database has yet: its suites run anyway
+    for f in changes.files:
+        if is_test_source(f) and f not in known and (ROOT / f).is_file() and f.startswith(TEST_DIRS[name]) and \
+                (name == "htmlui" or not f.startswith(TEST_DIRS["htmlui"])):
+            units.append(f)
+            why[f] = f
+            suites = sorted(set(suites) | set(gtest_suites((ROOT / f).read_text(errors="replace"))))
+    # a vendored library's file: the library's consumers stand for it (PR #1257's libs/vorbis patch selected
+    # nothing, though the editor's audio cook runs that encoder under ASan)
+    stand_ins = []
+    for library in sorted({vendored_library(f) for f in cxx if f.endswith(CXX) and f not in changes.deleted} - {""}):
+        consumers = library_consumers(library, deps)
+        others = [s for s in sorted(consumers) if not is_test_source(s)]
+        stand_ins += others
+        through = {s: consumers[s] for s in consumers if is_test_source(s)}
+        select_units(others, deps, why=through)
+        for unit in sorted(set(through) - set(why)):
+            why[unit] = through[unit]
+            units.append(unit)
+            found = gtest_suites((ROOT / unit).read_text(errors="replace")) if (ROOT / unit).is_file() else []
+            suites = sorted(set(suites) | set(found))
+            plan.add_suites(name, found, "dependency", f"{unit} includes {through[unit]}, "
+                            + ("a file of " if unit in consumers else "a consumer of ") + library)
+        if consumers:
+            plan.unit_notes.append(f"{name}: {library} changed: {len(consumers)} source(s) outside it include it")
+    # a linked source no test unit includes (a .cpp behind another one's header): its nearest consumers
+    reached = set(why.values())
+    for f in cxx + sorted(set(stand_ins) - set(cxx)):
+        if not f.endswith(CXX) or is_test_source(f) or f in changes.deleted or f.startswith(VENDORED) \
+                or reached.intersection(siblings(f)):
+            continue
+        near, via, steps = nearest_consumers(f, deps)
+        for unit in near:
+            if unit in why:
+                continue
+            why[unit] = via[unit]
+            source = (ROOT / unit).read_text(errors="replace") if (ROOT / unit).is_file() else ""
+            found = gtest_suites(source)
+            suites = sorted(set(suites) | set(found))
+            plan.add_suites(name, found, "dependency", f"{unit} includes {via[unit]}, the nearest consumer of {f} "
+                            f"({steps} include step{'s' if steps > 1 else ''})")
+        if near:
+            units += [u for u in near if u not in units]
+            plan.unit_notes.append(f"{name}: no test unit includes {f}: {len(near)} that include its nearest consumers "
+                                   f"({steps} include step{'s' if steps > 1 else ''})")
+    # the Lua API data: a data dependency no include shows (LUA_API_DATA_HEADERS)
+    inputs = [f for f in changes.files if lua_api_input(f)]
+    for gen in sorted({p for paths in deps.values() for p in paths
+                       if inputs and p.rsplit("/", 1)[-1] in LUA_API_DATA_HEADERS}):
+        data_why: dict[str, str] = {}
+        direct, _ = select_units([gen], deps, why=data_why)
+        near, via, _steps = nearest_consumers(gen, deps)
+        data_why.update({u: v for u, v in via.items() if u not in data_why})
+        for unit in direct + [u for u in near if u not in direct]:
+            found = gtest_suites((ROOT / unit).read_text(errors="replace")) if (ROOT / unit).is_file() else []
+            suites = sorted(set(suites) | set(found))
+            plan.add_suites(name, found, "dependency", f"{unit} includes {data_why[unit]}, which reads the Lua API data "
+                            f"tools/lua_api generates ({gen.rsplit('/', 1)[-1]}) from {inputs[0]}")
+            if unit not in units:
+                units.append(unit)
+            why.setdefault(unit, data_why[unit])
+        if direct or near:
+            plan.unit_notes.append(f"{name}: {inputs[0]} changes the Lua API data ({gen.rsplit('/', 1)[-1]}): "
+                                   f"{len(set(direct) | set(near))} test unit(s) that read it")
+    crash = next((u for u in units if u.startswith(CRASH_TEST_SOURCES)), None) if name == "core" else None
+    if crash and not plan.unit_ctest:
+        plan.unit_ctest = f"jasperengine-crash-test's {crash} " + ("changed" if why.get(crash) == crash else f"includes {why.get(crash)}")
+    getattr(plan, f"unit_{name}").extend(suites)
+    record_units(plan, name, why)
+    if units:
+        plan.unit_notes.append(f"{name}: {len(units)} test unit(s) see the change: {', '.join(units[:6])}"
+                               f"{' ...' if len(units) > 6 else ''}")
+
+
 def plan_units(changes: Changes, plan: Plan, deps_core: str | None, deps_editor: str | None,
                deps_htmlui: str | None = None) -> None:
+    cxx = _code(changes.files)
+    source_only = set(changes.source_only_cmake)
     if "htmlui-tests" in plan.builds:
-        if deps_htmlui is None or [f for f in changes.files if match(f, HTMLUI_PATHS) and
-                                   (f.endswith(("CMakeLists.txt", ".cmake")) or
-                                    (f.startswith("engine/tests/htmlui/") and not f.endswith(CXX)))]:
+        # (its tree builds the engine's CMake; a test's data no dependency database sees)
+        unseen = [f for f in cxx if f.startswith("engine/") and f.endswith(("CMakeLists.txt", ".cmake"))
+                  and f not in source_only] + \
+            [f for f in changes.files if f.startswith("engine/tests/htmlui/") and not f.endswith(CXX)]
+        if deps_htmlui is None or unseen:
             plan.htmlui_all = True
-            plan.widen(plan.unit_notes, "HTML UI tests: all (no dependency database of their tree yet, their CMake or a test's data changed)")
+            plan.widen(plan.unit_notes, f"HTML UI tests: all ({unseen[0] + ' changed' if unseen else 'no dependency database of their tree yet'})")
         else:
-            why: dict[str, str] = {}
-            units, suites = select_units(_code(changes.files), parse_ninja_deps(deps_htmlui, HTMLUI_TREE), why=why)
-            plan.unit_htmlui.extend(suites)
-            record_units(plan, "htmlui", why)
-            plan.unit_notes.append(f"htmlui: {len(units)} test unit(s) see the change")
+            select_tree(changes, plan, "htmlui", deps_htmlui, HTMLUI_TREE)
     if plan.unit_all or "unit-tests" not in plan.builds:
         return
-    cxx = _code(changes.files)
-    unseen = [f for f in cxx if f.endswith(("CMakeLists.txt", ".cmake"))]
+    unseen = [f for f in cxx if f.endswith(("CMakeLists.txt", ".cmake")) and f not in source_only]
     if unseen:
         plan.unit_all = True
         plan.widen(plan.unit_notes, f"{unseen[0]} changed (CMake): every unit test")
@@ -630,42 +906,14 @@ def plan_units(changes: Changes, plan: Plan, deps_core: str | None, deps_editor:
         plan.widen(plan.unit_notes, "no dependency database of the test trees yet (their first build): every unit test")
         return
     for name, text, tree in (("core", deps_core, CORE_TREE), ("editor", deps_editor, EDITOR_TEST_TREE)):
-        deps = parse_ninja_deps(text, tree)
-        known = {p for paths in deps.values() for p in paths}
-        why = {}
-        units, suites = select_units(cxx, deps, why=why)
-        # a new test source no database has yet: its suites run anyway
-        for f in changes.files:
-            if is_test_source(f) and f not in known and (ROOT / f).is_file() and not f.startswith("engine/tests/htmlui/") and \
-                    f.startswith("engine/tests/" if name == "core" else "editor/tests/"):
-                units.append(f)
-                why[f] = f
-                suites = sorted(set(suites) | set(gtest_suites((ROOT / f).read_text(errors="replace"))))
-        # a linked source no test unit includes (a .cpp behind another one's header): its nearest consumers
-        reached = set(why.values())
-        for f in cxx:
-            if not f.endswith(CXX) or is_test_source(f) or f in changes.deleted or f.startswith(VENDORED) \
-                    or reached.intersection(siblings(f)):
-                continue
-            near, via, steps = nearest_consumers(f, deps)
-            for unit in near:
-                if unit in why:
-                    continue
-                why[unit] = via[unit]
-                text = (ROOT / unit).read_text(errors="replace") if (ROOT / unit).is_file() else ""
-                found = gtest_suites(text)
-                suites = sorted(set(suites) | set(found))
-                plan.add_suites(name, found, "dependency", f"{unit} includes {via[unit]}, the nearest consumer of {f} "
-                                f"({steps} include step{'s' if steps > 1 else ''})")
-            if near:
-                units += [u for u in near if u not in units]
-                plan.unit_notes.append(f"{name}: no test unit includes {f}: {len(near)} that include its nearest consumers "
-                                       f"({steps} include step{'s' if steps > 1 else ''})")
-        getattr(plan, f"unit_{name}").extend(suites)
-        record_units(plan, name, why)
-        if units:
-            plan.unit_notes.append(f"{name}: {len(units)} test unit(s) see the change: {', '.join(units[:6])}"
-                                   f"{' ...' if len(units) > 6 else ''}")
+        select_tree(changes, plan, name, text, tree)
+    # the crash ctests run in the core job: with the crash diagnostics' own gtest suites, so it runs
+    if plan.unit_ctest:
+        diag = sorted({s for p in sorted((ROOT / CRASH_GTESTS).glob("*Test.cpp")) for s in gtest_suites(p.read_text(errors="replace"))})
+        plan.unit_core = sorted(set(plan.unit_core) | set(diag))
+        plan.add_suites("core", diag, "policy", f"the crash ctests run ({plan.unit_ctest}): the crash diagnostics' suites")
+        plan.unit_notes.append(f"the crash ctests (ctest -L {CRASH_CTEST_LABEL}), {plan.unit_ctest}, with the "
+                               f"{len(diag)} suites of {CRASH_GTESTS}")
     # a shader is compiled when the test runs, no C++ unit includes it: the suites that draw
     if [f for f in changes.files if f.startswith(("engine/shaders/", "engine/shaderlib/"))]:
         drawing = gpu_suites(ROOT / "engine" / "tests" / "core")
@@ -731,11 +979,11 @@ def map_path() -> Path:
 def map_staleness(cmap: dict, now: float, commits_since=None) -> str | None:
     age = (now - float(cmap.get("created", 0))) / 86400
     if age > MAP_MAX_AGE_DAYS:
-        return f"the coverage map is {age:.0f} days old (limit {MAP_MAX_AGE_DAYS})"
+        return f"the coverage map is {age:.1f} days old (limit {MAP_MAX_AGE_DAYS})"
     if commits_since is not None:
         n = commits_since(cmap.get("commit", ""))
-        if n is not None and n > MAP_MAX_COMMITS:
-            return f"the coverage map is {n} commits behind (limit {MAP_MAX_COMMITS})"
+        if n is not None and n > MAP_MAX_MERGES:
+            return f"the coverage map is {n} merges behind on main (limit {MAP_MAX_MERGES})"
     return None
 
 
@@ -862,11 +1110,32 @@ def plan_mcp(changes: Changes, plan: Plan, cmap: dict | None, sources: dict[str,
                 plan.add_mcp(t, f"runs a game of the engine ({engine_runtime[0]} changed)", "policy")
 
 
+_TIME_BUDGET = None
+_PR_SHARDS: dict[str, bool] = {}
+
+
+def runs_in_pr_shards(source: str) -> bool:
+    """tools/ci/time_budget.py's: whether a PR shard runs a test of the file (in the CI suite, not
+    only tests that build a real game with JASPER_SLOW_BUILD), loaded by path as ci_report()."""
+    global _TIME_BUDGET
+    if _TIME_BUDGET is None:
+        path = Path(__file__).resolve().parent / "ci" / "time_budget.py"
+        spec = importlib.util.spec_from_file_location("jasper_ci_time_budget", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _TIME_BUDGET = module
+    if source not in _PR_SHARDS:
+        _PR_SHARDS[source] = _TIME_BUDGET.runs_in_pr_shards(source)
+    return _PR_SHARDS[source]
+
+
 def touched_functions(entry: dict, ranges: list[tuple[int, int, bool]] | None) -> tuple[list[list], bool]:
     """The map's functions of a file a diff touches, and whether that is the whole file: no lines
     (the map's commit is not this tree's history), or a changed line outside every function the map
     knows (a declaration, a type, a macro: anything may depend on it). Only new lines outside the
-    functions touch nothing old: a new function counts through its callers' changes."""
+    functions touch nothing old: a new function counts through its callers' changes (select_by_map adds
+    the files that run the rest of its file)."""
     functions = entry["functions"]
     if not ranges:
         return functions, True
@@ -883,7 +1152,8 @@ def touched_functions(entry: dict, ranges: list[tuple[int, int, bool]] | None) -
 def select_by_map(changes: Changes, code: list[str], cmap: dict, sources: dict[str, str], plan: Plan) -> None:
     """The test files that executed what the change touches. A function nearly every editor runs
     (COMMON_SHARE of the files with an editor: start-up, the frame, registrations) selects the
-    COMMON_SAMPLE quickest files that run it, not all of them: that is the full gate's to cover.
+    COMMON_SAMPLE quickest files that run it of those a PR shard runs (runs_in_pr_shards), not all of
+    them: that is the full gate's to cover.
     Code no test executes selects nothing, and is said to; a file the map does not know, the CI suite."""
     tests = cmap["tests"]
     seconds = cmap.get("seconds", {})
@@ -910,8 +1180,12 @@ def select_by_map(changes: Changes, code: list[str], cmap: dict, sources: dict[s
             groups.append((f, functions))
         if sibling and (whole or not entry):
             groups.append((f, sibling["functions"]))
-        if not whole and not any(functions for _, functions in groups):
-            continue   # (only new code: its callers' changes select)
+        # only new code: its callers' changes select, and the files that run the file's other code (its
+        # callers may be common code, which selects only the quick sample: PR #957's new
+        # TerrainMapPersistence::abandonAll, called from Project's shutdown)
+        new_only = not whole and not any(functions for _, functions in groups)
+        if new_only:
+            groups = [(f, entry["functions"])]
         hit, common = 0, 0
         for _, functions in groups:
             for _first, _last, mask in functions:
@@ -920,12 +1194,15 @@ def select_by_map(changes: Changes, code: list[str], cmap: dict, sources: dict[s
                     common |= value
                 else:
                     hit |= value
+        if new_only and bin(hit).count("1") >= limit:
+            common, hit = common | hit, 0   # (a file nearly every editor runs: the quick sample)
         names = [t for i, t in enumerate(tests) if hit >> i & 1 and t in sources]
-        how = "the whole file" if whole else "the changed functions"
+        how = "the whole file" if whole else "its other code: the change only adds code" if new_only else "the changed functions"
         for t in names:
             plan.add_mcp(t, f"runs {f} ({how})")
         if common:
-            rest = sorted((t for i, t in enumerate(tests) if common >> i & 1 and t in sources),
+            # (of the files a PR shard runs a test of: a game-building file's recorded seconds are its skips')
+            rest = sorted((t for i, t in enumerate(tests) if common >> i & 1 and t in sources and runs_in_pr_shards(sources[t])),
                           key=lambda t: (seconds.get(t, 1e9), t))
             for t in rest[:COMMON_SAMPLE]:
                 plan.add_mcp(t, f"a quick file that runs {f}'s common code", "smoke")
@@ -1260,13 +1537,16 @@ def run_steps(runner: Runner, plan: Plan, changes: Changes, args, finish_plan=No
     # 3. unit tests
     unit_build = ("build the unit tests",)
     if "unit-tests" in plan.builds:
+        ctest = {"UNIT_CTEST": CRASH_CTEST_LABEL} if unit_ctest(plan) else {}
         if plan.unit_all:
-            runner.run("unit tests (all)", ["tools/build.sh", "unit-tests"], build_env, "unit", unit_build)
+            runner.run("unit tests (all)", ["tools/build.sh", "unit-tests"], dict(build_env, **ctest), "unit", unit_build)
         else:
             for suite, names in (("core", plan.unit_core), ("editor", plan.unit_editor)):
                 if names:
-                    runner.run(f"unit tests ({suite}: {len(names)} suite(s))", ["tools/build.sh", "unit-tests"],
-                               dict(build_env, UNIT_SUITE=suite, UNIT_TEST_ARGS=f"--gtest_filter={suite_filter(names)}"),
+                    runner.run(f"unit tests ({suite}: {len(names)} suite(s){', the crash ctests' if ctest and suite == 'core' else ''})",
+                               ["tools/build.sh", "unit-tests"],
+                               dict(build_env, UNIT_SUITE=suite, UNIT_TEST_ARGS=f"--gtest_filter={suite_filter(names)}",
+                                    **(ctest if suite == "core" else {})),
                                "unit", unit_build)
     if "htmlui-tests" in plan.builds:
         htmlui_build = ("build the HTML UI tests",)
@@ -1335,6 +1615,8 @@ def describe(changes: Changes, plan: Plan, cmap_info: str) -> str:
     else:
         lines.append("unit tests: none see the change")
     lines += [f"  {n}" for n in plan.unit_notes if not plan.unit_all]
+    if unit_ctest(plan):
+        lines.append(f"  and the crash ctests (ctest -L {CRASH_CTEST_LABEL}): {plan.unit_ctest or 'every unit test runs'}")
     if plan.lints:
         lines.append("lints: " + ", ".join(plan.lints))
     if plan.self_tests:
@@ -1357,7 +1639,8 @@ def commits_since(root: Path):
     def count(commit: str):
         if not commit:
             return None
-        r = subprocess.run(["git", "rev-list", "--count", f"{commit}..HEAD"], cwd=str(root), capture_output=True, text=True, errors="replace")
+        r = subprocess.run(["git", "rev-list", "--first-parent", "--count", f"{commit}..HEAD"], cwd=str(root), capture_output=True,
+                           text=True, errors="replace")
         return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None
     return count
 
@@ -1377,6 +1660,12 @@ def use_root(root: Path) -> None:
     HTMLUI_TREE = root / "build" / "linux" / "htmlui-tests-glcore"
 
 
+def unit_ctest(plan: Plan) -> str:
+    """The CTest label the core unit tests run with (tools/build.sh UNIT_CTEST): the crash ctests when
+    they are selected or every unit test runs, else none."""
+    return CRASH_CTEST_LABEL if "unit-tests" in plan.builds and (plan.unit_all or plan.unit_ctest) else ""
+
+
 def plan_document(changes: Changes, plan: Plan, cmap_info: str, deps_from: Path | None) -> dict:
     """--plan-json: the plan as data (tools/ci/plan_lanes.py turns it into CI lanes)."""
     def suites(all_: bool, names: list[str]) -> str | list[str]:
@@ -1392,11 +1681,14 @@ def plan_document(changes: Changes, plan: Plan, cmap_info: str, deps_from: Path 
         "source": changes.source, "files": changes.files, "deleted": changes.deleted, "untracked": changes.untracked,
         "builds": plan.builds, "build_reasons": plan.reasons,
         "unit": "all" if all(v == "all" for v in unit.values()) else unit,
+        # the core job's CTest label (tools/build.sh UNIT_CTEST): "" runs none
+        "unit_ctest": unit_ctest(plan),
         "mcp": "all" if plan.mcp_all else "ci" if plan.mcp_ci else selected,
         "mcp_selected": selected,
         # suite -> [kind, why] per test binary (REASON_KINDS)
         "unit_reasons": {b: {s: list(r) for s, r in sorted(plan.unit_reasons[b].items())} for b in ("core", "editor", "htmlui")},
         "self_tests": plan.self_tests, "lints": plan.lints, "modules_off": plan.modules_off, "navigation_off": "navigation-off" in plan.builds,
+        "source_only_cmake": sorted(changes.source_only_cmake),
         "fallbacks": plan.fallbacks, "notes": plan.unit_notes + plan.mcp_notes,
         "map": cmap_info, "deps_from": str(deps_from) if deps_from else None,
     }
@@ -1634,7 +1926,7 @@ def main(argv: list[str], root: Path | None = None) -> int:
         say("check-changed: --red-control needs the branch's history (this diff came through rb.sh)")
         return 1
     plan = Plan()
-    plan_builds(changes.files, plan)
+    plan_builds(changes.files, plan, changes.source_only_cmake)
     cpath = map_path()
     cmap = load_map(cpath)
     cmap_info = f"map {cpath} of {cmap.get('commit', '?')[:12]}" if cmap else f"no map at {cpath}"

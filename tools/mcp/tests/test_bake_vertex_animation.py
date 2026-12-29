@@ -29,8 +29,6 @@ hero_animated.gltf "Walk"/"Idle"/"Wave") and synthetic Houdini VAT 3 / OpenVAT e
 
 from __future__ import annotations
 
-import asyncio
-import base64
 import json
 import math
 import shutil
@@ -68,8 +66,16 @@ def check(cond, message: str) -> None:
 
 def files_under(project: Path) -> set[str]:
     # (not the asset database's sidecars, S04: it gives a file it adopts a .meta in the
-    # background, whatever reads the file)
-    return {p.relative_to(project).as_posix() for p in (project / "assets").rglob("*") if p.is_file() and p.suffix != ".meta"}
+    # background, whatever reads the file; nor that write's temporary sibling,
+    # ".<name>.meta.<pid>-<n>.je-tmp", there for a millisecond: a snapshot that caught it
+    # found it gone at the comparison, "errors write nothing: set()")
+    return {p.relative_to(project).as_posix() for p in (project / "assets").rglob("*")
+            if p.is_file() and p.suffix != ".meta" and not (p.name.startswith(".") and p.name.endswith(".je-tmp"))}
+
+
+def same_files(project: Path, before: set[str], what: str) -> None:
+    now = files_under(project)
+    check(now == before, f"{what}: added {sorted(now - before)}, removed {sorted(before - now)}")
 
 
 def copy_fixtures(project: Path) -> None:
@@ -137,14 +143,14 @@ async def test_argument_errors(ed: Editor):
     for args, needle in cases:
         msg = await ed.call("bake_vertex_animation", args, expect_error=True)
         check(needle in msg, f"{args}: the error says {needle!r}: {msg}")
-    check(files_under(ed.project) == before, f"errors write nothing: {files_under(ed.project) - before}")
+    same_files(ed.project, before, "errors write nothing")
 
 
 async def test_preview_report_and_sheet(ed: Editor):
     before = files_under(ed.project)
     r = await bake(ed, source=ARM, clips=["Swing"], fps=20)
     v = r.structured
-    check(files_under(ed.project) == before, f"a preview writes nothing: {files_under(ed.project) - before}")
+    same_files(ed.project, before, "a preview writes nothing")
     for key in ("mode", "mode_reason", "vertices", "bones", "clips", "texture", "bytes", "max_error_mm", "mean_error_mm",
                 "fetches_per_vertex", "warnings"):
         check(key in v, f"the report has {key}: {sorted(v)}")
@@ -223,7 +229,7 @@ async def test_write_exactly_the_preview_one_undo_step(ed: Editor):
     check(v["bytes"] == p["bytes"] and v["max_error_mm"] == p["max_error_mm"], "same report")
     S["guid"] = data["guid"]
     await ed.call("undo", scope="project")
-    check(files_under(ed.project) == before, f"one undo removes both files: {files_under(ed.project) - before}")
+    same_files(ed.project, before, "one undo removes both files")
     await ed.call("redo", scope="project")
     check((ed.project / vat).is_file() and (ed.project / mesh).is_file(), "redo writes them again")
     check(read_vat(ed.project, vat)["guid"] == S["guid"], "the same asset")
@@ -279,23 +285,19 @@ async def test_rebake_keeps_hand_edits(ed: Editor):
 
 
 async def test_job_and_cancel(ed: Editor):
-    big = {"source": HERO, "mode": "vertices", "fps": 240, "preset": "desktop"}
+    # The hold controls the timeout and cancellation, independently of the size of the bake.
+    preview = {"source": HERO, "mode": "vertices", "fps": 15, "preset": "desktop"}
     hold = ed.project / HOLD
     # held past its timeout: the call returns the job, which finishes once let go
     hold.write_text("")
     try:
-        r = await ed.call_raw("bake_vertex_animation", {**big, "timeout_seconds": 1}, timeout=600)
+        r = await ed.call_raw("bake_vertex_animation", {**preview, "timeout_seconds": 1}, timeout=600)
     finally:
         hold.unlink()
     check(not r.is_error, r.text)
     v = r.structured
     check(v.get("status") == "running" and v.get("job_id"), f"a bake past its timeout returns a job: {v}")
-    state = {}
-    for _ in range(1200):
-        state = await ed.call("get_job", job_id=v["job_id"])
-        if state["status"] != "running":
-            break
-        await asyncio.sleep(0.5)
+    state = await wait_job(ed, v["job_id"])
     check(state["status"] == "succeeded", f"the job finishes: {state}")
     check(state["result"]["mode"] == "vertices" and state["result"]["written"] is False, f"its result is the report: {state['result']}")
 
@@ -303,15 +305,11 @@ async def test_job_and_cancel(ed: Editor):
     out = "assets/vat/cancelled.vat"
     hold.write_text("")
     try:
-        r = await ed.call_raw("bake_vertex_animation", {**big, "output": out, "wait": False})
+        r = await ed.call_raw("bake_vertex_animation", {**preview, "output": out, "wait": False})
         job = r.structured["job_id"]
         cancel = await ed.call("cancel_job", job_id=job)
         check("ancel" in json.dumps(cancel), f"cancel_job: {cancel}")
-        for _ in range(200):
-            state = await ed.call("get_job", job_id=job)
-            if state["status"] != "running":
-                break
-            await asyncio.sleep(0.2)
+        state = await wait_job(ed, job)
     finally:
         hold.unlink()
     check(state["status"] == "cancelled", f"cancelled: {state}")
@@ -396,17 +394,17 @@ async def test_autosync_reports_a_broken_vat(ed: Editor):
     vat = ed.project / "assets/models/rigid_arm.vat"
     good = vat.read_text()
     await ed.call_raw("editor_status")
-    await asyncio.sleep(0.05)
     data = json.loads(good)
     data["layout"]["layout_hash"] = "0" * 16
     broken = json.dumps(data, indent=2)
+    if len(broken.encode()) == len(good.encode()):
+        broken += "\n"  # distinct stamp even on a coarse-mtime filesystem
     vat.write_text(broken)
     r = await ed.call_raw("editor_status")
     ext = (r.structured or {}).get("external_changes") or {}
     found = [p for p in ext.get("problems", []) if p.get("path") == "assets/models/rigid_arm.vat"]
     check(found and "vat-layout-mismatch" in found[0]["message"],
           f"auto-sync reports the mismatch: {ext} (the file is {'as written' if vat.read_text() == broken else 'rewritten'})")
-    await asyncio.sleep(0.05)
     vat.write_text(good)
     r = await ed.call_raw("editor_status")
     ext = (r.structured or {}).get("external_changes") or {}
@@ -595,7 +593,7 @@ async def test_import_openvat(ed: Editor):
     check("clips is for baked sources" in msg, f"an import takes its clips as they are: {msg}")
     r = await bake(ed, source="assets/exports/flag")
     v = r.structured
-    check(files_under(ed.project) == before, f"an import preview writes nothing: {sorted(files_under(ed.project) ^ before)}")
+    same_files(ed.project, before, "an import preview writes nothing")
     check(v["kind"] == "openvat" and v["mode"] == "vertices" and v["written"] is False, f"report: {v}")
     check(sorted(c["name"] for c in v["clips"]) == ["Flap", "Wave"], f"clips from remap_info: {v['clips']}")
     check(v["default_output"] == "assets/exports/flag/Flag.vat", f"default output next to the export: {v.get('default_output')}")
@@ -638,6 +636,7 @@ async def test_import_houdini_soft(ed: Editor):
 
 STEPPER = """local Stepper = { properties = {} }
 function Stepper:onStep(side)
+    _G.vatStep = side
     print("vat step " .. tostring(side))
 end
 return Stepper
@@ -656,17 +655,15 @@ async def test_events_reach_a_lua_script(ed: Editor):
     await ed.call("attach_script", scene=sid, entity=entity, path=script["path"])
     await ed.call("save_scene", scene=sid)
     await ed.call("clear_console")
-    started = await ed.call("play", action="start")
-    check(started["state"] == "playing", f"play: {started}")
-    found = []
-    for _ in range(60):
-        await asyncio.sleep(0.25)
+    started = await ed.call("play", action="start", fixed_fps=60, auto_pause=True)
+    try:
+        check(started["state"] == "playing", f"play: {started}")
+        await ed.call("wait", until="vatStep ~= nil", frames=600)
         logs = await ed.call("read_console", contains="vat step")
-        found = [m for m in json.dumps(logs).split("vat step")[1:]]
-        if found:
-            break
-    moving = (await ed.call("eval_lua", code=f"local a = object({entity}, 'Model'):getVertexAnimator(); return a:isLoaded(), a:isPlaying(), a.currentClip"))["values"]
-    await ed.call("play", action="stop")
+        found = json.dumps(logs).split("vat step")[1:]
+        moving = (await ed.call("eval_lua", code=f"local a = object({entity}, 'Model'):getVertexAnimator(); return a:isLoaded(), a:isPlaying(), a.currentClip"))["values"]
+    finally:
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)
     check(moving[0] is True and moving[1] is True, f"the Vertex Animator plays: {moving}")
     check(found and found[0].startswith(" left"), f"the onStep event reached the script with its argument: {found[:3]}")
 
@@ -739,14 +736,13 @@ def asset_db(project: Path) -> str:
     return db.read_text() if db.exists() else ""
 
 
-async def asset_db_has(project: Path, guid: str, want: bool = True, timeout: float = 10.0) -> bool:
-    """Whether the asset database's cache lists `guid` as wanted, waiting for its background save"""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while (guid in asset_db(project)) != want:
-        if asyncio.get_running_loop().time() > deadline:
-            return False
-        await asyncio.sleep(0.1)
-    return True
+async def asset_db_has(ed: Editor, guid: str, want: bool = True) -> bool:
+    """The database publishes its on-disk cache after the background save."""
+    for _ in range(300):
+        if (guid in asset_db(ed.project)) == want:
+            return True
+        await ed.call("wait", frames=2)
+    return False
 
 
 async def test_move_and_copy_keep_the_textures(ed: Editor):
@@ -787,10 +783,10 @@ async def test_move_and_copy_keep_the_textures(ed: Editor):
     check(image_uri(ed.project, "assets/vat/deep/copy.vat.glb") == "../../textures/skin.png",
           f"the copy names the same texture: {image_uri(ed.project, 'assets/vat/deep/copy.vat.glb')}")
     check(glb.read_bytes() == original, "the original is untouched")
-    check(await asset_db_has(ed.project, copy_guid), "the copied .vat is in the asset database")
+    check(await asset_db_has(ed, copy_guid), "the copied .vat is in the asset database")
     await ed.call("undo", scope="project")
     check(not (ed.project / "assets/vat/deep/copy.vat").exists() and not (ed.project / "assets/vat/deep/copy.vat.glb").exists(), "undo removes both")
-    check(await asset_db_has(ed.project, copy_guid, want=False), f"the copied .vat's GUID left the asset database: {asset_db(ed.project)}")
+    check(await asset_db_has(ed, copy_guid, want=False), f"the copied .vat's GUID left the asset database: {asset_db(ed.project)}")
     await ed.call("redo", scope="project")
     check(read_vat(ed.project, "assets/vat/deep/copy.vat")["guid"] == copy_guid, "redo gives the copy its GUID again")
     check(image_uri(ed.project, "assets/vat/deep/copy.vat.glb") == "../../textures/skin.png", "and the URI")
@@ -803,6 +799,23 @@ async def test_move_and_copy_keep_the_textures(ed: Editor):
     check(glb.read_bytes() == original, "undo restores the mesh as it was")
 
 
+async def instance_motion(ed: Editor, entity: int) -> tuple:
+    code = f"""local a = object({entity}, 'Model'):getVertexAnimator()
+        local t = {{}}
+        for i = 0, a:getInstanceCount() - 1 do t[#t + 1] = a:getInstanceNormalizedTime(i) end
+        return a:getInstanceCount(), t, a:getInstanceClip(0)"""
+    await ed.call("play", action="start", fixed_fps=60, auto_pause=True)
+    try:
+        loaded = await ed.call("wait", until=f"object({entity}, 'Model'):getVertexAnimator():isLoaded()", frames=600)
+        check(loaded["reason"] == "condition", f"the Vertex Animator loads in play: {loaded}")
+        first = (await ed.call("eval_lua", code=code))["values"]
+        await ed.call("wait", frames=24)
+        later = (await ed.call("eval_lua", code=code))["values"]
+        return first, later
+    finally:
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)
+
+
 async def test_play_instances_move_out_of_step(ed: Editor):
     sid = await scene(ed)
     r = await bake(ed, source=ARM, clips=["Swing"], output="assets/vat/herd.vat", place="beside", scene=sid)
@@ -811,23 +824,7 @@ async def test_play_instances_move_out_of_step(ed: Editor):
     instances = [{"position": [x * 1.5, 0, z * 1.5]} for x in range(3) for z in range(2)]
     await ed.call("set_properties", scene=sid, entity=entity, values={"instancedmesh": {"instances": instances}})
     await ed.call("save_scene", scene=sid)
-    await ed.call("play", action="start")
-    code = f"""local a = object({entity}, 'Model'):getVertexAnimator()
-        if not a:isLoaded() then return false end
-        local t = {{}}
-        for i = 0, a:getInstanceCount() - 1 do t[#t + 1] = a:getInstanceNormalizedTime(i) end
-        return a:getInstanceCount(), t, a:getInstanceClip(0)"""
-    first = None
-    for _ in range(80):
-        v = (await ed.call("eval_lua", code=code))["values"]
-        if v and v[0] is not False:
-            first = v
-            break
-        await asyncio.sleep(0.25)
-    await asyncio.sleep(0.4)
-    later = (await ed.call("eval_lua", code=code))["values"]
-    await ed.call("play", action="stop")
-    check(first is not None, "the Vertex Animator loads in play")
+    first, later = await instance_motion(ed, entity)
     count, times, clip = first
     check(count == 6 and clip == "Swing", f"6 instances playing Swing: {first}")
     times = list(times.values()) if isinstance(times, dict) else times
@@ -856,23 +853,8 @@ async def test_place_crowd_bake_and_import(ed: Editor):
     check((ed.project / "assets/vat/crowd.vat").exists(), "redo")
     # play: every instance at its own time, and they move
     await ed.call("save_scene", scene=sid)
-    await ed.call("play", action="start")
-    code = f"""local a = object({entity}, 'Model'):getVertexAnimator()
-        if not a:isLoaded() then return false end
-        local t = {{}}
-        for i = 0, a:getInstanceCount() - 1 do t[#t + 1] = a:getInstanceNormalizedTime(i) end
-        return t"""
-    first = None
-    for _ in range(80):
-        got = (await ed.call("eval_lua", code=code))["values"]
-        if got and got[0] is not False:
-            first = got[0]
-            break
-        await asyncio.sleep(0.25)
-    await asyncio.sleep(0.4)
-    later = (await ed.call("eval_lua", code=code))["values"][0]
-    await ed.call("play", action="stop")
-    check(first is not None, "the crowd loads in play")
+    start, end = await instance_motion(ed, entity)
+    first, later = start[1], end[1]
     first = list(first.values()) if isinstance(first, dict) else first
     later = list(later.values()) if isinstance(later, dict) else later
     check(len(first) == 12 and len({round(t, 3) for t in first}) >= 10, f"out of step: {first}")
@@ -886,15 +868,13 @@ async def test_place_crowd_bake_and_import(ed: Editor):
     check("replace" in msg and "GameObject" in msg, msg)
 
 
-async def wait_job(ed: Editor, job: str, limit: float = 600.0, until_message: str = "") -> dict:
-    """get_job until the job ends (or, with until_message, until its message starts with it)"""
-    state = {}
-    for _ in range(int(limit / 0.05)):
+async def wait_job(ed: Editor, job: str, until_message: str = "") -> dict:
+    """Read the job's completion or its first reported requested stage, without skipping frames."""
+    for _ in range(12000):
         state = await ed.call("get_job", job_id=job)
         if state["status"] != "running" or (until_message and state.get("message", "").startswith(until_message)):
-            break
-        await asyncio.sleep(0.05)
-    return state
+            return state
+    fail(f"no VAT job receipt: {state}")
 
 
 def job_errors(state: dict) -> list:
@@ -1035,12 +1015,12 @@ async def test_vertex_animator_preview_in_edit_mode(ed: Editor):
         if got == [True]:
             loaded = True
             break
-        await asyncio.sleep(0.25)
+        await ed.call("wait", frames=2)
     check(loaded, "the Vertex Animator loads in edit mode")
     first = (await ed.call("eval_lua", code=code + " a.preview = true return a.time", allow_edit_mode=True))["values"][0]
     later = first
     for _ in range(40):
-        await asyncio.sleep(0.25)
+        await ed.call("wait", frames=2)
         later = (await ed.call("eval_lua", code=code + " return a.time", allow_edit_mode=True))["values"][0]
         if abs(later - first) > 1e-3:
             break

@@ -3,11 +3,15 @@
 
 #pragma once
 
+#include "util/ScriptBreakpoints.h"
 #include "render/SceneDisplaySettings.h"
 #include "Project.h"
 #include "window/GameResolutions.h"
 
 #include "yaml-cpp/yaml.h"
+#include "physics/PlacementSettings.h"
+#include "window/SpriteNormalsWindowSettings.h"
+#include "project/ProjectSettingsTypes.h"
 
 #include <filesystem>
 #include <map>
@@ -71,6 +75,8 @@ public:
     const std::string& getInputScheme() const { return inputScheme; }
     // the Game view's "Add custom..." resolutions
     const std::vector<GameResolution>& getCustomResolutions() const { return customResolutions; }
+    // the user's Lua breakpoints (script-debugging R27)
+    const std::vector<ScriptBreakpoint>& getBreakpoints() const { return breakpoints; }
 
     // Keyed by project-relative path, so reordering scenes never rewrites this file
     const SceneState* getSceneState(const std::filesystem::path& sceneFilepath) const;
@@ -100,6 +106,7 @@ private:
     bool simulateTouch = false;
     std::string inputScheme = "auto";
     std::vector<GameResolution> customResolutions;
+    std::vector<ScriptBreakpoint> breakpoints;
 
     std::map<std::string, SceneState> sceneStates;
     bool adoptedLegacy = false;

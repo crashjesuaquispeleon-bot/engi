@@ -87,6 +87,8 @@ namespace jasperengine::editor{
         // nearest existing one): no containment, but no link planted below it is followed
         void writeBeneathOwnFolders() { ownFolders = true; }
         std::vector<Touched> touchedPaths(bool undo) const override;
+        std::vector<StepFile> stepFiles(bool undo) const override;
+        bool writesOnlyFiles() const override { return true; }
         std::string failure() const override { return lastFailure; }
         // The file execute() failed on (empty when it did not fail, or failed before writing)
         const std::filesystem::path& getFailedPath() const { return failedPath; }
@@ -96,6 +98,7 @@ namespace jasperengine::editor{
             bool existed = false;
             bool metaExisted = false;   // its S04 sidecar: one the asset database adds to a file it created goes on undo
             std::string content;
+            std::string createdMeta;    // that sidecar as an undo took it, for the redo to put back
         };
         std::vector<Item> items;
         std::vector<Previous> previous;
@@ -114,9 +117,11 @@ namespace jasperengine::editor{
 
         std::vector<std::filesystem::path> paths() const;
         // items[i] back to what it was before execute (false when that failed; `why` the reason)
-        bool restore(size_t i, std::string* why = nullptr);
+        bool restore(size_t i, bool removeMeta, std::string* why = nullptr);
         // the created directories that are empty, deepest first
         void removeCreatedDirs();
+        // afterChange, and the text of a file it wrote again as the step's own
+        void runAfterChange(bool undone);
         void fail(const std::string& message);
     };
 

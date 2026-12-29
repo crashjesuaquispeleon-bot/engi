@@ -15,8 +15,10 @@
 #include "yaml-cpp/yaml.h"
 
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace jasperengine::editor {
@@ -60,9 +62,14 @@ namespace jasperengine::editor {
         // The SHA-1 of a file's bytes, empty when it cannot be read
         static std::string fileSha1(const std::filesystem::path& path);
         static bool readBytes(const std::filesystem::path& path, std::string& bytes);
+        // Whether the file still is the document an edit was made from: `text` byte for byte, or
+        // once `canonical` read and wrote it again ("" for text it cannot read)
+        static bool holds(const std::filesystem::path& path, const std::string& text,
+                          const std::function<std::string(const std::string&)>& canonical);
 
-        // An atomic Document write of a document's text
-        static io::WriteResult write(const std::filesystem::path& path, const std::string& text);
+        // An atomic Document write of a document's text (`beforeReplace`: AtomicWriteOptions')
+        static io::WriteResult write(const std::filesystem::path& path, const std::string& text,
+                                     std::function<std::error_code()> beforeReplace = nullptr);
         // `Couldn't save "<path>": <reason>. Your changes are still in the editor.`
         static std::string saveFailureMessage(const std::filesystem::path& path, const io::WriteResult& result);
 

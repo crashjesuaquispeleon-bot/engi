@@ -757,6 +757,53 @@ namespace {
 
 }
 
+// A narrow dock: the graph has the window to itself (the pane is the other tab), wholly in view, and
+// a click on a state there selects it
+TEST(AnimatorWindow, ANarrowWindowShowsTheWholeGraph) {
+    ASSERT_TRUE(animatorWindowHeadless().ready);
+    AnimatorWindow window(animatorWindowProject(), nullptr);
+    std::shared_ptr<AnimatorAssetDocument> doc = freshController(window, "narrow");
+    ASSERT_TRUE(doc);
+    ASSERT_TRUE(window.addState("A", ImVec2(300, 100), anim::MotionDef()));
+    ASSERT_TRUE(window.addState("B", ImVec2(600, 260), anim::MotionDef()));
+    AnimatorWindowFrames frames;
+    for (const ImVec2 size : {ImVec2(300, 300), ImVec2(260, 700), ImVec2(1400, 900)}) {
+        ImGui::GetIO().DisplaySize = size;
+        window.setOpen(true);
+        for (int i = 0; i < 3; i++) frames.frame(window);
+        for (const char* name : {"A", "B"}) {
+            const Vector2 at = statePosition(doc, name);
+            const ImVec2 min = window.getCanvas().toScreen(ImVec2(at.x, at.y));
+            const ImVec2 max = window.getCanvas().toScreen(ImVec2(at.x + 180, at.y + 46));
+            EXPECT_TRUE(min.x >= 0 && min.y >= 0 && max.x <= size.x && max.y <= size.y) << name << " in a " << size.x << " x " << size.y << " window";
+            EXPECT_GE(max.x - min.x, 30.0f) << name << " is large enough to click in a " << size.x << " x " << size.y << " window";
+        }
+    }
+}
+
+// A parameter dragged onto another takes its place, as one undo step
+TEST(AnimatorWindow, AMovedParameterIsOneStep) {
+    ASSERT_TRUE(animatorWindowHeadless().ready);
+    AnimatorWindow window(animatorWindowProject(), nullptr);
+    std::shared_ptr<AnimatorAssetDocument> doc = freshController(window, "parameters");
+    ASSERT_TRUE(doc);
+    for (const char* name : {"One", "Two", "Three"}) ASSERT_TRUE(window.addParameter(name, AnimatorParameterType::Float));
+    auto names = [&]() {
+        std::vector<std::string> out;
+        for (const anim::ParameterDef& p : doc->controller().parameters) out.push_back(p.name);
+        return out;
+    };
+    const std::vector<std::string> before = names();
+    ASSERT_EQ(before.size(), 3u);
+    const size_t position = animatorWindowHistory()->position();
+    ASSERT_TRUE(window.moveParameter(2, 0));
+    EXPECT_EQ(names(), (std::vector<std::string>{"Three", "One", "Two"}));
+    EXPECT_EQ(animatorWindowHistory()->position(), position + 1);
+    EXPECT_FALSE(window.moveParameter(0, 9));
+    ASSERT_TRUE(animatorWindowHistory()->undo());
+    EXPECT_EQ(names(), before);
+}
+
 // BF23 F18: the canvas' box select reaches the window's selection, whose Delete and drag then
 // act on every state in it as one undo step
 TEST(AnimatorWindow, BoxSelectedStatesDragAndDeleteAsOneStep) {
@@ -1221,6 +1268,71 @@ TEST(AnimatorWindow, CompareShowsThePoseWithoutMeshSpaceRotationUntilPreviewStop
     window.stopPreview();
     EXPECT_EQ(animatorWindowReadAll(file), text) << "never saved";
     EXPECT_EQ(animatorWindowHistory()->position(), start) << "no undo step";
+}
+
+// Variations (docs/specs/skeleton-sharing-spring-bones-variations.md AC21, R49, R50): Add Variation
+// and Avoid Repeat are one undo step each that restore the file's bytes; the first added clip is
+// the Motion's; the Motion field is disabled while variations replace it; in preview the node's
+// subtitle names the clip in play and its place
+TEST(AnimatorWindow, VariationsListEditsAreUndoable) {
+    ASSERT_TRUE(animatorWindowHeadless().ready);
+    const std::string idle = writeClip("varidle", 1.0f);
+    AnimatorWindow window(animatorWindowProject(), nullptr);
+    std::shared_ptr<AnimatorAssetDocument> doc = freshController(window, "variations");
+    ASSERT_TRUE(doc);
+    ASSERT_TRUE(window.addState("Idle", ImVec2(300, 100), clipMotion(window, idle)));
+    window.setOpen(true);
+    ASSERT_TRUE(window.inspect("layers[0].state_machine.states[0]"));
+    const fs::path file = animatorWindowAssets() / "animator/variations.controller";
+    const std::string before = animatorWindowReadAll(file);
+    EXPECT_EQ(window.stateSubtitle(machine(doc).states[0], "Base Layer.Idle"), "varidle");
+
+    InspectorProbe probe;
+    probe.at(window, 0.0f, 0.0f);
+    UiItemLocator::Item add = probe.locate(window, "Add Variation");
+    ASSERT_TRUE(add.enabled);
+    const size_t start = animatorWindowHistory()->position();
+    probe.click(window, add);
+    ASSERT_EQ(machine(doc).states[0].variations.size(), 1u) << window.getStatus();
+    EXPECT_EQ(machine(doc).states[0].variations[0].clip, machine(doc).states[0].motion.clip) << "starts from the Motion's clip";
+    EXPECT_EQ(animatorWindowHistory()->position(), start + 1) << "one step";
+    ASSERT_TRUE(animatorWindowHistory()->top());
+    EXPECT_EQ(animatorWindowHistory()->top()->name(), "Edit State Idle");
+    const std::string added = animatorWindowReadAll(file);
+    EXPECT_NE(added.find("\"variations\""), std::string::npos) << added;
+    UiItemLocator::Item clip = probe.locate(window, "Clip");
+    EXPECT_FALSE(clip.enabled) << "the variations replace the Motion";
+    EXPECT_EQ(window.stateSubtitle(machine(doc).states[0], "Base Layer.Idle"), "1 variation(s)");
+
+    UiItemLocator::Item avoid = probe.locate(window, "Avoid Repeat");
+    probe.click(window, avoid);
+    EXPECT_FALSE(machine(doc).states[0].avoidRepeat);
+    EXPECT_EQ(animatorWindowHistory()->position(), start + 2);
+    EXPECT_NE(animatorWindowReadAll(file).find("\"avoid_repeat\": false"), std::string::npos);
+
+    ASSERT_TRUE(animatorWindowHistory()->undo());
+    EXPECT_EQ(animatorWindowReadAll(file), added);
+    ASSERT_TRUE(animatorWindowHistory()->undo());
+    EXPECT_EQ(animatorWindowReadAll(file), before) << "undo restores the file bytes";
+    ASSERT_TRUE(animatorWindowHistory()->redo());
+    EXPECT_EQ(animatorWindowReadAll(file), added);
+
+    // a rename of the Variation Parameter follows into the state (review F6)
+    ASSERT_TRUE(window.addParameter("Pick", AnimatorParameterType::Int));
+    anim::ControllerDef picked = doc->controller();
+    picked.layers[0].machine.states[0].variationParameter = "Pick";
+    std::string error;
+    ASSERT_TRUE(doc->commit(picked, "Edit State Idle", "", &error)) << error;
+    ASSERT_TRUE(window.renameParameter("Pick", "Choice"));
+    EXPECT_EQ(machine(doc).states[0].variationParameter, "Choice");
+
+    // preview: the node names the clip in play
+    AnimatorScene s = animatorScene("animator/variations.controller");
+    window.openController("animator/variations.controller", s.sceneProject->id, s.root);
+    ASSERT_TRUE(window.startPreview()) << window.getStatus();
+    ASSERT_TRUE(window.stepPreview(0.1f)) << window.getStatus();
+    EXPECT_EQ(window.stateSubtitle(machine(doc).states[0], "Base Layer.Idle"), "varidle (1/1)");
+    window.stopPreview();
 }
 
 }  // namespace AnimatorWindowTest_cpp

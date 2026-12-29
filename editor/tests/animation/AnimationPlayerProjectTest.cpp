@@ -23,10 +23,12 @@
 #include "Platform.h"
 #include "Project.h"
 #include "asset/AssetOps.h"
+#include "command/CommandHandle.h"
 #include "command/type/MultiPropertyCmd.h"
 #include "mcp/McpValues.h"
 
 #include "support/PosixCompat.h"
+#include "project/ProjectCook.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -34,6 +36,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace AnimationPlayerProjectTest_cpp {
@@ -345,7 +348,7 @@ TEST(AnimationPlayerProject, TheCookedScenePreloadsTheClipsAndTheirModels) {
                                  entry("anim/walk.anim", WALK_GUID)});
     ASSERT_TRUE(project()->saveSceneToPath(s.sceneProject->id, "Players.scene"));
 
-    const fs::path cooked = project()->getCookedCacheDir() / "scenes" / (std::to_string(s.sceneProject->id) + ".jscn");
+    const fs::path cooked = project()->cook().getCookedCacheDir() / "scenes" / (std::to_string(s.sceneProject->id) + ".jscn");
     ASSERT_TRUE(fs::exists(cooked)) << cooked;
     const std::string bytes = readAll(cooked);
     // each file once, the empty entry left out; a sub-clip's model is preloaded with it
@@ -355,6 +358,17 @@ TEST(AnimationPlayerProject, TheCookedScenePreloadsTheClipsAndTheirModels) {
 
     // the scene file stores the GUIDs
     EXPECT_NE(readAll(project()->getProjectPath() / "Players.scene").find(WALK_GUID), std::string::npos);
+
+    // the saved scene leaves the shared project with the test, and its file: it stayed and kept
+    // Players.scene, so a second run's scene was named "Players 2" and refused the file (#1354)
+    const uint32_t savedId = s.sceneProject->id;
+    s.sceneProject->isModified = false;
+    project()->createNewScene("AfterPlayers", SceneType::SCENE_3D);
+    CommandHandle::remove(savedId);
+    project()->removeScene(savedId);
+    std::error_code ec;
+    fs::remove(project()->getProjectPath() / "Players.scene", ec);
+    EXPECT_EQ(project()->getScene(savedId), nullptr) << "the saved scene leaves the project";
 }
 
 }  // namespace AnimationPlayerProjectTest_cpp

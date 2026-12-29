@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include "window/FolderHistory.h"
 #include "Project.h"
 #include "window/CodeEditor.h"
 #include "util/EntityPayload.h"
 #include "render/preview/ModelRender.h"
 #include "render/preview/PrefabRender.h"
+#include "render/preview/RetiredPreviews.h"
 #include "pose/PoseThumbnails.h"
 #include "render/preview/TitleArtPreviewRender.h"
 #include "organisation/SavedSearchRows.h"
@@ -45,6 +47,7 @@ namespace jasperengine::editor::vfxedit {
 namespace jasperengine::editor {
 
     class ImageViewerWindow;
+    struct SavedSearch;   // editor/organisation/Organisation.h
 
     enum class FileType {
         NONE,
@@ -83,6 +86,12 @@ namespace jasperengine::editor {
         // because ImGui cannot lay out right-to-left text and this list has no clipper
         std::string displayName;
         std::string displayBaseName;
+        // its tile's name on one or two lines, for a cell of tileWidth at tileFont (measured once:
+        // this list has no clipper)
+        std::string tileLines[2];
+        float tileLineWidths[2] = {0.0f, 0.0f};
+        float tileWidth = -1.0f;
+        float tileFont = 0.0f;
         std::string extension;
         FileType type = FileType::NONE;
         bool isDirectory;
@@ -140,6 +149,7 @@ namespace jasperengine::editor {
         };
 
     private:
+        friend struct ChangedOnDiskTestAccess;
         Project* project;
         CodeEditor* codeEditor;
         ImageViewerWindow* imageViewerWindow;
@@ -292,6 +302,17 @@ namespace jasperengine::editor {
         std::string typeAheadPrefix;
         double typeAheadTime = -10.0;
         std::string scrollToFile;
+        FolderHistory folderHistory;
+        // the selected files' absolute paths, and selecting those listed now
+        std::vector<fs::path> selectedPathsNow() const;
+        // what was selected as the search began, or last among its results: a search half typed
+        // matches nothing for a moment, and clearing it selects these again
+        std::vector<fs::path> searchSelection;
+        fs::path searchSelectionLast;
+        void restoreSelection(const std::vector<fs::path>& paths, const fs::path& last);
+        void clearSearchState();
+        void renderHistoryButton(bool back);
+        static void layoutTileName(FileEntry& file, float width);
         double iconSizeChangedAt = -1.0;
 
         UiState uiState;      // the last frame's
@@ -392,11 +413,30 @@ namespace jasperengine::editor {
         // the materials given up on (a texture that never loads), by the file's time then: what
         // they drew is a stand-in, so no thumbnail is written and only a change asks again
         std::map<std::string, fs::file_time_type> abandonedMaterialThumbnails; // guarded by thumbnailMutex
+        // what each material was last drawn from (the SHA-1 of its bytes), and its picture: the editor's own
+        // GUID line put into the file later changes nothing in it, only its name (Project::getThumbnailPath)
+        struct DrawnMaterial {
+            std::string sha1;
+            fs::path thumbnail;
+        };
+        std::map<std::string, DrawnMaterial> drawnMaterials; // guarded by thumbnailMutex
 
         fs::path pendingModelPath;
         bool hasPendingModelRender = false; // guarded by thumbnailMutex
         uint64_t pendingModelGeneration = 0; // guarded by thumbnailMutex
+        // the render queue's token once the preview's GPU objects were queued: its queued uploads read
+        // the preview's pixels, so its scene is freed only after the queue ran them
+        uint64_t pendingModelUploadToken = 0; // guarded by thumbnailMutex
         std::mutex modelRenderMutex;
+        // previews the worker leaves unpublished (a failed or thrown load), with the token after its
+        // scope committed what they queued: the main thread retires them
+        struct DroppedModelPreview {
+            std::unique_ptr<TakenModelScene> objects;
+            uint64_t uploadToken = 0;
+        };
+        std::vector<DroppedModelPreview> droppedModelPreviews; // guarded by thumbnailMutex
+        // previews dropped while their uploads may still wait; main thread
+        RetiredPreviews retiredModelPreviews;
 
         // Prefab thumbnails: rendered on the main thread (the instance is built from the
         // project's prefab data), one at a time, over a few frames
@@ -548,7 +588,14 @@ namespace jasperengine::editor {
         bool writeAudioThumbnail(const fs::path& sourcePath, const fs::path& thumbnailPath);
 
         void queueThumbnailGeneration(const fs::path& filePath, FileType type, bool forceRegenerate = false);
+        // Whether the editor's own writes alone (its GUID) changed the material since it was drawn: its
+        // picture, or that it was given up on, then counts as the file's of now
+        bool keepsMaterialThumbnail(const fs::path& filePath, const std::string& requestKey, const fs::path& thumbnailPath);
         void thumbnailStep();
+        // worker: hands an unpublished preview to the main thread
+        void dropModelPreview();
+        // main thread: frees the dropped previews once the queue ran their uploads
+        void retireDroppedModelPreviews();
         void scheduleThumbnailStep();
         // state a thumbnail step waits on changed: wakes cancelThumbnailWork's wait, schedules a step
         void notifyThumbnailWork();
@@ -638,8 +685,12 @@ namespace jasperengine::editor {
         // the folder Assets > Create makes things in
         fs::path createTargetDirectory() const;
         // Unity YAML .anim / .controller / .mask files as engine assets in `directory` (S94 F35,
-        // F36): each one undo step, numbered past existing names, its report in the Console
-        void importUnityAnimations(const std::vector<fs::path>& files, const fs::path& directory);
+        // F36): each one undo step, numbered past existing names, its report in the Console;
+        // mirrorX: the clips' X mirrored (Unity's left-handed 3D), off for 2D rigs
+        void importUnityAnimations(const std::vector<fs::path>& files, const fs::path& directory, bool mirrorX);
+        // asks before importUnityAnimations, with the Mirror X choice when a file has curves (an
+        // .anim or a .controller); No copies the files as they are
+        void offerUnityAnimationImport(const std::vector<fs::path>& files, const fs::path& directory);
         // why a Lua script can't be created in `directory` ("" when it can): outside the Lua directory
         std::string luaScriptRefusal(const fs::path& directory) const;
         // Assets > Create > Pose Animation: a .poseanim with one neutral pose (Pose Animation window)
@@ -659,6 +710,8 @@ namespace jasperengine::editor {
         void assetsCreateShakePreset(const fs::path& directory);
         // a .fogprofile setting no field (FogProfileAssetCmd, a project undo step)
         void assetsCreateFogProfile(const fs::path& directory);
+        // a .postprofile ticking no field (PostProcessingProfileAssetCmd, a project undo step)
+        void assetsCreatePostProcessingProfile(const fs::path& directory);
         // Assets > Create > Title Art (S80 R7): "New Title Art.titleart", baked at once
         void assetsCreateTitleArt(const fs::path& directory);
         // a .vfx (VFX R59): VisualEffectDocuments::create's starting document, one undo step
@@ -725,6 +778,10 @@ namespace jasperengine::editor {
         void renameSelectedOrHovered();
         // Ctrl+F (Cmd+F): the search field takes the keyboard
         void focusSearch() { focusSearchRequested = true; }
+        // Back and Forward over the folders shown (project.back, project.forward, the mouse's side
+        // buttons): steps < 0 goes back. A search is left first
+        void goInHistory(int steps);
+        bool canGoInHistory(int steps) const { return folderHistory.canGo(steps); }
         // Unity's ping: the item flashes in the listing (after revealAsset), scrolled into view
         void pingAsset(const std::string& projectRelative);
     };

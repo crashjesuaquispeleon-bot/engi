@@ -8,10 +8,12 @@
 // reference), then what holds a file of other pixels, and takes the new pixels of that file as the
 // hot reload does (reload::reloadTextures). What holds it must end up as the reference. The rest of
 // a progressive load (a cooked file's levels past its tail, read after the tail was bound) is the
-// same replacement, through a real cooked load. glcore and Vulkan.
+// same replacement, through a real cooked load, and it counts as loading until it is adopted
+// (#1001). glcore and Vulkan.
 
 #include "Engine.h"
 #include "Scene.h"
+#include "component/LightComponent.h"
 #include "component/MeshComponent.h"
 #include "io/FileData.h"
 #include "jobs/JobSystem.h"
@@ -23,6 +25,7 @@
 #include "object/environment/ReflectionProbe.h"
 #include "object/environment/Skybox.h"
 #include "object/ui/Image.h"
+#include "pool/ShaderPool.h"
 #include "pool/TextureDataPool.h"
 #include "pool/TexturePool.h"
 #include "render/SystemRender.h"
@@ -38,6 +41,8 @@
 #include "LogCapture.h"
 #include "Readback.h"
 #include "TempDir.h"
+#include "TextureLoadTestAccess.h"
+#include "support/AsyncReceipts.h"
 
 #include "stb_image_write.h"
 
@@ -45,16 +50,16 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace TextureRebindGpuTest_cpp {
@@ -314,6 +319,90 @@ TEST_F(TextureRebindGpu, ASkysLightingStaysWhenACookComesInThatTheCpuCannotRead)
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+// #995: a cook of new pixels swapped in, in the GPU's format with the CPU copy a six-file cube's
+// faces carry: the sky's lighting is made again of the copy, so the surface ends as it is drawn
+// with those pixels from the start (the lit surface, not the sky's own BC1-rounded pixels)
+TEST_F(TextureRebindGpu, ASkysLightingTakesTheCopyOfACookOfNewPixels){
+    JASPER_REQUIRE_GPU();
+    if (!SystemRender::getTextureFormatSupport()(GpuTextureFormat::BC1))
+        GTEST_SKIP() << "the device samples no BC1";
+    auto makeStage = [](Stage& stage, const std::string& path, std::shared_ptr<Skybox>& sky, std::shared_ptr<Primitive>& plane){
+        sky = std::make_shared<Skybox>(&stage.scene);
+        sky->setTextures(path, path, path, path, path, path);
+        plane = std::make_shared<Primitive>(&stage.scene);
+        plane->createPlane(3.0f, 3.0f);
+        Material material;
+        material.baseColorFactor = Vector4(0.9f, 0.9f, 0.9f, 1.0f);
+        material.metallicFactor = 0.0f;
+        material.roughnessFactor = 0.8f;
+        plane->setMaterial(material);
+        stage.scene.getComponent<MeshComponent>(plane->getEntity()).receiveIBL = true;
+    };
+    auto surfaceOf = [](const std::vector<uint8_t>& rgba){
+        const int width = (int)GpuEnvironment::target().getWidth();
+        const int height = (int)GpuEnvironment::target().getHeight();
+        std::vector<uint8_t> middle;
+        if (width < 16 || height < 16 || rgba.size() != (size_t)width * height * 4){
+            ADD_FAILURE() << "no complete image to sample the lit surface";
+            return middle;
+        }
+        for (int y = height / 2 - 8; y < height / 2 + 8; y++)
+            middle.insert(middle.end(), rgba.begin() + (std::ptrdiff_t)(y * width + width / 2 - 8) * 4,
+                          rgba.begin() + (std::ptrdiff_t)(y * width + width / 2 + 8) * 4);
+        return middle;
+    };
+    std::vector<uint8_t> reference;
+    {
+        Stage stage;
+        scene = &stage.scene;
+        std::shared_ptr<Skybox> sky;
+        std::shared_ptr<Primitive> plane;
+        makeStage(stage, png("sky-copy-final", GREY_BRIGHT), sky, plane);
+        ASSERT_TRUE(settled());
+        reference = surfaceOf(readTextureRebindTarget());
+    }
+    Stage stage;
+    scene = &stage.scene;
+    const std::string path = png("sky-copy-first", GREY_DARK);
+    std::shared_ptr<Skybox> sky;
+    std::shared_ptr<Primitive> plane;
+    makeStage(stage, path, sky, plane);
+    ASSERT_TRUE(settled());
+    const std::vector<uint8_t> before = surfaceOf(readTextureRebindTarget());
+    ASSERT_GT(rebindMeanDifference(before, reference), 1.0) << "the two images light the surface alike (the case shows nothing)";
+
+    // the cook: BC1 blocks of the bright grey (nothing plain to read) and the bright RGBA8 copy
+    std::vector<std::string> ids = TextureDataPool::findIdsUsingFile(FileData::getSystemPath(path));
+    ASSERT_FALSE(ids.empty());
+    const uint16_t grey565 = (uint16_t)(((GREY_BRIGHT.r >> 3) << 11) | ((GREY_BRIGHT.g >> 2) << 5) | (GREY_BRIGHT.b >> 3));
+    std::vector<uint8_t> blocks(4 * 4 * 8, 0);
+    for (size_t b = 0; b < blocks.size(); b += 8){
+        blocks[b] = blocks[b + 2] = (uint8_t)(grey565 & 0xFF);
+        blocks[b + 1] = blocks[b + 3] = (uint8_t)(grey565 >> 8);
+    }
+    std::vector<uint8_t> bright(16 * 16 * 4);
+    for (size_t i = 0; i < bright.size(); i += 4){
+        bright[i] = GREY_BRIGHT.r;
+        bright[i + 1] = GREY_BRIGHT.g;
+        bright[i + 2] = GREY_BRIGHT.b;
+        bright[i + 3] = 255;
+    }
+    auto copy = std::make_shared<std::array<TextureData, 6>>();
+    for (int f = 0; f < 6; f++)
+        copy->at(f).setLevels(GpuTextureFormat::RGBA8, true, 1, 16, 16, {bright});
+    auto faces = std::make_shared<std::array<TextureData, 6>>();
+    for (int f = 0; f < 6; f++)
+        faces->at(f).setLevels(GpuTextureFormat::BC1, true, 1, 16, 16, {blocks});
+    faces->at(0).setCpuCopy(copy);
+    TextureDataPool::replace(ids[0], faces);
+    TexturePool::invalidate(ids[0]);
+    ASSERT_TRUE(settled());
+    const std::vector<uint8_t> after = surfaceOf(readTextureRebindTarget());
+    EXPECT_LT(rebindMeanDifference(after, reference), 1.0) << "the surface is not lit by the new pixels (mean difference to the old lighting "
+                                                     << rebindMeanDifference(after, before) << ")";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
 namespace {
     // a static reflection probe of six files of one image around a plane it lights, nothing else lighting it
     std::shared_ptr<ReflectionProbe> makeProbe(Stage& stage, const std::string& path){
@@ -542,6 +631,19 @@ namespace {
         return out;
     }
 
+    struct ProgressiveScope {
+        const bool previous = Engine::isAsyncLoading();
+
+        ProgressiveScope(){
+            Engine::setAsyncLoading(true);
+        }
+
+        ~ProgressiveScope(){
+            CookedTextures::setProvider(nullptr, "");
+            Engine::setAsyncLoading(previous);
+        }
+    };
+
     Material materialOfFile(const std::string& path){
         Material material;
         material.baseColorTexture = Texture(path);
@@ -573,18 +675,16 @@ TEST_F(TextureRebindGpu, TheRestOfAProgressiveLoadReachesTheMeshDrawingItsTail){
         return entry;
     };
     // (a load that reads in the background, as the editor and a player's do)
-    const bool asyncLoading = Engine::isAsyncLoading();
-    Engine::setAsyncLoading(true);
+    ProgressiveScope progressive;
     std::map<std::string, CookedTextureEntry> entries = {
         // one read of the whole file: what the image is in the end
         {"bf17/whole.png", entryOf(0)},
         // the tail, then the rest
         {"bf17/progressive.png", entryOf(tailBytes)},
     };
-    std::map<std::string, CookedTextureEntry>* table = &entries;
-    CookedTextures::setProvider([table](const std::string& path, CookedTextureEntry& out){
-        auto it = table->find(path);
-        if (it == table->end())
+    CookedTextures::setProvider([entries](const std::string& path, CookedTextureEntry& out){
+        auto it = entries.find(path);
+        if (it == entries.end())
             return false;
         out = it->second;
         return true;
@@ -616,8 +716,235 @@ TEST_F(TextureRebindGpu, TheRestOfAProgressiveLoadReachesTheMeshDrawingItsTail){
     EXPECT_EQ(render->getLevelCount(), 11);
     EXPECT_LT(rebindMeanDifference(after, reference), 1.0) << "the mesh still draws the tail";
 
-    CookedTextures::setProvider(nullptr, "");
-    Engine::setAsyncLoading(asyncLoading);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// #1001: the rest of a progressive load counts as loading until TextureDataPool::update adopts
+// it, finished or not. The adoption replaces the image the draws bind, which take the new one
+// only at the next scene update: counted as done once it finished, the next frame was taken for
+// loaded (a game test's capture, a screenshot) while it still drew the tail
+TEST_F(TextureRebindGpu, TheRestOfAProgressiveLoadCountsUntilItIsAdopted){
+    JASPER_REQUIRE_GPU();
+    uint64_t tailBytes = 0;
+    const std::vector<uint8_t> file = progressiveKtx2(1024, RED, BLUE, tailBytes);
+    ASSERT_GT(tailBytes, 0u);
+    const std::string cooked = dir.file("counted.ktx2").generic_string();
+    std::ofstream(cooked, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+    CookedTextureEntry entry;
+    entry.file = cooked;
+    entry.width = entry.height = 1024;
+    entry.format = "RGBA8";
+    entry.levels = 11;
+    entry.bytes = file.size();
+    entry.tailBytes = tailBytes;
+    ProgressiveScope progressive;
+    CookedTextures::setProvider([entry](const std::string& path, CookedTextureEntry& out){
+        if (path != "p1001/counted.png")
+            return false;
+        out = entry;
+        return true;
+    }, "desktop");
+
+    Stage stage;
+    scene = &stage.scene;
+    Primitive plane(&stage.scene);
+    plane.createPlane(3.0f, 3.0f);
+    plane.setMaterial(materialOfFile("p1001/counted.png"));
+    // frames until the plane draws the tail, and no further: the rest is not adopted yet
+    std::shared_ptr<TextureRender> render;
+    for (int frame = 0; frame < 600 && !(render && render->isCreated()); frame++){
+        Engine::systemDraw();
+        render = TexturePool::getKept("p1001/counted.png");
+    }
+    ASSERT_TRUE(render && render->isCreated()) << "the plane never drew its image";
+    ASSERT_LT(render->getLevelCount(), 11) << "the load was not progressive: the case shows nothing";
+
+    // Wait for the worker result without another frame adopting it.
+    TextureLoadTestAccess::wait("p1001/counted.png", true);
+    ASSERT_EQ(TextureDataPool::getAdoptableCount(), 1u) << "the rest never finished";
+    EXPECT_EQ(TextureDataPool::getLoadingCount(), 1u) << "a finished rest the next frame adopts counted as loaded";
+    EXPECT_TRUE(TextureDataPool::isLoading("p1001/counted.png"));
+    EXPECT_NE(TextureDataPool::describeLoading(8, false).find("p1001/counted.png"), std::string::npos);
+
+    TextureDataPool::update();
+    EXPECT_EQ(TextureDataPool::getAdoptableCount(), 0u);
+    EXPECT_EQ(TextureDataPool::getLoadingCount(), 0u);
+    EXPECT_FALSE(TextureDataPool::isLoading("p1001/counted.png"));
+    // and the next frame draws the whole image
+    ASSERT_TRUE(settled());
+    EXPECT_EQ(TexturePool::getKept("p1001/counted.png")->getLevelCount(), 11);
+
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// #1001: the frame that replaces a shown image (a progressive load's rest adopted, a cook swapped
+// in) may still draw the old pixels: the editor's held frame updates its render system before the
+// pool adopts the rest, and the holders bind the new image only at their next update. Nothing is
+// loading by then, so a capture of loaded content takes neither that frame nor the next one
+// (Engine::isSettledForCapture). Here the rest is adopted late, after the tail was drawn and
+// counted no more, by TextureDataPool::update outside a frame, as the held frame's order does.
+// Content a game writes each frame (here new pixels replaced and invalidated every frame, as a
+// painted terrain or a palette ramp does) never holds the capture: only loads count.
+TEST_F(TextureRebindGpu, AFrameThatReplacesAShownImageIsNotSettledForACapture){
+    JASPER_REQUIRE_GPU();
+    uint64_t tailBytes = 0;
+    const std::vector<uint8_t> file = progressiveKtx2(1024, RED, BLUE, tailBytes);
+    ASSERT_GT(tailBytes, 0u);
+    const std::string cooked = dir.file("late.ktx2").generic_string();
+    std::ofstream(cooked, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+    CookedTextureEntry entry;
+    entry.file = cooked;
+    entry.width = entry.height = 1024;
+    entry.format = "RGBA8";
+    entry.levels = 11;
+    entry.bytes = file.size();
+    entry.tailBytes = tailBytes;
+    ProgressiveScope progressive;
+    CookedTextures::setProvider([entry](const std::string& path, CookedTextureEntry& out){
+        if (path != "p1001/late.png" && path != "p1001/warm.png")
+            return false;
+        out = entry;
+        // the warm-up image is read whole
+        if (path == "p1001/warm.png")
+            out.tailBytes = 0;
+        return true;
+    }, "desktop");
+
+    Stage stage;
+    scene = &stage.scene;
+    // the variant and everything else made first, with a whole image of the same file: then the
+    // only thing left to settle is the late image
+    Primitive warm(&stage.scene);
+    warm.createPlane(1.0f, 1.0f);
+    warm.setPosition(-1.2f, 0.0f, 0.0f);
+    warm.setMaterial(materialOfFile("p1001/warm.png"));
+    ASSERT_TRUE(settled());
+    ASSERT_TRUE(Engine::isSettledForCapture()) << "the warm-up never settled";
+    Primitive plane(&stage.scene);
+    plane.createPlane(3.0f, 3.0f);
+    plane.setMaterial(materialOfFile("p1001/late.png"));
+    std::shared_ptr<TextureRender> render;
+    for (int frame = 0; frame < 600 && !(render && render->isCreated()); frame++){
+        Engine::systemDraw();
+        render = TexturePool::getKept("p1001/late.png");
+    }
+    ASSERT_TRUE(render && render->isCreated()) << "the plane never drew its image";
+    ASSERT_LT(render->getLevelCount(), 11) << "the load was not progressive: the case shows nothing";
+    TextureLoadTestAccess::wait("p1001/late.png", true);
+    ASSERT_EQ(TextureDataPool::getAdoptableCount(), 1u) << "the rest never finished";
+    ASSERT_TRUE(ShaderPool::isCreationIdle()) << "a shader is still made: the case would show that";
+
+    // the rest adopted after the render update: the frame drawn now shows the tail
+    TextureDataPool::update();
+    ASSERT_EQ(TextureDataPool::getLoadingCount(), 0u);
+    ASSERT_EQ(TextureDataPool::getPendingReplacementCount(), 0u);
+    ASSERT_TRUE(render->isStale()) << "the tail was not replaced: the case shows nothing";
+    EXPECT_FALSE(Engine::isSettledForCapture()) << "the frame that still draws the tail counted as settled";
+    // the next frame binds the whole image; a capture waits one more
+    Engine::systemDraw();
+    EXPECT_FALSE(Engine::isSettledForCapture());
+    Engine::systemDraw();
+    Engine::systemDraw();
+    EXPECT_TRUE(Engine::isSettledForCapture()) << "nothing changes any more, and a capture still waits";
+    EXPECT_EQ(TexturePool::getKept("p1001/late.png")->getLevelCount(), 11);
+
+    // a texture the game rewrites every frame: settled all along. The first image's pixels are
+    // the test's (setData keeps them as given); each replacement's are malloc'ed for the pool,
+    // whose decoded images free their pixels when let go (shareDecoded)
+    static std::vector<uint8_t> first(4 * 4 * 4, 0);
+    {
+        Primitive painted(&stage.scene);
+        painted.createPlane(1.0f, 1.0f);
+        painted.setPosition(1.2f, 0.0f, 0.0f);
+        painted.setTexture("p1001-painted", TextureData(4, 4, (unsigned int)first.size(), ColorFormat::RGBA, 4, first.data()));
+        ASSERT_TRUE(settled());
+        for (int frame = 0; frame < 8; frame++){
+            const unsigned int bytes = (unsigned int)first.size();
+            unsigned char* raw = static_cast<unsigned char*>(std::malloc(bytes));
+            std::memset(raw, frame * 30, bytes);
+            std::array<TextureData, 6> pixels;
+            pixels[0] = TextureData(4, 4, bytes, ColorFormat::RGBA, 4, raw);
+            TextureDataPool::replace("p1001-painted", TextureDataPool::shareDecoded(std::move(pixels)));
+            TexturePool::invalidate("p1001-painted");
+            Engine::systemDraw();
+            EXPECT_TRUE(Engine::isSettledForCapture()) << "frame " << frame << ": a texture the game writes held the capture";
+        }
+    }
+    TextureDataPool::remove("p1001-painted");
+
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// #1375: one image a material draws (GPU-only: it releases the pixels after its upload) and a spot
+// light masks (the atlas reads the pixels on the CPU). Each replacement of the image (the rest of
+// a progressive load adopted, a cook swapped in) is uploaded again by the material; the atlas
+// released the new pixels first, so the material loaded the image again, and that load's rest
+// replaced it again: a load every few frames for good (ao.png in the textures fixture, merge-queue
+// run 50541414442). The image settles: no load of it once both show it.
+TEST_F(TextureRebindGpu, AnImageAMaterialDrawsAndASpotLightMasksStopsLoading){
+    JASPER_REQUIRE_GPU();
+    uint64_t tailBytes = 0;
+    const std::vector<uint8_t> file = progressiveKtx2(256, RED, BLUE, tailBytes);
+    ASSERT_GT(tailBytes, 0u);
+    ASSERT_LT(tailBytes, file.size());
+    const std::string cooked = dir.file("masked.ktx2").generic_string();
+    std::ofstream(cooked, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+    CookedTextureEntry entry;
+    entry.file = cooked;
+    entry.width = entry.height = 256;
+    entry.format = "RGBA8";
+    entry.levels = 9;
+    entry.bytes = file.size();
+    entry.tailBytes = tailBytes;
+    ProgressiveScope progressive;
+    const std::string path = "p1375/masked.png";
+    CookedTextures::setProvider([entry, path](const std::string& asked, CookedTextureEntry& out){
+        if (asked != path)
+            return false;
+        out = entry;
+        return true;
+    }, "desktop");
+    auto loads = std::make_shared<std::atomic<int>>(0);
+    setTextureDecodeHook([loads, path](const std::string& decoded){
+        if (decoded == path)
+            (*loads)++;
+    });
+    struct HookScope { ~HookScope(){ setTextureDecodeHook(nullptr); } } hookScope;
+
+    Stage stage;
+    scene = &stage.scene;
+    Primitive plane(&stage.scene);
+    plane.createPlane(3.0f, 3.0f);
+    plane.setMaterial(materialOfFile(path));
+    Light spot(&stage.scene);
+    spot.setType(LightType::SPOT);
+    spot.setPosition(0.0f, 2.0f, 0.0f);
+    spot.setDirection(0.0f, -1.0f, 0.0f);
+    spot.setRange(10.0f);
+    spot.setIntensity(4.0f);
+    spot.setSpotMask(path);
+
+    const auto masked = [&spot](){ return spot.getComponent<LightComponent>().spotMaskReady; };
+    const bool drawn = GpuEnvironment::runFrames([&](){
+        std::shared_ptr<TextureRender> render = TexturePool::getKept(path);
+        return stage.scene.getSystem<RenderSystem>()->isAllLoaded() && TextureDataPool::getLoadingCount() == 0 &&
+               masked() && render && render->getLevelCount() == 9;
+    }, 600);
+    ASSERT_TRUE(drawn) << "the plane and the mask never showed the whole image; loads: " << loads->load() << "; "
+                       << TextureDataPool::describeLoading(4, false);
+    // the plane drew the tail and then the rest: the replacement the case is about
+    ASSERT_GE(TexturePool::getKept(path)->getRevision(), 1u) << "the load was not progressive: the case shows nothing";
+    const int settled = loads->load();
+    EXPECT_LE(settled, 2) << "the first load, and one more at most when the mask came before the plane's upload";
+    int loading = 0;
+    for (int frame = 0; frame < 60; frame++){
+        Engine::systemDraw();
+        loading += TextureDataPool::getLoadingCount() > 0 ? 1 : 0;
+    }
+    EXPECT_EQ(loads->load(), settled) << "the image kept loading again: " << (loads->load() - settled) << " loads in 60 frames";
+    EXPECT_EQ(loading, 0) << "frames with a load of it";
+    EXPECT_TRUE(masked());
+
     EXPECT_NO_ENGINE_ERRORS();
 }
 

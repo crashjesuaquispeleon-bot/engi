@@ -3,6 +3,7 @@
 
 #include "HierarchyWindow.h"
 #include "lighting/LightingWindow.h"
+#include "util/Responsive.h"
 #include "util/TextFit.h"
 #include "titleart/runtime/TitleArtCreate.h"
 #include "command/type/LightPresetCmd.h"
@@ -37,12 +38,14 @@
 #include "component/PointsComponent.h"
 #include "component/PositionTweenComponent.h"
 #include "component/ReflectionProbeComponent.h"
+#include "component/LightProbeGroupComponent.h"
 #include "component/RotateTracksComponent.h"
 #include "component/RotationTweenComponent.h"
 #include "component/SafeAreaComponent.h"
 #include "component/ScaleTracksComponent.h"
 #include "component/ScaleTweenComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/ShadowCaster2DComponent.h"
 #include "component/SkyboxComponent.h"
 #include "component/SpriteAnimationComponent.h"
@@ -64,6 +67,7 @@
 #include "component/CameraComponent.h"
 #include "component/MeshPolygonComponent.h"
 #include "component/ModelComponent.h"
+#include "animation/ModelWearEdit.h"
 #include "component/SpriteComponent.h"
 #include "component/TilemapComponent.h"
 #include "component/Transform.h"
@@ -137,6 +141,10 @@
 #include "Out.h"
 #include "Stream.h"
 #include "imgui_internal.h"
+#include "util/Prefab.h"
+#include "project/ProjectSettings.h"
+#include "asset/AssetTypes.h"
+#include "project/ProjectPrefabs.h"
 #include <algorithm>
 #include <cctype>
 #include <tuple>
@@ -612,6 +620,8 @@ const std::vector<editor::CreateMenuEntry>& editor::HierarchyWindow::getCreateMe
         {"3D Object", "Plane", ICON_FA_SQUARE, T::PLANE, "Plane", CREATE_IN_3D},
         {"3D Object", "Quad", ICON_FA_SQUARE_FULL, T::QUAD, "Quad", CREATE_IN_3D},
         {"3D Object", "Torus", ICON_FA_RING, T::TORUS, "Torus", CREATE_IN_3D},
+        // S107 R18: TextMesh Pro's 3D Object > Text: text in the world (UI > Text stays the canvas's)
+        {"3D Object", "Text", ICON_FA_FONT, T::TEXT_3D, "Text", CREATE_IN_3D},
         {"3D Object", "Model", ICON_FA_PERSON_RUNNING, T::MODEL, "Model", CREATE_IN_3D, true},
         {"3D Object", "Terrain", ICON_FA_MOUNTAIN, T::TERRAIN, "Terrain", CREATE_IN_3D},
         // the dialog of T6 R59: size, base and a memory estimate first
@@ -658,6 +668,8 @@ const std::vector<editor::CreateMenuEntry>& editor::HierarchyWindow::getCreateMe
         {"Effects", "Local Volumetric Fog", ICON_FA_SMOG, T::LOCAL_VOLUMETRIC_FOG, "Local Volumetric Fog", CREATE_IN_3D},
         // a place with its own fog look, blended by the camera's position (docs/specs/S101-vapor.md R27)
         {"Effects", "Fog Zone", ICON_FA_SMOG, T::FOG_ZONE, "Fog Zone", CREATE_IN_3D},
+        // a place with its own post-processing look, Global by default (docs/specs/scene-rendering-controls.md R9)
+        {"Effects", "Post-processing Volume", ICON_FA_FILM, T::POST_PROCESSING_VOLUME, "Post-processing Volume", CREATE_IN_3D},
         {"Effects", "Volumetric Clouds", ICON_FA_CLOUD, T::VOLUMETRIC_CLOUDS, "Volumetric Clouds", CREATE_IN_3D},
         // a mesh decal from the surfaces in its box (docs/specs/decal-projector.md)
         {"Effects", "Decal Projector", ICON_FA_STAMP, T::DECAL_PROJECTOR, "Decal Projector", CREATE_IN_3D},
@@ -678,6 +690,7 @@ const std::vector<editor::CreateMenuEntry>& editor::HierarchyWindow::getCreateMe
         {"Light", "Area Light", ICON_FA_LIGHTBULB, T::AREA_LIGHT, "Area Light", CREATE_IN_3D},
         {"Light", "Light 2D", ICON_FA_LIGHTBULB, T::POINT_LIGHT_2D, "Light 2D", CREATE_IN_2D},
         {"Light", "Reflection Probe", ICON_FA_BULLSEYE, T::REFLECTION_PROBE, "Reflection Probe", CREATE_IN_3D, true},
+        {"Light", "Light Probe Group", ICON_FA_BRAILLE, T::LIGHT_PROBE_GROUP, "Light Probe Group", CREATE_IN_3D},
 
         {"Audio", "Audio Source", ICON_FA_FILE_AUDIO, T::AUDIO_SOURCE, "Audio Source", CREATE_IN_ALL},
         {"Audio", "Audio Source 3D", ICON_FA_VOLUME_HIGH, T::AUDIO_SOURCE_3D, "Audio Source 3D", CREATE_IN_WORLD},
@@ -691,6 +704,7 @@ const std::vector<editor::CreateMenuEntry>& editor::HierarchyWindow::getCreateMe
         {"UI", "Button", ICON_FA_SQUARE_CARET_RIGHT, T::BUTTON, "Button", CREATE_IN_ALL},
         {"UI", "Scrollbar", ICON_FA_ARROWS_UP_DOWN, T::SCROLLBAR, "Scrollbar", CREATE_IN_ALL},
         {"UI", "Progress Bar", ICON_FA_BARS_PROGRESS, T::PROGRESSBAR, "Progress Bar", CREATE_IN_ALL},
+        {"UI", "Slider", ICON_FA_SLIDERS, T::SLIDER, "Slider", CREATE_IN_ALL},
         {"UI", "Input Field", ICON_FA_I_CURSOR, T::INPUT_FIELD, "Input Field", CREATE_IN_ALL},
         {"UI", "Panel", ICON_FA_WINDOW_MAXIMIZE, T::PANEL, "Panel", CREATE_IN_ALL},
         {"UI", "Polygon", ICON_FA_DRAW_POLYGON, T::POLYGON, "Polygon", CREATE_IN_ALL},
@@ -705,6 +719,8 @@ const std::vector<editor::CreateMenuEntry>& editor::HierarchyWindow::getCreateMe
         {"UI", "Canvas Group", ICON_FA_LAYER_GROUP, T::CANVAS_GROUP, "Canvas Group", CREATE_IN_ALL},
         {"UI", "Particle System", ICON_FA_FIRE, T::UI_PARTICLE_SYSTEM, "UI Particles", CREATE_IN_ALL},
         {"UI", "Safe Area", ICON_FA_MOBILE_SCREEN_BUTTON, T::SAFE_AREA, "Safe Area", CREATE_IN_ALL},
+        // an objective marker, nameplate or ping over a world target (indicators-camera-avoidance-stick-response R8)
+        {"UI", "World Marker", ICON_FA_LOCATION_ARROW, T::WORLD_MARKER, "World Marker", CREATE_IN_ALL},
         {"UI", "UI Document", ICON_FA_FILE_CODE, T::UI_DOCUMENT, "UI Document", CREATE_IN_ALL, true},
 
         {"Physics", "Rigidbody", ICON_FA_WEIGHT_HANGING, T::RIGIDBODY, "Rigidbody", CREATE_IN_3D},
@@ -857,6 +873,8 @@ void editor::HierarchyWindow::createGameObject(const CreateMenuEntry& entry, Ent
         return;
     }
     CreateEntityCmd* createCmd = new CreateEntityCmd(project, sceneProject->id, entry.entityName, entry.type, parent, addToPrefab);
+    // GameObject > Create: the Preset Manager's defaults (scene-check-presets-build-content R11)
+    createCmd->setApplyDefaultPresets(true);
     CommandHandle::get(sceneProject->id)->addCommandNoMerge(createCmd);
     openParent = parent;
     if (entry.type == EntityCreationType::SPLINE_DRAW) {
@@ -900,9 +918,10 @@ void editor::HierarchyWindow::createPixelParticles(const CreateMenuEntry& entry,
             pivot = camera->getWorldTarget();
             if (!pivot.isValid()) pivot = Vector3::ZERO;
         }
-        pivot = jasperengine::pixelart::snapWorld(pivot, std::max(project->getPixelsPerUnit(), 1));
+        pivot = jasperengine::pixelart::snapWorld(pivot, std::max(project->settings().getPixelsPerUnit(), 1));
     }
     CreateEntityCmd* createCmd = new CreateEntityCmd(project, sceneProject->id, entry.entityName, EntityCreationType::PARTICLE_SYSTEM, parent, addToPrefab);
+    createCmd->setApplyDefaultPresets(true);
     createCmd->addProperty<particles::ParticleEffectDocument>(ComponentType::ParticleSystemComponent, "inlineEffect", made.document);
     createCmd->addProperty<Vector3>(ComponentType::Transform, "position", pivot);
     CommandHandle::get(sceneProject->id)->addCommandNoMerge(createCmd);
@@ -1106,7 +1125,7 @@ void editor::HierarchyWindow::showSceneMenu(SceneProject* sceneProject){
     if (!sceneProject) {
         return;
     }
-    if (project->isPrefabStage(sceneProject->id)) {
+    if (project->prefabs().isPrefabStage(sceneProject->id)) {
         showPrefabStageMenu(sceneProject);
         return;
     }
@@ -1165,7 +1184,7 @@ void editor::HierarchyWindow::showPrefabMenu(const TreeNode& node){
             ImGui::SetItemTooltip("Saves to %s", directory == "." ? "the project root" : directory.string().c_str());
         }
 
-        const auto& scenePrefabs = project->getPrefabs(sceneId);
+        const auto& scenePrefabs = project->prefabs().getPrefabs(sceneId);
         if (ImGui::BeginMenu(ICON_FA_BOXES_STACKED "  Add to Prefab", !scenePrefabs.empty())) {
             for (const auto& [path, prefabPtr] : scenePrefabs) {
                 auto sceneIt = prefabPtr->instances.find(sceneId);
@@ -1220,7 +1239,7 @@ void editor::HierarchyWindow::showPrefabMenu(const TreeNode& node){
         }
         // ---- Prefab Variants (PREFABS.md 19) ----
         {
-            const std::filesystem::path basePath = assetPath.empty() ? std::filesystem::path() : project->getPrefabFileBase(assetPath);
+            const std::filesystem::path basePath = assetPath.empty() ? std::filesystem::path() : project->prefabs().getPrefabFileBase(assetPath);
             if (!basePath.empty()) {
                 if (ImGui::MenuItem(ICON_FA_MAGNIFYING_GLASS "  Select Base", nullptr, false, true)) {
                     revealInProject(basePath);
@@ -1228,7 +1247,7 @@ void editor::HierarchyWindow::showPrefabMenu(const TreeNode& node){
                 ImGui::SetItemTooltip("This Prefab is a Variant of '%s': selects it in the Project window", basePath.stem().string().c_str());
             }
             std::string variantReason;
-            const bool canVariant = node.isPrefabRoot && project->canCreatePrefabVariant(sceneId, node.id, &variantReason);
+            const bool canVariant = node.isPrefabRoot && project->prefabs().canCreatePrefabVariant(sceneId, node.id, &variantReason);
             if (ImGui::MenuItem(ICON_FA_CLONE "  Create Variant", nullptr, false, canVariant)) {
                 requestCreateVariant(sceneId, node.id);
             }
@@ -1238,7 +1257,7 @@ void editor::HierarchyWindow::showPrefabMenu(const TreeNode& node){
         // ---- Replace Prefab (HierarchyPrefabRows.cpp) ----
         {
             std::vector<Entity> replaceRoots = ReplacePrefabCmd::replaceableRoots(project, sceneId, targets);
-            const bool canReplace = project->canReplacePrefab(sceneId, node.id);
+            const bool canReplace = project->prefabs().canReplacePrefab(sceneId, node.id);
             if (!canReplace) {
                 replaceRoots.clear();
             }
@@ -1254,7 +1273,7 @@ void editor::HierarchyWindow::showPrefabMenu(const TreeNode& node){
         }
         {
             // Unity: an instance of a Prefab Variant unpacks to an instance of its base
-            const std::filesystem::path unpackBase = assetPath.empty() || !node.isPrefabRoot ? std::filesystem::path() : project->getPrefabFileBase(assetPath);
+            const std::filesystem::path unpackBase = assetPath.empty() || !node.isPrefabRoot ? std::filesystem::path() : project->prefabs().getPrefabFileBase(assetPath);
             const std::string unpackTip = !unpackBase.empty() ? "Makes it an instance of the base Prefab '" + unpackBase.stem().string() + "', the variant's overrides kept as its own"
                 : std::string("Turns the Prefab instance into regular GameObjects; nested Prefab instances stay");
             ImGui::SetItemTooltip("%s", project->isAnyScenePlaying() ? "Stop the scene to unpack" : unpackTip.c_str());
@@ -1410,6 +1429,8 @@ std::string editor::HierarchyWindow::getObjectIcon(Signature signature, Scene* s
         return ICON_FA_SMOG;
     }else if (signature.test(scene->getComponentId<ReflectionProbeComponent>())){
         return ICON_FA_BULLSEYE;
+    }else if (signature.test(scene->getComponentId<LightProbeGroupComponent>())){
+        return ICON_FA_BRAILLE;
     }else if (signature.test(scene->getComponentId<UIDocumentComponent>())){
         return ICON_FA_FILE_CODE;
     }else if (signature.test(scene->getComponentId<LayoutGroupComponent>())){
@@ -1431,6 +1452,8 @@ std::string editor::HierarchyWindow::getObjectIcon(Signature signature, Scene* s
         return ICON_FA_ARROWS_UP_DOWN;
     }else if (signature.test(scene->getComponentId<ProgressbarComponent>())){
         return ICON_FA_BARS_PROGRESS;
+    }else if (signature.test(scene->getComponentId<SliderComponent>())){
+        return ICON_FA_SLIDERS;
     }else if (signature.test(scene->getComponentId<TextComponent>())){
         return ICON_FA_FONT;
     }else if (signature.test(scene->getComponentId<InputFieldComponent>())){
@@ -1816,10 +1839,12 @@ void editor::HierarchyWindow::updateSearchAndSelectionOrder(TreeNode& root, bool
     if (!treeRebuilt && cachedSearch == searchBuffer && cachedMatchCase == matchCase) {
         return;
     }
+    if (cachedSearch != searchBuffer || cachedMatchCase != matchCase) searchRevealPending = true;
     cachedSearch = searchBuffer;
     cachedMatchCase = matchCase;
 
     const bool hasSearch = !cachedSearch.empty();
+    searchMatches = 0;
     if (hasSearch) {
         // the editor's one scorer in Filter mode, t:<Component> by display name (S25 R14)
         const HierarchyFilter filter(cachedSearch, matchCase);
@@ -1833,6 +1858,13 @@ void editor::HierarchyWindow::updateSearchAndSelectionOrder(TreeNode& root, bool
             }
             return names;
         }, [](const TreeNode& node) { return nodeText(node); });
+        const std::function<void(const TreeNode&)> count = [&](const TreeNode& node) {
+            if (node.matchesSearch && !node.isScene && !node.isChildScene) searchMatches++;
+            for (const TreeNode& child : node.children) {
+                if (child.matchesSearch || child.hasMatchingDescendant) count(child);
+            }
+        };
+        count(root);
     }
 
     visibleEntitySelectionOrder.clear();
@@ -2055,10 +2087,32 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
         const float room = ImGui::GetContentRegionAvail().x - arrowWidth - ImGui::CalcTextSize((node.icon + "  ").c_str()).x - menuWidth - style.ItemSpacing.x;
         nodeLabel = textfit::line(nodeLabel, std::max(room, ImGui::GetFontSize()), &headerCut);
     }
+    // a row's name ends before the panel's edge, the row's icons and its button: it loses its middle,
+    // as the ends tell numbered siblings apart (Wall_Corner_01, Wall_Corner_02)
+    const float labelX = ImGui::GetCursorScreenPos().x + ImGui::GetTreeNodeToLabelSpacing();
+    const float iconWidth = ImGui::CalcTextSize((node.icon + "  ").c_str()).x;
+    float fullLabelWidth = 0.0f;
+    float trailingWidth = 0.0f;
+    std::string shownLabel = nodeLabel;
+    if (!node.isScene && !renamingNode) {
+        trailingWidth = rowTrailingWidth(node, node.hasScript || node.hasChildScript, instanceCount > 0);
+        fullLabelWidth = iconWidth + ImGui::CalcTextSize(nodeLabel.c_str()).x;
+        const float room = ImGui::GetCurrentWindow()->WorkRect.Max.x - labelX - iconWidth - trailingWidth;
+        if (fullLabelWidth - iconWidth > room) shownLabel = responsive::middle(nodeLabel, std::max(room, ImGui::GetFontSize() * 2.0f));
+    }
+    // Unity's grey header; the selection's blue is for a selected scene
+    const bool greyHeader = node.isScene && !(flags & ImGuiTreeNodeFlags_Selected);
+    if (greyHeader) Theme::pushFoldoutHeaderColors();
     bool nodeOpen = renamingNode
         ? ImGui::TreeNodeEx("##node", flags, "%s", node.icon.c_str())
-        : ImGui::TreeNodeEx("##node", flags, "%s  %s", node.icon.c_str(), nodeLabel.c_str());
+        : ImGui::TreeNodeEx("##node", flags, "%s  %s", node.icon.c_str(), shownLabel.c_str());
+    if (greyHeader) Theme::popFoldoutHeaderColors();
     if (headerCut && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) ImGui::SetTooltip("%s", headerName.c_str());
+    if (fullLabelWidth > 0.0f) {
+        // the panel scrolls sideways as far as a deep row's name can be read, not for a long name
+        ImVec2& contentMax = ImGui::GetCurrentWindow()->DC.CursorMaxPos;
+        contentMax.x = std::max(contentMax.x, labelX + std::min(fullLabelWidth, ImGui::GetFontSize() * READABLE_NAME_EMS) + trailingWidth);
+    }
     if (!node.isScene && !node.isChildScene) {
         entityRowStep = ImGui::GetItemRectSize().y + ImGui::GetStyle().ItemSpacing.y;
     }
@@ -2076,8 +2130,10 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
     }
 
     // Only scroll an off-screen row, so selecting in the viewport does not jerk the tree
-    if (revealTargetNode == &node && !ImGui::IsItemVisible()) {
-        ImGui::SetScrollHereY(0.5f);
+    if (revealTargetNode == &node) {
+        const ImRect& view = ImGui::GetCurrentWindow()->InnerClipRect;
+        if (ImGui::GetItemRectMin().y < view.Min.y || ImGui::GetItemRectMax().y > view.Max.y) ImGui::SetScrollHereY(0.5f);
+        scrollRowIntoViewX(labelX, fullLabelWidth, trailingWidth);
     }
 
     const float rowMinY = ImGui::GetItemRectMin().y;
@@ -2087,7 +2143,7 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
     const ImGuiID nodeItemId = ImGui::GetItemID();
     if (!renamingNode) {
         drawPrefabRowOverlay(node, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        drawVcsRowOverlay(node, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        drawVcsRowOverlay(node, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), labelX + iconWidth + ImGui::CalcTextSize(shownLabel.c_str()).x);
         // S105 R70: a Mixed light's bake state on its icon
         if (nodeSceneProject && !node.isScene && !node.isChildScene)
             LightingWindow::drawHierarchyBadge(project, *nodeSceneProject, node.id, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
@@ -2102,7 +2158,7 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
     if (renamingNode){
         // no tooltip over the rename field
     }else if (node.isScene){
-        if (const PrefabStage* stage = project->getPrefabStage(node.id)) {
+        if (const PrefabStage* stage = project->prefabs().getPrefabStage(node.id)) {
             ImGui::SetItemTooltip("Prefab Mode: %s%s", stage->assetPath.generic_string().c_str(), stage->inContext() ? "\nIn Context" : "");
         } else if (const SceneProject* loaded = project->getReplacingMainScene(node.id)) {
             // the Scene view and the Game view show the scene the game loaded
@@ -2130,22 +2186,23 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
         } else if (node.isNotRunning) {
             ImGui::SetItemTooltip("Child Scene\nPath: %s\nNot running in the game", pathText.c_str());
         } else {
-            ImGui::SetItemTooltip("Child Scene\nPath: %s", pathText.c_str());
+            ImGui::SetItemTooltip("%s\nChild Scene\nPath: %s", nodeLabel.c_str(), pathText.c_str());
         }
     }else{
         if (node.isMissingPrefab) {
-            const MissingPrefabInstance* missing = project->getMissingPrefab(getNodeSceneId(node), node.id);
-            ImGui::SetItemTooltip("GameObject: %u\nMissing Prefab: %s\nGUID: %s", node.id,
+            const MissingPrefabInstance* missing = project->prefabs().getMissingPrefab(getNodeSceneId(node), node.id);
+            ImGui::SetItemTooltip("%s\nGameObject: %u\nMissing Prefab: %s\nGUID: %s", nodeLabel.c_str(), node.id,
                 missing ? missing->path.c_str() : node.nestedPrefabFilepath.string().c_str(),
                 missing && !missing->guid.empty() ? missing->guid.c_str() : "none");
         } else if (node.isPrefab) {
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
                 std::filesystem::path tooltipPath = node.isPrefabRoot ? node.nestedPrefabFilepath : node.prefabFilepath;
-                Prefab* prefab = project->getPrefab(tooltipPath);
+                Prefab* prefab = project->prefabs().getPrefab(tooltipPath);
                 uint32_t instanceId = prefab ? prefab->getInstanceId(project->getSelectedSceneId(), node.id) : 0;
                 Entity registryEntity = prefab ? prefab->getRegistryEntity(project->getSelectedSceneId(), node.id) : NULL_ENTITY;
 
                 ImGui::BeginTooltip();
+                ImGui::TextUnformatted(nodeLabel.c_str());
                 ImGui::Text("GameObject: %u", node.id);
                 ImGui::Separator();
                 ImGui::Text("Prefab: %s", tooltipPath.string().c_str());
@@ -2159,11 +2216,11 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
             }
         } else {
             if (node.canEditModelHierarchy) {
-                ImGui::SetItemTooltip("GameObject: %u\nDrag to organize the parts of this model", node.id);
+                ImGui::SetItemTooltip("%s\nGameObject: %u\nDrag to organize the parts of this model", nodeLabel.c_str(), node.id);
             } else if (!node.hierarchyReason.empty()) {
-                ImGui::SetItemTooltip("GameObject: %u\n%s", node.id, node.hierarchyReason.c_str());
+                ImGui::SetItemTooltip("%s\nGameObject: %u\n%s", nodeLabel.c_str(), node.id, node.hierarchyReason.c_str());
             } else {
-                ImGui::SetItemTooltip("GameObject: %u", node.id);
+                ImGui::SetItemTooltip("%s\nGameObject: %u", nodeLabel.c_str(), node.id);
             }
         }
     }
@@ -2641,10 +2698,24 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
             if (!entityDeleted && ImGui::MenuItem(ICON_FA_COPY "  Duplicate", shortcutText("edit.duplicate"), false, !node.isLocked)) {
                 CommandHandle::get(sceneId)->addCommandNoMerge(new DuplicateEntityCmd(project, sceneId, targets));
             }
-            if (!entityDeleted && ImGui::MenuItem(ICON_FA_TRASH "  Delete", shortcutText("edit.delete"), false, !node.isLocked)) {
+            // a model's part: Delete leaves it out of the model (its Removed Parts, #1061)
+            if (!entityDeleted && ImGui::MenuItem(ICON_FA_TRASH "  Delete", shortcutText("edit.delete"), false,
+                                                  !node.isLocked || (node.isModelNode && !node.isPlayCreated))) {
                 // One command for all of them: one snapshot pass and one undo step
                 if (!targets.empty()) {
                     CommandHandle::get(sceneId)->addCommandNoMerge(new DeleteEntityCmd(project, sceneId, targets));
+                }
+                entityDeleted = true;
+            }
+            const bool keepOnly = !entityDeleted && node.isModelNode && !node.isPlayCreated && ImGui::MenuItem(ICON_FA_FILTER "  Keep Only This Part");
+            if (!entityDeleted && node.isModelNode && !node.isPlayCreated) UIProbe::item("hierarchy.menu.keepOnlyPart");
+            if (keepOnly) {
+                std::string error;
+                Command* keep = ModelLoadCmd::keepOnlyPart(project, sceneId, node.id, error);
+                if (keep) {
+                    CommandHandle::get(sceneId)->addCommandNoMerge(keep);
+                } else {
+                    Out::warning("%s", error.c_str());
                 }
                 entityDeleted = true;
             }
@@ -2695,6 +2766,27 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
                 if (ImGui::BeginMenu(ICON_FA_CUBE "  Prefab")) {
                     showPrefabMenu(node);
                     ImGui::EndMenu();
+                }
+            }
+
+            // Wear on Skeleton (skeleton-sharing-spring-bones-variations.md R12): with the clicked
+            // model among two or more selected ones, the others wear the character's skeleton
+            SceneProject* wearScene = project->getScene(sceneId);
+            if (!entityDeleted && wearScene && wearScene->scene->findComponent<ModelComponent>(node.id) &&
+                    project->isSelectedEntity(sceneId, node.id)) {
+                Entity character = NULL_ENTITY;
+                std::vector<Entity> wearers;
+                std::string reason;
+                const bool canWear = !node.isLocked && modelwear::planWear(wearScene->scene, project->getSelectedEntities(sceneId),
+                                                                           character, wearers, reason);
+                if (ImGui::MenuItem(ICON_FA_SHIRT "  Wear on Selected Character", nullptr, false, canWear)) {
+                    if (Command* wear = modelwear::wearCommand(project, sceneId, wearScene->scene, character, wearers)) {
+                        CommandHandle::get(sceneId)->addCommandNoMerge(wear);
+                    }
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    if (canWear) ImGui::SetItemTooltip("The other selected models wear %s's skeleton", wearScene->scene->getEntityName(character).c_str());
+                    else ImGui::SetItemTooltip("%s", reason.c_str());
                 }
             }
 
@@ -2874,7 +2966,7 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
     if (node.isScene && !renamingNode) {
         const char* icon = ICON_FA_ELLIPSIS_VERTICAL;
         float buttonWidth = ImGui::CalcTextSize(icon).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        float buttonPosX = ImGui::GetWindowContentRegionMax().x - buttonWidth;
+        float buttonPosX = ImGui::GetWindowContentRegionMax().x + ImGui::GetScrollX() - buttonWidth;
         ImGui::SameLine(buttonPosX > ImGui::GetCursorPosX() ? buttonPosX : 0.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.1f));
@@ -2946,7 +3038,7 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
 
         const char* icon = isLoaded ? ICON_FA_EYE : ICON_FA_EYE_SLASH;
         float buttonWidth = ImGui::CalcTextSize(icon).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        float buttonPosX = ImGui::GetWindowContentRegionMax().x - buttonWidth;
+        float buttonPosX = ImGui::GetWindowContentRegionMax().x + ImGui::GetScrollX() - buttonWidth;
 
         // Ensure it doesn't overlap the text too much if the window is very narrow
         if (buttonPosX > ImGui::GetCursorPosX() + 10.0f) {
@@ -3006,10 +3098,59 @@ void editor::HierarchyWindow::showTreeNode(editor::TreeNode& node) {
     popNodeImGuiId(node);
 }
 
+float editor::HierarchyWindow::rowTrailingWidth(const TreeNode& node, bool showsScript, bool showsInstances) const {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float smallIcon = ImGui::GetFontSize() * 0.85f + style.ItemInnerSpacing.x;
+    float width = 0.0f;
+    if (node.isMainCamera) width += smallIcon;
+    if (showsScript) width += smallIcon;
+    if (showsInstances) width += smallIcon;
+    if (node.isChildScene && !node.isRuntimeLayer) width += smallIcon;
+    if (!node.isChildScene && showsVcsChanges()) width += smallIcon;
+    if ((node.canOpenPrefab && !node.isPlayCreated) || (node.isChildScene && node.runtimeSceneId == 0 && !node.isNotRunning)) {
+        width += ImGui::GetFontSize() + style.FramePadding.x * 2.0f;
+    }
+    return width;
+}
+
+void editor::HierarchyWindow::scrollRowIntoViewX(float labelX, float labelWidth, float trailing) const {
+    const ImGuiWindow* window = ImGui::GetCurrentWindow();
+    // in the content's coordinates, so a shallow row brings the panel back to its left edge
+    const float label = labelX - window->Pos.x + window->Scroll.x;
+    const float need = std::min(labelWidth, ImGui::GetFontSize() * READABLE_NAME_EMS) + trailing;
+    const float viewWidth = window->InnerRect.GetWidth() - ImGui::GetStyle().WindowPadding.x;
+    // never past the row's arrow
+    const float most = label - ImGui::GetTreeNodeToLabelSpacing();
+    ImGui::SetScrollX(std::max(0.0f, std::min(label + need - viewWidth, most)));
+}
+
+const editor::TreeNode* editor::HierarchyWindow::findSearchMatch(const TreeNode& node, bool selectedOnly) const {
+    if (node.matchesSearch && !node.isScene && !node.isChildScene &&
+        (!selectedOnly || project->isSelectedEntity(getNodeSceneId(node), node.id))) {
+        return &node;
+    }
+    for (const TreeNode& child : node.children) {
+        if (!child.matchesSearch && !child.hasMatchingDescendant) continue;
+        if (const TreeNode* match = findSearchMatch(child, selectedOnly)) return match;
+    }
+    return nullptr;
+}
+
+void editor::HierarchyWindow::revealSelection() {
+    const std::vector<Entity> selected = project->getSelectedEntities(project->getSelectedSceneId());
+    if (!selected.empty()) revealEntity(project->getSelectedSceneId(), selected.back());
+}
+
 void editor::HierarchyWindow::setNextOpenState(const TreeNode& node, bool hasSearch, bool isModelWithChildren) {
     // Auto-expand nodes when searching to show matches
+    const ImGuiID rowId = ImGui::GetID("##node");
     if (hasSearch && node.hasMatchingDescendant) {
+        // closed until now: closed again when the search ends (a row never drawn has its first state)
+        const bool opensAtFirst = !node.isBone && !node.isPrefabRoot && !isModelWithChildren;
+        if (ImGui::GetStateStorage()->GetInt(rowId, opensAtFirst ? 1 : 0) == 0) searchOpenedRows.insert(rowId);
         ImGui::SetNextItemOpen(true);
+    } else if (!hasSearch && searchOpenedRows.erase(rowId) > 0) {
+        ImGui::SetNextItemOpen(false);
     } else if (!hasSearch && !node.children.empty()) {
         // Model entities can exist for a few frames as leaves while their children load
         // asynchronously. Initialize tree state only once children exist so imported
@@ -3241,8 +3382,11 @@ namespace {
             row.hasTransform = hasTransform;
             row.isLocked = locks.get(entity) != NULL_ENTITY;
             row.canEditModelHierarchy = false;
+            row.isModelNode = false;
             row.hierarchyReason.clear();
             if (modelAncestor != NULL_ENTITY){
+                const ModelComponent& model = scene->getComponent<ModelComponent>(modelAncestor);
+                row.isModelNode = model.gltfModel && editor::ProjectUtils::isModelNode(model, entity);
                 row.isLocked = row.isLocked || editor::ProjectUtils::getModelBranchOwner(scene, entity) != NULL_ENTITY;
                 row.canEditModelHierarchy = editor::ProjectUtils::canEditModelBranch(scene, entity, &row.hierarchyReason);
             }
@@ -3255,7 +3399,7 @@ namespace {
             // a row without a Transform is a prefab root only as a member of an instance
             row.isPrefabRoot = prefabRoot && (hasTransform || row.isPrefab);
             row.nestedPrefabFilepath = row.isPrefabRoot ? std::filesystem::path(scene->getComponent<PrefabComponent>(entity).path) : std::filesystem::path();
-            row.isMissingPrefab = prefabRoot && project->isMissingPrefab(sceneProject->id, entity);
+            row.isMissingPrefab = prefabRoot && project->prefabs().isMissingPrefab(sceneProject->id, entity);
             // (markPrefabScripts and markPrefabRows set these again)
             row.hasChildScript = false;
             row.isAddedGameObject = false;
@@ -3281,7 +3425,7 @@ namespace {
                 }
             }
             if (prefabIt != prefabPaths.end()){
-                editor::Prefab* prefab = project->getPrefab(prefabIt->second);
+                editor::Prefab* prefab = project->prefabs().getPrefab(prefabIt->second);
                 const Entity prefabRoot = prefab ? prefab->getRootEntity(sceneProject->id, entity) : NULL_ENTITY;
                 if (prefabRoot != NULL_ENTITY && prefabRoot != entity){
                     return prefabRoot;
@@ -3313,7 +3457,7 @@ bool editor::HierarchyWindow::refreshEntityRows(SceneProject* sceneProject, Tree
     if (!rowRecordsValid || rowRecordsSceneId != sceneProject->id || !project->getPlayCreatedEntities(sceneProject).empty()){
         return false;
     }
-    const std::unordered_map<Entity, std::filesystem::path> prefabEntityPaths = project->getPrefabPathsForScene(sceneProject->id);
+    const std::unordered_map<Entity, std::filesystem::path> prefabEntityPaths = project->prefabs().getPrefabPathsForScene(sceneProject->id);
     const LockedParentIndex sceneLocks(sceneProject->scene);
     HierarchyIconCache icons;
     const HierarchyRowFacts facts{project, sceneProject, sceneLocks, prefabEntityPaths, icons};
@@ -3380,7 +3524,7 @@ void editor::HierarchyWindow::rebuildEntityTree(SceneProject* sceneProject, Tree
     size_t order = 0;
     std::unordered_map<Entity, TreeNode*> entityNodeMap;
     const std::unordered_map<Entity, std::filesystem::path> prefabEntityPaths =
-        project->getPrefabPathsForScene(sceneProject->id);
+        project->prefabs().getPrefabPathsForScene(sceneProject->id);
     std::unordered_map<Entity, std::list<TreeNode>> virtualPrefabChildren;
     std::unordered_map<Entity, std::list<TreeNode>> virtualActionChildren;
     const LockedParentIndex sceneLocks(sceneProject->scene);
@@ -3406,7 +3550,7 @@ void editor::HierarchyWindow::rebuildEntityTree(SceneProject* sceneProject, Tree
     root.isScene = true;
     root.order = order++;
     root.name = sceneProject->name;
-    if (project->isPrefabStage(sceneProject->id)) {
+    if (project->prefabs().isPrefabStage(sceneProject->id)) {
         // Prefab Mode: the header is the prefab's (Unity's Hierarchy header in a stage)
         root.icon = ICON_FA_CUBE;
     }
@@ -3437,7 +3581,7 @@ void editor::HierarchyWindow::rebuildEntityTree(SceneProject* sceneProject, Tree
                 enode.hasScript = hasScripts(contentRegistry, entity);
                 enode.isBone = signature.test(contentRegistry->getComponentId<BoneComponent>());
                 enode.isPrefabRoot = signature.test(contentRegistry->getComponentId<PrefabComponent>());
-                enode.isMissingPrefab = enode.isPrefabRoot && project->isMissingPrefab(contentSceneId, entity);
+                enode.isMissingPrefab = enode.isPrefabRoot && project->prefabs().isMissingPrefab(contentSceneId, entity);
                 enode.isPlayCreated = contentPlayCreatedSet.count(entity) > 0;
                 enode.order = order++;
                 enode.name = contentRegistry->getEntityName(entity);
@@ -3463,7 +3607,7 @@ void editor::HierarchyWindow::rebuildEntityTree(SceneProject* sceneProject, Tree
                 enode.hasScript = hasScripts(contentRegistry, entity);
                 enode.isBone = signature.test(contentRegistry->getComponentId<BoneComponent>());
                 enode.isPrefabRoot = signature.test(contentRegistry->getComponentId<PrefabComponent>());
-                enode.isMissingPrefab = enode.isPrefabRoot && project->isMissingPrefab(contentSceneId, entity);
+                enode.isMissingPrefab = enode.isPrefabRoot && project->prefabs().isMissingPrefab(contentSceneId, entity);
                 enode.hasTransform = true;
                 enode.isPlayCreated = contentPlayCreatedSet.count(entity) > 0;
                 enode.isLocked = enode.isPlayCreated || contentLocks.get(entity) != NULL_ENTITY;
@@ -3778,7 +3922,6 @@ void editor::HierarchyWindow::showPartialLoadBanner(const SceneProject& scenePro
     ImGui::TextWrapped("This scene did not load completely: %zu value%s dropped, %zu kept. Auto Save is off for this scene.",
                        dropped, dropped == 1 ? "" : "s", kept);
     ImGui::PopStyleColor();
-    ImGui::SameLine();
     if (ImGui::SmallButton("Details##PartialLoad")) {
         for (const LoadIssue& issue : sceneProject.loadReport.issues) {
             if (issue.fate == LoadIssueFate::Dropped) {
@@ -3895,12 +4038,34 @@ void editor::HierarchyWindow::show(bool covered){
     }
 
     showToolbar();
+    {
+        JE_PROFILE_SCOPE("Hierarchy Search Order");
+        updateSearchAndSelectionOrder(root, rebuildTree);
+    }
+    const bool hasSearch = searchBuffer[0] != '\0';
+    if (hasSearch) {
+        ImGui::TextDisabled(searchMatches == 1 ? "%zu result" : "%zu results", searchMatches);
+        if (searchRevealPending) {
+            // the selected object when it is one of them, else the first
+            const TreeNode* match = findSearchMatch(root, true);
+            if (!match) match = findSearchMatch(root, false);
+            if (match) revealEntity(getNodeSceneId(*match), match->id);
+        }
+    } else if (searchActive) {
+        // cleared: the rows it opened close again, but the selection stays in view
+        revealSelection();
+    }
+    searchRevealPending = false;
+    searchActive = hasSearch;
     // the arrow keys move the selection (hierarchy.select*), not ImGui's keyboard focus
     ImGui::BeginChild("StructureScrollRegion", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoNavInputs);
 
     {
-        JE_PROFILE_SCOPE("Hierarchy Search Order");
-        updateSearchAndSelectionOrder(root, rebuildTree);
+        // the rows, their icons and buttons end at the edge the panel shows, however wide its content
+        // is and wherever it is scrolled sideways
+        ImGuiWindow* region = ImGui::GetCurrentWindow();
+        region->WorkRect.Max.x = region->InnerRect.Max.x;
+        region->ContentRegionRect.Max.x = region->InnerRect.Max.x;
     }
 
     revealOpenNodes.clear();
@@ -3920,6 +4085,13 @@ void editor::HierarchyWindow::show(bool covered){
         keyRows = std::move(drawingKeyRows);
     }
     ImGui::Unindent(gutterWidth);
+    if (hasSearch && searchMatches == 0) {
+        ImGui::SetScrollX(0.0f);
+        const std::string title = std::string("No GameObject matches \"") + searchBuffer + "\"";
+        if (responsive::emptyState(nullptr, title.c_str(), "Search a name, or a component with t: (t:Camera).", {"Clear Search"}) == 0) {
+            searchBuffer[0] = '\0';
+        }
+    }
     {
         JE_PROFILE_SCOPE("Hierarchy Scene Sync");
         syncSceneWindowSelectionHierarchy(root);

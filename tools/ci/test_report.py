@@ -9,6 +9,8 @@ Fixtures in tools/ci/fixtures/report/, and where each comes from:
   buildlogs/web-build.log       real em++ / wasm-ld errors in the web image (jasperengine/web-build)
   gtest/core.xml, unit.log  a real googletest run (libs/googletest) with two failures, a skip and a
                             disabled test, plus tools/ci/gtest-gate.py's verdict
+  gtest/core-ctest.xml      a real `ctest --output-junit` of the crash ctests (tools/build.sh UNIT_CTEST=crash),
+                            native-crash-journal made to fail
   gtest/crash.log           the same binary segfaulting inside a test: no XML, the gate's message
   gtest/asan-*.log          the same googletest built with -fsanitize=address,undefined: a UBSan runtime
                             error and a LeakSanitizer report after a green run; a heap-use-after-free abort
@@ -24,9 +26,30 @@ Fixtures in tools/ci/fixtures/report/, and where each comes from:
                             trimmed from CI run 44989221557's asan (editor) lane: a test's expected
                             "error: ..." line, and the LeakSanitizer report at exit (two of its blocks, the
                             stb_image one moved first)
+  gtest/asan-editor-child-crash.log
+                            trimmed from CI run 50527469908's asan (editor) lane: a log line spliced into
+                            CrashLeftovers.ATemplateCopyKilledMidway's [ OK ] right after its name (the
+                            parent's only result line: its child was killed), je_log_crash_helper's
+                            deliberate ASan SEGVs inside the passing LoggerCrashFlushTest.*, and the
+                            LeakSanitizer report at exit
   mcp/mcp.json, mcp-run.log a real tools/mcp/run_tests.py --suite ci --json run of scratch test files
                             (one failure, one skip, one worker crash, one left-out file); the host's
                             checkout prefix was rewritten to /src/
+  mcp/mcp-shard-passing-error.log
+                            trimmed from CI run 47773864846's mcp (5) log: a passing test that prints a tool's
+                            "error: project_unavailable ..." before its PASS line, a failed test, the gate
+  mcp/mcp-nightly-audio-noise.json
+                            trimmed from the 2026-12-08 nightly (run 47977589788) mcp (10)'s mcp.json: a failed test
+                            whose detail ends in its editor's stderr tail, 40 ALSA/JACK lines
+  time/nightly-47977589788.json
+                            from the 2026-12-08 nightly (run 47977589788, issue #36): its MCP shards' test seconds
+                            (mcp.json) of the files its budget section named or that PR shards never run, each
+                            file's declaration then (CI = True, its tests reading JASPER_SLOW_BUILD) and the
+                            tools/ci/time-budget.json entries then
+  time/heap-check-shard/    trimmed from the nightly of 2026-12-16 (run 49708683653) mcp (8), whose editors ran
+                            with JASPER_MCP_HEAP_CHECK=1: its mcp-build-ids.txt as written, and of its mcp.json the
+                            test_check_pixel_art.py tests, test_cost's 159.23 s set to 288 s (a heap-check run
+                            measured against 28 s at normal speed)
   web/web-gate.log, web/web/sample-project.log
                             a real tools/web/browser_gate.py run in the web image on a page logging
                             a console error
@@ -49,8 +72,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -63,10 +86,27 @@ spec.loader.exec_module(report)
 
 UNIT_REPRO = "UNIT_TEST_ARGS='--gtest_filter=*' WERROR=1 tools/build.sh unit-tests"
 MCP_REPRO = "tools/ci/mcp_shard.sh 3 build/ci-plan"
+# the nightly's (nightly.yml: mcp_shard.sh sets JASPER_SLOW_BUILD=1 for MCP_WEB_BUILD=1)
+NIGHTLY_MCP_REPRO = "JASPER_MCP_HEAP_CHECK=1 MCP_WEB_BUILD=1 tools/ci/mcp_shard.sh 10 build/ci-plan"
 
 
 def titles(failures):
     return [f["title"] for f in failures]
+
+
+def elf_with_build_id(build_id: bytes, wide: bool = True, little: bool = True) -> bytes:
+    """An ELF header, one PT_NOTE program header and its notes: another note, then NT_GNU_BUILD_ID."""
+    import struct
+    end = "<" if little else ">"
+    notes = struct.pack(end + "III", 4, 4, 1) + b"GNU\0" + b"abcd"
+    notes += struct.pack(end + "III", 4, len(build_id), 3) + b"GNU\0" + build_id
+    if wide:
+        header = b"\x7fELF" + bytes([2, 1 if little else 2, 1]) + bytes(9) + struct.pack(end + "HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        phdr = struct.pack(end + "IIQQQQQQ", 4, 4, 120, 0, 0, len(notes), len(notes), 4)
+    else:
+        header = b"\x7fELF" + bytes([1, 1 if little else 2, 1]) + bytes(9) + struct.pack(end + "HHIIIIIHHHHHH", 3, 40, 1, 0, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+        phdr = struct.pack(end + "IIIIIIII", 4, 84, 0, 0, len(notes), len(notes), 4, 4)
+    return header + phdr + notes
 
 
 def locations(failures):
@@ -109,12 +149,48 @@ class GtestTest(unittest.TestCase):
         self.assertEqual(failures[0]["repro"],
                          "UNIT_TEST_ARGS=--gtest_filter=MeshBvh.Refit WERROR=1 UNIT_SUITE=core tools/build.sh unit-tests")
 
+    def test_ctest_junit_failure_counts_and_repro(self):
+        # a real `ctest --output-junit` of the crash ctests (tools/build.sh UNIT_CTEST=crash), native-crash-journal
+        # made to fail: named by itself, located at the script's assertion, reproduced alone in the built tree
+        repro = "UNIT_SUITE=core UNIT_CTEST=crash UNIT_TEST_ARGS='--gtest_filter=CrashReports.*' WERROR=1 tools/build.sh unit-tests"
+        tests, failures = report.parse_gtest_xml(FIXTURES / "gtest" / "core-ctest.xml", repro)
+        self.assertEqual(tests, {"ran": 4, "failed": 1, "skipped": 0, "disabled": 0})
+        self.assertEqual(titles(failures), ["native-crash-journal"])
+        self.assertEqual(locations(failures), ["engine/tests/crash/test_crash.py:143"])
+        self.assertIn("AssertionError: ('capacity: 16385'", failures[0]["excerpt"])
+        self.assertNotIn("/src/", failures[0]["excerpt"])
+        self.assertEqual(failures[0]["repro"],
+                         "UNIT_SUITE=core WERROR=1 RUN=0 tools/build.sh unit-tests && tools/build.sh exec linux ctest "
+                         "--test-dir build/linux/core-tests -R '^native-crash-journal$' --output-on-failure")
+        # another tree's (a sanitizer's, Vulkan's) and a dotted name
+        self.assertEqual(report.narrow_ctest("SANITIZE=address,undefined UNIT_SUITE=core UNIT_CTEST=crash tools/build.sh unit-tests",
+                                             "core-address-undefined-ctest", "crash.symbolicate"),
+                         "SANITIZE=address,undefined UNIT_SUITE=core RUN=0 tools/build.sh unit-tests && tools/build.sh exec linux "
+                         "ctest --test-dir build/linux/core-tests-address-undefined -R '^crash[.]symbolicate$' --output-on-failure")
+
     def test_a_shard_reproduces_the_test_alone(self):
         # an editor part's run (UNIT_SHARD): one failing test needs no shard to run
         tests, failures = report.parse_gtest_xml(FIXTURES / "gtest" / "core.xml",
                                                  "UNIT_SHARD=2/2 UNIT_SUITE=editor WERROR=1 tools/build.sh unit-tests")
         self.assertEqual(failures[0]["repro"],
                          "UNIT_SUITE=core WERROR=1 UNIT_TEST_ARGS=--gtest_filter=MeshBvh.Refit tools/build.sh unit-tests")
+        # an HTML UI shard's (HTMLUI_SHARD) too
+        self.assertEqual(report.narrow_gtest("HTMLUI_SHARD=1/2 JASPER_HTMLUI_PERF_SLACK=3 tools/build.sh htmlui-tests",
+                                             "htmlui-glcore", "Golden.Text"),
+                         "JASPER_HTMLUI_PERF_SLACK=3 HTMLUI_TEST_ARGS=--gtest_filter=Golden.Text tools/build.sh htmlui-tests")
+
+    def test_a_shuffled_run_reproduces_its_order(self):
+        # the advisory run's and the nightly TSan suite's order: the test alone would run without the
+        # tests it failed after, so the repro keeps the shard, the filter and the seed
+        shuffled = "'--gtest_shuffle --gtest_random_seed=9487'"
+        tests, failures = report.parse_gtest_xml(FIXTURES / "gtest" / "core.xml",
+                                                 f"UNIT_SHARD=2/2 UNIT_SUITE=editor UNIT_TEST_ARGS={shuffled} WERROR=1 tools/build.sh unit-tests")
+        self.assertEqual(failures[0]["repro"],
+                         f"UNIT_SHARD=2/2 UNIT_SUITE=core UNIT_TEST_ARGS={shuffled} WERROR=1 tools/build.sh unit-tests")
+        tsan = "SANITIZE=thread UNIT_PROCESSES=6 UNIT_TEST_ARGS='--gtest_filter=-*Gpu* --gtest_shuffle --gtest_random_seed=9487' tools/build.sh unit-tests"
+        self.assertEqual(report.narrow_gtest(tsan, "editor-tsan-4", "A.B"), tsan.replace(" tools/build.sh", " UNIT_SUITE=editor tools/build.sh"))
+        htmlui = f"HTMLUI_TEST_ARGS={shuffled} tools/build.sh htmlui-tests"
+        self.assertEqual(report.narrow_gtest(htmlui, "htmlui-glcore", "Golden.Text"), htmlui)
 
     def test_crash_is_named_from_the_console(self):
         failures = report.parse_log(FIXTURES / "gtest" / "crash.log", "SANITIZE=address,undefined tools/build.sh unit-tests")
@@ -173,6 +249,31 @@ class GtestTest(unittest.TestCase):
         self.assertEqual(failure["title"], "cancelled after 10 min (a job timeout, or the run was cancelled) "
                                            "while running: StagingFolders.OnlyOurMarkerCounts")
 
+    def test_a_test_unit_split_stopped_is_named_as_hung(self):
+        # tools/ci/unit_split.py run --timeout: the hung shard's output ends in its test, then its threads
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "unit.log"
+            log.write_text("=== unit_split shard 2/2 (1.0s, exit 0) ===\n"
+                           "[==========] Running 1 test from 1 test suite.\n[ RUN      ] Fast.One\n"
+                           "[       OK ] Fast.One (1 ms)\n[  PASSED  ] 1 test.\n"
+                           "=== unit_split shard 1/2 (30.0s, exit 124) ===\n"
+                           "[==========] Running 2 tests from 1 test suite.\n[ RUN      ] Slow.One\n"
+                           "[       OK ] Slow.One (1 ms)\n[ RUN      ] Slow.Hang\n"
+                           "unit_split: threads of 42 (no gdb: thread, name, state, kernel wait channel):\n"
+                           "  42 je-main S futex_wait_queue\n"
+                           "unit_split: shard 1/2 stopped after 30 s in Slow.Hang\n"
+                           "gtest-gate: FAIL: build/test-results/core-1.xml: missing (the test binary crashed, or never ran)\n")
+            failures = report.parse_log(log, UNIT_REPRO)
+            # the gate's missing XML says the same thing: it is not repeated
+            self.assertEqual(titles(failures), ["Slow.Hang hung: stopped after 30 s"])
+            self.assertIn("je-main S futex_wait_queue", failures[0]["excerpt"])
+            # with an isolated perf phase printed after it (htmlui), the hung test is still the one named
+            text = log.read_text().replace("gtest-gate: FAIL", "=== unit_split perf (2.0s, exit 0) ===\n"
+                                           "[==========] Running 1 test from 1 test suite.\n[ RUN      ] EffectPerfTest.Steady\n"
+                                           "[       OK ] EffectPerfTest.Steady (2 ms)\n[  PASSED  ] 1 test.\ngtest-gate: FAIL")
+            log.write_text(text)
+            self.assertEqual(titles(report.parse_log(log, UNIT_REPRO)), ["Slow.Hang hung: stopped after 30 s"])
+
     def test_a_crash_and_a_rerun_of_the_same_test_is_still_a_crash(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "unit.log"
@@ -180,6 +281,37 @@ class GtestTest(unittest.TestCase):
                            "Segmentation fault (core dumped)\n[==========] Running 1 test from 1 test suite.\n"
                            "[ RUN      ] Mesh.Refit\n[       OK ] Mesh.Refit (3 ms)\n")
             self.assertEqual(titles(report.parse_log(log, UNIT_REPRO)), ["Mesh.Refit crashed"])
+
+    def test_a_kill_for_lack_of_memory_says_so_and_gives_the_whole_run_to_repeat(self):
+        # main's run 51954302377: "AsepriteBench.Codec crashed", whose test alone passes in 200 ms. In a test and
+        # after the last one (the leak check at exit); another SIGKILL is still the test's crash
+        repro = "SANITIZE=address,undefined UNIT_SUITE=editor tools/build.sh unit-tests"
+        told = ("memory_watch: {what}\nmemory_watch: peak 15.20 GB in Bench.Codec, of a machine's 15.6 GB (2 tests, 9 s)\n"
+                "memory_watch: suites after whose tests the process had grown most:\n  +4.00 GB  Mesh (1 test)\n"
+                "gtest-gate: build/test-results/editor.xml: 0 ran, 0 failed, 0 skipped, 0 disabled\n"
+                "gtest-gate: FAIL: build/test-results/editor.xml: missing (the test binary crashed, or never ran)\n")
+        oom = "out of memory: the kernel killed the test process in Bench.Codec at 15.10 GB, of a machine's 15.6 GB"
+        started = "[ RUN      ] Mesh.Refit\n[       OK ] Mesh.Refit (3 ms)\n[ RUN      ] Bench.Codec\n[bench] read 182 ms\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "asan-editor.log"
+            for text in (started, started + "[       OK ] Bench.Codec (200 ms)\n"):
+                log.write_text(f"$ {repro}\n{text}\n{told.format(what=oom)}")
+                failures = report.parse_log(log, repro)
+                self.assertEqual(titles(failures), [oom])
+                self.assertEqual(failures[0]["repro"], repro)
+                self.assertIn("+4.00 GB  Mesh (1 test)", failures[0]["excerpt"])
+            log.write_text(f"$ {repro}\n{started}\n" + told.format(what="killed (SIGKILL) in Bench.Codec at 1.00 GB"))
+            self.assertEqual(titles(report.parse_log(log, repro)), ["Bench.Codec crashed"])
+
+    def test_a_result_line_with_a_log_line_spliced_in_still_ends_its_test(self):
+        # run 50527469908's asan (editor) lane: a parent whose only [ OK ] had another thread's log line
+        # spliced in after the name stayed open to the end of the log, so the helper's deliberate SEGVs in
+        # later passing tests were its crash, and the leak at exit, the lane's real failure, was hidden
+        failures = report.parse_log(FIXTURES / "gtest" / "asan-editor-child-crash.log",
+                                    "SANITIZE=address,undefined tools/build.sh unit-tests")
+        self.assertEqual(titles(failures), ["LeakSanitizer: detected memory leaks"])
+        self.assertEqual(locations(failures), ["editor/util/BackgroundRelease.cpp:27"])
+        self.assertIn("--gtest_filter=BackgroundReleaseWait.AJobSystemStartedAgainFreesOffTheCaller", failures[0]["repro"])
 
     def test_a_childs_failure_after_its_ok_fails_the_parent(self):
         runs = report.gtest_runs(["[ RUN      ] A.B", "[==========] Running 1 test from 1 test suite.",
@@ -316,8 +448,52 @@ class McpTest(unittest.TestCase):
         self.assertEqual(failures[1]["repro"], "tools/build.sh mcp-tests tools/mcp/tests/test_crashes.py")
         self.assertEqual(left_out, [{"file": "test_ecs.py", "reason": "long-running: the nightly full suite runs it"}])
 
+    def test_audio_backend_lines_do_not_hide_the_failure(self):
+        # the nightly's test_lines_trails.py failure: its excerpt was 30 ALSA/JACK lines and "--- end ---"
+        _, failures, _ = report.parse_mcp_json(FIXTURES / "mcp" / "mcp-nightly-audio-noise.json", NIGHTLY_MCP_REPRO)
+        excerpt = failures[0]["excerpt"].splitlines()
+        self.assertIn('  File "tools/mcp/tests/test_lines_trails.py", line 644, in test_2d_hierarchy_order', excerpt)
+        self.assertIn("harness.TestFailure: the 2D trail draws", excerpt)
+        self.assertIn("(40 audio backend lines left out: ALSA, JACK)", excerpt)
+        for noise in ("ALSA lib", "Cannot connect to server", "jack server", "JackShmReadWritePtr"):
+            self.assertFalse([line for line in excerpt if noise in line], noise)
+        rendered = report.render_failure(report.sanitise_report({"lane": "mcp-10", "status": "failure",
+                                                                 "failures": failures})["failures"][0], "https://run")
+        self.assertIn("harness.TestFailure: the 2D trail draws", rendered)
+
+    def test_a_long_output_keeps_the_last_frame_and_the_exception(self):
+        frames = [f'  File "/src/tools/mcp/tests/test_x.py", line {n}, in helper_{n}\n    step({n})' for n in range(1, 9)]
+        detail = "\n".join(frames + ["harness.TestFailure: the panel is not drawn", "--- editor stderr tail (x) ---"]
+                           + [f"editor line {n}" for n in range(1, 41)] + ["ALSA lib pcm.c:2664:(snd_pcm_open_noupdate) Unknown PCM dmix",
+                                                                         "--- end ---"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            path.write_text(json.dumps({"results": [{"name": "test_x.py::test_y", "status": "fail", "detail": detail}]}))
+            _, failures, _ = report.parse_mcp_json(path, MCP_REPRO)
+        excerpt = failures[0]["excerpt"].splitlines()
+        self.assertLessEqual(len(excerpt), report.EXCERPT_LINES)
+        self.assertIn('  File "tools/mcp/tests/test_x.py", line 8, in helper_8', excerpt)
+        self.assertEqual(excerpt[excerpt.index("harness.TestFailure: the panel is not drawn") - 1], "    step(8)")
+        self.assertEqual(excerpt[-2:], ["(1 audio backend line left out: ALSA, JACK)", "--- end ---"])
+        self.assertIn("editor line 40", excerpt)
+        self.assertNotIn('  File "tools/mcp/tests/test_x.py", line 1, in helper_1', excerpt)
+
     def test_mcp_run_log_is_not_parsed_twice(self):
         self.assertEqual(report.parse_log(FIXTURES / "mcp" / "mcp-run.log", MCP_REPRO), [])
+
+    def test_a_passing_tests_printed_error_is_not_a_failure(self):
+        failures = report.parse_log(FIXTURES / "mcp" / "mcp-shard-passing-error.log", MCP_REPRO)
+        self.assertEqual(titles(failures), ["mcp_gate: test_ui_render_stats.py::test_render_stats failed: --- end ---"])
+        self.assertEqual([f["kind"] for f in failures], ["gate"])
+
+    def test_output_belongs_to_the_result_line_after_it(self):
+        lines = ["$ x", "error: before any test", "== a.py [chunk 1/1]", "error: printed by a.py::t1",
+                 "PASS a.py::t1 (1.0s)", "FAIL a.py::t2 (2.5s)", "     error: t2's traceback", "error: printed by t3",
+                 "SKIP a.py::t3 (0.0s)  why", "== summary", "FAIL a.py::t2", "error: after the summary"]
+        owners, failed = report.mcp_test_owners(lines)
+        self.assertEqual(owners, ["", "", "", "a.py::t1", "a.py::t1", "a.py::t2", "a.py::t2", "a.py::t3", "a.py::t3",
+                                  "", "", ""])
+        self.assertEqual(failed, {"a.py::t2"})
 
 
 class SmokeAndWebTest(unittest.TestCase):
@@ -386,6 +562,209 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(data["tests"], {"ran": 2, "failed": 2, "skipped": 1, "disabled": 0})
         self.assertEqual(data["left_out"], [{"file": "test_ecs.py", "reason": "long-running: the nightly full suite runs it"}])
 
+    def mcp_repros(self, repro: str, extra_env: dict | None = None) -> dict[str, str]:
+        """collect's repro of each failed test of these test files (a file's tests share one editor unless
+        TESTS_INDEPENDENT says not; test_export.py's is test_tilemap_export.py's shape)"""
+        tests = self.root / "tests"
+        tests.mkdir(exist_ok=True)
+        slow = '    if os.environ.get("JASPER_SLOW_BUILD", "") in ("", "0"):\n        skip("set JASPER_SLOW_BUILD=1")\n'
+        files = {
+            # (out of name order: the runner runs a file's tests in source order)
+            "test_export.py": "import os\nfrom harness import skip\nEDITOR = {\"create\": True}\n\n"
+                              "async def test_setup_and_move_the_image(ed):\n    pass\n\n"
+                              "async def test_source_export(ed):\n    pass\n\n"
+                              f"async def test_desktop_player_draws_the_layer(ed):\n{slow}\n"
+                              f"async def test_a_level_plays(ed):\n{slow}",
+            "test_split.py": "TESTS_INDEPENDENT = (\"each gate test owns its project\", [\"test_gate_*\"])\n\n"
+                             "async def test_setup(ed):\n    pass\n\nasync def test_gate_a():\n    pass\n\n"
+                             "async def test_gate_b():\n    pass\n\nasync def test_after(ed):\n    pass\n",
+            "test_alone.py": "TESTS_INDEPENDENT = \"each test makes its own scene\"\n\n"
+                             "async def test_a(ed):\n    pass\n\nasync def test_b(ed):\n    pass\n",
+            "test_cpp.py": "import os\n\nasync def test_cpp(ed):\n    if not os.environ.get(\"JASPER_SLOW_TESTS\"):\n"
+                           "        pass\n",
+        }
+        for name, text in files.items():
+            (tests / name).write_text(text)
+        failed = ["test_export.py::test_setup_and_move_the_image", "test_export.py::test_desktop_player_draws_the_layer",
+                  "test_export.py::test_a_level_plays", "test_split.py::test_after", "test_split.py::test_gate_b",
+                  "test_alone.py::test_b", "test_cpp.py::test_cpp", "test_gone.py::test_x"]
+        (self.results / "mcp.json").write_text(json.dumps(
+            {"results": [{"name": n, "status": "fail", "detail": "AssertionError"} for n in failed]}))
+        with mock.patch.object(report, "MCP_TESTS", tests, create=True):
+            data = report.collect("mcp-1", self.results, self.results / "ci-report" / "mcp-1.json",
+                                  {**self.env("failure", repro), **(extra_env or {})})
+        return {f["title"]: f["repro"] for f in data["failures"] if f["kind"] == "test"}
+
+    def test_an_mcp_test_reproduces_after_the_tests_it_shares_an_editor_with(self):
+        repros = self.mcp_repros(MCP_REPRO)
+        run = "tools/build.sh mcp-tests tools/mcp/tests/"
+        self.assertEqual(repros, {
+            "test_export.py::test_setup_and_move_the_image": f"MCP_TEST_ARGS='-k test_setup_and_move_the_image' {run}test_export.py",
+            "test_export.py::test_desktop_player_draws_the_layer":
+                "MCP_TEST_ARGS='-k test_setup_and_move_the_image -k test_source_export -k test_desktop_player_draws_the_layer' "
+                f"{run}test_export.py",
+            "test_export.py::test_a_level_plays": f"{run}test_export.py",
+            "test_split.py::test_after": f"MCP_TEST_ARGS='-k test_setup -k test_after' {run}test_split.py",
+            "test_split.py::test_gate_b": f"MCP_TEST_ARGS='-k test_gate_b' {run}test_split.py",
+            "test_alone.py::test_b": f"MCP_TEST_ARGS='-k test_b' {run}test_alone.py",
+            # every shard runs with JASPER_SLOW_TESTS=1 (tools/ci/mcp_shard.sh)
+            "test_cpp.py::test_cpp": f"JASPER_SLOW_TESTS=1 {run}test_cpp.py",
+            "test_gone.py::test_x": f"MCP_TEST_ARGS='-k test_x' {run}test_gone.py",
+        })
+
+    def test_a_nightly_mcp_test_reproduces_with_its_slow_builds_on(self):
+        repros = self.mcp_repros(NIGHTLY_MCP_REPRO)
+        run = "tools/build.sh mcp-tests tools/mcp/tests/"
+        self.assertEqual(repros["test_export.py::test_desktop_player_draws_the_layer"],
+                         "JASPER_SLOW_BUILD=1 MCP_TEST_ARGS='-k test_setup_and_move_the_image -k test_source_export "
+                         f"-k test_desktop_player_draws_the_layer' {run}test_export.py")
+        self.assertEqual(repros["test_export.py::test_a_level_plays"], f"JASPER_SLOW_BUILD=1 {run}test_export.py")
+        # a file that does not read it runs as on a PR
+        self.assertEqual(repros["test_split.py::test_after"], f"MCP_TEST_ARGS='-k test_setup -k test_after' {run}test_split.py")
+        # the nightly lane named by JASPER_CI_LANE in the job's environment
+        repros = self.mcp_repros(MCP_REPRO, {"JASPER_CI_LANE": "nightly"})
+        self.assertEqual(repros["test_export.py::test_a_level_plays"], f"JASPER_SLOW_BUILD=1 {run}test_export.py")
+
+    def test_the_opt_ins_an_mcp_lane_ran_with(self):
+        self.assertEqual(report.mcp_opt_ins(MCP_REPRO, {}), {"JASPER_SLOW_TESTS": "1"})
+        self.assertEqual(report.mcp_opt_ins(NIGHTLY_MCP_REPRO, {}), {"JASPER_SLOW_BUILD": "1", "JASPER_SLOW_TESTS": "1"})
+        self.assertEqual(report.mcp_opt_ins("JASPER_SLOW_BUILD=0 " + NIGHTLY_MCP_REPRO, {}), {"JASPER_SLOW_TESTS": "1"})
+        self.assertEqual(report.mcp_opt_ins(MCP_REPRO, {"JASPER_SLOW_BUILD": "1"}), {"JASPER_SLOW_BUILD": "1", "JASPER_SLOW_TESTS": "1"})
+        self.assertEqual(report.mcp_opt_ins("JASPER_SLOW_BUILD=1 tools/build.sh mcp-tests", {}), {"JASPER_SLOW_BUILD": "1"})
+        self.assertEqual(report.mcp_opt_ins("tools/build.sh mcp-tests", {"MCP_WEB_BUILD": "1"}), {})
+
+    def test_mcp_lane_names_its_crash_reports_and_build_ids(self):
+        shutil.copy(FIXTURES / "mcp" / "mcp.json", self.results / "mcp.json")
+        saved = self.results / "mcp-crash-reports"
+        for folder, name in (("test_a.py_test_x-20261206T233618Z-5503", "crash.txt"), ("test_b.py_test_y-20261206T233700Z-77", "hang-000.txt")):
+            (saved / folder).mkdir(parents=True)
+            (saved / folder / name).write_text("JasperEngine crash report v1\n")
+            (saved / folder / "log-tail.txt").write_text("tail\n")
+        (self.results / "mcp-build-ids.txt").write_text(
+            "e83a7f98f9678ce82e7375161ab74c90a859749a build/linux/editor-install/bin/jasperengine-editor\n"
+            "70792d17aab3c76035109bc8a88188280bd4fe4b build/linux/editor-install/bin/libjasperengine.so\n"
+            "none build/linux/editor-install/bin/missing.so\n"
+            "mesa: libgl1-mesa-dri 23.2.1-1ubuntu3.1~22.04.3\n"
+            "renderer: llvmpipe (LLVM 15.0.7, 256 bits)\n"
+            "LP_NUM_THREADS: 4\n"
+            "cpus: 4 (this run may use 4)\n"
+            "heap check: GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165 LD_PRELOAD=libc_malloc_debug.so.0\n"
+            "unknown: not a key the report shows\n")
+        data = report.collect("mcp-4", self.results, self.results / "ci-report" / "mcp-4.json", self.env("failure", MCP_REPRO))
+        self.assertEqual(data["crash_reports"], ["mcp-crash-reports/test_a.py_test_x-20261206T233618Z-5503/crash.txt",
+                                                 "mcp-crash-reports/test_b.py_test_y-20261206T233700Z-77/hang-000.txt"])
+        self.assertEqual(data["build_ids"], [{"id": "e83a7f98f9678ce82e7375161ab74c90a859749a", "file": "jasperengine-editor"},
+                                             {"id": "70792d17aab3c76035109bc8a88188280bd4fe4b", "file": "libjasperengine.so"}])
+        self.assertEqual([g["key"] for g in data["graphics"]], ["mesa", "renderer", "LP_NUM_THREADS", "cpus", "heap check"])
+        summary = self.summary.read_text()
+        self.assertIn("The editors rendered with mesa `libgl1-mesa-dri 23.2.1-1ubuntu3.1~22.04.3`, renderer "
+                      "`llvmpipe (LLVM 15.0.7, 256 bits)`, LP_NUM_THREADS `4`, cpus `4 (this run may use 4)`, heap check "
+                      "`GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165 LD_PRELOAD=libc_malloc_debug.so.0`.",
+                      summary)
+        self.assertIn("Crash reports: `mcp-crash-reports/test_a.py_test_x-20261206T233618Z-5503/crash.txt`, "
+                      "`mcp-crash-reports/test_b.py_test_y-20261206T233700Z-77/hang-000.txt`.", summary)
+        self.assertIn("`addr2line -f -C -e <module> 0x<offset>`", summary)
+        self.assertIn(f"artifact `{report.SYMBOLS_ARTIFACT}` of this run, whose build IDs must be `jasperengine-editor` "
+                      "`e83a7f98f9678ce82e7375161ab74c90a859749a`, `libjasperengine.so` `70792d17aab3c76035109bc8a88188280bd4fe4b`.",
+                      summary)
+
+    def test_an_editor_crash_at_exit_is_reported_as_a_crash(self):
+        # tools/mcp/run_tests.py's row for a file whose editor died by a crash signal as it exited, and what
+        # the harness saved under that row's name (harness.exit_crash_test): its crash report and its logs
+        name = "test_terrain_holes.py::(editor exit)"
+        detail = ("the editor was killed by SIGSEGV as it exited, after its tests had run; its crash report "
+                  "(20261210T095706Z-63611/crash.txt):\nJasperEngine crash report v1\nreason: SIGSEGV (invalid memory access)")
+        (self.results / "mcp.json").write_text(json.dumps({"results": [
+            {"name": "test_terrain_holes.py::test_refresh_after_cut", "status": "pass", "detail": "", "seconds": 2.0},
+            {"name": name, "status": "fail", "detail": detail, "seconds": 0.0, "kind": "exit_crash"}]}))
+        crash = self.results / "mcp-crash-reports" / "test_terrain_holes.py_editor_exit-20261210T095706Z-63611"
+        crash.mkdir(parents=True)
+        (crash / "crash.txt").write_text("JasperEngine crash report v1\nreason: SIGSEGV (invalid memory access)\nsignal: 11\n")
+        logs = self.results / report.FAILED_LOGS_DIR / "test_terrain_holes.py_editor_exit"
+        logs.mkdir(parents=True)
+        (logs / "test.txt").write_text(name + "\n")
+        (logs / "editor-stderr.txt").write_text("stderr\n")
+        data = report.collect("mcp-1", self.results, self.results / "ci-report" / "mcp-1.json", self.env("failure", MCP_REPRO))
+        failure = next(f for f in data["failures"] if f["title"] == name)
+        self.assertEqual(failure["repro"], "tools/build.sh mcp-tests tools/mcp/tests/test_terrain_holes.py", "the whole file again")
+        self.assertIn("killed by SIGSEGV as it exited", failure["excerpt"])
+        self.assertEqual(failure["logs"], [f"{report.FAILED_LOGS_DIR}/test_terrain_holes.py_editor_exit/editor-stderr.txt"])
+        self.assertEqual(data["crash_reports"], [f"mcp-crash-reports/{crash.name}/crash.txt"])
+        summary = self.summary.read_text()
+        self.assertIn(name, summary)
+        self.assertIn(f"Crash reports: `mcp-crash-reports/{crash.name}/crash.txt`", summary)
+        self.assertIn("`addr2line -f -C -e <module> 0x<offset>`", summary)
+
+    def test_a_failed_tests_editor_logs_are_named_with_it(self):
+        shutil.copy(FIXTURES / "mcp" / "mcp.json", self.results / "mcp.json")
+        for folder, test in (("test_tileset.py_test_undo_paint", "test_tileset.py::test_undo_paint"),
+                             ("test_tileset.py_test_undo_paint-2", "test_tileset.py::test_undo_paint"),
+                             ("test_tileset.py_test_paint", "test_tileset.py::test_paint")):
+            saved = self.results / report.FAILED_LOGS_DIR / folder
+            saved.mkdir(parents=True)
+            (saved / "test.txt").write_text(test + "\n")
+            (saved / "editor-log.txt").write_text("[ERROR] the editor's own error: no build failure\n")
+            (saved / "editor-stderr.txt").write_text("stderr\n")
+        data = report.collect("mcp-2", self.results, self.results / "ci-report" / "mcp-2.json", self.env("failure", MCP_REPRO))
+        undo = next(f for f in data["failures"] if f["title"] == "test_tileset.py::test_undo_paint")
+        self.assertEqual(undo["logs"], [f"{report.FAILED_LOGS_DIR}/test_tileset.py_test_undo_paint/editor-log.txt",
+                                        f"{report.FAILED_LOGS_DIR}/test_tileset.py_test_undo_paint/editor-stderr.txt",
+                                        f"{report.FAILED_LOGS_DIR}/test_tileset.py_test_undo_paint-2/editor-log.txt",
+                                        f"{report.FAILED_LOGS_DIR}/test_tileset.py_test_undo_paint-2/editor-stderr.txt"])
+        self.assertEqual([f["kind"] for f in data["failures"]], ["test", "test"], "an editor log is no build log")
+        self.assertIn(f"Editor logs: `{report.FAILED_LOGS_DIR}/test_tileset.py_test_undo_paint/editor-log.txt`, ",
+                      self.summary.read_text())
+
+    def test_a_display_lost_at_shutdown_is_listed_apart_from_the_crashes(self):
+        saved = self.results / "mcp-crash-reports"
+        for folder, files in (("t.py_a-20261207T080201Z-2174", {"crash.txt": "reason: the X display connection was lost (:0)\n",
+                                                                "hang-001.txt": "hang\n",
+                                                                "harness.txt": "kind: display lost at shutdown: the harness ...\n"}),
+                              ("t.py_b-20261207T080300Z-99", {"crash.txt": "reason: SIGSEGV\nsignal: 11\n"
+                                                              "time_utc: 2026-12-07T08:03:00.250Z\nframe: 812\n"})):
+            (saved / folder).mkdir(parents=True)
+            for name, text in files.items():
+                (saved / folder / name).write_text(text)
+        data = report.collect("mcp-5", self.results, self.results / "ci-report" / "mcp-5.json", self.env("failure", MCP_REPRO))
+        self.assertEqual(data["crash_reports"], ["mcp-crash-reports/t.py_b-20261207T080300Z-99/crash.txt"])
+        self.assertEqual(data["display_lost"], ["mcp-crash-reports/t.py_a-20261207T080201Z-2174/crash.txt"])
+        summary = self.summary.read_text()
+        self.assertIn("Display lost at shutdown (the harness was closing the editor; not a crash): "
+                      "`mcp-crash-reports/t.py_a-20261207T080201Z-2174/crash.txt`.", summary)
+        self.assertIn("Crash reports: `mcp-crash-reports/t.py_b-20261207T080300Z-99/crash.txt` "
+                      "(`time_utc 2026-12-07T08:03:00.250Z, frame 812`).", summary)
+        # only a lost display: no crash line, nothing to symbolize
+        shutil.rmtree(saved / "t.py_b-20261207T080300Z-99")
+        self.summary.write_text("")
+        data = report.collect("mcp-5", self.results, self.results / "ci-report" / "mcp-5.json", self.env("failure", MCP_REPRO))
+        self.assertNotIn("crash_reports", data)
+        summary = self.summary.read_text()
+        self.assertIn("Display lost at shutdown", summary)
+        self.assertNotIn("Crash reports", summary)
+        self.assertNotIn("addr2line", summary)
+
+    def test_a_lane_without_crash_reports_has_no_such_keys(self):
+        (self.results / "mcp-build-ids.txt").write_text("e83a7f98f9678ce82e7375161ab74c90a859749a jasperengine-editor\n")
+        data = report.collect("mcp-1", self.results, self.results / "ci-report" / "mcp-1.json", self.env("failure", MCP_REPRO))
+        self.assertNotIn("crash_reports", data)
+        self.assertNotIn("Crash reports", self.summary.read_text())
+
+    def test_build_ids(self):
+        build_id = bytes(range(20))
+        for wide, little in ((True, True), (False, False)):
+            path = self.root / f"elf-{wide}-{little}"
+            path.write_bytes(elf_with_build_id(build_id, wide, little))
+            self.assertEqual(report.gnu_build_id(path), build_id.hex(), (wide, little))
+        (self.root / "text").write_text("not an ELF file")
+        self.assertEqual(report.gnu_build_id(self.root / "text"), "")
+        out = self.results / "mcp-build-ids.txt"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(report.main(["build-ids", "--out", str(out), str(self.root / "elf-True-True"),
+                                          str(self.root / "text"), str(self.root / "gone")]), 0)
+        self.assertEqual(out.read_text().splitlines(), [f"{build_id.hex()} {self.root / 'elf-True-True'}",
+                                                         f"none {self.root / 'text'}",
+                                                         f"none {self.root / 'gone'} (No such file or directory)"])
+
     def test_failure_without_diagnostics_reports_the_tail(self):
         shutil.copy(FIXTURES / "smoke" / "smoke-no-editor.log", self.results / "smoke.log")
         data = report.collect("smoke", self.results, self.results / "ci-report" / "smoke.json",
@@ -396,8 +775,9 @@ class CollectTest(unittest.TestCase):
 
     def test_cancelled_lane_names_what_it_was_running(self):
         shutil.copy(FIXTURES / "gtest" / "unit-cancelled.log", self.results / "unit-core.log")
-        env = self.env("cancelled", UNIT_REPRO) | {"JASPER_CI_STARTED": str(int(time.time()) - 5412)}
-        data = report.collect("unit", self.results, self.results / "ci-report" / "unit.json", env)
+        env = self.env("cancelled", UNIT_REPRO) | {"JASPER_CI_STARTED": "1000"}
+        with mock.patch.object(report.time, "time", return_value=6412):
+            data = report.collect("unit", self.results, self.results / "ci-report" / "unit.json", env)
         self.assertEqual(titles(data["failures"]), [
             "cancelled after 90 min (a job timeout, or the run was cancelled) while running: "
             "TitleArtScenesGpu.ElementVariantsDrawTheWholeProgram"])
@@ -408,8 +788,9 @@ class CollectTest(unittest.TestCase):
 
     def test_cancelled_asan_lane(self):
         shutil.copy(FIXTURES / "gtest" / "asan-cancelled.log", self.results / "asan-core.log")
-        env = self.env("cancelled", "SANITIZE=address,undefined tools/build.sh unit-tests") | {"JASPER_CI_STARTED": str(int(time.time()) - 7213)}
-        data = report.collect("asan", self.results, self.results / "ci-report" / "asan.json", env)
+        env = self.env("cancelled", "SANITIZE=address,undefined tools/build.sh unit-tests") | {"JASPER_CI_STARTED": "1000"}
+        with mock.patch.object(report.time, "time", return_value=8213):
+            data = report.collect("asan", self.results, self.results / "ci-report" / "asan.json", env)
         self.assertEqual(titles(data["failures"]), [
             "cancelled after 120 min (a job timeout, or the run was cancelled) while running: "
             "ProcMatNodeImageGpuSlow.EveryShippedNodeDrawsWhatTheInterpreterDraws"])
@@ -432,8 +813,9 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(gone["status"], "cancelled")
 
     def test_bad_lane_name_is_refused(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as error:
             report.main(["collect", "--lane", "../x", "--results", str(self.results)])
+        self.assertEqual(error.exception.code, 2)
 
 
 def lanes_json(**run):
@@ -517,7 +899,7 @@ class RenderTest(unittest.TestCase):
         lines = body.splitlines()
         self.assertEqual(lines[0], "<!-- jasper-ci-report -->")
         self.assertIn("CI failed on `3f2c1ab`", lines[1])
-        self.assertIn("2 of 18 jobs", lines[1])
+        self.assertIn("2 of 17 jobs", lines[1])
         self.assertIn("[run 812](https://github.com/o/r/actions/runs/812)", lines[1])
         self.assertIn("windows", body)
         self.assertIn("Windows MSVC", body)
@@ -560,7 +942,7 @@ class RenderTest(unittest.TestCase):
         body = self.render(self.write(*self.green_reports(), lanes=lanes_json(htmlui=(False, "no HTML UI change"))))
         lines = body.splitlines()
         self.assertEqual(lines[0], "<!-- jasper-ci-report -->")
-        self.assertRegex(lines[1], r"^✅ CI passed on `3f2c1ab`: 18 jobs, 10 min · \[run 812\]\(https://github.com/o/r/actions/runs/812\)$")
+        self.assertRegex(lines[1], r"^✅ CI passed on `3f2c1ab`: 17 jobs, 10 min · \[run 812\]\(https://github.com/o/r/actions/runs/812\)$")
         self.assertEqual(lines[2], "")
         self.assertTrue(lines[3].startswith("<details>"))
         self.assertIn("unit: passed, 412 tests", body)
@@ -590,7 +972,7 @@ class RenderTest(unittest.TestCase):
         self.write(*self.green_reports(), lanes=lanes)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(report.main(args), 0)
-        self.assertEqual(out.read_text(), "failing=0\n")
+        self.assertEqual(out.read_text(), f"failing=0\ntested={sum(r['tests']['ran'] for r in self.green_reports())}\n")
         for f in self.reports.glob("*.json"):
             f.unlink()
         unit = lane_report("unit", "failure", ran=412, failures=[failure("MeshBvh.Refit")])
@@ -598,7 +980,15 @@ class RenderTest(unittest.TestCase):
         out.unlink()
         with redirect_stdout(io.StringIO()):
             self.assertEqual(report.main(args), 0)
-        self.assertEqual(out.read_text(), "failing=2\n")
+        self.assertEqual(out.read_text(), f"failing=2\ntested={412 + sum(r['tests']['ran'] for r in self.green_reports() if r['lane'] not in ('unit', 'macos'))}\n")
+        # a run over nothing that changed plans every lane off: green, and it tested nothing
+        for f in self.reports.glob("*.json"):
+            f.unlink()
+        self.write(lanes=lanes_json(**{lane: (False, "no file changed") for lane in lanes["lanes"]}))
+        out.unlink()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(report.main(args), 0)
+        self.assertEqual(out.read_text(), "failing=0\ntested=0\n")
 
     def test_nested_artifact_dirs_and_missing_report(self):
         reports = [r for r in self.green_reports() if r["lane"] != "macos"]
@@ -606,7 +996,7 @@ class RenderTest(unittest.TestCase):
         body = self.render(path)
         self.assertIn("No report from: macos", body)
         # nothing failed, but a lane left no report: not a pass the comment can claim
-        self.assertIn("CI finished on `3f2c1ab`: 18 jobs, 1 without a report (the `Check` status decides)", body.splitlines()[1])
+        self.assertIn("CI finished on `3f2c1ab`: 17 jobs, 1 without a report (the `Check` status decides)", body.splitlines()[1])
         self.assertNotIn("CI passed", body)
         needs = {"macos": {"result": "failure"}}
         body = self.render(path, needs=needs)
@@ -660,6 +1050,34 @@ class RenderTest(unittest.TestCase):
         closing = next(i for i in range(heading, len(lines)) if lines[i] == "`````")
         self.assertIn("<script>alert(1)</script>", lines[opening:closing])
         self.assertEqual(open_fence_at_end(lines), None)
+
+    def test_crash_reports_are_named_and_capped(self):
+        mcp = lane_report("mcp-1", "failure", ran=3, failures=[failure("test_a.py::test_x")]) | {
+            "crash_reports": [f"mcp-crash-reports/f{i}/crash.txt" for i in range(6)] + [7],
+            "build_ids": [{"id": "e83a7f98f9678ce82e7375161ab74c90a859749a", "file": "jasperengine-editor"},
+                          {"id": "not hex @octocat", "file": "libjasperengine.so"}],
+            "graphics": [{"key": "renderer", "value": "llvmpipe `x` @someone"}, {"key": "@zzkey", "value": "y"}, "z"]}
+        body = self.render(self.write(mcp))
+        self.assertIn("The editors rendered with renderer ``llvmpipe `x` @\u2060someone``.", body)
+        self.assertNotIn("zzkey", body)
+        self.assertIn("Crash reports: `mcp-crash-reports/f0/crash.txt`, `mcp-crash-reports/f1/crash.txt`, "
+                      "`mcp-crash-reports/f2/crash.txt`, `mcp-crash-reports/f3/crash.txt` and 2 more.", body)
+        self.assertIn("whose build IDs must be `jasperengine-editor` `e83a7f98f9678ce82e7375161ab74c90a859749a`.", body)
+        self.assertNotIn("octocat", body)
+
+    def test_report_times_are_fenced(self):
+        mcp = lane_report("mcp-1", "failure", ran=1, failures=[failure("test_a.py::test_x")]) | {
+            "crash_reports": ["mcp-crash-reports/f/crash.txt"],
+            "report_times": {"mcp-crash-reports/f/crash.txt": "frame 3 @octocat `x`", "other": 5}}
+        body = self.render(self.write(mcp))
+        self.assertIn("Crash reports: `mcp-crash-reports/f/crash.txt` (`` frame 3 @\u2060octocat `x` ``).", body)
+
+    def test_a_failures_editor_logs_follow_its_repro(self):
+        mcp = lane_report("mcp-1", "failure", ran=3, failures=[
+            failure("test_a.py::test_x", repro="r") | {"logs": ["mcp-failed-logs/test_a.py_test_x/editor-log.txt", 3]}])
+        lines = self.render(self.write(mcp)).splitlines()
+        at = lines.index("Reproduce: `r`")
+        self.assertEqual(lines[at + 1], "Editor logs: `mcp-failed-logs/test_a.py_test_x/editor-log.txt`")
 
     def test_bad_input_is_refused(self):
         (self.reports / "big.json").write_text(json.dumps(lane_report("unit") | {"excerpt": "x" * (report.MAX_JSON_BYTES + 1)}))
@@ -733,23 +1151,23 @@ class WindowsLegsTest(unittest.TestCase):
             old.unlink()
         body = self.render(broken, lanes_json())
         self.assertIn("No report from: windows (engine-vulkan)", body)
-        # a failed leg is titled and reproduced as the windows lane, and windows-compile's own job result counts
-        failed = lane_report("windows-compile", "failure", failures=[failure("compile smoke", "build", repro="tools/ci/windows.sh compile-smoke x")])
+        # a failed leg is titled and reproduced as the windows lane
+        failed = lane_report("windows-editor", "failure", failures=[failure("compile smoke", "build", repro="tools/ci/windows.sh compile-smoke x")])
         for old in self.reports.glob("*.json"):
             old.unlink()
-        body = self.render([r for r in reports if r["lane"] != "windows-compile"] + [failed], lanes_json())
+        body = self.render([r for r in reports if r["lane"] != "windows-editor"] + [failed], lanes_json())
         self.assertIn("Windows MSVC", body)
         self.assertIn("Reproduce (Windows, x64 Native Tools shell): `tools/ci/windows.sh compile-smoke x`", body)
         for old in self.reports.glob("*.json"):
             old.unlink()
-        body = self.render([r for r in reports if r["lane"] != "windows-compile"], lanes_json(),
-                           needs={"windows": {"result": "success"}, "windows-compile": {"result": "failure"}})
+        body = self.render([r for r in reports if r["lane"] != "windows-editor"], lanes_json(),
+                           needs={"windows": {"result": "failure"}})
         self.assertIn("CI failed on", body)
 
     def test_only_the_planned_windows_legs_are_expected(self):
         # tools/ci/plan_lanes.py windows_parts: the backend legs a change does not reach are not built
         names = ["changes", "lint", "linux", "unit", "asan", "htmlui", "smoke", "web", "android", "macos", "ios", "mcp-1", "mcp-2"]
-        legs = ["windows-editor", "windows-engine-glcore", "windows-compile", *report.TEST_REPORTS]
+        legs = ["windows-editor", "windows-engine-glcore", *report.TEST_REPORTS]
         reports = [lane_report(n, ran=5 if n in ("unit", "asan", "htmlui", "mcp-1", "mcp-2", "windows-editor-tests") else 0)
                    for n in names + legs]
         planned = dict(lanes_json(), windows_parts=["editor", "engine-glcore"])
@@ -766,6 +1184,15 @@ class WindowsLegsTest(unittest.TestCase):
         body = self.render(reports, lanes_json())
         self.assertIn("No report from: windows (engine-d3d11) · windows (engine-vulkan)", body)
         self.assertEqual(report.load_lanes(None).get("windows_parts"), None)
+
+    def test_the_second_windows_machine_is_said_to_block_nothing(self):
+        # its red job stands in the PR's checks beside a green Check
+        note = "`windows (editor, ahead)` only helps `windows (editor)` compile sooner. Red or cancelled, it blocks nothing"
+        reports = [lane_report("lint")]
+        for ahead, said in (({"run": True, "why": "x"}, True), ({"run": False, "why": "x"}, False), (None, False)):
+            for old in self.reports.glob("*.json"):
+                old.unlink()
+            self.assertEqual(note in self.render(reports, dict(lanes_json(), windows_ahead=ahead)), said, ahead)
 
     def test_the_editor_tests_report_is_advisory_when_named(self):
         names = ["changes", "lint", "linux", "unit", "asan", "htmlui", "smoke", "web", "android", "macos", "ios", "mcp-1", "mcp-2"]
@@ -854,6 +1281,19 @@ class LaneNameTest(unittest.TestCase):
         self.assertEqual(report.lane_jobs("unit", [], jobs), ["unit-core", "unit-editor-1", "unit-editor-2"])
         self.assertEqual(report.lane_jobs("unit", []), ["unit"])
 
+    def test_core_and_htmlui_halves_name_their_lane(self):
+        # the core tests in two parts (UNIT_PARTS), the HTML UI tests in two shards (plan_lanes.py htmlui_jobs)
+        jobs = ["core-1", "core-2", "editor-1", "editor-2"]
+        self.assertEqual((report.lane_label("unit-core-1", [], jobs), report.lane_base("unit-core-1")),
+                         ("unit (core 1/2)", "unit"))
+        self.assertEqual((report.lane_label("htmlui-2", []), report.lane_base("htmlui-2")), ("htmlui (2)", "htmlui"))
+        self.assertEqual((report.lane_label("htmlui", []), report.lane_base("htmlui")), ("htmlui", "htmlui"))
+        self.assertEqual(report.lane_jobs("htmlui", [], htmlui_jobs=["htmlui-1", "htmlui-2"]), ["htmlui-1", "htmlui-2"])
+        self.assertEqual(report.lane_jobs("htmlui", []), ["htmlui"])
+        # the nightly's HTML UI lanes are lanes of their own
+        for nightly in ("htmlui-vulkan", "htmlui-asan"):
+            self.assertEqual(report.lane_base(nightly), nightly)
+
     def test_asan_jobs_name_their_lane(self):
         # one asan job per test binary (tools/ci/plan_lanes.py asan_jobs), each its own report
         self.assertEqual((report.lane_label("asan-core", []), report.lane_base("asan-core")), ("asan (core)", "asan"))
@@ -887,6 +1327,12 @@ class UnitJobsTest(unittest.TestCase):
         # a plan from before the editor's parts: a job per planned binary
         self.assertEqual(self.lanes(unit_run={"core": True, "editor": True})["unit_jobs"], ["core", "editor"])
         self.assertEqual(self.lanes()["unit_jobs"], [])
+
+    def test_load_lanes_reads_the_htmlui_jobs(self):
+        self.assertEqual(self.lanes(htmlui_jobs=["htmlui-1", "htmlui-2"])["htmlui_jobs"], ["htmlui-1", "htmlui-2"])
+        # not a job name: dropped (lanes.json is untrusted); a plan from before the shards: one job
+        self.assertEqual(self.lanes(htmlui_jobs=["htmlui-1", "../x", 3, "unit-core"])["htmlui_jobs"], ["htmlui-1"])
+        self.assertEqual(self.lanes()["htmlui_jobs"], [])
 
     def test_load_lanes_reads_what_the_queue_left_out(self):
         lanes = self.lanes(advisory_off=["unit", "windows-editor-tests", "../x", 3], build_only=["windows-editor-tests"])
@@ -930,6 +1376,20 @@ class UnitJobsTest(unittest.TestCase):
         self.assertIn("No report from: unit (editor 2/2)", body)
         self.assertIn("unit (editor 1/2): passed, 7 tests", body)
         self.assertNotIn("- unit:", body)
+
+    def test_a_missing_htmlui_shard_is_reported(self):
+        reports_dir = self.dir / "reports"
+        reports_dir.mkdir()
+        names = ["changes", "lint", "linux", "unit", "asan", "smoke", "web", "android", "macos", "ios", "mcp-1", "mcp-2", "htmlui-1"]
+        names += [f"windows-{p}" for p in report.WINDOWS_PARTS] + list(report.TEST_REPORTS)
+        for n in names:
+            r = lane_report(n, ran=7 if n.startswith(("unit", "mcp", "asan", "htmlui")) or n in report.TEST_REPORTS else 0)
+            (reports_dir / f"{n}.json").write_text(json.dumps(r))
+        lanes = self.lanes(htmlui_jobs=["htmlui-1", "htmlui-2"])
+        body = report.render(report.load_reports(reports_dir), lanes, self.RUN, "3f2c1ab" + "0" * 33, [])
+        self.assertIn("No report from: htmlui (2)", body)
+        self.assertIn("htmlui (1): passed, 7 tests", body)
+        self.assertNotIn("- htmlui:", body)
 
 
 class GhTest(unittest.TestCase):
@@ -1038,6 +1498,146 @@ class GhTest(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("invalid choice: 'bug'", p.stderr)
         self.assertEqual(calls, [])
+
+
+def workflow_step(workflow: str, job: str, needle: str) -> tuple[str, str]:
+    """The job's text up to its steps, and the text of its step whose text holds needle."""
+    text = (HERE.parent.parent / ".github" / "workflows" / workflow).read_text()
+    start = text.index(f"\n  {job}:\n")
+    end = text.find("\n  ", start + 1)
+    while end != -1 and text[end + 3] == " ":
+        end = text.find("\n  ", end + 1)
+    block = text[start:end if end != -1 else None]
+    head, steps = block.split("\n    steps:\n", 1)
+    found = [s for s in steps.split("\n      - ") if needle in s]
+    if len(found) != 1:
+        raise AssertionError(f"{workflow} {job}: {len(found)} steps hold {needle!r}")
+    return head, found[0]
+
+
+class IssueWiringTest(unittest.TestCase):
+    """The workflows' issue steps: a red run opens or comments on the issue, a green one closes it. Each step's
+    run script, run by bash with GREEN as its env expression would set it, against the fake gh."""
+    setUp, tearDown = GhTest.setUp, GhTest.tearDown
+
+    def run_step(self, step: str, green: bool, responses, files=None, tested=""):
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        work = self.dir / "work"
+        shutil.rmtree(work, ignore_errors=True)
+        (work / "tools").mkdir(parents=True)
+        (work / "tools" / "ci").symlink_to(HERE)
+        for name, text in {"comment.md": "red\n", "build/comment.md": "red\n", **(files or {})}.items():
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_text(text)
+        self.responses.write_text(json.dumps(responses))
+        self.log.unlink(missing_ok=True)
+        env = dict(self.env, GREEN="true" if green else "false", TESTED=tested, GITHUB_SHA="e" * 40,
+                   RUN_URL="https://github.com/o/r/actions/runs/99")
+        p = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [c["args"] for c in calls], calls
+
+    def test_a_green_push_to_main_closes_the_ci_red_issue(self):
+        head, step = workflow_step("ci.yml", "report", "--label ci-red")
+        self.assertIn("issues: write", head)
+        self.assertIn("if: github.event_name == 'push'\n", step)
+        self.assertIn("GREEN: ${{ needs.check.result == 'success' }}", step)
+        plan = {"plan/lanes.json": json.dumps({"superseded_by": None})}
+        # red: open or comment, and link it on the PR that landed the commit (as before)
+        args, _ = self.run_step(step, False, [["issue list", "42\n", 0], ["/pulls", "12\n", 0]], plan)
+        self.assertEqual([a[:2] for a in args if a[0] != "label"],
+                         [["issue", "list"], ["issue", "comment"], ["api", f"repos/o/r/commits/{'e' * 40}/pulls"], ["pr", "comment"]])
+        # green: a comment linking the run, then closed
+        args, calls = self.run_step(step, True, [["issue list", "42\n", 0]], plan)
+        self.assertEqual([a[:3] for a in args], [["issue", "list", "--repo"], ["issue", "comment", "42"], ["issue", "close", "42"]])
+        self.assertIn("https://github.com/o/r/actions/runs/99", calls[1]["--body-file"])
+        self.assertIn("`eeeeeee`", calls[1]["--body-file"])
+        # green, none open: nothing to close
+        args, _ = self.run_step(step, True, [["issue list", "", 0]], plan)
+        self.assertEqual([a[:2] for a in args], [["issue", "list"]])
+        # green but superseded by a newer push: it built nothing, so it closes nothing
+        args, _ = self.run_step(step, True, [["issue list", "42\n", 0]],
+                                {"plan/lanes.json": json.dumps({"superseded_by": "f" * 40})})
+        self.assertEqual(args, [])
+
+    def test_a_green_advisory_run_closes_its_issue_only_when_it_tested_something(self):
+        _, step = workflow_step("ci.yml", "report", "--label advisory-red")
+        self.assertIn("GREEN: ${{ needs.check.result == 'success' && steps.render.outputs.failing == '0' }}", step)
+        self.assertIn("TESTED: ${{ steps.render.outputs.tested }}", step)
+        listed = [["issue list", "44\n", 0]]
+        args, _ = self.run_step(step, False, listed, tested="7470")
+        self.assertEqual([a[:3] for a in args if a[0] != "label"], [["issue", "list", "--repo"], ["issue", "comment", "44"]])
+        args, _ = self.run_step(step, True, listed, tested="7470")
+        self.assertEqual([a[:3] for a in args], [["issue", "list", "--repo"], ["issue", "comment", "44"], ["issue", "close", "44"]])
+        # no test ran, or the report was not written: it cannot tell that main is green (run 51608152257)
+        for tested in ("0", ""):
+            args, _ = self.run_step(step, True, listed, tested=tested)
+            self.assertEqual(args, [], tested)
+        # a red run opens it, whatever ran
+        args, _ = self.run_step(step, False, listed, tested="0")
+        self.assertEqual([a[:3] for a in args if a[0] != "label"], [["issue", "list", "--repo"], ["issue", "comment", "44"]])
+
+    def test_a_green_nightly_closes_the_nightly_issue(self):
+        head, step = workflow_step("nightly.yml", "report", "--label nightly")
+        self.assertIn("issues: write", head)
+        # the job runs on a green run of main too, not only on a failure; never on one decide skipped
+        cond = " ".join(head.split("\n    if: >-\n", 1)[1].split("\n    runs-on:", 1)[0].split())
+        self.assertEqual(cond, "${{ always() && !inputs.dry_run && (contains(needs.*.result, 'failure') "
+                               "|| contains(needs.*.result, 'cancelled') "
+                               "|| github.ref == 'refs/heads/main' && needs.decide.outputs.skip != 'true') }}")
+        self.assertIn("GREEN: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}", step)
+        self.assertIn("RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", step)
+        args, calls = self.run_step(step, False, [["issue list", "36\n", 0]])
+        self.assertEqual([a[:3] for a in args if a[0] != "label"], [["issue", "list", "--repo"], ["issue", "comment", "36"]])
+        self.assertTrue(calls[-1]["--body-file"].endswith("\nred\n"))
+        args, calls = self.run_step(step, True, [["issue list", "36\n", 0]])
+        self.assertEqual([a[:3] for a in args], [["issue", "list", "--repo"], ["issue", "comment", "36"], ["issue", "close", "36"]])
+        self.assertIn("is green: https://github.com/o/r/actions/runs/99", calls[1]["--body-file"])
+        args, _ = self.run_step(step, True, [["issue list", "", 0]])
+        self.assertEqual([a[:2] for a in args], [["issue", "list"]])
+
+
+class NightlyTimeTest(unittest.TestCase):
+    """The nightly's test-time section (run 47977589788): the tests PR and merge-queue shards never run are
+    counted in a line, not listed against the PR caps"""
+
+    def test_the_section_lists_the_ci_suite_and_counts_the_rest(self):
+        fixture = json.loads((FIXTURES / "time" / "nightly-47977589788.json").read_text())
+        with tempfile.TemporaryDirectory(prefix="nightly-time-") as tmp:
+            tmp = Path(tmp)
+            sources = tmp / "tests"
+            sources.mkdir()
+            names: dict[str, set[str]] = {}
+            for tests in fixture["lanes"].values():
+                for name in tests:
+                    names.setdefault(name.split("::")[0], set()).add(name.split("::")[1])
+            for file, tests in names.items():
+                declared = fixture["files"][file]
+                lines = ["import os", "CI = True" if declared["ci"] else 'CI_EXCLUDED = "long-running"']
+                for test in sorted(tests):
+                    gate = 'os.environ.get("JASPER_SLOW_BUILD")' if test in declared["slow"] else "None"
+                    lines += [f"async def {test}(ed):", f"    return {gate}"]
+                (sources / file).write_text("\n".join(lines) + "\n")
+            tb = report.time_budget()
+            tb.load_budget = lambda path=None: fixture["budget"]
+            tb.MCP_TESTS = sources
+            reports = {}
+            with mock.patch.object(report, "time_budget", lambda: tb):
+                for lane, tests in fixture["lanes"].items():
+                    results = tmp / lane
+                    results.mkdir()
+                    (results / "mcp.json").write_text(json.dumps(
+                        {"results": [{"name": n, "status": "pass", "seconds": t} for n, t in tests.items()]}))
+                    env = {"JASPER_CI_STATUS": "success", "JASPER_CI_REPRO": f"tools/ci/mcp_shard.sh {lane[4:]} build/ci-plan"}
+                    reports[lane] = report.sanitise_report(report.collect(lane, results, results / "out" / f"{lane}.json", env=env))
+                section = "\n".join(report.time_section(reports, lambda n: n))
+        listed = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(listed, ["- test `test_cpp_reload.py::test_cpp_reload_keeps_state`: 423 s, budget 95 s"])
+        for noise in ("test_build.py", "test_html_ui_examples.py", "test_shader_library.py", "test_post_fx_golden.py"):
+            self.assertNotIn(noise, section)
+        self.assertIn("183 tests (6,131 s) of files outside the CI suite", section)
+        self.assertIn("40 tests (3,871 s) that build a real game", section)
 
 
 if __name__ == "__main__":

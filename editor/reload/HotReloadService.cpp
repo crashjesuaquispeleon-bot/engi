@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "HotReloadService.h"
+#ifdef JASPERENGINE_TEST_CLOCKS
+    #include "../../engine/tests/core/support/ManualClock.h"
+#endif
+#include "profiler/LoadTiming.h"
 #include "sprite/SpriteAtlasBuilder.h"
 #include "sprite/SpriteSheetBuilder.h"
 #include "sprite/SpriteSheetPool.h"
@@ -12,12 +16,24 @@
 #include "AppSettings.h"
 #include "EditorHost.h"
 #include "Project.h"
+#include "asset/EditedAssetFiles.h"
+#include "graph/GraphRegistry.h"
+#include "localization/StringTableEditCmd.h"
+#include "project/ProjectFileList.h"
+#include "util/FileUtils.h"
+#include "util/ProjectChecks.h"
+#include "foliage/TreeDataFile.h"
+#include "terrainworld/TerrainWorldFiles.h"
+#include "util/TerrainMapUtils.h"
 #include "model/ModelCookQueue.h"
 #include "texture/TextureCookQueue.h"
 #include "tilemap/import/TilemapImportApply.h"
 #include "log/Logger.h"
+#include "util/Prefab.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 
@@ -28,7 +44,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
+#ifdef JASPERENGINE_TEST_CLOCKS
+    using Clock = jasperengine::test::ManualClock;
+#else
     using Clock = std::chrono::steady_clock;
+#endif
 
     // R22: adoption per frame, and the texels uploaded per frame
     constexpr double RELOAD_ADOPT_BUDGET_MS = 2.0;
@@ -36,6 +56,9 @@ namespace {
     // a failure is tried once more after this (a file still being written, R11)
     constexpr std::chrono::milliseconds RELOAD_RETRY_DELAY{500};
     constexpr size_t RELOAD_RECORDS_MAX = 1000;
+    // a reload that failed on a file that changed under it: not a broken file (an scp, a copy)
+    constexpr const char* RELOAD_CHANGED_WHILE_READ =
+        "changed while it was read (still being written?); it reloads when the file watcher reports it again";
     // problems and UI reloads the watcher found that no MCP call took yet
     constexpr size_t RELOAD_LATE_MAX = 200;
 
@@ -56,7 +79,7 @@ namespace {
         return hash;
     }
 
-    double reloadMsSince(Clock::time_point start) {
+    double reloadMsSince(std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
 
@@ -99,6 +122,13 @@ ChangeSet ChangeSet::fromPaths(const std::vector<fs::path>& paths) {
     }
     return set;
 }
+
+// the project-open check of the graph files (#607): what its worker found
+struct HotReloadService::GraphScan {
+    std::atomic<bool> cancelled{false};
+    jobs::Task<void> task;
+    std::vector<reload::GraphFileFindings> found;
+};
 
 HotReloadService& HotReloadService::get() {
     static HotReloadService instance;
@@ -154,10 +184,21 @@ void HotReloadService::attach(Project& projectIn) {
     filter.directories = true;          // folder renames for the asset database and the Project window
     filter.deliverEditorWrites = true;  // the editor's writes fan out (R10)
     subscription = watcher.subscribe(filter, [this](std::span<const FileChange> batch) { onWatcherBatch(batch); });
+    // this project's open check: what it reads is counted from here
+    graphScanDue = true;
+    graphScanFiles = 0;
 }
 
 void HotReloadService::detach() {
     subscription.reset();
+    // the project-open graph check stops between two files: what it found goes with the project
+    if (graphScan) {
+        graphScan->cancelled = true;
+        graphScan->task.wait();
+        graphScan.reset();
+    }
+    graphScanDue = false;
+    reload::forgetLoggedGraphs();
     // a worker may still read what a job captured: let it finish before the project goes
     for (const std::shared_ptr<Job>& job : jobs) {
         job->task.wait();
@@ -308,6 +349,8 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
     std::vector<fs::path> openDocuments, gone;
     // graph files removed or moved away: their open documents learn the file is gone
     std::vector<fs::path> graphsGone;
+    // the files of Terrain Worlds, removed ones too, and Terrains' trees
+    std::vector<fs::path> worldFiles;
     for (const FileChange& change : changes) {
         const std::string relPath = relative(change.path);
         result.handled.push_back(change.path);
@@ -323,6 +366,10 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
             case FileChangeKind::Rescan: break;
         }
         if (change.directory) continue;
+        if (change.origin == ChangeOrigin::External) {
+            if (isWorldFile(change.path) || change.path.extension() == ".jetrees") worldFiles.push_back(change.path);
+            if (change.kind == FileChangeKind::Moved && isWorldFile(change.oldPath)) worldFiles.push_back(change.oldPath);
+        }
         if (change.kind == FileChangeKind::Removed) gone.push_back(change.path);
         if (change.kind == FileChangeKind::Moved) gone.push_back(change.oldPath);
         if (change.kind == FileChangeKind::Removed && reload::kindOf(change.path) == "graph") graphsGone.push_back(change.path);
@@ -414,7 +461,7 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
             // and its load problems are the call's)
             // (a palette the Palette window or edit_palette wrote: the swaps drawn with it update; an
             // .aseprite an editor tool wrote: imported again like another program's save, S44 R23)
-            if (kind == "material" || kind == "texture" || kind == "animation" || kind == "palette" || kind == "tileset" || kind == "tilerules" || kind == "fogprofile" || kind == "graph" ||
+            if (kind == "material" || kind == "texture" || kind == "animation" || kind == "palette" || kind == "tileset" || kind == "tilerules" || kind == "fogprofile" || kind == "postprofile" || kind == "graph" ||
                 kind == "aseprite" || kind == "font" || kind == "titleart" || kind == "vfx")
                 editorWritten[kind].push_back(change.path);
             if (reload::isHtmlUiFile(watch::pathToUtf8(change.path))) editorWritten["ui"].push_back(change.path);
@@ -451,6 +498,13 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
         sequence = std::max(sequence, change.sequence);
     }
 
+    // the jobs the handlers start keep their file's stat (startJob), until the handlers are done
+    struct SeenScope {
+        const std::map<std::string, Seen>*& slot;
+        ~SeenScope() { slot = nullptr; }
+    } seenScope{seenNow};
+    seenNow = &seenBefore;
+
     auto files = [](std::map<std::string, std::vector<fs::path>>& map, const char* kind) -> std::vector<fs::path>& { return map[kind]; };
     auto both = [&](const char* kind) {
         std::vector<fs::path> list = files(external, kind);
@@ -461,10 +515,16 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
     };
 
     std::vector<fs::path> scripts = files(external, "script");
-    std::vector<fs::path> code = scripts;
-    for (const char* kind : {"shader", "ui", "material", "text", "particles", "graph"}) {
-        for (const fs::path& path : files(external, kind)) code.push_back(path);
+    // (any file may be open as text: a prefab, a .meta, one of no kind here)
+    std::vector<fs::path> code, strings;
+    for (const FileChange& change : changes) {
+        if (change.directory || change.origin != ChangeOrigin::External) continue;
+        if (change.kind != FileChangeKind::Removed) code.push_back(change.path);
+        for (const fs::path& path : {change.path, change.oldPath}) {
+            if (path.extension() == ".stringtable" || path.extension() == ".translation") strings.push_back(path);
+        }
     }
+    if (!strings.empty()) StringTableEditCmd::filesChanged(project, strings);
     reload::reloadCodeEditorBuffers(ctx, code, options.full);
     reload::reloadScripts(ctx, scripts, options.full);
     reload::removeScriptClasses(ctx, gone);
@@ -472,7 +532,8 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
     reload::reloadShaders(ctx, files(external, "shader"));
     std::vector<fs::path> textures;
     for (const fs::path& path : both("texture")) {
-        if (!reload::isEditorOwnedFile(relative(path))) textures.push_back(path);
+        if (reload::isEditorOwnedFile(relative(path))) terrainMapFileChanged(*project, path);
+        else textures.push_back(path);
     }
     reload::reloadTextures(ctx, textures);
     reload::reloadModels(ctx, files(external, "model"));
@@ -503,11 +564,16 @@ ApplyResult HotReloadService::apply(const ChangeSet& set, const ApplyOptions& op
     }
     reload::reloadParticleEffects(ctx, files(external, "particles"));
     reload::reloadVoxelVolumes(ctx, files(external, "voxel"));
+    for (const fs::path& path : worldFiles) {
+        if (isWorldFile(path)) worldFileChanged(*project, path);
+        else TreeDataFile::changed(*project, path);
+    }
     reload::reloadPalettes(ctx, both("palette"));
     reload::reloadMeshAssets(ctx, files(external, "mesh"));
     reload::reloadTilesets(ctx, both("tileset"));
     reload::reloadTileRules(ctx, both("tilerules"));
     reload::reloadFogProfiles(ctx, both("fogprofile"));
+    reload::reloadPostProcessingProfiles(ctx, both("postprofile"));
     reload::reloadVisualEffects(ctx, both("vfx"));
     {
         std::vector<fs::path> graphDocuments = files(editorWritten, "graph");
@@ -575,6 +641,8 @@ jobs::Task<HotReloadService::AdoptFn> HotReloadService::launch(WorkFn work) {
         struct Wake {
             ~Wake() { getEditorHost().enqueueMainThreadTask([]() {}); }
         } wake;
+        // a hot reload's reads are never late loads (docs/specs/profiler-attribution.md R10)
+        const loadtiming::ContextScope reload;
         return work();
     }, {jobs::Lane::Background, jobs::GateClass::Default, "hot-reload"});
 }
@@ -604,13 +672,69 @@ void HotReloadService::startJob(const std::string& kind, const fs::path& path, W
     job->work = std::move(work);
     job->started = Clock::now();
     job->texelBytes = texelBytes;
+    if (seenNow) {
+        auto seen = seenNow->find(appliedKey(path));
+        job->hasSeen = seen != seenNow->end();
+        if (job->hasSeen) job->seen = seen->second.stat;
+    }
     job->task = launch(job->work);
     batches[currentBatch].outstanding++;
     jobs.push_back(job);
 }
 
+void HotReloadService::updateGraphScan() {
+    if (graphScanDue) {
+        ProjectFileList* list = project->getProjectFileList();
+        // the list's first walk still runs: asking it now would wait for it on this thread
+        if (list && list->priming()) return;
+        graphScanDue = false;
+        const fs::path root = project->getProjectPath();
+        std::vector<fs::path> files;
+        if (list) {
+            for (const std::string& file : list->files(false)) {
+                if (graph::GraphRegistry::get().kindForFile(file)) files.push_back(root / watch::pathFromUtf8(file));
+            }
+            // a project without graph files: nothing to read, no job
+            if (files.empty()) return;
+        }
+        auto scan = std::make_shared<GraphScan>();
+        GraphScan* out = scan.get();
+        // (the task is waited for before the scan goes: adopted below, or detach)
+        scan->task = jobs::submit([out, root, files, walk = !list]() {
+            std::vector<fs::path> paths = files;
+            if (walk) {
+                std::vector<std::string> extensions;
+                for (const std::string& id : graph::GraphRegistry::get().kindIds()) {
+                    if (auto kind = graph::GraphRegistry::get().kind(id); kind && !kind->fileExtension.empty()) extensions.push_back(kind->fileExtension);
+                }
+                paths = ProjectChecks::findProjectFiles(root, extensions);
+            }
+            for (const fs::path& path : paths) {
+                if (out->cancelled) return;
+                out->found.push_back(reload::graphFileFindings(root, path));
+            }
+        }, {jobs::Lane::Background, jobs::GateClass::Default, "graph-file-check"});
+        graphScan = std::move(scan);
+    }
+    if (!graphScan || !graphScan->task.isReady()) return;
+    std::shared_ptr<GraphScan> done = std::move(graphScan);
+    graphScan.reset();
+    for (const reload::GraphFileFindings& found : done->found) {
+        if (found.relative.empty()) continue;
+        graphScanFiles++;
+        // its errors, for the next MCP call and once for the Console; its warnings wait for an edit or validate_graph
+        for (const Json& problem : found.problems) {
+            if (problem.value("severity", std::string()) == "error") addLateProblem(problem);
+        }
+        reload::logGraphFindings(found);
+    }
+}
+
 bool HotReloadService::update() {
+    // the adoptions' reads (on this thread) are the reload's, never late loads
+    const loadtiming::ContextScope reload;
     if (!project) return false;
+    updateGraphScan();
     const auto start = Clock::now();
     bool adopted = false;
     superseded.erase(std::remove_if(superseded.begin(), superseded.end(), [](const jobs::Task<AdoptFn>& task) {
@@ -661,7 +785,12 @@ bool HotReloadService::update() {
         }
         std::shared_ptr<Job> done = *it;
         it = jobs.erase(it);
-        finishJob(*done, ok, error, reloadMsSince(done->started));
+        // tried twice on a file that is not the one apply saw: it was still being written (a stat
+        // after a failure only)
+        watch::PathStat now;
+        const bool changed = !ok && done->hasSeen && watch::statPath(done->path, now) &&
+                             (!now.sameContent(done->seen) || now.identity != done->seen.identity);
+        finishJob(*done, ok, changed ? RELOAD_CHANGED_WHILE_READ : error, reloadMsSince(done->started), false, changed);
         adopted = true;
     }
 
@@ -695,7 +824,7 @@ void HotReloadService::reimportLinkedMaps(const std::vector<fs::path>& paths) {
     });
 }
 
-void HotReloadService::finishJob(Job& job, bool ok, const std::string& error, double ms, bool warning) {
+void HotReloadService::finishJob(Job& job, bool ok, const std::string& error, double ms, bool warning, bool changed) {
     Record record;
     record.path = relative(job.path);
     record.kind = job.kind;
@@ -707,6 +836,10 @@ void HotReloadService::finishJob(Job& job, bool ok, const std::string& error, do
     if (ok) {
         notify(job.path, job.kind, Event::Reloaded);
         notify(job.path, job.kind, Event::Content);
+    } else if (changed) {
+        // the watcher reports the finished file: no problem to report, nothing broken
+        JE_LOG_INFO(logCategoryAsset(), "[Hot Reload] %s %s", record.path.c_str(), error.c_str());
+        applied.erase(appliedKey(job.path));
     } else if (warning) {
         JE_LOG_WARN(logCategoryAsset(), "[Hot Reload] %s: %s (kept the previous version)", record.path.c_str(), error.c_str());
         addLateProblem({{"path", record.path}, {"severity", "warning"}, {"message", error}});
@@ -871,6 +1004,56 @@ bool HotReloadService::hasExternalChange(uint32_t sceneId) const {
 void HotReloadService::keepMine(uint32_t sceneId) {
     // the editor's copy is written over the file on the next save
     externallyChangedScenes.erase(sceneId);
+    if (const PrefabStage* stage = project ? project->prefabs().getPrefabStage(sceneId) : nullptr) {
+        project->prefabs().keepPrefabFile(stage->assetPath);
+    } else if (project) {
+        project->keepSceneFile(sceneId);
+    }
+}
+
+namespace {
+    uint32_t prefabStageOf(Project& project, const fs::path& prefab) {
+        for (size_t i = 0; i < project.prefabs().getPrefabStageCount(); i++) {
+            const PrefabStage* stage = project.prefabs().getPrefabStageAt(i);
+            if (stage && stage->assetPath.lexically_normal() == prefab.lexically_normal()) return stage->sceneProject.id;
+        }
+        return NULL_PROJECT_SCENE;
+    }
+}
+
+void HotReloadService::reloadPrefabFromDisk(const fs::path& prefab) {
+    if (!project) return;
+    if (const uint32_t stage = prefabStageOf(*project, prefab); stage != NULL_PROJECT_SCENE) {
+        reloadFromDisk(stage);
+        return;
+    }
+    const std::string name = FileUtils::pathToGenericUtf8(prefab.filename());
+    getEditorHost().registerConfirmAlert("Reload " + name, "\"" + name + "\" has unsaved changes. Reload it from disk and lose them?",
+        [this, prefab]() {
+            if (project) project->prefabs().reloadPrefabFile(prefab);
+        });
+}
+
+void HotReloadService::reloadAssetFileFromDisk(const fs::path& file) {
+    if (!project) return;
+    const std::string name = FileUtils::pathToGenericUtf8(file.filename());
+    getEditorHost().registerConfirmAlert("Reload " + name, "\"" + name + "\" has unsaved changes. Reload it from disk and lose them?",
+        [this, file]() {
+            if (project) EditedAssetFiles::get().reload(*project, file);
+        });
+}
+
+std::string HotReloadService::prefabFileCalls(const Project& project, const PrefabStage& stage) {
+    const Prefab* prefab = project.prefabs().getPrefab(stage.assetPath);
+    return std::string("prefab_mode {action: \"close\", unsaved: \"discard\"}") +
+           // (with changes made from a scene too, the asset keeps those)
+           (prefab && prefab->isModified ? ", then open_scene with a scene that uses it and unsaved: \"discard\"," : "") + " takes the file";
+}
+
+void HotReloadService::keepMinePrefab(const fs::path& prefab) {
+    if (!project) return;
+    if (const uint32_t stage = prefabStageOf(*project, prefab); stage != NULL_PROJECT_SCENE) keepMine(stage);
+    else project->prefabs().keepPrefabFile(prefab);
 }
 
 void HotReloadService::reloadFromDisk(uint32_t sceneId) {
@@ -884,7 +1067,10 @@ void HotReloadService::reloadFromDisk(uint32_t sceneId) {
         std::string error;
         if (!reloadFromDiskNow(sceneId, error)) JE_LOG_ERROR(logCategoryAsset(), "[Hot Reload] %s", error.c_str());
     };
-    if (scene->isModified) {
+    // (the changes of its prefabs that the reload takes from their files go too)
+    const PrefabStage* stage = project->prefabs().getPrefabStage(sceneId);
+    const Prefab* asset = stage ? project->prefabs().getPrefab(stage->assetPath) : nullptr;
+    if (scene->isModified || (asset && asset->isModified) || (!stage && !project->prefabs().getReplacedPrefabs(sceneId).empty())) {
         getEditorHost().registerConfirmAlert("Reload " + scene->name,
             "\"" + scene->name + "\" has unsaved changes. Reload it from disk and lose them?", reloadNow);
         return;
@@ -917,6 +1103,11 @@ void HotReloadService::reloadProjectFile() {
         return;
     }
     reloadNow();
+}
+
+void HotReloadService::keepMineProjectFile() {
+    projectFileChanged = false;
+    if (project) project->keepProjectFile();
 }
 
 // ------------------------------------------------------------------ invalidators

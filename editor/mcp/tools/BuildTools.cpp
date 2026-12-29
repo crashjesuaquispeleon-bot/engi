@@ -12,6 +12,7 @@
 // Builds never block the main thread: Exporter::startExport runs on its own thread (it hops to
 // the main thread to save scenes, which keeps running since tool handlers return at once) and a
 // watcher thread forwards its progress and log lines (Out) into the McpJob.
+#include "export/PlayContentCheck.h"
 #include "util/CppIdentifier.h"
 #include "McpTools.h"
 #include "util/BuildDiagnostics.h"
@@ -48,7 +49,13 @@
 #include "platform/ExternalTools.h"
 #include "toolchains/Toolchains.h"
 #include "util/BuiltPlayers.h"
+#include "buildprofile/BuildProfile.h"
+#include "io/FileUtils.h"
 #include "BuildDevices.h"
+#include "bundle/BundleDefinition.h"
+#include "bundle/BundlePack.h"
+#include "bundle/BundlePanelData.h"
+#include "bundle/BundlePlay.h"
 #include "pool/ShaderPool.h"
 #include "util/Base64.h"
 #include "util/FileUtils.h"
@@ -61,6 +68,10 @@
 #include "stb_image_resize2.h"
 #include "stb_image_write.h"
 #include "asset/ExcludedFolders.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +79,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <fstream>
@@ -111,10 +123,12 @@ struct ScreenCapture {
 
 // Top-level windows of the display (stacking order), empty without X11
 std::vector<unsigned long> listTopLevelWindows();
-// The player's window: the viewable one whose _NET_WM_PID is pid, else the topmost new one
-// (not in `before`); 0 when there is none (yet)
-unsigned long findPlayerWindow(long pid, const std::vector<unsigned long>& before);
-// The window read from the screen (window 0: the whole screen). maxWidth scales the image down.
+// The player's window: the viewable one whose _NET_WM_PID is pid, else the topmost one not in
+// `before` (the windows as it started: a player built before sokol_app set _NET_WM_PID); with no
+// `before`, pid only. 0 when there is none (yet): never a window that was there before it
+unsigned long findPlayerWindow(long pid, const std::vector<unsigned long>* before);
+// The window's pixels read from the screen; no image when it is not shown (never the whole
+// screen). maxWidth scales the image down.
 ScreenCapture captureWindow(unsigned long window, int maxWidth);
 
 // ------------------------------------------------------------------ player input (X11, at the end)
@@ -198,17 +212,17 @@ const BuildPlatform allBuildPlatforms[] = {BuildPlatform::Windows, BuildPlatform
 std::vector<std::string> targetPlatformNames(const Project* project) {
     std::vector<std::string> names;
     for (BuildPlatform platform : allBuildPlatforms)
-        if (project->isTargetPlatform(platform)) names.push_back(buildPlatformName(platform));
+        if (project->settings().isTargetPlatform(platform)) names.push_back(buildPlatformName(platform));
     return names;
 }
 
 // a source export with no graphics APIs picked: this computer's presets while it is a target (every
 // project before Target Platforms), else the presets of the platforms the game ships on
 std::set<ShaderBackend> targetPlatformsBackends(const Project* project) {
-    if (project->isTargetPlatform(hostBuildPlatform())) return sourceExportBackends(hostBuildPlatform());
+    if (project->settings().isTargetPlatform(hostBuildPlatform())) return sourceExportBackends(hostBuildPlatform());
     std::set<ShaderBackend> backends;
     for (BuildPlatform platform : allBuildPlatforms) {
-        if (!project->isTargetPlatform(platform)) continue;
+        if (!project->settings().isTargetPlatform(platform)) continue;
         const std::set<ShaderBackend> preset = sourceExportBackends(platform);
         backends.insert(preset.begin(), preset.end());
     }
@@ -223,52 +237,6 @@ Json backendList(const std::set<ShaderBackend>& backends) {
     Json list = Json::array();
     for (ShaderBackend b : backends) list.push_back(backendToken(b));
     return list;
-}
-
-std::string allBackendTokens() {
-    std::string text;
-    for (ShaderBackend b : ShaderPool::getShaderBackends()) text += (text.empty() ? "" : ", ") + backendToken(b);
-    return text;
-}
-
-bool parseBackends(const Json& value, std::set<ShaderBackend>& out, std::string& error) {
-    std::vector<std::string> tokens;
-    if (value.is_string()) {
-        std::stringstream ss(value.get<std::string>());
-        std::string token;
-        while (std::getline(ss, token, ',')) tokens.push_back(token);
-    } else if (value.is_array()) {
-        for (const Json& item : value) {
-            if (!item.is_string()) {
-                error = "backends must be strings";
-                return false;
-            }
-            tokens.push_back(item.get<std::string>());
-        }
-    } else {
-        error = "backends must be a list of graphics API names";
-        return false;
-    }
-    for (std::string token : tokens) {
-        token.erase(0, token.find_first_not_of(" \t"));
-        token.erase(token.find_last_not_of(" \t") + 1);
-        if (token.empty()) continue;
-        if (lowerText(token) == "all") {
-            for (ShaderBackend b : ShaderPool::getShaderBackends()) out.insert(b);
-            continue;
-        }
-        ShaderBackend backend;
-        if (!ShaderPool::parseShaderBackend(token, backend)) {
-            error = "unknown graphics API \"" + token + "\"; use " + allBackendTokens() + " or all";
-            return false;
-        }
-        out.insert(backend);
-    }
-    if (out.empty()) {
-        error = "no graphics API given; use " + allBackendTokens() + " or all";
-        return false;
-    }
-    return true;
 }
 
 // "0x..." (ShaderPool::getShaderKeyText): the packed hex a key always had while its
@@ -347,7 +315,7 @@ bool editShaderOverrides(const Json& shaders, ShaderOverrides& next, std::string
 
 // One project undo step (ShaderOverridesCmd) when the overrides change; saves project.yaml
 bool commitShaderOverrides(Project* project, const ShaderOverrides& next, std::string& error) {
-    const ShaderOverrides& current = project->getShaderOverrides();
+    const ShaderOverrides& current = project->shaders().getShaderOverrides();
     if (next.additions == current.additions && next.exclusions == current.exclusions) return true;
     auto* command = new ShaderOverridesCmd(project, current, next);
     command->setNoMerge();
@@ -415,8 +383,9 @@ fs::path buildDefaultDir(Project* project, ExportMode mode, BuildPlatform platfo
 // export folder for the build, the default export location (or anything below one of them), or a
 // folder inside the project's trusted roots. Both outside folders are the user's: an agent can't set
 // either (MCP never persists an output folder, and preferences.default_export_dir is read-only over MCP).
-// "" when allowed, else the refusal (the agent can't make the editor write a build anywhere else)
-std::string outputDirRefusal(Project* project, const fs::path& outputDir, ExportMode mode, BuildPlatform platform) {
+// "" when allowed, else the refusal (the agent can't make the editor write a build anywhere else).
+// `bundles`: an export of content bundles, whose own default sits beside the player's (bundlepanel::outputDirFor)
+std::string outputDirRefusal(Project* project, const fs::path& outputDir, ExportMode mode, BuildPlatform platform, bool bundles = false) {
     const fs::path where = safewrite::resolvedPath(outputDir);
     auto below = [&](const fs::path& dir) {
         if (dir.empty()) return false;
@@ -437,7 +406,7 @@ std::string outputDirRefusal(Project* project, const fs::path& outputDir, Export
         return false;
     };
     // the build's own default is the editor's choice, also when it is the project's .jasperengine/builds
-    const fs::path ownDefault = buildDefaultDir(project, mode, platform);
+    const fs::path ownDefault = bundles ? bundlepanel::outputDirFor(buildDefaultDir(project, mode, platform)) : buildDefaultDir(project, mode, platform);
     if (below(ownDefault) && !hiddenUnder(ownDefault)) return std::string();
     const fs::path file = project->getProjectPath() / "project.yaml";
     const std::string key = mode == ExportMode::Player ? playerSettingsKey(platform) : settingsModeKey(mode);
@@ -466,10 +435,6 @@ std::string stripAnsi(const std::string& line) {
 
 // the editor's one parser of build output lines (util/BuildDiagnostics.h)
 using Diagnostic = BuildDiagnostic;
-
-bool parseDiagnostic(const std::string& line, Diagnostic& out) {
-    return BuildDiagnostics::parse(line, out);
-}
 
 // ------------------------------------------------------------------ build runs
 
@@ -519,9 +484,7 @@ struct BuildRun {
     std::unique_ptr<Exporter> exporter;
     jobs::Task<void> worker;              // generate_shaders: Exporter::generateShaders on the process channel
     uint64_t logCursor = 0;
-    std::vector<Diagnostic> diagnostics;
-    size_t errorCount = 0;
-    size_t warningCount = 0;
+    BuildRunDiagnostics diagnostics;     // the build's own: an attempt it retried is dropped (Exporter abandonedLogId)
     LogFile logFile;
     fs::path logPath;
     ExportResult result;                  // a player build's report (taken before the exporter goes)
@@ -562,25 +525,13 @@ void consumeLog(BuildRun& run, const LogEntry& entry) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         run.job->log(prefix + line);
         if (run.logFile) run.logFile.write(prefix + line + "\n");
-        Diagnostic d;
-        if (parseDiagnostic(line, d)) {
-            if (d.severity == "error") run.errorCount++;
-            else run.warningCount++;
-            const bool duplicate = std::any_of(run.diagnostics.begin(), run.diagnostics.end(), [&d](const Diagnostic& o) {
-                return o.file == d.file && o.line == d.line && o.message == d.message;
-            });
-            const size_t errorsKept = static_cast<size_t>(std::count_if(run.diagnostics.begin(), run.diagnostics.end(),
-                [](const Diagnostic& o) { return o.severity == "error"; }));
-            if (!duplicate && ((d.severity == "error" && errorsKept < 50) || (d.severity == "warning" && run.diagnostics.size() - errorsKept < 20))) {
-                run.diagnostics.push_back(d);
-            }
-        }
+        run.diagnostics.add(line, entry.id);
     }
 }
 
 Json diagnosticsJson(const BuildRun& run, const std::string& severity) {
     Json list = Json::array();
-    for (const Diagnostic& d : run.diagnostics) {
+    for (const Diagnostic& d : run.diagnostics.kept()) {
         if (d.severity != severity) continue;
         Json item = {{"file", d.file}, {"line", d.line}, {"message", d.message}};
         if (d.column > 0) item["column"] = d.column;
@@ -677,7 +628,7 @@ void estimateBuildJob(BuildRun& run, Project* project) {
     if (run.mode == ExportMode::Player) {
         std::string findError;
         const std::optional<PlayerInfo> runtime = PlayerRuntimes::find(
-            Exporter::playerIdFor(run.config, run.config.developmentBuild || project->isDevelopmentBuild()), run.config.playersDir, false, findError);
+            Exporter::playerIdFor(run.config, run.config.developmentBuild || project->settings().isDevelopmentBuild()), run.config.playersDir, false, findError);
         const BuildMethodChoice choice = Exporter::chooseBuildMethod(project, run.config, runtime ? &*runtime : nullptr);
         prebuilt = choice.method == BuildMethod::Prebuilt && runtime;
         if (prebuilt && runtime->shippedBytes > 0) bytes = runtime->shippedBytes + run.workBytes;
@@ -703,8 +654,8 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
         {"mode", r.shadersOnly ? "shaders" : modeName(r.mode)},
         {"errors", diagnosticsJson(r, "error")},
         {"warnings", diagnosticsJson(r, "warning")},
-        {"error_count", r.errorCount},
-        {"warning_count", r.warningCount},
+        {"error_count", r.diagnostics.errorCount()},
+        {"warning_count", r.diagnostics.warningCount()},
         {"log_file", FileUtils::pathToGenericUtf8(r.logPath)}
     };
     const fs::path outputDir = r.shadersOnly || r.mode == ExportMode::SourceCode ? r.config.targetDir : r.config.destinationDir;
@@ -733,6 +684,23 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
                     break;
                 }
         if (!report.contentManifest.empty()) result["content_manifest"] = FileUtils::pathToGenericUtf8(report.contentManifest);
+        // content-bundles R44, R58: what Protect Content gave the game's build, as the build applied it
+        if (!report.protection.empty()) result["protection"] = report.protection;
+        // R13, R44: each bundle the export wrote
+        if (!r.config.bundle.empty()) {
+            Json written = Json::array();
+            for (const ExportedBundle& bundle : report.bundles) {
+                Json warnings = Json::array();
+                for (const BuildWarning& warning : bundle.warnings) warnings.push_back({{"code", warning.code}, {"message", warning.message}});
+                written.push_back({{"name", bundle.name}, {"file", FileUtils::pathToGenericUtf8(bundle.file)}, {"download_bytes", bundle.downloadBytes},
+                                   {"unpacked_bytes", bundle.unpackedBytes}, {"also_in_bytes", bundle.alsoInBytes}, {"warnings", warnings},
+                                   {"catalog", FileUtils::pathToGenericUtf8(bundle.catalog)}});
+            }
+            result["bundles"] = written;
+        }
+        // Windows Code Signing (absent when it is off)
+        if (!report.signingTool.empty())
+            result["signed"] = {{"tool", report.signingTool}, {"files", report.signedFiles}, {"kept", report.signingKept}};
     }
     // S102 R12: a compiled build's engine library, why it is not the prebuilt one, and its fix
     if (!r.result.engineLibrary.empty()) {
@@ -758,11 +726,19 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
             result["stripped_bytes"] = r.result.strippedBytes;
             if (r.result.strippedCount > 0)
                 result["next"] = (result.contains("next") ? result["next"].get<std::string>() + "; " : std::string()) +
-                                 "build_report lists each asset left out and why; a script that builds a path at runtime needs its file in "
-                                 "player.always_include (set_project_settings)";
+                                 "build_report lists each asset left out and why; a path a script builds that no Lua string literal starts "
+                                 "(a scene name, C++, a path put together in another file) needs its file in player.always_include (set_project_settings)";
         }
         std::string message;
-        if (r.mode == ExportMode::Player) {
+        if (!r.config.bundle.empty()) {
+            std::string names;
+            for (const ExportedBundle& bundle : r.result.bundles)
+                names += (names.empty() ? "" : ", ") + bundle.name + " (" + BuildReport::formatBytes(bundle.downloadBytes) + ")";
+            message = "Exported bundle(s) " + (names.empty() ? r.config.bundle : names) + " for " + buildPlatformName(r.config.platform) + " to " +
+                      FileUtils::pathToGenericUtf8(outputDir) + ".";
+            r.next = (r.next.empty() ? std::string() : r.next + "; ") +
+                     "run_build {bundles: [file]} puts a file in a built player's data://bundles/ to test the mount";
+        } else if (r.mode == ExportMode::Player) {
             const ExportResult& report = r.result;
             if (!report.executable.empty()) result["executable"] = FileUtils::pathToGenericUtf8(report.executable);
             message = std::string("Built ") + buildPlatformName(r.config.platform) + " (" +
@@ -802,7 +778,7 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
             result["how_to_build"] = "cmake -S \"" + FileUtils::pathToGenericUtf8(outputDir) + "\" -B \"" + FileUtils::pathToGenericUtf8(outputDir / "build") +
                                      "\" -DCMAKE_BUILD_TYPE=Release && cmake --build \"" + FileUtils::pathToGenericUtf8(outputDir / "build") + "\"";
         }
-        if (r.warningCount) message += " " + std::to_string(r.warningCount) + " compiler warning(s).";
+        if (r.diagnostics.warningCount()) message += " " + std::to_string(r.diagnostics.warningCount()) + " compiler warning(s).";
         if (!r.result.warnings.empty()) message += " " + std::to_string(r.result.warnings.size()) + " build warning(s): see warnings.";
         if (r.deploy) {
             result["device"] = builddevice::resultJson(*r.deploy);
@@ -816,6 +792,17 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
         std::string next = r.next;
         if (result.contains("next")) next = next.empty() ? result["next"].get<std::string>() : next + "; " + result["next"].get<std::string>();
         if (!budgetNext.empty()) next = next.empty() ? budgetNext : next + "; " + budgetNext;
+        for (const BuildWarning& warning : r.result.warnings) {
+            std::string hint;
+            if (warning.code == "W-SCRIPT-SHADER-VARIANTS")
+                hint = "W-SCRIPT-SHADER-VARIANTS: set_project_settings graphics.runtime_shaders true, or edit_build_shaders "
+                       "add the keys, or play the scenes that make the objects and stop (Stop adds their variants to "
+                       "ShaderWarmup.json); then build again";
+            else if (warning.code == "W-ANDROID-MIN-SDK")
+                hint = "W-ANDROID-MIN-SDK: set_project_settings android.min_sdk " + std::to_string(AndroidProjectSettings::MIN_SDK_FLOOR) +
+                       " or higher";
+            if (!hint.empty()) next = next.empty() ? hint : next + "; " + hint;
+        }
         if (!next.empty()) result["next"] = next;
         r.job->succeed(message, result);
     } else if (r.job->cancelRequested()) {
@@ -823,14 +810,10 @@ void finishRun(const std::shared_ptr<BuildRun>& run, const ExportProgress& progr
     } else {
         std::string message = progress.errorMessage.empty() ? "Build failed." : progress.errorMessage;
         if (!message.empty() && message.back() != '.') message += ".";
-        // the exporter's message names its first error already (Exporter::failBuild)
-        if (r.errorCount && progress.errors.empty()) {
-            message += " " + std::to_string(r.errorCount) + " compiler error(s), first: ";
-            for (const Diagnostic& d : r.diagnostics) {
-                if (d.severity != "error") continue;
-                message += (d.file.empty() ? std::string() : d.file + ":" + std::to_string(d.line) + ": ") + d.message;
-                break;
-            }
+        // the exporter's message names its first error already (Exporter::failBuild); an attempt it retried is no cause
+        if (progress.errors.empty()) message += r.diagnostics.errorSummary();
+        for (const BuildFallback& f : r.result.fallbacks) {
+            if (f.step == "engine_library") message += " (Before this, the prebuilt engine library was not used: " + f.reason + "; the engine was built from source.)";
         }
         result["step"] = progress.currentStep;
         r.job->fail(message, result);
@@ -863,6 +846,7 @@ void watchRun(std::shared_ptr<BuildRun> run) {
         std::string step = progress.currentStep;
         if (!progress.detailLine.empty() && progress.detailLine.size() < 160) step += " " + stripAnsi(progress.detailLine);
         r.job->setProgress(progress.overallProgress, step);
+        r.diagnostics.dropUpTo(progress.abandonedLogId);
         if (progress.finished || progress.failed) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
@@ -987,10 +971,10 @@ void buildProjectTool(const CallPtr& call) {
         return;
     }
 
-    // ---- mode: omitted, the project's default platform (Project::defaultBuildPlatform: this computer's
+    // ---- mode: omitted, the project's default platform (ProjectSettings::defaultBuildPlatform: this computer's
     // when it is a target), or the platform named
     const bool platformGiven = args.contains("platform") && args["platform"].is_string();
-    const BuildPlatform defaultPlatform = project->defaultBuildPlatform();
+    const BuildPlatform defaultPlatform = project->settings().defaultBuildPlatform();
     const std::string modeText = args.contains("mode") && args["mode"].is_string() ? lowerText(args["mode"].get<std::string>())
                                : platformGiven || defaultPlatform != hostBuildPlatform() ? "player" : "desktop";
     ExportMode mode;
@@ -1055,11 +1039,59 @@ void buildProjectTool(const CallPtr& call) {
         return;
     }
 
+    // ---- content bundles (R14, R43, R44): bundle exports bundles for the platform instead of a game
+    const std::string bundleArg = args.contains("bundle") && args["bundle"].is_string() ? args["bundle"].get<std::string>() : std::string();
+    std::string bundleName;
+    if (!bundleArg.empty()) {
+        if (mode != ExportMode::Player) {
+            call->fail("bundle exports .jbundle files for a platform: drop mode source (use platform, or no mode for the default platform).");
+            return;
+        }
+        if (!runDevice.empty()) {
+            call->fail("A bundle is not a game: drop run_device. Build the game, then run_build bundles puts the .jbundle files in its data://bundles/.");
+            return;
+        }
+        // the files as they are now: an edit outside the editor counts
+        bundles::touch();
+        const BundleRegistry registry(*project);
+        if (lowerText(bundleArg) == "all") {
+            bundleName = "all";
+        } else if (bundleArg == BundleDefinition::BASE) {
+            bundleName = BundleDefinition::BASE;
+        } else if (const BundleEntry* entry = bundles::find(registry.entries(), bundleArg)) {
+            bundleName = entry->name;
+        } else {
+            std::string names;
+            for (const std::string& name : registry.names()) names += (names.empty() ? "" : ", ") + name;
+            call->fail("No bundle '" + bundleArg + "': the project has " + names + " (edit_bundle create makes one; all exports every one).");
+            return;
+        }
+        // what stops the export, each naming its fix (the closure's own checks run in the export)
+        const std::vector<BundleFinding> findings = bundleName == "all" ? registry.validate() : registry.validate(bundleName);
+        if (!findings.empty()) {
+            std::string text;
+            for (const BundleFinding& finding : findings) text += (text.empty() ? "" : "; ") + finding.message;
+            call->fail("Cannot export: " + text + ".");
+            return;
+        }
+        if (!bundlepanel::signing(*project).hasKey) {
+            call->fail("No signing key: bundles cannot be exported. Only a person can make one: Build Settings > Bundles > Signing > Create "
+                       "Key (the secret key file stays outside the project), or start the editor with JASPER_BUNDLE_SIGNING_KEY naming an "
+                       "existing secret key file. Ask the user.");
+            return;
+        }
+    }
+
     // ---- scenes
     bool hasSavedScene = false;
     for (const SceneProject& scene : project->getScenes()) hasSavedScene = hasSavedScene || (!scene.filepath.empty() && scene.inBuild);
     if (!hasSavedScene) {
-        call->fail("No saved scene is in the build: save a scene first (save_project saves untitled scenes).");
+        std::string open;
+        for (const uint32_t id : project->getOpenScenesNotInBuild()) {
+            open += std::string(open.empty() ? "" : ", ") + "\"" + project->getScene(id)->name + "\"";
+        }
+        call->fail("No saved scene is in the build: edit_build_scenes add puts one in" +
+                   (open.empty() ? std::string() : " (open, not in it: " + open + ")") + "; save_project saves untitled scenes.");
         return;
     }
 
@@ -1067,7 +1099,7 @@ void buildProjectTool(const CallPtr& call) {
     config.mode = mode;
     config.assetsDir = project->getAssetsPath();
     config.luaDir = project->getLuaPath();
-    config.packNativeResources = project->shouldPackNativeResources();
+    config.packNativeResources = project->settings().shouldPackNativeResources();
     config.allowMissingAssets = args.value("allow_missing_assets", false);
     std::string error;
 
@@ -1115,10 +1147,12 @@ void buildProjectTool(const CallPtr& call) {
         if (outputDir.is_relative()) outputDir = project->getProjectPath() / outputDir;
     } else {
         outputDir = buildDefaultDir(project, mode, platform);
+        // beside the game's folder, which a build of the game replaces whole
+        if (!bundleName.empty()) outputDir = bundlepanel::outputDirFor(outputDir);
     }
     outputDir = outputDir.lexically_normal();
     if (outputDir.filename().empty()) outputDir = outputDir.parent_path();
-    if (const std::string refusal = outputDirRefusal(project, outputDir, mode, platform); !refusal.empty()) {
+    if (const std::string refusal = outputDirRefusal(project, outputDir, mode, platform, !bundleName.empty()); !refusal.empty()) {
         call->fail(refusal);
         return;
     }
@@ -1144,11 +1178,11 @@ void buildProjectTool(const CallPtr& call) {
     // ---- graphics APIs
     if (mode == ExportMode::SourceCode) {
         if (args.contains("backends") && !args["backends"].is_null()) {
-            if (!parseBackends(args["backends"], config.selectedBackends, error)) {
+            if (!McpValues::shaderBackendsFromJson(args["backends"], config.selectedBackends, error)) {
                 call->fail("backends: " + error + ".");
                 return;
             }
-            auto& settings = project->getSourceCodeExportSettings();
+            auto& settings = project->settings().getSourceCodeExportSettings();
             projectDirty = projectDirty || !settings.graphicBackendsConfigured || settings.graphicBackends != config.selectedBackends;
             settings.graphicBackends = config.selectedBackends;
             settings.graphicBackendsConfigured = true;
@@ -1157,9 +1191,9 @@ void buildProjectTool(const CallPtr& call) {
                 call->fail("platform must be windows, macos, linux, android, ios or web (or pass backends).");
                 return;
             }
-        } else if (project->getSourceCodeExportSettings().graphicBackendsConfigured &&
-                   !project->getSourceCodeExportSettings().graphicBackends.empty()) {
-            config.selectedBackends = project->getSourceCodeExportSettings().graphicBackends;
+        } else if (project->settings().getSourceCodeExportSettings().graphicBackendsConfigured &&
+                   !project->settings().getSourceCodeExportSettings().graphicBackends.empty()) {
+            config.selectedBackends = project->settings().getSourceCodeExportSettings().graphicBackends;
         } else {
             config.selectedBackends = targetPlatformsBackends(project);
         }
@@ -1169,7 +1203,7 @@ void buildProjectTool(const CallPtr& call) {
         std::string backend;
         if (platform == hostBuildPlatform()) {
             // this computer's player remembers its API as the Desktop build did
-            const auto& settings = project->getDesktopExportSettings();
+            const auto& settings = project->settings().getDesktopExportSettings();
             if (settings.graphicBackendConfigured) backend = normalizeBackend(Exporter::getCMakeGraphicBackend(settings.graphicBackend));
         }
         if (args.contains("graphics_api") && args["graphics_api"].is_string()) {
@@ -1184,7 +1218,7 @@ void buildProjectTool(const CallPtr& call) {
             }
             ShaderBackend shaderBackend = shaderBackendOf(platform, backend);
             if (platform == hostBuildPlatform()) {
-                auto& desktop = project->getDesktopExportSettings();
+                auto& desktop = project->settings().getDesktopExportSettings();
                 projectDirty = projectDirty || !desktop.graphicBackendConfigured || desktop.graphicBackend != shaderBackend;
                 desktop.graphicBackend = shaderBackend;
                 desktop.graphicBackendConfigured = true;
@@ -1202,17 +1236,18 @@ void buildProjectTool(const CallPtr& call) {
         config.developmentBuild = profileGiven && profile.development ? *profile.development : args.value("development", false);
         if (profileGiven) config.buildProfile = profile.name;
         // the project's package format (Project Settings > Android), unless the call names one
-        const std::string format = lowerText(args.value("android_format", project->getAndroidProjectSettings().packageFormat));
+        const std::string format = lowerText(args.value("android_format", project->settings().getAndroidProjectSettings().packageFormat));
         if (!parseAndroidFormat(format, config.androidFormat)) {
             call->fail("android_format must be aab (Google Play: one ABI per device), apk-per-abi or apk (one universal APK).");
             return;
         }
         config.iosSimulator = args.value("ios_simulator", false);
+        config.bundle = bundleName;
     } else {
         ShaderBackend backend = ShaderBackend::GLES3;
         if (mode == ExportMode::Desktop) {
             const std::vector<ShaderBackend> host = desktopBackends();
-            const auto& settings = project->getDesktopExportSettings();
+            const auto& settings = project->settings().getDesktopExportSettings();
             backend = settings.graphicBackendConfigured &&
                       std::find(host.begin(), host.end(), settings.graphicBackend) != host.end()
                 ? settings.graphicBackend : host.front();
@@ -1226,7 +1261,7 @@ void buildProjectTool(const CallPtr& call) {
                     return;
                 }
                 backend = wanted;
-                auto& desktop = project->getDesktopExportSettings();
+                auto& desktop = project->settings().getDesktopExportSettings();
                 projectDirty = projectDirty || !desktop.graphicBackendConfigured || desktop.graphicBackend != backend;
                 desktop.graphicBackend = backend;
                 desktop.graphicBackendConfigured = true;
@@ -1273,14 +1308,6 @@ void buildProjectTool(const CallPtr& call) {
         config.cmakeCxxCompiler = build.cxxCompiler;
         config.cmakeGenerator = build.generator;
         config.buildJobs = build.buildJobs;
-        if (args.contains("build_jobs") && args["build_jobs"].is_number_integer()) {
-            const long long jobs = args["build_jobs"].get<long long>();
-            if (jobs < 0 || jobs > 1024) {
-                call->fail("build_jobs must be 0 (automatic) to 1024.");
-                return;
-            }
-            config.buildJobs = static_cast<unsigned int>(jobs);
-        }
     } else if (mode == ExportMode::Web) {
         config.emsdkPath = AppSettings::getEmsdkPath();
         const EmsdkInfo emsdk = Exporter::detectEmsdk(config.emsdkPath);
@@ -1298,16 +1325,32 @@ void buildProjectTool(const CallPtr& call) {
         }
     }
 
+    // ---- build jobs, for every mode that compiles (player, desktop and web are all Player builds):
+    // the argument, else the preference read above (0: automatic)
+    if (mode != ExportMode::SourceCode) {
+        if (args.contains("build_jobs") && args["build_jobs"].is_number_integer()) {
+            const long long jobs = args["build_jobs"].get<long long>();
+            if (jobs < 0 || jobs > 1024) {
+                call->fail("build_jobs must be 0 (automatic) to 1024.");
+                return;
+            }
+            config.buildJobs = static_cast<unsigned int>(jobs);
+        }
+        const std::string jobsText = config.buildJobs ? std::to_string(config.buildJobs)
+                                   : "automatic (" + std::to_string(Generator::getAutomaticParallelBuildJobs()) + ")";
+        Out::info("MCP: build jobs %s", jobsText.c_str());
+    }
+
     // ---- shaders: Build Settings > Shaders, one project undo step (ShaderOverridesCmd, saves project.yaml)
     if (args.contains("shaders") && args["shaders"].is_object()) {
-        ShaderOverrides next = project->getShaderOverrides();
+        ShaderOverrides next = project->shaders().getShaderOverrides();
         std::string shaderError;
         if (!editShaderOverrides(args["shaders"], next, shaderError) || !commitShaderOverrides(project, next, shaderError)) {
             call->fail(shaderError);
             return;
         }
     }
-    const ShaderOverrides& overrides = project->getShaderOverrides();
+    const ShaderOverrides& overrides = project->shaders().getShaderOverrides();
     config.shaderAdditions = overrides.additions;
     config.shaderExclusions = overrides.exclusions;
 
@@ -1327,7 +1370,8 @@ void buildProjectTool(const CallPtr& call) {
     auto startBuild = [call, project, mode, platform, outputDir](ExportConfig config, std::shared_ptr<builddevice::BuildDeploy> deploy) {
         const Json& args = call->args();
         if (busy(call)) return;
-        const std::string playerLabel = std::string(config.contentOnly ? "Patch " : "Build ") + buildPlatformName(platform);
+        const std::string playerLabel = !config.bundle.empty() ? "Export bundle " + config.bundle + " for " + buildPlatformName(platform)
+                                                               : std::string(config.contentOnly ? "Patch " : "Build ") + buildPlatformName(platform);
         const char* modeLabel = mode == ExportMode::SourceCode ? "Export source" : mode == ExportMode::Desktop ? "Build Desktop player"
                               : mode == ExportMode::Player ? playerLabel.c_str() : "Build Web player";
         auto run = std::make_shared<BuildRun>();
@@ -1337,7 +1381,7 @@ void buildProjectTool(const CallPtr& call) {
         run->config = config;
         run->deploy = deploy;
         run->projectPath = project->getProjectPath();
-        if (mode == ExportMode::Player && !project->isTargetPlatform(platform)) {
+        if (mode == ExportMode::Player && !project->settings().isTargetPlatform(platform)) {
             std::string targets;
             for (const std::string& name : targetPlatformNames(project)) targets += (targets.empty() ? "" : ", ") + name;
             run->next = std::string(buildPlatformName(platform)) + " is not a target (player.target_platforms: " + targets + ")";
@@ -1384,7 +1428,7 @@ ShaderListLimit answerLimit(const Project* project) {
         limit.maxMillis = std::atoll(env);
     }
     // Play draws, and an export's worker reads the project
-    if (project->isAnyScenePlaying() || project->isGeneratedExportRunning()) limit.maxScenes = 0;
+    if (project->isAnyScenePlaying() || project->cook().isGeneratedExportRunning()) limit.maxScenes = 0;
     return limit;
 }
 
@@ -1413,14 +1457,14 @@ struct ShaderListPump {
             if (pump->cancelled) pump->cancelled();
             return;
         }
-        if (pump->project->isGeneratedExportRunning()) {
+        if (pump->project->cook().isGeneratedExportRunning()) {
             post(pump);
             return;
         }
         try {
             ShaderListLimit oneScene;
             oneScene.maxScenes = 1;
-            const ShaderListStatus status = pump->project->refreshClosedSceneShaderKeys(oneScene);
+            const ShaderListStatus status = pump->project->shaders().refreshClosedSceneShaderKeys(oneScene);
             if (status.complete()) {
                 pump->done(status);
                 return;
@@ -1453,14 +1497,15 @@ JobPtr shaderListJob(McpContext& ctx, Project* project) {
 // ------------------------------------------------------------------ generate_shaders
 
 // Starts the shader build of a run whose list is known
-void startShaderRun(const std::shared_ptr<BuildRun>& run, const std::set<ShaderKey>& keys) {
+void startShaderRun(const std::shared_ptr<BuildRun>& run, Project* project, const std::set<ShaderKey>& keys) {
     run->config.selectedShaderKeys = keys;
     // Shader generation runs the exporter on the calling thread: a process-channel job, not the
-    // main thread. project is not used (no scene saving), so it never waits for the main thread.
+    // main thread. The project only gives the sources of its custom shaders (no scene saving), so
+    // it never waits for the main thread.
     Exporter* exporter = run->exporter.get();
     jobs::SubmitOptions options;
     options.name = "generate-shaders";
-    run->worker = jobs::system().processChannel().submit([exporter, config = run->config]() { exporter->generateShaders(config); }, options);
+    run->worker = jobs::system().processChannel().submit([exporter, project, config = run->config]() { exporter->generateShaders(config, project); }, options);
     startRun(run);
 }
 
@@ -1488,7 +1533,7 @@ void generateShadersTool(const CallPtr& call) {
         return;
     }
     std::string error;
-    if (!parseBackends(args.contains("backends") ? args["backends"] : Json("all"), config.selectedBackends, error)) {
+    if (!McpValues::shaderBackendsFromJson(args.contains("backends") ? args["backends"] : Json("all"), config.selectedBackends, error)) {
         call->fail("backends: " + error + ".");
         return;
     }
@@ -1504,10 +1549,10 @@ void generateShadersTool(const CallPtr& call) {
     std::set<ShaderKey> keys;
     ShaderListStatus list;
     const auto projectKeys = [project]() {
-        const ShaderOverrides& overrides = project->getShaderOverrides();
+        const ShaderOverrides& overrides = project->shaders().getShaderOverrides();
         std::set<ShaderKey> sceneKeys;
-        project->collectBuildShaderKeys(sceneKeys);
-        return project->finishBuildShaderKeys(sceneKeys, overrides.additions, overrides.exclusions);
+        project->shaders().collectBuildShaderKeys(sceneKeys);
+        return project->shaders().finishBuildShaderKeys(sceneKeys, overrides.additions, overrides.exclusions);
     };
     if (args.contains("shaders") && args["shaders"].is_array() && !args["shaders"].empty()) {
         for (const Json& item : args["shaders"]) {
@@ -1520,7 +1565,7 @@ void generateShadersTool(const CallPtr& call) {
             for (ShaderKey key : parsed) keys.insert(ShaderPool::normalizeKey(key));
         }
     } else {
-        list = project->refreshClosedSceneShaderKeys(answerLimit(project));
+        list = project->shaders().refreshClosedSceneShaderKeys(answerLimit(project));
         if (list.complete()) keys = projectKeys();
     }
     if (list.complete() && keys.empty()) {
@@ -1546,14 +1591,14 @@ void generateShadersTool(const CallPtr& call) {
         manager().active = run;
     }
     if (list.complete()) {
-        startShaderRun(run, keys);
+        startShaderRun(run, project, keys);
     } else {
         // the rest of the list first, then the build it names
         auto pump = std::make_shared<ShaderListPump>();
         pump->project = project;
         pump->job = run->job;
         pump->cancelled = [run]() { endShaderRunEarly(run); };
-        pump->done = [run, projectKeys](const ShaderListStatus& status) {
+        pump->done = [run, project, projectKeys](const ShaderListStatus& status) {
             const std::set<ShaderKey> finished = projectKeys();
             if (finished.empty()) {
                 run->job->fail("No shaders to generate: the scenes need none yet (add GameObjects that render), or pass shaders.");
@@ -1561,7 +1606,7 @@ void generateShadersTool(const CallPtr& call) {
                 return;
             }
             run->unreadableScenes = unreadableScenesJson(status);
-            startShaderRun(run, finished);
+            startShaderRun(run, project, finished);
         };
         ShaderListPump::post(pump);
     }
@@ -1634,6 +1679,32 @@ bool buildReportInfo(Project* project, const Json& args, Json& data, std::string
                       {"budgets", budgets}, {"history", ids}};
     if (!report.reachability) data["report"]["reachability"] = nullptr;
     text = "Build Report " + report.platform + " " + name + ": " + BuildReport::formatBytes(report.totalBytes);
+    // the audio cook's clips (Compression Format Vorbis): before and after bytes, and why the original shipped
+    if (!report.audioCook.empty()) {
+        Json rows = Json::array();
+        uint64_t before = 0, after = 0;
+        size_t cooked = 0, kept = 0, flipped = 0;
+        for (const BuildReportAudioCook& row : report.audioCook) {
+            before += row.beforeBytes;
+            after += row.afterBytes;
+            if (row.kept.empty()) cooked++;
+            else kept++;
+            if (row.loadBefore != row.loadAfter) flipped++;
+            if (rows.size() >= 50) continue;
+            Json item = {{"path", row.path}, {"platform", row.platform}, {"before_bytes", row.beforeBytes}, {"after_bytes", row.afterBytes},
+                         {"rate", row.rate}, {"source_rate", row.sourceRate}, {"channels", row.channels}, {"source_channels", row.sourceChannels},
+                         {"cached", row.cached}, {"load_before", row.loadBefore}, {"load_after", row.loadAfter}};
+            if (!row.kept.empty()) item["kept"] = row.kept;
+            if (!row.note.empty()) item["note"] = row.note;
+            rows.push_back(item);
+        }
+        data["report"]["audio_cook"] = {{"cooked", cooked}, {"kept", kept}, {"before_bytes", before}, {"after_bytes", after},
+                                        {"clips", rows}, {"truncated", report.audioCook.size() > 50}};
+        text += "; audio cook: " + std::to_string(cooked) + " clip(s) re-encoded, " + std::to_string(kept) + " kept, " +
+                BuildReport::formatBytes(before) + " -> " + BuildReport::formatBytes(after);
+        if (kept) next.push_back("audio_cook rows with `kept` shipped their original bytes, and say why");
+        if (flipped) next.push_back(std::to_string(flipped) + " cooked clip(s) change how Load Type Auto holds them (load_before, load_after): set load_type to keep it");
+    }
 
     if (args.contains("compare_to")) {
         std::string against = args.value("compare_to", std::string());
@@ -1748,7 +1819,7 @@ void getBuildInfoTool(const CallPtr& call) {
     const LocalBuildSettings kit = AppSettings::getBuildSettings(projectFile);
     Json desktopApis = Json::array();
     for (ShaderBackend b : desktopBackends()) desktopApis.push_back(backendToken(b));
-    const auto& desktopSettings = project->getDesktopExportSettings();
+    const auto& desktopSettings = project->settings().getDesktopExportSettings();
     data["desktop"] = {
         {"available", missing.empty()},
         {"missing_tools", missing},
@@ -1773,7 +1844,7 @@ void getBuildInfoTool(const CallPtr& call) {
         {"emsdk", emsdk.found ? emsdk.description : std::string("not found (the user sets it in Edit > Preferences > External Tools; read-only over MCP)")},
         {"output_dir", FileUtils::pathToGenericUtf8(defaultOutputDir(project, ExportMode::Web))}
     };
-    const auto& sourceSettings = project->getSourceCodeExportSettings();
+    const auto& sourceSettings = project->settings().getSourceCodeExportSettings();
     std::set<ShaderBackend> sourceBackends;
     if (sourceSettings.graphicBackendsConfigured && !sourceSettings.graphicBackends.empty()) sourceBackends = sourceSettings.graphicBackends;
     else sourceBackends = targetPlatformsBackends(project);
@@ -1783,7 +1854,7 @@ void getBuildInfoTool(const CallPtr& call) {
         {"platforms", {"windows", "macos", "linux", "android", "ios", "web"}},
         {"output_dir", FileUtils::pathToGenericUtf8(defaultOutputDir(project, ExportMode::SourceCode))}
     };
-    data["all_backends"] = allBackendTokens();
+    data["all_backends"] = McpValues::shaderBackendTokensText();
 
     // S30: the prebuilt player runtimes of every platform, and what each platform's build lacks
     const std::vector<PlayerInfo> installed = PlayerRuntimes::list();
@@ -1805,7 +1876,7 @@ void getBuildInfoTool(const CallPtr& call) {
         Json missingTools = Json::array();
         if (target == BuildPlatform::Android) {
             const platform::AndroidToolchain tools =
-                platform::AndroidTools::discover(project->getAndroidProjectSettings().targetSdk);
+                platform::AndroidTools::discover(project->settings().getAndroidProjectSettings().targetSdk);
             for (const std::string& tool : tools.missing) missingTools.push_back(tool);
         } else if (target == BuildPlatform::IOS) {
             const platform::XcodeChoice xcode = platform::findXcode();
@@ -1815,9 +1886,9 @@ void getBuildInfoTool(const CallPtr& call) {
         ExportConfig config;
         config.mode = ExportMode::Player;
         config.platform = target;
-        parseBuildMethod(project->getBuildMethod(), config.method);
+        parseBuildMethod(project->settings().getBuildMethod(), config.method);
         std::string findError;
-        const std::string runtimeId = Exporter::playerIdFor(config, project->isDevelopmentBuild());
+        const std::string runtimeId = Exporter::playerIdFor(config, project->settings().isDevelopmentBuild());
         const std::optional<PlayerInfo> runtime = PlayerRuntimes::find(runtimeId, {}, false, findError);
         const BuildMethodChoice choice = Exporter::chooseBuildMethod(project, config, runtime ? &*runtime : nullptr);
         // a development editor's missing runtime this computer cannot build (an Apple one off a Mac, a
@@ -1828,13 +1899,13 @@ void getBuildInfoTool(const CallPtr& call) {
         // S103: an Android Compile build's route, and the managed tools it lacks
         if (target == BuildPlatform::Android && choice.method == BuildMethod::Compile) {
             toolchains::ProbeContext context;
-            context.androidTargetSdk = project->getAndroidProjectSettings().targetSdk;
+            context.androidTargetSdk = project->settings().getAndroidProjectSettings().targetSdk;
             missingTools = Json::array();
             for (const toolchains::Probe& probe :
                  toolchains::probeAll({choice.androidRoute == AndroidRoute::Template ? "android-template" : "android"}, context))
                 if (!probe.ok()) missingTools.push_back(probe.displayName + ": " + probe.message + (probe.next.empty() ? "" : " (" + probe.next + ")"));
         }
-        platforms[buildPlatformName(target)] = {{"target", project->isTargetPlatform(target)},
+        platforms[buildPlatformName(target)] = {{"target", project->settings().isTargetPlatform(target)},
                                                 {"method", buildMethodName(choice.method)},
                                                 {"compile_reasons", choice.reasons},
                                                 {"android_route", androidRouteName(choice.androidRoute)},
@@ -1845,8 +1916,8 @@ void getBuildInfoTool(const CallPtr& call) {
     data["players"] = players;
     data["platforms"] = platforms;
     data["target_platforms"] = targetPlatformNames(project);
-    data["default_platform"] = buildPlatformName(project->defaultBuildPlatform());
-    data["build_method"] = project->getBuildMethod();
+    data["default_platform"] = buildPlatformName(project->settings().defaultBuildPlatform());
+    data["build_method"] = project->settings().getBuildMethod();
     data["editor_version"] = PlayerRuntimes::editorVersion();
 
     Json scenes = Json::array();
@@ -1859,7 +1930,7 @@ void getBuildInfoTool(const CallPtr& call) {
 
     // the list as a build would ship it (S64); the time and the reads are what closed scenes add
     const auto listStart = std::chrono::steady_clock::now();
-    const ShaderListStatus list = project->refreshClosedSceneShaderKeys(answerLimit(project));
+    const ShaderListStatus list = project->shaders().refreshClosedSceneShaderKeys(answerLimit(project));
     data["shader_list_ms"] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - listStart).count();
     data["shader_list_scenes_read"] = list.scenesRead;
     data["shaders_complete"] = list.complete();
@@ -1870,11 +1941,11 @@ void getBuildInfoTool(const CallPtr& call) {
         data["shaders_job_id"] = job->id();
     }
 
-    const ShaderOverrides& overrides = project->getShaderOverrides();
+    const ShaderOverrides& overrides = project->shaders().getShaderOverrides();
     // what the scenes need and every build ships, before the manual picks
     std::set<ShaderKey> sceneKeys;
-    project->collectBuildShaderKeys(sceneKeys);
-    const std::set<ShaderKey> fromScenes = project->finishBuildShaderKeys(sceneKeys, {}, {});
+    project->shaders().collectBuildShaderKeys(sceneKeys);
+    const std::set<ShaderKey> fromScenes = project->shaders().finishBuildShaderKeys(sceneKeys, {}, {});
     std::set<ShaderKey> all = fromScenes;
     for (ShaderKey key : overrides.additions) all.insert(ShaderPool::normalizeKey(key));
     for (ShaderKey key : overrides.exclusions) all.insert(ShaderPool::normalizeKey(key));
@@ -1906,6 +1977,101 @@ void getBuildInfoTool(const CallPtr& call) {
     data["profiles"] = profiles;
     data["active_profile"] = activeProfile.empty() ? Json(nullptr) : Json(activeProfile);
 
+    // content bundles (R13, R44): what each holds, computed; bounded (counts, the largest files, the
+    // first warnings), `bundle` pages one bundle's whole file list. A project without bundles gets none.
+    const std::string bundleArg = args.contains("bundle") && args["bundle"].is_string() ? args["bundle"].get<std::string>() : std::string();
+    std::string bundleText;
+    std::string bundleNext;
+    if (!bundles::list(project->getProjectPath()).empty() || !bundleArg.empty()) {
+        bundles::touch();
+        const std::vector<BundlePanelInfo> infos = bundlepanel::describe(*project, project->settings().defaultBuildPlatform());
+        Json list = Json::array();
+        size_t errors = 0;
+        size_t traceMissing = 0;
+        for (const BundlePanelInfo& info : infos) {
+            std::vector<const BundlePanelFile*> largest;
+            for (const BundlePanelFile& file : info.files) largest.push_back(&file);
+            const size_t shown = std::min<size_t>(largest.size(), 5);
+            std::partial_sort(largest.begin(), largest.begin() + static_cast<std::ptrdiff_t>(shown), largest.end(),
+                              [](const BundlePanelFile* a, const BundlePanelFile* b) { return a->bytes != b->bytes ? a->bytes > b->bytes : a->path < b->path; });
+            Json top = Json::array();
+            for (size_t i = 0; i < shown; i++) top.push_back({{"path", largest[i]->path}, {"bytes", largest[i]->bytes}, {"reason", largest[i]->reason}});
+            Json warnings = Json::array();
+            for (size_t i = 0; i < info.warnings.size() && i < 20; i++) {
+                const BundleDiagnostic& warning = info.warnings[i];
+                warnings.push_back({{"code", warning.code}, {"message", warning.message}, {"file", warning.file}, {"line", warning.line}});
+            }
+            Json errorList = Json::array();
+            for (const BundleDiagnostic& error : info.errors) errorList.push_back({{"code", error.code}, {"message", error.message}});
+            errors += info.errors.size();
+            // R41: what its scenes opened in Play that it does not hold, with the glob Add To Extra Paths adds
+            std::vector<std::string> tracedPaths;
+            for (const PlayTraceEntry& entry : info.playTraceMissing) tracedPaths.push_back(entry.path);
+            Json traced = Json::array();
+            for (size_t i = 0; i < info.playTraceMissing.size() && i < 20; i++) {
+                const PlayTraceEntry& entry = info.playTraceMissing[i];
+                traced.push_back({{"path", entry.path}, {"scene", entry.scene}, {"extra_path", bundleplay::extraPathFor(entry.path, tracedPaths)}});
+            }
+            traceMissing += info.playTraceMissing.size();
+            Json item = {{"name", info.name}, {"scenes", info.scenes}, {"extra_paths", info.extraPaths}, {"include_in_build", info.includeInBuild},
+                         {"key", bundles::keyName(info.key)}, {"file_count", info.files.size()}, {"bytes_estimate", info.bytes},
+                         {"also_in_bytes", info.alsoInBytes}, {"top_files", top}, {"warning_count", info.warnings.size()},
+                         {"warnings", warnings}, {"errors", errorList}};
+            if (info.name != BundleDefinition::BASE) item["simulate_not_installed"] = info.simulateNotInstalled;
+            if (!info.playTraceMissing.empty()) {
+                item["play_trace_missing"] = traced;
+                item["play_trace_missing_count"] = info.playTraceMissing.size();
+            }
+            list.push_back(item);
+            bundleText += (bundleText.empty() ? "" : "; ") + info.name + " " + std::to_string(info.files.size()) + " file(s) ~" +
+                          BuildReport::formatBytes(info.bytes) + (info.includeInBuild ? " in build" : " download only") +
+                          (info.errors.empty() ? std::string() : ", " + std::to_string(info.errors.size()) + " error(s): " + info.errors.front().message);
+        }
+        data["bundles"] = list;
+        const BundleSigningInfo signing = bundlepanel::signing(*project);
+        data["bundle_signing"] = {{"key", signing.hasKey}, {"fingerprint", signing.fingerprint}, {"secret_key_from", signing.secretKeyFrom}};
+        // R27, R39, R64: every listed key, by id (never a key); making or rotating one is a person's action
+        Json listedKeys = Json::array();
+        for (const BundleKeyInfo& key : signing.keys)
+            listedKeys.push_back({{"id", key.id}, {"created", key.created}, {"signs", key.signing}, {"secret_available", key.secretAvailable}});
+        data["bundle_signing"]["keys"] = listedKeys;
+        Json contentKeys = Json::array();
+        for (const BundleContentKeyInfo& key : signing.contentKeys)
+            contentKeys.push_back({{"id", key.id}, {"created", key.created}, {"current", key.current}, {"secret_available", key.secretAvailable}});
+        data["bundle_signing"]["content_keys"] = contentKeys;
+        bundleText = " Bundles (sizes are source estimates): " + bundleText + "." +
+                     (signing.hasKey ? std::string() : " No signing key: bundles cannot be exported until the user creates one (Build Settings > Bundles).");
+        if (errors) bundleNext = "each bundle error names its fix (edit_bundle edits bundles)";
+        if (traceMissing) {
+            bundleText += " Play opened " + std::to_string(traceMissing) + " file(s) a bundle does not hold (play_trace_missing).";
+            bundleNext = (bundleNext.empty() ? std::string() : bundleNext + "; ") +
+                         "a build of the bundle lacks each play_trace_missing file: edit_bundle set extra_paths adds its extra_path";
+        }
+        if (!bundleArg.empty()) {
+            const BundlePanelInfo* chosen = nullptr;
+            for (const BundlePanelInfo& info : infos)
+                if (lowerText(info.name) == lowerText(bundleArg)) chosen = &info;
+            if (!chosen) {
+                std::string names;
+                for (const BundlePanelInfo& info : infos) names += (names.empty() ? "" : ", ") + info.name;
+                call->fail("No bundle '" + bundleArg + "': the project has " + names + ".");
+                return;
+            }
+            const size_t total = chosen->files.size();
+            const long long asked = args.contains("files_from") && args["files_from"].is_number_integer() ? args["files_from"].get<long long>() : 0;
+            const size_t from = static_cast<size_t>(std::clamp<long long>(asked, 0, static_cast<long long>(total)));
+            const size_t end = std::min(total, from + 100);
+            Json files = Json::array();
+            for (size_t i = from; i < end; i++) {
+                const BundlePanelFile& file = chosen->files[i];
+                files.push_back({{"path", file.path}, {"bytes", file.bytes}, {"reason", file.reason}, {"also_in", file.alsoIn}});
+            }
+            data["bundle_files"] = {{"bundle", chosen->name}, {"from", from}, {"total", total}, {"files", files}};
+            if (end < total)
+                bundleNext = (bundleNext.empty() ? std::string() : bundleNext + "; ") + "files_from: " + std::to_string(end) + " lists the next files of " + chosen->name;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(manager().mutex);
         data["running_job"] = manager().active ? Json(manager().active->job->id()) : Json(nullptr);
@@ -1925,6 +2091,8 @@ void getBuildInfoTool(const CallPtr& call) {
                 data["shaders_job_id"].get<std::string>() + " until it ends, then get_build_info again.";
     }
     for (const UnreadableScene& scene : list.unreadableScenes) text += " Cannot read scene " + scene.path + ": " + scene.error + ".";
+    text += bundleText;
+    if (!bundleNext.empty()) data["next"] = data.contains("next") ? data["next"].get<std::string>() + "; " + bundleNext : bundleNext;
     // S103 R25: the drop-in native plugins' conflicts and missing values fail builds; each names its fix
     {
         const NativePluginMerge::Effective native = NativePluginMerge::compute(*project);
@@ -1954,6 +2122,29 @@ void getBuildReportTool(const CallPtr& call) {
     Json data;
     std::string text, error;
     std::vector<std::string> next;
+    // Check Build Content in Play (scene-check-presets-build-content R22): the last Play session's
+    // left-out loads, without an export report
+    if (call->args().value("play_loads", false)) {
+        const PlayContentCheck& check = PlayContentCheck::get();
+        if (!check.ran()) {
+            call->fail("No Play session checked build content: it runs only when the project strips assets "
+                       "(player.asset_stripping referenced_only, player.exclude_from_build, or an active Build Profile's exclusions); "
+                       "play the game first (play {action: \"start\"}), then stop it.");
+            return;
+        }
+        const size_t count = check.count();
+        data = {{"play_loads", check.rowsJson(PlayContentCheck::kMaxLoads)}, {"play_loads_count", count}};
+        if (count > PlayContentCheck::kMaxLoads) data["play_loads_omitted"] = count - PlayContentCheck::kMaxLoads;
+        std::string summary = count == 0 ? "The last Play loaded nothing builds leave out."
+                                         : std::to_string(count) + " file(s) the last Play loaded are not in builds.";
+        const std::string nextText = check.next(*call->ctx().project());
+        if (!nextText.empty()) {
+            data["next"] = nextText;
+            summary += " " + nextText;
+        }
+        call->ok(summary, data);
+        return;
+    }
     if (!buildReportInfo(call->ctx().project(), call->args(), data, text, next, error)) {
         call->fail(error);
         return;
@@ -1967,20 +2158,20 @@ void getBuildReportTool(const CallPtr& call) {
 void editBuildShadersTool(const CallPtr& call) {
     Project* project = call->ctx().project();
     const Json& args = call->args();
-    ShaderOverrides next = project->getShaderOverrides();
+    ShaderOverrides next = project->shaders().getShaderOverrides();
     std::string error;
     const bool editing = args.contains("add") || args.contains("exclude") || args.contains("remove") || args.contains("clear");
     if (editing && !editShaderOverrides(args, next, error)) {
         call->fail(error);
         return;
     }
-    const ShaderOverrides& current = project->getShaderOverrides();
+    const ShaderOverrides& current = project->shaders().getShaderOverrides();
     const bool changed = editing && (next.additions != current.additions || next.exclusions != current.exclusions);
     if (changed && !commitShaderOverrides(project, next, error)) {
         call->fail(error);
         return;
     }
-    Json data = shaderOverridesJson(project->getShaderOverrides());
+    Json data = shaderOverridesJson(project->shaders().getShaderOverrides());
     const std::string text = std::string(changed ? "Shader overrides set (one project undo step, project.yaml saved): "
                                          : editing ? "Shader overrides unchanged (no undo step): " : "Shader overrides: ") +
                              std::to_string(data["added"].size()) + " added, " + std::to_string(data["excluded"].size()) +
@@ -2228,7 +2419,8 @@ bool parsePlayerInput(const Json& events, const std::string& defaultSpace, doubl
 struct PlayerShot {
     double at = 0.0;                 // seconds since launch
     bool done = false;
-    std::string label;               // "screenshots_at", "input"
+    std::string label;               // "screenshots_at", "screenshot", "input"
+    bool fromPlayer = false;         // the player's own frame (--screenshot-at), else its window's pixels
     ScreenCapture capture;
 };
 
@@ -2248,10 +2440,12 @@ struct PlayerRun {
     double inputEnd = 0.0;           // length of the input script
     int maxWidth = 1280;
     std::vector<unsigned long> windowsBefore;
-    unsigned long window = 0;        // the player's window once found
+    unsigned long window = 0;        // the player's window once found (input)
     double windowFoundAt = -1.0;     // seconds since launch
     double lastWindowSearch = -1.0;
-    std::vector<PlayerShot> shots;   // timed screenshots (sorted)
+    std::vector<PlayerShot> shots;   // the timed screenshots first (sorted), then the input's
+    size_t timedShots = 0;           // shots[0..timedShots): the player writes them (--screenshot-at)
+    fs::path shotDir;                // where: at-<i>.png
     fs::path exe;
     fs::path logPath;
     fs::path playerShot;             // the player's own --screenshot (run_build quit_after/screenshot_frame)
@@ -2266,6 +2460,9 @@ struct PlayerRun {
     std::string inputError;
     // input_script: the folder its shot steps write into (--input-shots); empty without one
     fs::path inputShots;
+    // bundles: the files put in its data://bundles/ (null when the call named none), and that folder
+    Json bundles;
+    fs::path bundlesFolder;
 };
 
 constexpr size_t MAX_PLAYER_OUTPUT = 4 * 1024 * 1024;
@@ -2444,6 +2641,10 @@ void finishPlayerRun(const CallPtr& call, const std::shared_ptr<PlayerRun>& run)
         {"fatal_lines", fatal},
         {"log_file", FileUtils::pathToGenericUtf8(run->logPath)}
     };
+    if (!run->bundles.is_null()) {
+        data["bundles"] = run->bundles;
+        data["bundles_folder"] = FileUtils::pathToGenericUtf8(run->bundlesFolder);
+    }
     if (!crashReport.empty()) {
         // an older engine printed the folder relative to the player's working directory (its own)
         fs::path report(crashReport);
@@ -2527,6 +2728,39 @@ void finishPlayerRun(const CallPtr& call, const std::shared_ptr<PlayerRun>& run)
                 std::to_string(inputShots.size()) + " shot(s).";
     }
 
+    // the timed screenshots: the PNGs the player wrote (--screenshot-at). A player built before it
+    // refuses the option: no image then, never one read off the display
+    const bool predatesShots = run->timedShots > 0 && run->output.find("unknown option --screenshot-at") != std::string::npos;
+    for (size_t i = 0; i < run->timedShots; i++) {
+        PlayerShot& shot = run->shots[i];
+        shot.done = true;
+        shot.fromPlayer = true;
+        const fs::path png = run->shotDir / ("at-" + std::to_string(i) + ".png");
+        std::error_code ec;
+        if (predatesShots) {
+            shot.capture.note = "this player predates player screenshots (--screenshot-at): rebuild it with build_project "
+                                "(mode desktop), then run_build again";
+        } else if (!fs::is_regular_file(png, ec)) {
+            shot.done = ran >= shot.at;
+            char seconds[32];
+            std::snprintf(seconds, sizeof(seconds), "%g", shot.at);
+            shot.capture.note = std::string("the player wrote no frame for ") + seconds +
+                                " s (see the log; a player built before --screenshot-at writes none: rebuild it with build_project)";
+        } else {
+            shot.capture = loadPlayerShot(png, run->maxWidth);
+            // when it was drawn: "Screenshot: <png> (WxH, at <seconds> s for ..." in its log
+            const std::string mention = "Screenshot: " + png.string() + " (";
+            const size_t line = run->output.find(mention);
+            const size_t at = line == std::string::npos ? std::string::npos : run->output.find(", at ", line + mention.size());
+            if (at != std::string::npos) shot.at = std::strtod(run->output.c_str() + at + 5, nullptr);
+        }
+    }
+    if (predatesShots) {
+        crashed = false;   // its exit 2 refused the option, the game never started
+        data["crashed"] = false;
+        if (run->timedShots > 1) text += " No screenshots: " + run->shots[0].capture.note + ".";
+    }
+
     if (!run->playerShot.empty()) {
         PlayerShot shot;
         shot.at = ran;
@@ -2538,7 +2772,7 @@ void finishPlayerRun(const CallPtr& call, const std::shared_ptr<PlayerRun>& run)
     std::stable_sort(run->shots.begin(), run->shots.end(), [](const PlayerShot& a, const PlayerShot& b) { return a.at < b.at; });
     Json shots = Json::array();
     for (const PlayerShot& shot : run->shots) {
-        Json item = {{"at_seconds", std::round(shot.at * 100.0) / 100.0}, {"from", shot.label}};
+        Json item = {{"at_seconds", std::round(shot.at * 100.0) / 100.0}, {"from", shot.fromPlayer ? std::string("player") : shot.label}};
         if (shot.capture.ok) {
             item["image"] = static_cast<int>(result.images.size());
             item["width"] = shot.capture.width;
@@ -2625,6 +2859,118 @@ void runBuildResolutions(const CallPtr& call, std::vector<std::string> sizes) {
     (*step)(0);
 }
 
+// run_build bundles (content-bundles R44): copies the .jbundle files into the run's data://bundles/,
+// in place of the ones an earlier run left there, so the run sees exactly these. Where that is, as
+// the player resolves data:// (System::getUserDataPath): a prebuilt player's is its working
+// directory, which run_build makes the build's folder (the project's Application Identifier names
+// no folder for it: the runtime is the same for every game); a compiled game's is its per-user
+// folder, named after the identifier of the settings it was built with (its Build Profile's).
+bool runDataFolder(Project* project, const fs::path& exe, fs::path& dataDir, std::string& error) {
+    std::string method, profileName;
+    {
+        std::ifstream in(exe.parent_path() / "content-manifest.json", std::ios::binary);
+        const Json manifest = in ? Json::parse(in, nullptr, false) : Json();
+        auto text = [&](const char* key) {
+            return manifest.is_object() && manifest.contains(key) && manifest[key].is_string() ? manifest[key].get<std::string>() : std::string();
+        };
+        method = text("method");
+        profileName = text("buildProfile");
+    }
+    if (method.empty()) {
+        // a protected build keeps its content-manifest.json inside its encrypted pack (content-bundles
+        // R50); the pack's clear part tells the methods apart: a prebuilt player's carries the key block
+        // (R59), a compiled game's keys are in its binary. (A protected compiled game's Build Profile
+        // is in its pack too: its data:// is resolved from the project's own settings)
+        std::error_code ec;
+        const fs::path pack = exe.parent_path() / "content.jpak";
+        jasperengine::bundle::BundlePack reader;
+        std::vector<uint8_t> block;
+        if (fs::is_regular_file(pack, ec) && reader.openFile(pack) == jasperengine::bundle::PackStatus::Ok && reader.isEncrypted())
+            method = reader.clearBlock(block) ? "prebuilt" : "compile";
+    }
+    if (method == "prebuilt") {
+        dataDir = exe.parent_path();
+        return true;
+    }
+    if (method != "compile") {
+        error = "bundles: " + FileUtils::pathToGenericUtf8(exe.parent_path()) + " has no content-manifest.json naming its build method: build it "
+                "again with build_project.";
+        return false;
+    }
+    std::shared_ptr<Project> settings;
+    std::vector<BuildWarning> warnings;
+    if (profileName.empty()) {
+        settings = resolveBuildSettings(*project, nullptr, warnings, error);
+    } else {
+        BuildProfile profile;
+        if (buildprofiles::load(project->getProjectPath(), profileName, profile, error))
+            settings = resolveBuildSettings(*project, &profile, warnings, error);
+    }
+    if (!settings) {
+        error = "bundles: the settings this compiled game was built with do not resolve (" + error + "): build it again with build_project.";
+        return false;
+    }
+    const std::string identifier = Exporter::desktopDataIdentifier(*settings, project->getName());
+    const std::string folder = jasperengine::FileUtils::xdgDataFolder(identifier);
+    if (folder.empty()) {
+        error = "bundles: a compiled game keeps data:// in its per-user folder (" + identifier + "), which run_build finds on Linux "
+                "only. Build it with method prebuilt, whose data:// is the build's folder.";
+        return false;
+    }
+    dataDir = FileUtils::pathFromUtf8(folder);
+    return true;
+}
+
+bool placeRunBundles(Project* project, const fs::path& exe, const Json& files, Json& placed, fs::path& folder, std::string& error) {
+    if (!files.is_array()) {
+        error = "bundles must be a list of .jbundle paths (absolute or project-relative).";
+        return false;
+    }
+    fs::path dataDir;
+    if (!runDataFolder(project, exe, dataDir, error)) return false;
+    std::error_code ec;
+    std::vector<fs::path> sources;
+    for (const Json& item : files) {
+        if (!item.is_string()) {
+            error = "bundles must be a list of .jbundle paths (absolute or project-relative).";
+            return false;
+        }
+        fs::path file = FileUtils::pathFromUtf8(item.get<std::string>());
+        if (file.is_relative()) file = project->getProjectPath() / file;
+        if (file.extension() != ".jbundle" || !fs::is_regular_file(file, ec)) {
+            error = "bundles: " + FileUtils::pathToGenericUtf8(file) + " is not a .jbundle file (build_project bundle exports them).";
+            return false;
+        }
+        sources.push_back(file);
+    }
+    // (a compiled game that never ran has no data folder yet: it makes it at start, as this does)
+    fs::create_directories(dataDir, ec);
+    folder = dataDir / "bundles";
+    if (!safewrite::createDirectoriesResolvedBeneath(dataDir, folder, error)) {
+        error = "bundles: " + error + ".";
+        return false;
+    }
+    std::vector<fs::path> earlier;
+    for (const auto& entry : fs::directory_iterator(folder, ec))
+        if (entry.path().extension() == ".jbundle") earlier.push_back(entry.path());
+    for (const fs::path& file : earlier) {
+        if (!safewrite::removeFileResolvedBeneath(dataDir, file, error)) {
+            error = "bundles: " + error + ".";
+            return false;
+        }
+    }
+    placed = Json::array();
+    for (const fs::path& source : sources) {
+        const fs::path target = folder / source.filename();
+        if (!safewrite::copyResolvedBeneath(dataDir, source, target, true, error)) {
+            error = "bundles: " + error + ".";
+            return false;
+        }
+        placed.push_back(FileUtils::pathToGenericUtf8(target));
+    }
+    return true;
+}
+
 void runBuildTool(const CallPtr& call) {
     McpContext& ctx = call->ctx();
     Project* project = ctx.project();
@@ -2649,6 +2995,10 @@ void runBuildTool(const CallPtr& call) {
     }
     // R23: a device's run (Android, the iOS Simulator, the browser)
     if (args.contains("device") && args["device"].is_string()) {
+        if (args.contains("bundles")) {
+            call->fail("bundles places files beside this computer's player: drop device (a device's game downloads its bundles itself).");
+            return;
+        }
         builddevice::runBuildOnDevice(call);
         return;
     }
@@ -2711,6 +3061,14 @@ void runBuildTool(const CallPtr& call) {
     auto run = std::make_shared<PlayerRun>();
     run->exe = exe;
     run->maxWidth = std::max(64, std::min(4096, args.value("max_width", 1280)));
+    // content-bundles R44: the .jbundle files this run's data://bundles/ holds
+    if (args.contains("bundles") && !args["bundles"].is_null()) {
+        std::string error;
+        if (!placeRunBundles(project, exe, args["bundles"], run->bundles, run->bundlesFolder, error)) {
+            call->fail(error);
+            return;
+        }
+    }
 
     // input script
     double inputEnd = 0.0;
@@ -2832,7 +3190,20 @@ void runBuildTool(const CallPtr& call) {
         shot.label = "screenshot";
         run->shots.push_back(shot);
     }
-    if (!run->shots.empty() || !run->actions.empty()) run->windowsBefore = listTopLevelWindows();
+    // the timed screenshots are the player's own frames, headless or not (#989): a grab of the
+    // display read whatever was there (the editor itself, under a headless player)
+    if (!run->shots.empty()) {
+        std::stable_sort(run->shots.begin(), run->shots.end(), [](const PlayerShot& a, const PlayerShot& b) { return a.at < b.at; });
+        run->timedShots = run->shots.size();
+        static std::atomic<unsigned> shotDirCounter{0};
+        run->shotDir = project->getProjectInternalPath() / "logs" / ("run-shots-" + std::to_string(++shotDirCounter));
+        fs::remove_all(run->shotDir, ec);
+        fs::create_directories(run->shotDir, ec);
+        std::string times;
+        for (const PlayerShot& shot : run->shots) times += (times.empty() ? "" : ",") + std::to_string(shot.at);
+        controlArgs.insert(controlArgs.end(), {"--screenshot-at", times, "--screenshot-dir", run->shotDir.string()});
+    }
+    if (!run->actions.empty()) run->windowsBefore = listTopLevelWindows();
     {
         const fs::path logs = project->getProjectInternalPath() / "logs";
         static std::atomic<unsigned> counter{0};
@@ -2922,22 +3293,13 @@ void runBuildTool(const CallPtr& call) {
         }
         const double elapsed = secondsSince(run->started);
         if (!run->exited && !run->terminating) {
-            // look for the player's window (and raise it) as soon as it opens
-            if (!run->window && (!run->shots.empty() || !run->actions.empty()) && elapsed - run->lastWindowSearch >= 0.2) {
+            // the input's window (raised as soon as it opens): the timed screenshots need none
+            if (!run->window && !run->actions.empty() && elapsed - run->lastWindowSearch >= 0.2) {
                 run->lastWindowSearch = elapsed;
-                run->window = findPlayerWindow(run->pid, run->windowsBefore);
+                run->window = findPlayerWindow(run->pid, &run->windowsBefore);
                 if (run->window) run->windowFoundAt = elapsed;
             }
             runPlayerInput(*run, elapsed);
-            for (PlayerShot& shot : run->shots) {
-                if (shot.done || elapsed < shot.at) continue;
-                // a window raised a moment ago may not have drawn on top yet
-                if (run->window && elapsed < run->windowFoundAt + 0.3) break;
-                shot.done = true;
-                shot.capture = captureWindow(run->window, run->maxWidth);
-                shot.at = elapsed;
-                break;   // one per frame
-            }
         }
         if (run->exited) {
             // the rest of the output: wait for EOF briefly (a child of the player may hold the pipe)
@@ -2995,13 +3357,27 @@ void registerBuildTools(McpRegistry& registry) {
     using namespace schema;
 
     // Build And Run's Screenshot of this computer's player: run_build's window capture, on the main
-    // thread (Xlib's), asked for from the run's worker
-    platform::DeviceRuns::setHostCapture([](long pid, std::vector<uint8_t>& png, std::string& error) {
+    // thread (Xlib's), asked for from the run's worker; the windows as it starts, likewise
+    platform::DeviceRuns::HostCapture host;
+    host.windows = []() {
+        auto promise = std::make_shared<std::promise<std::vector<unsigned long>>>();
+        std::future<std::vector<unsigned long>> listed = promise->get_future();
+        getEditorHost().enqueueMainThreadTask([promise]() { promise->set_value(listTopLevelWindows()); });
+        // not listed in time: none (pid only), never an empty list, which would take any window
+        if (listed.wait_for(std::chrono::seconds(10)) != std::future_status::ready) return std::optional<std::vector<unsigned long>>();
+        return std::optional<std::vector<unsigned long>>(listed.get());
+    };
+    host.capture = [](long pid, const std::vector<unsigned long>* before, std::vector<uint8_t>& png, std::string& error) {
         auto promise = std::make_shared<std::promise<ScreenCapture>>();
         std::future<ScreenCapture> captured = promise->get_future();
-        getEditorHost().enqueueMainThreadTask([pid, promise]() {
-            const unsigned long window = findPlayerWindow(pid, {});
-            promise->set_value(window ? captureWindow(window, 4096) : ScreenCapture{});
+        std::optional<std::vector<unsigned long>> windows;
+        if (before) windows = *before;
+        getEditorHost().enqueueMainThreadTask([pid, windows, promise]() {
+            const unsigned long window = findPlayerWindow(pid, windows ? &*windows : nullptr);
+            ScreenCapture capture;
+            if (window) capture = captureWindow(window, 4096);
+            else capture.note = "no window of the player (headless, or not X11)";
+            promise->set_value(std::move(capture));
         });
         if (captured.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
             error = "the editor did not capture the player's window in time";
@@ -3009,24 +3385,26 @@ void registerBuildTools(McpRegistry& registry) {
         }
         ScreenCapture capture = captured.get();
         if (!capture.ok) {
-            error = capture.note.empty() ? "the player's window was not found (X11 only)" : capture.note;
+            error = capture.note;
             return false;
         }
         png = std::move(capture.png);
         return true;
-    });
+    };
+    platform::DeviceRuns::setHostCapture(std::move(host));
 
     {
         ToolDef tool;
         tool.name = "get_build_info";
         tool.title = "Get Build Info";
         tool.description =
-            "Build Settings state: toolchains (missing ones listed), graphics APIs and last "
-            "output dir per mode, jobs, scenes in build, shader count (include_shaders: keys for edit_build_shaders), "
-            "running job, last result (sizes: get_build_report). Call before build_project.";
+            "Build Settings before build_project: toolchains, scenes in build, shader count (include_shaders: keys "
+            "for edit_build_shaders), bundles, last result (sizes: get_build_report).";
         tool.inputSchema = object({
             {"include_shaders", withDefault(boolean(""), false)},
-            {"devices", withDefault(boolean(""), false)}
+            {"devices", withDefault(boolean(""), false)},
+            {"bundle", string("")},
+            {"files_from", integer("")}
         });
         tool.annotations.readOnly = true;
         tool.annotations.idempotent = true;
@@ -3045,7 +3423,8 @@ void registerBuildTools(McpRegistry& registry) {
         tool.inputSchema = object({
             {"report", string("last (default), a history id or a build-report.json path.")},
             {"compare_to", string("previous, a history id or a path.")},
-            {"referenced_by", array(Json{{"type", "string"}}, "Build or asset paths, at most 50.")}
+            {"referenced_by", array(Json{{"type", "string"}}, "Build or asset paths, at most 50.")},
+            {"play_loads", boolean("The last Play's loads of files builds leave out (no export needed).")}
         });
         tool.annotations.readOnly = true;
         tool.annotations.idempotent = true;
@@ -3064,25 +3443,26 @@ void registerBuildTools(McpRegistry& registry) {
         tool.description =
             "Build Settings > Build, as a job. player: a game per platform; desktop/web: this "
             "computer/web; source: a CMake project; omitted: get_build_info's default platform. profile: a Build Profile sets "
-            "platform, API, flavour, folder. run_device: Build And Run.";
+            "platform, API, flavour, folder. bundle: a name or all: .jbundle files. run_device: Build And Run.";
         tool.inputSchema = object({
             {"mode", stringEnum("", {"player", "desktop", "web", "source"})},
             {"output_dir", string("Absolute, outside project.")},
             {"overwrite", withDefault(boolean("source: into a non-empty dir."), false)},
             {"start_scene", sceneRef("Also set as start scene.")},
             {"allow_missing_assets", withDefault(boolean(""), false)},
-            {"graphics_api", string("opengl/vulkan/d3d11/metal-macos/opengles. Remembered.")},
+            {"graphics_api", string("opengl/vulkan/d3d11/metal-macos/opengles.")},
             {"platform", stringEnum("player/source.", {"windows", "macos", "linux", "android", "ios", "web"})},
             {"profile", string("")},
+            {"bundle", string("")},
             {"method", withDefault(stringEnum("", {"auto", "prebuilt", "compile"}), "auto")},
             {"development", withDefault(boolean(""), false)},
             {"android_format", stringEnum("Default: project.", {"aab", "apk-per-abi", "apk"})},
             {"ios_simulator", withDefault(boolean("Unsigned simulator .app."), false)},
             {"run_device", string("")},
             {"patch", boolean("")},
-            {"backends", array(stringItem, "source: opengl/opengles/d3d11/metal-macos/metal-ios/vulkan/all. Remembered.")},
+            {"backends", array(stringItem, "source: opengl/opengles/d3d11/metal-macos/metal-ios/vulkan/all.")},
             {"build_type", withDefault(stringEnum("", {"Release", "Debug", "RelWithDebInfo", "MinSizeRel"}), "Release")},
-            {"build_jobs", integer("0 = auto.")},
+            {"build_jobs", integer("")},
             {"shaders", object({
                 {"add", array(stringItem, "Keys.")},
                 {"exclude", array(stringItem, "")},
@@ -3144,29 +3524,31 @@ void registerBuildTools(McpRegistry& registry) {
         tool.title = "Run Build";
         tool.description =
             "Run the last build `seconds` here or on a device (get_build_info devices), screenshot it, stop it. input: "
-            "send_input events (Linux/X11); input_script: a .input.json, any desktop, headless.";
+            "send_input events (Linux/X11); input_script: a .input.json, any desktop, headless. bundles: into "
+            "data://bundles/.";
         tool.inputSchema = object({
             {"path", string("")},
             {"device", string("")},
             {"keep_running", withDefault(boolean(""), false)},
-            {"seconds", number("Default 5.", 0.5, 300)},
+            {"seconds", number("", 0.5, 300)},
             {"input", Json{{"type", "array"}, {"maxItems", 500}, {"items", anyObject("")}}},
             {"input_delay_seconds", withDefault(number("", 0, 120), 1)},
             {"input_script", string("")},
             {"resolutions", array(stringItem, "")},
             {"space", withDefault(stringEnum("", {"window", "normalized"}), "window")},
             {"gap_ms", withDefault(number("", 0, 10000), 50)},
-            {"screenshots_at", array(number(""), "Seconds since launch.")},
+            {"screenshots_at", array(number(""), "")},
             {"screenshot", boolean("")},
             {"screenshot_after_seconds", number("")},
             {"max_width", withDefault(integer("", 64, 4096), 1280)},
-            {"args", array(stringItem, "Player arguments.")},
+            {"args", array(stringItem, "")},
             {"headless", boolean("")},
             {"quit_after", integer("Frames.", 1, 1000000)},
             {"fixed_fps", number("", 1, 1000)},
             {"after_ready", boolean("")},
             {"screenshot_frame", integer("", 1, 1000000)},
-            {"log_lines", withDefault(integer("", 0, 2000), 80)}
+            {"log_lines", withDefault(integer("", 0, 2000), 80)},
+            {"bundles", array(stringItem, "")}
         });
         tool.annotations.openWorld = true;
         tool.handler = runBuildTool;
@@ -3258,19 +3640,15 @@ ScreenCapture captureWindow(unsigned long window, int maxWidth) {
             capture.note = "could not read the screen";
             return;
         }
-        int x = 0, y = 0, w = rootAttr.width, h = rootAttr.height;
-        Window found = 0;
         XWindowAttributes attr;
-        if (window && XGetWindowAttributes(display, window, &attr) && attr.map_state == IsViewable) {
-            Window child;
-            int ax = 0, ay = 0;
-            XTranslateCoordinates(display, window, root, 0, 0, &ax, &ay, &child);
-            x = ax;
-            y = ay;
-            w = attr.width;
-            h = attr.height;
-            found = window;
+        if (!window || !XGetWindowAttributes(display, window, &attr) || attr.map_state != IsViewable) {
+            capture.note = "the player's window is not shown";
+            return;
         }
+        Window child;
+        int x = 0, y = 0;
+        XTranslateCoordinates(display, window, root, 0, 0, &x, &y, &child);
+        int w = attr.width, h = attr.height;
         // clip to the screen (XGetImage of the root fails outside it)
         const int x0 = std::max(0, x), y0 = std::max(0, y);
         const int x1 = std::min(rootAttr.width, x + w), y1 = std::min(rootAttr.height, y + h);
@@ -3331,9 +3709,8 @@ ScreenCapture captureWindow(unsigned long window, int maxWidth) {
         capture.ok = true;
         capture.width = finalW;
         capture.height = finalH;
-        capture.note = found ? "the player window (" + std::to_string(w) + "x" + std::to_string(h) + " at " +
-                                   std::to_string(x0) + "," + std::to_string(y0) + ")"
-                             : "the whole screen (no player window was found: the player may not have opened one)";
+        capture.note = "the player window (" + std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(x0) + "," +
+                       std::to_string(y0) + ")";
     });
     if (xErrors && !capture.ok && capture.note.empty()) capture.note = "X error while capturing";
     XCloseDisplay(display);
@@ -3374,21 +3751,21 @@ Window findPidWindow(Display* display, Window parent, long pid, int depth) {
     return found;
 }
 
-unsigned long findPlayerWindow(long pid, const std::vector<unsigned long>& before) {
+unsigned long findPlayerWindow(long pid, const std::vector<unsigned long>* before) {
     Display* display = XOpenDisplay(nullptr);
     if (!display) return 0;
     Window found = 0;
     withXErrorsTrapped(display, [&]() {
         Window root = DefaultRootWindow(display);
         found = findPidWindow(display, root, pid, 0);
-        if (!found) {
+        if (!found && before) {
             // a player that does not set _NET_WM_PID: the topmost new window
             Window rootReturn, parentReturn;
             Window* children = nullptr;
             unsigned int count = 0;
             if (XQueryTree(display, root, &rootReturn, &parentReturn, &children, &count)) {
                 for (int i = static_cast<int>(count) - 1; i >= 0 && !found; i--) {
-                    if (std::find(before.begin(), before.end(), children[i]) != before.end()) continue;
+                    if (std::find(before->begin(), before->end(), children[i]) != before->end()) continue;
                     XWindowAttributes attr;
                     if (!XGetWindowAttributes(display, children[i], &attr)) continue;
                     if (attr.map_state != IsViewable || attr.width < 16 || attr.height < 16 || attr.c_class == InputOnly) continue;
@@ -3719,7 +4096,7 @@ std::vector<unsigned long> listTopLevelWindows() {
     return {};
 }
 
-unsigned long findPlayerWindow(long, const std::vector<unsigned long>&) {
+unsigned long findPlayerWindow(long, const std::vector<unsigned long>*) {
     return 0;
 }
 

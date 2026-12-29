@@ -6,6 +6,8 @@ checks what landed:
 - an earlier export left inside the project is left out of the next one, with W-EXPORT-FOLDER-SKIPPED;
   an output folder inside the project is refused by MCP and the CLI alike;
 - the saved shader keys of a deleted fork go at the next save (a split vert|frag fork keeps its own);
+- with Runtime Shader Compilation off, a build whose scripts can make objects drawn with variants it may
+  not carry warns W-SCRIPT-SHADER-VARIANTS (not when the scripts make nothing, nor with the setting on);
 - Stop puts the variants of the objects scripts made during Play, in scenes a load replaced too, in the
   warm-up list, never in a scene file;
 - a never-saved scene is cooked (game.json loads it), with W-SCENE-UNSAVED;
@@ -102,7 +104,9 @@ def saved_keys(path: Path) -> list[dict]:
     return yaml.safe_load(path.read_text()).get("shaderKeys") or []
 
 
-async def test_prepare(ed: Editor):
+async def test_failed_copy_fails_the_export(ed: Editor):
+    """A destination that exists as a folder where a file goes: the copy fails, and so does the
+    export, naming the file (before: success, the file missing from the game)"""
     await ed.call("create_entity", name="Box", type="cube")
     # named before its first save, so its file is scenes/Main.scene
     await ed.call("rename_scene", name="Main")
@@ -118,10 +122,6 @@ async def test_prepare(ed: Editor):
     await ed.call("write_file", path="inc/Util.h", content="#pragma once\n")
     ed.check((ed.project / "scenes" / "Main.scene").is_file(), f"the scene file: {sorted(p.name for p in ed.project.rglob('*.scene'))}")
 
-
-async def test_failed_copy_fails_the_export(ed: Editor):
-    """A destination that exists as a folder where a file goes: the copy fails, and so does the
-    export, naming the file (before: success, the file missing from the game)"""
     for rel in ("project/assets/ui/level.bin", "project/lua/Game.lua", "project/scripts/inc/Util.h", "project/main.cpp"):
         out = ed.scratch.root / ("blocked-" + rel.replace("/", "_"))
         (out / rel).mkdir(parents=True)
@@ -213,6 +213,44 @@ async def test_dead_fork_keys_dropped(ed: Editor):
     ed.check_eq(job["status"], "succeeded", f"{job.get('message')}")
 
 
+HUD = """local Hud = {}
+function Hud:init()
+  -- a UI Image no scene holds: its variant exists only once the game makes it
+  self.image = Image(self.scene)
+end
+return Hud
+"""
+
+
+async def test_script_made_variants_warn_without_runtime_shaders(ed: Editor):
+    """Runtime Shader Compilation off: a build whose scripts can make objects drawn with variants it
+    may not carry says so, with the three ways out (before: no word until the game logged "Missing
+    shader"). Scripts that make nothing, or the setting on, give no warning."""
+    code = "W-SCRIPT-SHADER-VARIANTS"
+    job = await source_export(ed, ed.scratch.root / "export-shaders-none")
+    ed.check_eq(job["status"], "succeeded", f"{job.get('message')}")
+    ed.check(code not in warning_codes(job), f"scripts that make nothing: no warning: {job['result'].get('warnings')}")
+
+    await ed.call("write_file", path="Hud.lua", content=HUD)
+    job = await source_export(ed, ed.scratch.root / "export-shaders-hud")
+    ed.check_eq(job["status"], "succeeded", f"{job.get('message')}")
+    found = [w for w in job["result"].get("warnings", []) if isinstance(w, dict) and w.get("code") == code]
+    ed.check_eq(len(found), 1, f"one {code} warning: {job['result'].get('warnings')}")
+    if found:
+        message = found[0].get("message", "")
+        for part in ("Hud.lua", "Runtime Shader Compilation", "Build Settings", "warm-up list"):
+            ed.check_in(part, message, f"the warning names {part}")
+    ed.check_in("graphics.runtime_shaders", job.get("next", ""), "next names the setting")
+
+    await ed.call("set_project_settings", values={"graphics.runtime_shaders": True})
+    job = await source_export(ed, ed.scratch.root / "export-shaders-on")
+    await ed.call("set_project_settings", values={"graphics.runtime_shaders": False})
+    ed.check_eq(job["status"], "succeeded", f"{job.get('message')}")
+    ed.check(code not in warning_codes(job), f"the setting on: no warning: {job['result'].get('warnings')}")
+    (ed.project / "Hud.lua").unlink()
+    await ed.call("sync_files")
+
+
 async def test_play_created_objects_record_variants(ed: Editor):
     """Stop puts the variants of what scripts made in the warm-up list (ShaderWarmup.json), never in
     a scene file (S98 REQ-27): the played scene's (collected when a load replaced it) and the loaded
@@ -245,8 +283,7 @@ async def test_play_created_objects_record_variants(ed: Editor):
     for _ in range(100):
         if found("PBR_CLEARCOAT") and found("PBR_SHEEN"):
             break
-        await ed.call("editor_status")
-        await asyncio.sleep(0.1)
+        await ed.call("wait", frames=2)
 
     ed.check(found("PBR_CLEARCOAT"), f"the played scene's clearcoat sphere's variant is listed: {customs()}")
     ed.check(found("PBR_SHEEN"), f"the loaded scene's sheen sphere's variant is listed: {customs()}")
@@ -254,7 +291,7 @@ async def test_play_created_objects_record_variants(ed: Editor):
 
 
 async def test_never_saved_scene_ships(ed: Editor):
-    created = await ed.call("create_scene", name="Draft")
+    created = await ed.call("create_scene", name="Draft", in_build=True)
     draft_id = created["scene"]["id"]
     out = ed.scratch.root / "export-unsaved"
     job = await source_export(ed, out)
@@ -365,8 +402,10 @@ def noise_png(width: int, height: int, seed: int) -> bytes:
 
 
 PROCMAT = """{
-  "formatVersion": 1, "kind": "procedural_material", "kindVersion": 1, "nextId": 2,
-  "nodes": [{"id": "n1", "type": "perlin", "position": [0, 0]}], "guid": "fedcba9876543210fedcba9876543210"
+  "formatVersion": 1, "kind": "procedural_material", "kindVersion": 1, "nextId": 4,
+  "nodes": [{"id": "n1", "type": "perlin", "position": [0, 0]}, {"id": "n2", "type": "material_output", "position": [300, 0]}],
+  "edges": [{"id": "e3", "from": {"node": "n1", "port": "output"}, "to": {"node": "n2", "port": "base_color"}}],
+  "guid": "fedcba9876543210fedcba9876543210"
 }
 """
 
@@ -419,10 +458,10 @@ async def test_build_report_left_out(ed: Editor):
 
 async def test_build_report_referenced_by(ed: Editor):
     """AC4: why a texture and a material ship (their chains back to project.yaml), and an orphan unreferenced with the note;
-    get_build_report is in the shipping group: hidden in a new session, listed once tool_groups enables it"""
-    ed.check("get_build_report" not in {t.name for t in await ed.tools(groups=None)}, "hidden in a new session")
+    get_build_report is hidden until the session enables shipping"""
+    ed.check("get_build_report" not in {t.name for t in await ed.tools(groups=None)}, "hidden before enabling shipping")
     await ed.call("tool_groups", enable=["shipping"])
-    ed.check("get_build_report" in {t.name for t in await ed.tools()}, "listed once shipping is enabled")
+    ed.check("get_build_report" in {t.name for t in await ed.tools(groups=None)}, "listed once shipping is enabled")
     r = await ed.call_raw("get_build_report", {"referenced_by": ["textures/wall.png", "textures/orphan.png"]})
     ed.check(not r.is_error, r.text)
     items = {item["asset"]: item for item in r.structured["referenced_by"]}
@@ -568,10 +607,11 @@ async def test_a_map_the_editor_just_wrote_is_not_missing():
     """A terrain heightmap set_terrain_maps has just written is on disk before any file watcher walk lists it:
     an export right after takes it as it is, not as a reference to a missing asset (T5's foliage export hit this)"""
     async with Editor(create=True, name="Fresh Map") as ed:
-        sid = (await ed.call("create_scene", name="Land", type="3d", path="scenes/Land"))["scene"]["id"]
+        sid = (await ed.call("create_scene", name="Land", type="3d", path="scenes/Land", in_build=True))["scene"]["id"]
         terrain = (await ed.call("create_entity", scene=sid, name="Land", type="terrain"))["entity_id"]
         await ed.call("set_terrain_maps", scene=sid, entity=terrain, heightmap={"generate": "fractal_noise", "resolution": 129, "seed": 3})
         await ed.call("save_scene", scene=sid)
         r = await ed.call_raw("build_project", {"mode": "source", "output_dir": str(ed.scratch.root / "fresh-map"), "platform": "linux",
                                                 "backends": ["opengl"], "timeout_seconds": 900})
-        ed.check(not r.is_error, f"the export takes the map just written: {r.text[:1500]}")
+        ed.check(not r.is_error and (r.structured or {}).get("status") == "succeeded",
+                 f"the export takes the map just written: {r.text[:1500]}")

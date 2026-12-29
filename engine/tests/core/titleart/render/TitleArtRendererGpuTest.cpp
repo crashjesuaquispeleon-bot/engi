@@ -5,8 +5,9 @@
 // R18a, R42-R44, R49; AC14, AC15, AC18-AC20, AC32, AC42): a job's members, time slicing equal to
 // a one-shot render, determinism across fresh ids, the cache cascade's pass counts with every
 // cached result equal to a fresh one, regions of interest and peak target memory, device loss,
-// render variants (overrides, kept splits, glyph cells), an idle renderer holding nothing, what
-// may move a cached node, a following generator's layer and an isolated layer's group.
+// render variants (overrides, kept splits, glyph cells), an idle renderer holding nothing, a live
+// job holding none of its evicted results, what may move a cached node, a following generator's
+// layer and an isolated layer's group.
 // The layers' text and geometry come from the tests' analytic provider (TitleRenderTestSupport.h).
 
 #include "TitleRenderTestEffects.h"
@@ -17,7 +18,10 @@
 #include "titleart/render/TitlePrograms.h"
 #include "support/AllocationCounter.h"
 
+#include <gtest/gtest-spi.h>
+
 #include <chrono>
+#include <limits>
 #include <set>
 
 namespace TitleArtRendererGpuTest_cpp {
@@ -143,8 +147,7 @@ TEST_F(TitleArtRendererGpu, JobMembers) {
     }
     // progress rises monotonically to 1; every GPU step has a cost
     float last = 0.0f;
-    const auto start = std::chrono::steady_clock::now();
-    while (!job->done() && std::chrono::steady_clock::now() - start < std::chrono::minutes(3)) {
+    while (!job->done()) {
         SystemRender::updateGpuCreation();
         RuntimeShaderCompiler::beginFrame();
         if (!job->waiting()) {
@@ -196,6 +199,46 @@ TEST_F(TitleArtRendererGpu, SlicedEqualsOneShot) {
     ASSERT_TRUE(runJob(*undone, {0, 1}));
     Pixels sliced = readImage(undone->image());
     EXPECT_TRUE(identical(oneShot, sliced));
+}
+
+TEST_F(TitleArtRendererGpu, AFallbackJobKeepsItsFormatsWhenAPreviewStarts) {
+    Json layer = shapeLayer("00000001", "rect", 48, solidFace("#ffcc44"));
+    layer["effects"] = Json::array({effect("00000002", "outer_glow", {{"size", 8}}),
+                                     effect("00000003", "light_glow", {{"radius", 32}, {"intensity", 2}})});
+    const auto doc = makeDoc({{"canvas", canvas(160, 96)}, {"layers", Json::array({layer})}});
+    RenderRequest fallback = titleArtRendererRequestOf(doc);
+    fallback.testFlags = TITLE_ART_TEST_NO_FLOAT_TARGETS | TITLE_ART_TEST_NO_R16F | TITLE_ART_TEST_NO_RGBA32F;
+    auto reference = makeRenderer();
+    const Pixels alone = render(*reference, fallback);
+
+    // A thumbnail can start between planning the RGBA8 check and running its glow passes.
+    auto shared = makeRenderer();
+    auto check = shared->begin(fallback);
+    auto preview = shared->begin(titleArtRendererRequestOf(doc));
+    ASSERT_TRUE(preview);
+    ASSERT_TRUE(check);
+    ASSERT_TRUE(runJob(*check));
+    EXPECT_TRUE(identical(alone, readImage(check->image())));
+}
+
+// The pools cleared under a live renderer (Engine::clearPools: its shaders destroyed): its programs are
+// made again, as every other holder of a pooled shader does (VfxInstanceGpu's Realtime lettering, after a
+// pool test in the same process: "the title art program ELEMENT could not draw")
+TEST_F(TitleArtRendererGpu, DrawsAgainAfterThePoolsAreCleared) {
+    auto renderer = makeRenderer();
+    const auto square = [](const char* color) {
+        return makeDoc({{"canvas", canvas(256, 128)}, {"layers", Json::array({shapeLayer("00000001", "rect", 64, solidFace(color))})}});
+    };
+    Pixels red = render(*renderer, titleArtRendererRequestOf(square("#ff0000")));
+    ASSERT_EQ(red.width, 256);
+    ShaderPool::clear();
+    // another colour: not the render cache's
+    Pixels blue = render(*renderer, titleArtRendererRequestOf(square("#0000ff")));
+    ASSERT_EQ(blue.width, 256);
+    const uint8_t* centre = &blue.bytes[((size_t)64 * 256 + 128) * 4];
+    EXPECT_EQ(centre[0], 0);
+    EXPECT_EQ(centre[2], 255);
+    EXPECT_EQ(centre[3], 255);
 }
 
 TEST_F(TitleArtRendererGpu, RenderTwiceFreshIds) {
@@ -294,7 +337,13 @@ TEST_F(TitleArtRendererGpu, DeviceLoss) {
         job->step({0, 1});
         SystemRender::commit();
     }
+    ASSERT_FALSE(job->done());
+    ASSERT_FALSE(job->failed());
     renderer->simulateDeviceLossForTesting();
+    // A cached program may still need an asynchronous read. The lost job must
+    // report the loss on its next step even before the next creation update.
+    EXPECT_FALSE(job->step({}));
+    EXPECT_TRUE(job->failed());
     EXPECT_FALSE(runJob(*job, {}, 200));
     EXPECT_NE(job->error().find("device_lost"), std::string::npos) << job->error();
     EXPECT_EQ(renderer->cacheEntries(), 0u);
@@ -403,6 +452,40 @@ TEST_F(TitleArtRendererGpu, IdleIsFree) {
     EXPECT_EQ(renderer->poolStats().bytesIdle, 0u);
     EXPECT_EQ(renderer->poolStats().targets, 0u);
     EXPECT_EQ(renderer->cacheEntries(), 0u);
+}
+
+TEST_F(TitleArtRendererGpu, TrimIfIdleWaitsForALiveJob) {
+    // R49 through the owner's idle clock: nothing is freed under a live job (its 3D steps read what
+    // the renderer keeps), everything once none is
+    auto renderer = makeRenderer();
+    std::unique_ptr<TitleRenderJob> job = renderer->begin(titleArtRendererRequestOf(classicDoc(320, 180)));
+    ASSERT_TRUE(job);
+    EXPECT_EQ(renderer->rendersBegun(), 1u);
+    EXPECT_FALSE(renderer->trimIfIdle()) << "a job is alive";
+    ASSERT_TRUE(runJob(*job));
+    job.reset();
+    EXPECT_TRUE(renderer->trimIfIdle());
+    EXPECT_EQ(renderer->poolStats().targets, 0u);
+    EXPECT_EQ(renderer->cacheEntries(), 0u);
+    EXPECT_EQ(renderer->keptGpuBytes(), 0u);
+}
+
+TEST_F(TitleArtRendererGpu, ALiveJobHoldsNoResultTheCacheEvicted) {
+    // a job alive through other renders (a preview stepped a few ms a frame) kept every result it
+    // had handed to the node cache lent after the cache evicted it, so the pool filled up under
+    // the renders beside it (#1390): only its image may stay lent
+    RendererLimits limits;
+    limits.nodeCacheBytes = 1;      // the cache keeps its newest entry only
+    auto renderer = std::make_unique<TitleArtRenderer>(limits);
+    renderer->setContentProvider(std::make_shared<TestContent>());
+    std::unique_ptr<TitleRenderJob> job = renderer->begin(titleArtRendererRequestOf(classicDoc(640, 360)));
+    ASSERT_TRUE(job);
+    ASSERT_TRUE(runJob(*job));
+    ASSERT_TRUE(job->image().target);
+    const size_t image = targetBytes(job->image().target.key());
+    const size_t whileAlive = renderer->poolStats().bytesLive;
+    job.reset();
+    EXPECT_EQ(whileAlive - renderer->poolStats().bytesLive, image) << "lent while the job was alive: " << whileAlive << " bytes";
 }
 
 TEST_F(TitleArtRendererGpu, ClassicFixtureBudget) {
@@ -554,6 +637,71 @@ TEST_F(TitleArtRendererGpu, IsolationKeysTheGroupNode) {
         render(*renderer, alone);
         EXPECT_TRUE(identical(render(*renderer, whole), expectWhole)) << "the whole group after an isolated child draws that child alone";
     }
+}
+
+namespace {
+
+    // a step that never becomes ready (a program that never builds)
+    TitleStepList titleArtRendererStuckSteps() {
+        TitleStepList list;
+        TitleRenderStep step;
+        step.kind = StepKind::Gpu;
+        step.label = "stuck pass";
+        step.scissor = {0, 0, 8, 8};
+        step.ready = [] { return false; };
+        step.run = [](const TitleRectI&, std::string&) { return true; };
+        list.add(std::move(step));
+        return list;
+    }
+
+    // the scheduler's view of that job
+    class TitleArtRendererStuckJob : public TitleJob {
+    public:
+        bool step(const StepBudget& budget, StepReport* report) override { return job.step(budget, report); }
+        bool done() const override { return job.done(); }
+        bool failed() const override { return job.failed(); }
+        bool waiting() const override { return job.waiting(); }
+        float progress() const override { return job.progress(); }
+        uint32_t nextStepCostUs() const override { return job.nextStepCostUs(); }
+        void splitOversizedSteps(uint32_t) override {}
+        uint32_t passesDone() const override { return job.passesDone(); }
+        uint32_t passesTotal() const override { return job.passesTotal(); }
+        const std::string& error() const override { return job.error(); }
+        bool allocationFailure() const override { return false; }
+        bool floatTargetFailure() const override { return false; }
+        const char* pathName() const override { return "rgba8"; }
+        TitleDisplayImage takeImage() override { return TitleDisplayImage(); }
+        std::vector<ShaderKey> shaderKeys() const override { return {}; }
+
+    private:
+        TitleRenderJob job{titleArtRendererStuckSteps()};
+    };
+
+}
+
+// Issue #1316: a title wait that never ends spun until CI cancelled the job, naming no test. The
+// helpers' hang guard (seconds here, minutes by default) fails it with what it waited on.
+TEST_F(TitleArtRendererGpu, AJobStuckOnAStepFailsNamingIt) {
+    TitleRenderJob job(titleArtRendererStuckSteps());
+    const ::testing::AssertionResult ran = runJob(job, {}, std::numeric_limits<int>::max(), 0.2);
+    ASSERT_FALSE(ran);
+    EXPECT_NE(std::string(ran.message()).find("ran no step for 0.2 s"), std::string::npos) << ran.message();
+    EXPECT_NE(std::string(ran.message()).find("step 'stuck pass' is not ready"), std::string::npos) << ran.message();
+    EXPECT_NE(std::string(ran.message()).find("pipelines being created"), std::string::npos) << ran.message();
+}
+
+TEST_F(TitleArtRendererGpu, ALiveTitleStuckOnAStepFailsNamingItsStatus) {
+    TitleArtLive live("assets/titles/stuck.titleart", TitleArtRenderMode::REALTIME, std::make_shared<const TitleArtDoc>(), 0x5175u);
+    TitleArtLiveState state;
+    state.label = "stuck";
+    state.visible = true;
+    live.setState(state, 1, {});
+    const TitleJobFactory factory = [](const TitleJobSpec&) -> std::unique_ptr<TitleJob> { return std::make_unique<TitleArtRendererStuckJob>(); };
+    int frames = 0;
+    EXPECT_NONFATAL_FAILURE(frames = runLiveFrames(live, factory, TITLE_UNLIMITED_BUDGET_US, std::numeric_limits<int>::max(), 0.2),
+                            "the title ran no step for 0.2 s");
+    EXPECT_GT(frames, 0);
+    EXPECT_TRUE(live.hasWork()) << "the guard stopped a title that still waits";
 }
 
 }  // namespace TitleArtRendererGpuTest_cpp

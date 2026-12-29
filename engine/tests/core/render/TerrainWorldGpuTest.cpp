@@ -25,10 +25,12 @@
 #include "Readback.h"
 #include "TempDir.h"
 
+#include "stb_image_write.h"
+
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -63,14 +65,17 @@ namespace {
     constexpr WorldColour WORLD_TILE_GREEN = {0.35f, 0.6f, 0.3f, 1.0f};
 
     // A cooked world (world.bin, overview.jtile, tiles), as an export writes it; raw sections. colour is
-    // the tiles' macro colour, which the overview draws with
-    void writeWorld(const std::filesystem::path& folder, int low, int high, bool density = false, const WorldColour& colour = WORLD_TILE_GREEN) {
+    // the tiles' macro colour, which the overview draws with. painted: each tile's low X half is the first
+    // layer's, the other half the second's
+    void writeWorld(const std::filesystem::path& folder, int low, int high, bool density = false, const WorldColour& colour = WORLD_TILE_GREEN,
+                    bool painted = false) {
         WorldManifest manifest;
         manifest.guid = "7d3a1b2c4e5f60718293a4b5c6d7e8f9";
         manifest.lattice.tileQuads = TILE_QUADS;
         manifest.lattice.spacing = 1.0f;
         manifest.maps.maxHeight = TERRAIN_WORLD_MAX_HEIGHT;
         manifest.maps.densityMaps = density ? 1 : 0;
+        manifest.maps.blendMaps = painted ? 1 : 0;
         WorldOverview overview;
         initOverview(overview, manifest.lattice, TileCoord(low, low), TileCoord(high, high), 0);
         for (int z = low; z <= high; z++) {
@@ -84,6 +89,18 @@ namespace {
                     // T4 R27: a detail layer full everywhere
                     tile.density.resize(1);
                     tile.density[0].allocate(manifest.lattice.densitySide(), 1, 8, 255);
+                }
+                if (painted) {
+                    const int side = manifest.lattice.blendSide();
+                    tile.blend.resize(1);
+                    tile.blend[0].allocate(side, 4, 8, 0);
+                    for (int j = 0; j < side; j++) {
+                        for (int i = 0; i < side; i++) {
+                            uint8_t* texel = tile.blend[0].texel(i, j);
+                            texel[i < side / 2 ? 0 : 1] = 255;
+                            texel[3] = 255;
+                        }
+                    }
                 }
                 buildDerived(tile, manifest.lattice, colour, 0);
                 std::vector<uint8_t> bytes;
@@ -127,8 +144,8 @@ namespace {
             Engine::removeScene(&scene);
         }
 
-        void makeWorld(int low, int high, int poolSize, bool density = false, const WorldColour& colour = WORLD_TILE_GREEN) {
-            writeWorld(files.path() / "Island.terrainworld", low, high, density, colour);
+        void makeWorld(int low, int high, int poolSize, bool density = false, const WorldColour& colour = WORLD_TILE_GREEN, bool painted = false) {
+            writeWorld(files.path() / "Island.terrainworld", low, high, density, colour, painted);
             terrain = std::make_unique<Terrain>(&scene);
             terrain->setColor(0.35f, 0.6f, 0.3f);
             TerrainWorldComponent world;
@@ -188,10 +205,13 @@ namespace {
 TEST_F(TerrainWorldGpu, OverviewFirstFrame) {
     makeWorld(-3, 2, 0);
     lookDown(0.0f, 0.0f, 120.0f);
+    // A pool size of zero selects the platform default. Freeze before the first
+    // pump so that resident pages cannot hide a missing overview (R10).
+    TerrainWorldRuntime* world = scene.getSystem<TerrainWorldSystem>()->ensureRuntime(terrain->getEntity());
+    ASSERT_NE(world, nullptr);
+    world->setFrozen(true);
     ASSERT_TRUE(settle(false));
-    // R10: before any page is up, the overview covers every present tile
-    runtime()->setFrozen(true);
-    jasperengine::test::GpuEnvironment::drawFrames(3);
+    ASSERT_EQ(runtime()->tiles().stats().residentPages, 0);
     EXPECT_EQ(magentaPixels(), 0);
     EXPECT_TRUE(runtime()->isReady());
 }
@@ -228,6 +248,41 @@ TEST_F(TerrainWorldGpu, CastsShadowsAsAStaticCaster) {
     ASSERT_TRUE(settle(true));
     EXPECT_EQ(magentaPixels(), 0);
     EXPECT_GT(runtime()->stats().draws[0][1], 0) << "the shadow passes drew the world";
+}
+
+TEST_F(TerrainWorldGpu, PaintedTilesShowEachLayerWhereItIsPainted) {
+    // plain colour layers and no base texture, so the mesh has no UV set: the fragment stage's terrain
+    // coordinates were then never written (#1620), and every pixel read one texel of its tile's blend map
+    makeWorld(-1, 1, 0, false, WORLD_TILE_GREEN, true);
+    const uint8_t colours[2][3] = {{220, 30, 30}, {30, 30, 220}};
+    for (int l = 0; l < 2; l++) {
+        std::vector<uint8_t> texels(static_cast<size_t>(8) * 8 * 4, 255);
+        for (size_t i = 0; i < texels.size(); i += 4) std::copy_n(colours[l], 3, &texels[i]);
+        const std::string path = (files.path() / ("layer" + std::to_string(l) + ".png")).generic_string();
+        ASSERT_TRUE(stbi_write_png(path.c_str(), 8, 8, 4, texels.data(), 8 * 4));
+        terrain->setTextureLayer(l, path);
+    }
+    // over the middle of tile (0, 0), its paint's border down the middle of the frame, and only that tile in it
+    lookDown(TILE_QUADS * 0.5f, TILE_QUADS * 0.5f, 40.0f);
+    ASSERT_TRUE(settle(true));
+    const std::vector<uint8_t> frame = pixels();
+    ASSERT_EQ(frame.size(), static_cast<size_t>(FRAME_WIDTH) * FRAME_HEIGHT * 4);
+    // the share of a band of columns round the frame's middle row where the layer's channel leads
+    const auto share = [&frame](int columnFrom, int columnTo, int channel) {
+        int leads = 0, count = 0;
+        for (int y = FRAME_HEIGHT / 2 - 20; y < FRAME_HEIGHT / 2 + 20; y++) {
+            for (int x = columnFrom; x < columnTo; x++) {
+                const uint8_t* at = &frame[(static_cast<size_t>(y) * FRAME_WIDTH + x) * 4];
+                leads += at[channel] > at[2 - channel] + 20 ? 1 : 0;
+                count++;
+            }
+        }
+        return static_cast<double>(leads) / count;
+    };
+    const int middle = FRAME_WIDTH / 2;
+    EXPECT_GT(share(middle - 60, middle - 20, 0), 0.99) << "the red layer, left of the border";
+    EXPECT_GT(share(middle + 20, middle + 60, 2), 0.99) << "the blue layer, right of it";
+    EXPECT_EQ(magentaPixels(), 0);
 }
 
 TEST_F(TerrainWorldGpu, FoliageDrawsOnResidentTiles) {
@@ -284,7 +339,6 @@ TEST_F(TerrainWorldGpu, DrawsPagesUploadedWithNoPumpBetweenFrames) {
     struct Release {
         ~Release() { TerrainWorldSystem::setPumpHeldForTesting(false); }
     } release;
-    TerrainWorldSystem::setPumpHeldForTesting(true);
     // one page, and a red overview so that the tiles it draws show apart from the pages
     makeWorld(-1, 0, 1, false, WorldColour{0.9f, 0.1f, 0.1f, 1.0f});
     lookDown(0.0f, 0.0f, 70.0f);
@@ -303,15 +357,9 @@ TEST_F(TerrainWorldGpu, DrawsPagesUploadedWithNoPumpBetweenFrames) {
         return stats.queue == 0 && stats.inFlight == 0 && stats.states[static_cast<int>(TileState::Resident)] == 1 &&
                stats.states[static_cast<int>(TileState::CpuReady)] > 0;
     };
-    // a pump before every frame until the page is up and the other tiles wait in memory (variants
-    // compiled off the render thread get a minute)
-    const auto start = std::chrono::steady_clock::now();
-    bool settled = false;
-    for (int i = 0; !settled && (i < 900 || std::chrono::steady_clock::now() - start < std::chrono::seconds(60)); i++) {
-        frame(true);
-        settled = onePage();
-    }
-    ASSERT_TRUE(settled) << "one page never came up with the rest in memory";
+    // Let the world stream until one page is resident and the rest wait in memory.
+    ASSERT_TRUE(jasperengine::test::GpuEnvironment::runFrames(onePage, 900)) << "one page never came up with the rest in memory";
+    TerrainWorldSystem::setPumpHeldForTesting(true);
     for (int i = 0; i < 3; i++) frame(true);
     const std::vector<uint8_t> before = pixels();
 

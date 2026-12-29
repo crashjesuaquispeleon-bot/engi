@@ -4,14 +4,28 @@
 #include "ModelAudit.h"
 
 #include "Project.h"
+#include "Scene.h"
+#include "animation/AnimationClipIO.h"
+#include "animation/AnimatorAssetIO.h"
+#include "component/ModelComponent.h"
+#include "math/Matrix4.h"
+#include "math/Quaternion.h"
+#include "math/Vector3.h"
+#include "model/ModelCooker.h"
+#include "subsystem/MeshSystem.h"
 #include "util/FbxImporter.h"
 #include "util/FileUtils.h"
+#include "project/ProjectModels.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
+#include <set>
 
 using namespace jasperengine;
 using namespace jasperengine::editor;
@@ -82,6 +96,7 @@ int ModelAuditRow::lodLevels() const{
 }
 
 std::string ModelAuditRow::status() const{
+    if (obj) return "source";
     if (!hasState) return "not cooked";
     if (state.status == ModelCookStatus::Cooked) return state.stale ? "cooking" : "cooked";
     if (state.status == ModelCookStatus::Queued || state.status == ModelCookStatus::Cooking) return "cooking";
@@ -89,13 +104,26 @@ std::string ModelAuditRow::status() const{
     return "not cooked";
 }
 
-ModelAuditRow ModelAudit::row(Project& project, const std::string& assetPath, ModelFamily family){
+ModelAuditRow ModelAudit::row(Project& project, const std::string& assetPath, ModelFamily family, const ModelCookState* cooked,
+                              ModelCookCache* cache){
+    ModelCookQueue& queue = ModelCookQueue::get();
+    const bool editorQueue = queue.getProject() == &project;
+    if (!cache && editorQueue)
+        cache = &queue.getCache();
     ModelAuditRow row;
     row.assetPath = assetPath;
     row.family = family;
     const fs::path absolute = (project.getAssetsPath() / FileUtils::pathFromUtf8(assetPath)).lexically_normal();
     row.projectPath = project.normalizeToProjectRelative(absolute).generic_string();
-    const fs::path read = FbxImporter::isFbxFile(absolute) ? project.getImportedModelPath(absolute) : absolute;
+    row.obj = isObjModel(assetPath);
+    if (row.obj){
+        // read from the file alone: no settings, no cook state, no load findings to show
+        row.headerRead = readObjHeader(absolute, row.header, row.headerError, cache);
+        row.usage = ModelUsageIndex::get().usageOf(assetPath);
+        row.issues = issues(row);
+        return row;
+    }
+    const fs::path read = FbxImporter::isFbxFile(absolute) ? project.models().getImportedModelPath(absolute) : absolute;
     row.headerRead = readModelHeader(read, row.header, row.headerError);
     if (read != absolute)
         row.importWarnings = FbxImporter::getImportWarnings(read);
@@ -103,14 +131,19 @@ ModelAuditRow ModelAudit::row(Project& project, const std::string& assetPath, Mo
     row.storedRead = modelSettingsOf(project, assetPath, row.stored, &error);
     if (!row.storedRead)
         row.headerError = "its import settings cannot be read: " + error;
-    row.resolved = row.stored.resolve(family, project.getModelSettings());
-    row.materialCreationMode = row.stored.materialCreationMode.value_or(project.getModelSettings().materialCreationMode);
-    ModelCookQueue& queue = ModelCookQueue::get();
-    row.hasState = queue.getProject() == &project && queue.getState(assetPath, family, row.state);
+    row.resolved = row.stored.resolve(family, project.models().getModelSettings());
+    row.materialCreationMode = row.stored.materialCreationMode.value_or(project.models().getModelSettings().materialCreationMode);
+    row.collapseSingleRoot = row.stored.collapseSingleRoot.value_or(project.models().getModelSettings().collapseSingleRoot);
+    if (cooked){
+        row.hasState = true;
+        row.state = *cooked;
+    }else{
+        row.hasState = editorQueue && queue.getState(assetPath, family, row.state);
+    }
     ModelUsageIndex& usage = ModelUsageIndex::get();
     row.usage = usage.usageOf(assetPath);
     const bool baked = row.hasState && row.state.status == ModelCookStatus::Cooked && row.state.record.lodPrimitives > 0;
-    row.readWrite = usage.decideReadWrite(assetPath, row.resolved.readWrite, project.getModelSettings().scriptMeshData, row.header.skinned, baked);
+    row.readWrite = usage.decideReadWrite(assetPath, row.resolved.readWrite, project.models().getModelSettings().scriptMeshData, row.header.skinned, baked);
     if (row.hasState && (row.state.status == ModelCookStatus::Cooked || row.state.status == ModelCookStatus::Failed))
         row.diagnostics = row.state.record.diagnostics;
     // the last load's, unless the cook's record has the finding: their messages name the file by
@@ -127,6 +160,61 @@ ModelAuditRow ModelAudit::row(Project& project, const std::string& assetPath, Mo
     return row;
 }
 
+ModelCheckRun ModelAudit::check(Project& project, std::vector<std::string> assetPaths, ModelFamily family,
+                                const std::function<void(const std::string&)>& say){
+    ModelCheckRun run;
+    ModelCookCache cache;
+    cache.open(project.getProjectInternalPath() / "cache" / "models" / "v1", (uint64_t)std::max(project.models().getModelSettings().cacheSizeMB, 64) << 20);
+    ModelUsageIndex::get().refresh(project);
+    if (assetPaths.empty())
+        assetPaths = projectModelSources(project, true);
+    std::vector<ModelBatchItem> items;
+    std::map<std::string, ModelCookState> states;
+    int missing = 0;
+    for (const std::string& path : assetPaths){
+        if (!isModelSource(path))
+            continue;
+        ModelBatchItem item;
+        item.assetPath = path;
+        item.family = family;
+        std::string error, key;
+        if (!gatherModelCookRequest(project, path, family, nullptr, item.request, error)){
+            states[path].status = ModelCookStatus::Failed;
+            states[path].error = error;
+            continue;
+        }
+        if (!ModelCooker::planKey(cache, item.request, key, error) || !cache.has(key))
+            missing++;
+        items.push_back(std::move(item));
+    }
+    if (missing > 0 && say)
+        say(std::to_string(missing) + " of " + std::to_string(items.size()) + " model(s) are not in the cook cache: cooking them (later runs read them)");
+    int cookedNow = 0;
+    ModelBatchCook::run(cache, items, 0, [&](int, int, const std::string& path){
+        for (const ModelBatchItem& item : items)
+            if (item.assetPath == path && item.result.ok && !item.result.cacheHit && say)
+                say("cooked " + project.normalizeToProjectRelative(project.getAssetsPath() / FileUtils::pathFromUtf8(path)).generic_string() + " (" +
+                    std::to_string(++cookedNow) + " of " + std::to_string(missing) + ")");
+    }, nullptr);
+    for (const ModelBatchItem& item : items){
+        ModelCookState& state = states[item.assetPath];
+        state.status = item.result.ok ? ModelCookStatus::Cooked : ModelCookStatus::Failed;
+        state.error = item.result.error;
+        state.key = item.result.key;
+        state.cacheHit = item.result.cacheHit;
+        state.resolved = item.request.settings;
+        state.record = item.result.record;
+        if (item.result.ok && item.result.cacheHit) run.cached++;
+        else if (item.result.ok) run.cooked++;
+    }
+    for (const std::string& path : assetPaths){
+        auto state = states.find(path);
+        run.rows.push_back(row(project, path, family, state == states.end() ? nullptr : &state->second, &cache));
+    }
+    cache.saveSources();
+    return run;
+}
+
 std::vector<ModelIssue> ModelAudit::issues(const ModelAuditRow& row){
     std::vector<ModelIssue> out;
     auto add = [&](const char* code, const char* severity, std::string message){
@@ -140,8 +228,39 @@ std::vector<ModelIssue> ModelAudit::issues(const ModelAuditRow& row){
     const std::string name = fs::path(row.assetPath).filename().generic_string();
     if (!row.headerRead && !row.headerError.empty()){
         ModelIssue* issue = add("model-unreadable", "error", name + ": " + row.headerError);
-        issue->fix = ModelIssue::Fix::OpenImporter;
-        issue->fixLabel = "Open the importer";
+        // an OBJ has no importer: its file is the fix
+        if (!row.obj){
+            issue->fix = ModelIssue::Fix::OpenImporter;
+            issue->fixLabel = "Open the importer";
+        }
+    }
+    auto listed = [](const std::vector<std::string>& lines){
+        std::string text;
+        for (size_t i = 0; i < lines.size() && i < 3; i++)
+            text += (i ? "; " : "") + lines[i];
+        if (lines.size() > 3)
+            text += "; and " + std::to_string(lines.size() - 3) + " more";
+        return text;
+    };
+    // the surface checks of the source (a line a mesh): a hole in a closed shape is a warning (a
+    // missing face shows through; fails nothing), any other open mesh information, as planes,
+    // cards, leaves and open bases are open by design (MeshSurfaceStats::holed: one rule for
+    // every format)
+    auto openEdges = [&](const std::vector<std::string>& open, const std::vector<std::string>& holed){
+        if (!holed.empty())
+            add("mesh-open-edges", "warning", name + " has holes in a closed shape (" + listed(holed) +
+                "): the faces missing there show through");
+        std::vector<std::string> sheets;
+        for (const std::string& line : open)
+            if (std::find(holed.begin(), holed.end(), line) == holed.end())
+                sheets.push_back(line);
+        if (!sheets.empty())
+            add("mesh-open-edges", "info", name + " has open edges (" + listed(sheets) +
+                "): an edge of one triangle, so a closed shape shows a hole there; planes, cards, leaves and open bases are open by design");
+    };
+    if (row.obj){
+        openEdges(row.header.openMeshes, row.header.holedMeshes);
+        return out;
     }
     // the loader's findings (R5): an error fails export, a warning is shown, what the cook removes is told
     for (const GltfDiagnostic& diagnostic : row.diagnostics){
@@ -216,21 +335,11 @@ std::vector<ModelIssue> ModelAudit::issues(const ModelAuditRow& row){
         issue->fixLabel = "Weld Vertices";
         issue->settings = {{"weld_vertices", true}};
     }
-    // the cook's surface checks of the source (a line a mesh): informational, as an open or a flat
-    // shaded mesh can be what its author meant
-    auto listed = [](const std::vector<std::string>& lines){
-        std::string text;
-        for (size_t i = 0; i < lines.size() && i < 3; i++)
-            text += (i ? "; " : "") + lines[i];
-        if (lines.size() > 3)
-            text += "; and " + std::to_string(lines.size() - 3) + " more";
-        return text;
-    };
+    // the cook's surface checks; faceted normals are informational, as a flat shaded mesh can be
+    // what its author meant
     const bool cooked = row.hasState && row.state.status == ModelCookStatus::Cooked && !row.state.stale;
-    if (cooked && !row.state.record.openMeshes.empty()){
-        add("mesh-open-edges", "info", name + " has open edges (" + listed(row.state.record.openMeshes) +
-            "): an edge of one triangle, so a closed shape shows a hole there; planes, cards and leaves are open by design");
-    }
+    if (cooked)
+        openEdges(row.state.record.openMeshes, row.state.record.holedMeshes);
     if (cooked && !row.state.record.facetedMeshes.empty() && row.resolved.normals == ModelNormals::Import){
         ModelIssue* issue = add("mesh-faceted", "info", name + " draws its soft edges hard (" + listed(row.state.record.facetedMeshes) +
                                 "): its normals are one per triangle; Normals Calculate smooths the edges under the Smoothing Angle");
@@ -260,7 +369,7 @@ Json ModelAudit::recordJson(const ModelCookRecord& r){
             {"position_error", r.positionError}, {"model_size", r.modelSize}, {"required_extensions", r.requiredExtensions},
             {"kept_order", r.keptOrder}, {"warnings", r.warnings}, {"cook_ms", r.cookMs}, {"pass_through", r.passThrough},
             {"transcoded", r.transcoded}, {"authored_lod_primitives", r.authoredLodPrimitives}, {"open_meshes", r.openMeshes},
-            {"faceted_meshes", r.facetedMeshes}};
+            {"faceted_meshes", r.facetedMeshes}, {"holed_meshes", r.holedMeshes}};
 }
 
 Json ModelAudit::resolvedJson(const ResolvedModelSettings& r){
@@ -327,8 +436,17 @@ Json ModelAudit::toJson(const ModelAuditRow& row, bool details){
     }
     if (!details)
         return out;
+    if (row.obj){
+        Json documents = Json::array();
+        for (const ModelDocumentUse& use : row.usage.documents)
+            documents.push_back({{"document", use.document}, {"objects", use.objects}, {"lod_enabled", use.lodEnabled}});
+        out["uses"]["in"] = documents;
+        return out;
+    }
     out["settings"] = {{"resolved", resolvedJson(row.resolved)}, {"stored", storedJson(row.stored)}};
     out["settings"]["resolved"]["material_creation_mode"] = materialCreationModeName(row.materialCreationMode);
+    if (FbxImporter::isFbxFile(row.projectPath))
+        out["settings"]["resolved"]["collapse_single_root"] = row.collapseSingleRoot;
     out["read_write"] = {{"keep", row.readWrite.keep}, {"reasons", row.readWrite.reasons}};
     Json diagnostics = Json::array();
     for (const GltfDiagnostic& diagnostic : row.diagnostics)
@@ -352,7 +470,7 @@ Json ModelAudit::toJson(const ModelAuditRow& row, bool details){
 
 Json ModelAudit::cookSummaryJson(Project& project, const std::string& assetPath){
     const fs::path absolute = (project.getAssetsPath() / FileUtils::pathFromUtf8(assetPath)).lexically_normal();
-    const fs::path read = FbxImporter::isFbxFile(absolute) ? project.getImportedModelPath(absolute) : absolute;
+    const fs::path read = FbxImporter::isFbxFile(absolute) ? project.models().getImportedModelPath(absolute) : absolute;
     ModelHeader header;
     std::string error;
     Json out = Json::object();
@@ -379,3 +497,178 @@ Json ModelAudit::cookSummaryJson(Project& project, const std::string& assetPath)
     out["cooked"] = platforms;
     return out;
 }
+
+namespace {
+
+    // a track or mask path that ends in a moved node path (an Animator above the model sees it
+    // under its own path): the same path with the node's new one, else false
+    bool movedPath(const std::string& path, const std::vector<std::pair<std::string, std::string>>& moves, std::string& out) {
+        for (const auto& [from, to] : moves) {
+            if (from.empty()) continue;
+            std::string prefix;
+            if (path == from) {
+                prefix.clear();
+            } else if (path.size() > from.size() && path.compare(path.size() - from.size(), from.size(), from) == 0 &&
+                       path[path.size() - from.size() - 1] == '/') {
+                prefix = path.substr(0, path.size() - from.size() - 1);
+            } else {
+                continue;
+            }
+            out = prefix.empty() ? to : (to.empty() ? prefix : prefix + "/" + to);
+            return true;
+        }
+        return false;
+    }
+
+    std::string readAll(const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+    std::string numbers(const std::vector<double>& values) {
+        std::string out;
+        for (double value : values) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%g", value);
+            out += (out.empty() ? "" : ", ") + std::string(text);
+        }
+        return "(" + out + ")";
+    }
+
+}
+
+Json ModelAudit::relayoutJson(Project& project, const std::string& assetPath, const FbxImporter::Result::Relayout& relayout, std::string& text){
+    const std::string projectPath = project.normalizeToProjectRelative(project.getAssetsPath() / FileUtils::pathFromUtf8(assetPath)).generic_string();
+    Json out = {{"path", projectPath}, {"collapsed", relayout.collapsed}, {"root", relayout.rootName}};
+    text = projectPath + (relayout.collapsed ? ": Collapse Single Root is on" : ": Collapse Single Root is off");
+
+    // the model's own GameObject took (or gave back) the root node's transform
+    const bool moved = !relayout.rootName.empty() && (!relayout.rootTranslation.empty() || !relayout.rootRotation.empty() || !relayout.rootScale.empty());
+    if (!relayout.rootName.empty()) {
+        Json own = Json::object();
+        if (!relayout.rootTranslation.empty()) own["position"] = relayout.rootTranslation;
+        if (!relayout.rootRotation.empty()) own["rotation"] = relayout.rootRotation;
+        if (!relayout.rootScale.empty()) own["scale"] = relayout.rootScale;
+        out["root_transform"] = own;
+        text += relayout.collapsed ? ": '" + relayout.rootName + "' is the model's own GameObject now"
+                                   : ": '" + relayout.rootName + "' is a GameObject under the model again";
+    }
+
+    Json paths = Json::array();
+    for (const auto& [from, to] : relayout.paths) {
+        if (paths.size() < 20) paths.push_back({{"old", from}, {"new", to}});
+    }
+    out["paths"] = paths;
+    out["paths_moved"] = relayout.paths.size();
+    if (!relayout.paths.empty()) {
+        const auto& first = relayout.paths.front();
+        text += "; " + std::to_string(relayout.paths.size()) + " node path(s) moved (" + (first.first.empty() ? "(model)" : first.first) +
+                " -> " + (first.second.empty() ? "(model)" : first.second) + (relayout.paths.size() > 1 ? ", ..." : "") + ")";
+    }
+
+    // the GameObjects of it: their Transforms are kept, so where they draw moves by the root's own transform
+    ModelUsageIndex::get().refresh(project);
+    const ModelUsage usage = ModelUsageIndex::get().usageOf(assetPath);
+    Json documents = Json::array();
+    for (const ModelDocumentUse& use : usage.documents) {
+        documents.push_back({{"document", use.document}, {"objects", use.objects}, {"prefab", !use.scene}});
+    }
+    Json loaded = Json::array();
+    const std::string key = MeshSystem::getModelFilenameKey(assetPath);
+    auto vec3Of = [](const std::vector<double>& v, const Vector3& fallback) {
+        return v.size() == 3 ? Vector3((float)v[0], (float)v[1], (float)v[2]) : fallback;
+    };
+    const Quaternion rootRotation = relayout.rootRotation.size() == 4
+        ? Quaternion((float)relayout.rootRotation[3], (float)relayout.rootRotation[0], (float)relayout.rootRotation[1], (float)relayout.rootRotation[2])
+        : Quaternion::IDENTITY;
+    const Matrix4 rootMatrix = Matrix4::composeTRS(vec3Of(relayout.rootTranslation, Vector3::ZERO), rootRotation,
+                                                   vec3Of(relayout.rootScale, Vector3::UNIT_SCALE));
+    for (const SceneProject& sceneProject : project.getScenes()) {
+        if (!sceneProject.scene || !sceneProject.scene->isComponentRegistered<ModelComponent>()) continue;
+        auto models = sceneProject.scene->getComponentArray<ModelComponent>();
+        for (size_t i = 0; i < models->size() && loaded.size() < 50; i++) {
+            const ModelComponent& model = models->getComponentFromIndex(i);
+            if (model.filename.empty() || MeshSystem::getModelFilenameKey(model.filename) != key) continue;
+            const Entity entity = models->getEntity(i);
+            Json instance = {{"scene", sceneProject.name}, {"entity", sceneProject.scene->getEntityName(entity)}};
+            // the one rule (MeshSystem::takeRootTransform): a field at its default takes the root's
+            // value, one the scene set keeps its own; a field holding it already took it
+            uint8_t fieldsMoved = 0;
+            if (!relayout.rootName.empty() &&
+                    MeshSystem::previewRootTransform(sceneProject.scene, entity, rootMatrix, relayout.collapsed, fieldsMoved)) {
+                Json fields = Json::object();
+                using Field = std::pair<uint8_t, const char*>;
+                for (const Field& entry : {Field{MeshSystem::ROOT_POSITION, "position"}, Field{MeshSystem::ROOT_ROTATION, "rotation"},
+                                           Field{MeshSystem::ROOT_SCALE, "scale"}}) {
+                    const uint8_t bit = entry.first;
+                    const char* field = entry.second;
+                    fields[field] = (fieldsMoved & bit) ? (relayout.collapsed ? "taken from the node" : "given back to the node") : "kept (the scene's)";
+                }
+                instance["fields"] = fields;
+            }
+            loaded.push_back(instance);
+        }
+    }
+    out["documents"] = documents;
+    out["open_instances"] = loaded;
+    if (moved && usage.objects() > 0) {
+        text += "; " + std::to_string(usage.objects()) + " GameObject(s) of it in " + std::to_string(usage.documents.size()) +
+                " scene(s)/prefab(s): " + (relayout.collapsed
+                    ? "each position, rotation and scale still at its default takes '" + relayout.rootName + "''s own " +
+                      (relayout.rootTranslation.empty() ? std::string() : "(position " + numbers(relayout.rootTranslation) + ") ") +
+                      "and one the scene set stays (Unity's overrides)"
+                    : "each position, rotation and scale holding '" + relayout.rootName + "''s value goes back to its default");
+        for (const Json& instance : loaded) {
+            if (!instance.contains("fields")) continue;
+            std::string taken, kept;
+            for (const auto& [field, what] : instance["fields"].items()) {
+                std::string& list = what.get<std::string>().rfind("kept", 0) == 0 ? kept : taken;
+                list += (list.empty() ? "" : ", ") + field;
+            }
+            text += "; '" + instance["entity"].get<std::string>() + "': " + (taken.empty() ? std::string() : taken + (relayout.collapsed ? " taken" : " given back")) +
+                    (taken.empty() || kept.empty() ? "" : ", ") + (kept.empty() ? std::string() : kept + " kept");
+        }
+    }
+
+    // clips and masks that address the old node paths (relative to an Animator, maybe above the model)
+    Json unresolved = Json::array();
+    size_t unresolvedCount = 0;
+    std::error_code ec;
+    const fs::path assets = project.getAssetsPath();
+    for (fs::recursive_directory_iterator it(assets, fs::directory_options::skip_permission_denied, ec), end; it != end && !ec; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string extension = it->path().extension().string();
+        const bool clip = extension == anim::ANIM_EXTENSION;
+        if (!clip && extension != anim::MASK_EXTENSION) continue;
+        std::vector<std::string> found;
+        if (clip) {
+            const anim::ClipParseResult parsed = anim::parseClip(readAll(it->path()));
+            if (!parsed.ok()) continue;
+            for (const ClipTrackData& track : parsed.data->tracks) found.push_back(track.path);
+        } else {
+            const anim::MaskParseResult parsed = anim::parseMask(readAll(it->path()));
+            if (!parsed.ok) continue;
+            for (const anim::MaskPathDef& entry : parsed.data.paths) found.push_back(entry.path);
+        }
+        std::set<std::string> seen;
+        for (const std::string& path : found) {
+            std::string fixed;
+            if (!seen.insert(path).second || !movedPath(path, relayout.paths, fixed)) continue;
+            unresolvedCount++;
+            if (unresolved.size() < 30) {
+                unresolved.push_back({{"file", project.normalizeToProjectRelative(it->path()).generic_string()},
+                                      {"kind", clip ? "clip" : "mask"}, {"path", path}, {"new", fixed}});
+            }
+        }
+    }
+    out["unresolved"] = unresolved;
+    out["unresolved_count"] = unresolvedCount;
+    if (unresolvedCount > 0) {
+        const Json& first = unresolved.front();
+        text += "; " + std::to_string(unresolvedCount) + " clip/mask path(s) no longer resolve (" + first["file"].get<std::string>() + ": \"" +
+                first["path"].get<std::string>() + "\" is now \"" + first["new"].get<std::string>() + "\"" + (unresolvedCount > 1 ? ", ..." : "") + ")";
+    }
+    text += ".";
+    return out;
+}
+

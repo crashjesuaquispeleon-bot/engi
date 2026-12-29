@@ -219,7 +219,7 @@ Agents edit code with their own tools, not through MCP file tools:
   [guide/editor-integration.md](guide/editor-integration.md).
 - **Changes are picked up automatically.** The editor watches the project folder (inotify,
   ReadDirectoryChangesW, FSEvents, or polling; hidden folders such as `.jasperengine` and `.git`,
-  `build`, `node_modules` and `trash` skipped) and reloads what an edit touches as it lands
+  `build` and `node_modules` skipped) and reloads what an edit touches as it lands
   ([../hot-reload.md](../hot-reload.md)). Before every tool call the server also takes the
   watcher's changes since the last call (after a flush; when the watcher is off or degraded,
   a stat scan of the project) for Lua, C++, shader, `.material`, HTML UI (`.html`, `.htm`,
@@ -370,6 +370,10 @@ tools/mcp/run-tests.sh --fake tools/mcp/tests/test_protocol.py  # protocol check
 tools/mcp/run-tests.sh --suite ci -j 2 # the CI suite (below)
 ```
 
+A call whose editor stops answering raises `ProtocolError` with the editor's state: its exit code or
+signal, still running with its output closed, or stopped by the harness itself; its crash and hang
+lines; and the last lines of its stderr and `editor.log` (`Editor.lost_report`,
+`tools/mcp/test_harness.py`).
 The harness API and conventions are described in the docstrings of `tools/mcp/harness.py`
 and `tools/mcp/run_tests.py`. Every tool needs a test. The harness's Python packages are pinned
 in `tools/mcp/requirements.txt`. The files that drive the editor with real X input (`xvfb:

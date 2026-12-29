@@ -16,6 +16,11 @@ drawn with the mesher and the HDRI-built cube:
 
     uv run --no-project --with-requirements tools/mcp/requirements.txt python tools/fixtures/make_title3d_fixed_fixture.py
     SMOKE_METHOD=build SMOKE_PLAY=1 tools/smoke-test.sh tools/fixtures/title3d-fixed
+
+When only the logo's bake is stale (TitleArtBakeTest.CommittedBakesAreFresh), re-bake it as that test
+says instead of running this script: a regenerated project changes the scene and project.yaml that
+tools/fixtures/reflection-parity/golden/title3d-fixed pins, and those goldens may only be re-captured
+from an editor before S08 (tools/mcp/tests/test_reflection.py).
 """
 
 from __future__ import annotations
@@ -94,7 +99,7 @@ async def main() -> int:
             {"op": "set", "values": {"scene_3d.environment.preset": "softbox", "scene_3d.environment.rotation": 25}}])
         # the bake's sidecar gives the frame a Realtime image covers
         await ed.call("export_title", path=DOC)
-        made = await ed.call("create_scene", name="Title3D", type="UI", path="scenes/Title3D", close_previous=True, unsaved="discard")
+        made = await ed.call("create_scene", name="Title3D", type="UI", path="scenes/Title3D", close_previous=True, unsaved="discard", in_build=True)
         sid = made["scene"]["id"]
         await ed.call("edit_build_scenes", action="set_start", scene=sid)
         await ed.call("create_ui", scene=sid, root={"type": "image", "name": "Logo", "layout": {"anchor": "center", "size": [400, 200]}})

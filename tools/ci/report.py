@@ -2,6 +2,7 @@
 """CI failure reports: collect a lane's results, render the PR comment, post it (design §11).
 
     python3 tools/ci/report.py collect --lane unit [--results build/test-results] [--out <file>]
+    python3 tools/ci/report.py build-ids --out <file> <elf>...
     python3 tools/ci/report.py render --reports <dir> --lanes lanes.json --run-url <url> --sha <sha>
                                       [--advisory "unit mcp"] [--needs needs.json] [--started-at <iso>]
                                       [--prefix "Removed from the merge queue:"] --out comment.md
@@ -29,9 +30,13 @@ JASPER_CI_REPORT_AUTHOR (default github-actions[bot]). Standard library only.
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
+import fnmatch
+import itertools
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -79,7 +84,8 @@ def time_budget():
 LANE_TITLES = {
     "changes": "change detection",
     "lint": "lint",
-    "linux": "Linux editor and engine build (GCC)",
+    "linux": "Linux editor build (GCC)",
+    "linux-project": "Linux engine sample project (GCC)",
     "unit": "unit tests",
     "asan": "unit tests under ASan and UBSan",
     "htmlui": "HTML UI tests",
@@ -90,12 +96,13 @@ LANE_TITLES = {
     "windows": "Windows MSVC build",
     "macos": "macOS build (Apple Clang)",
     "ios": "iOS Xcode build",
+    "website": "website (lint, type check, tests, build)",
 }
 
 
-# the windows lane's parallel jobs, a report each (windows-<part>): ci.yml's windows matrix and
-# windows-compile, which compiles a fixture with the editor leg's install
-WINDOWS_PARTS = ("editor", "engine-glcore", "engine-d3d11", "engine-vulkan", "compile")
+# the windows lane's parallel jobs, a report each (windows-<part>): ci.yml's windows matrix
+# (compile-smoke now runs at the end of windows-editor)
+WINDOWS_PARTS = ("editor", "engine-glcore", "engine-d3d11", "engine-vulkan")
 # a job's test run reported apart from the job (its report lane: the job), so ADVISORY_LANES can hold
 # it while the job's build gates: the editor leg's editor tests
 TEST_REPORTS = {"windows-editor-tests": "windows"}
@@ -106,10 +113,61 @@ UNIT_REPORT_RE = re.compile(r"^unit-(core|editor)(-[0-9]{1,2})?$")
 # jobs (asan-gpu-slow, htmlui-asan) are lanes of their own
 ASAN_JOB_RE = re.compile(r"^(core|editor)$")
 ASAN_REPORT_RE = re.compile(r"^asan-(core|editor)$")
+# the htmlui matrix's jobs (tools/ci/plan_lanes.py htmlui_jobs): a shard of its tests each, or one job
+HTMLUI_JOB_RE = re.compile(r"^htmlui(-[0-9]{1,2})?$")
 
 
 # where a lane's repro runs, when that is not the Linux images
 REPRO_WHERE = {"windows": " (Windows, x64 Native Tools shell)", "macos": " (macOS, Xcode)", "ios": " (macOS, Xcode)"}
+
+
+# The editors' crash and hang reports a lane saved in its results (tools/mcp/harness.py save_crash_reports),
+# and the GNU build IDs of the binaries that ran (`build-ids`, tools/ci/mcp_shard.sh): what symbolizes their
+# frames, <module>+0x<offset>
+CRASH_FILE_RE = re.compile(r"^(?:crash|hang-\d{3,6})\.txt$")
+BUILD_ID_RE = re.compile(r"^[0-9a-f]{8,128}$")
+# what the editors rendered with, "key: value" lines after the build IDs (tools/mcp/harness.py graphics_record)
+GRAPHICS_KEYS = ("mesa", "renderer", "gl", "LP_NUM_THREADS", "GALLIUM_DRIVER", "cpus", "heap check", "llvmpipe guard")
+CRASH_REPORTS_SHOWN = 4
+# each failed MCP test's editor logs (tools/mcp/harness.py save_failed_logs): <dir>/<test>/test.txt names it
+FAILED_LOGS_DIR = "mcp-failed-logs"
+# the editor's and the engine library's symbol tables (ci.yml's linux job): the install is stripped
+SYMBOLS_ARTIFACT = "editor-symbols"
+# what the harness writes beside a report that is no crash: the editor's X display went away while the
+# harness was closing the editor (tools/mcp/harness.py DISPLAY_LOST_AT_SHUTDOWN)
+DISPLAY_LOST_AT_SHUTDOWN = "kind: display lost at shutdown"
+REPORT_TIME_RE = re.compile(r"^(?:time_utc: [0-9T:.Z+-]{10,40}|frame: \d{1,20})$")
+
+
+def gnu_build_id(path: Path) -> str:
+    """The GNU build ID (the NT_GNU_BUILD_ID note) of an ELF file in hex; "" for none or not ELF."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(64)
+        if len(head) < 52 or head[:4] != b"\x7fELF":
+            return ""
+        wide, end = head[4] == 2, "<" if head[5] == 1 else ">"
+        phoff = struct.unpack_from(end + ("Q" if wide else "I"), head, 32 if wide else 28)[0]
+        phentsize, phnum = struct.unpack_from(end + "HH", head, 54 if wide else 42)
+        for i in range(phnum):
+            f.seek(phoff + i * phentsize)
+            ph = f.read(phentsize)
+            if wide:
+                kind, _, offset, _, _, size = struct.unpack_from(end + "IIQQQQ", ph)
+            else:
+                kind, offset, _, _, size = struct.unpack_from(end + "IIIII", ph)
+            if kind != 4:   # PT_NOTE
+                continue
+            f.seek(offset)
+            notes = f.read(min(size, 1 << 16))
+            at = 0
+            while at + 12 <= len(notes):
+                namesz, descsz, note = struct.unpack_from(end + "III", notes, at)
+                desc = at + 12 + (namesz + 3) // 4 * 4
+                if note == 3 and notes[at + 12:at + 12 + namesz] == b"GNU\0":   # NT_GNU_BUILD_ID
+                    return notes[desc:desc + descsz].hex()
+                at = desc + (descsz + 3) // 4 * 4
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -206,19 +264,25 @@ def with_filter(args: str, test: str) -> str:
 
 
 def narrow_gtest(base: str, result_stem: str, test: str) -> str:
-    """The lane's command run for one googletest test (result_stem: the XML's name, core-asan, editor...)."""
+    """The lane's command run for one googletest test (result_stem: the XML's name, core-asan, editor...).
+    A shuffled run (--gtest_shuffle) keeps its tests and shard: the test alone would not run after the
+    tests it failed after, and its seed orders only the same set the same way."""
     env, rest = split_env(base)
     if "htmlui-tests" in rest or "htmlui-editor-tests" in rest:
         current = dict(env).get("HTMLUI_TEST_ARGS", "")
-        set_env(env, "HTMLUI_TEST_ARGS", with_filter(current, test))
+        if "--gtest_shuffle" not in current:
+            # (a shard's own run: one test needs none)
+            env = [pair for pair in env if pair[0] != "HTMLUI_SHARD"]
+            set_env(env, "HTMLUI_TEST_ARGS", with_filter(current, test))
     elif "unit-tests" in rest:
         suite = "editor" if result_stem.startswith("editor") else "core" if result_stem.startswith("core") else ""
         if suite:
             set_env(env, "UNIT_SUITE", suite)
-        # (a shard's own run: one test needs none)
-        env = [pair for pair in env if pair[0] != "UNIT_SHARD"]
         current = dict(env).get("UNIT_TEST_ARGS", "")
-        set_env(env, "UNIT_TEST_ARGS", with_filter(current, test))
+        if "--gtest_shuffle" not in current:
+            # (a shard's own run: one test needs none)
+            env = [pair for pair in env if pair[0] != "UNIT_SHARD"]
+            set_env(env, "UNIT_TEST_ARGS", with_filter(current, test))
     elif script := re.match(r"tools/ci/(?:windows|macos)\.sh(?=\s|$)", rest):
         # the lane's command is the bare script (it builds, then tests): its tests step, one suite
         suite = "editor" if result_stem.startswith("editor") else "core" if result_stem.startswith("core") else ""
@@ -234,11 +298,102 @@ def narrow_gtest(base: str, result_stem: str, test: str) -> str:
     return join_env(env, rest)
 
 
-def narrow_mcp(test_file: str, test: str | None) -> str:
-    path = f"tools/mcp/tests/{Path(test_file).name}"
-    if test:
-        return f"MCP_TEST_ARGS={shlex.quote('-k ' + test)} tools/build.sh mcp-tests {path}"
-    return f"tools/build.sh mcp-tests {path}"
+def narrow_ctest(base: str, result_stem: str, test: str) -> str:
+    """The lane's command for one CTest test of <result_stem>.xml (tools/build.sh UNIT_CTEST: core-ctest,
+    core-vulkan-ctest...): the core tree built without its gtests (RUN=0), then that test alone in the image."""
+    env, rest = split_env(base)
+    if "unit-tests" not in rest:
+        return base
+    env = [pair for pair in env if pair[0] not in ("UNIT_TEST_ARGS", "UNIT_SHARD", "UNIT_CTEST")]
+    set_env(env, "UNIT_SUITE", "core")
+    set_env(env, "RUN", "0")
+    tree = "build/linux/" + result_stem.removesuffix("-ctest").replace("core", "core-tests", 1)
+    regex = shlex.quote("^" + test.replace(".", "[.]") + "$")
+    return f"{join_env(env, rest)} && tools/build.sh exec linux ctest --test-dir {tree} -R {regex} --output-on-failure"
+
+
+MCP_TESTS = Path(__file__).resolve().parents[2] / "tools" / "mcp" / "tests"
+# the MCP suite's opt-ins a test reads (tools/build.sh forwards them into the image)
+MCP_OPT_INS = ("JASPER_SLOW_BUILD", "JASPER_SLOW_TESTS")
+
+
+def mcp_opt_ins(repro_base: str, env: dict) -> dict[str, str]:
+    """The opt-ins an MCP lane's tests ran with: the lane's command's own NAME=value words over the job's
+    environment, and for tools/ci/mcp_shard.sh what it sets itself (JASPER_SLOW_TESTS=1; JASPER_SLOW_BUILD=1
+    in the nightly lane, MCP_WEB_BUILD=1 or JASPER_CI_LANE=nightly, unless JASPER_SLOW_BUILD is set)."""
+    cmd_env, rest = split_env(repro_base)
+    seen = {**{k: v for k, v in env.items() if isinstance(v, str)}, **dict(cmd_env)}
+    values = {name: seen.get(name, "") for name in MCP_OPT_INS}
+    if re.match(r"tools/ci/mcp_shard\.sh(?=\s|$)", rest):
+        nightly = seen.get("MCP_WEB_BUILD") == "1" or seen.get("JASPER_CI_LANE", "mcp") == "nightly"
+        values["JASPER_SLOW_BUILD"] = values["JASPER_SLOW_BUILD"] or ("1" if nightly else "0")
+        values["JASPER_SLOW_TESTS"] = "1"
+    return {k: v for k, v in values.items() if v not in ("", "0")}
+
+
+_MCP_SHARD: list = []
+
+
+def _load_mcp_shard():
+    """tools/mcp/shard.py (TESTS_INDEPENDENT), or None where only tools/ci is checked out (then every test
+    counts as sharing its file's editor: more tests in the repro, never too few)"""
+    if not _MCP_SHARD:
+        import importlib.util
+        path = Path(__file__).resolve().parents[1] / "mcp" / "shard.py"
+        name = "ci_mcp_shard_of_report"
+        spec = importlib.util.spec_from_file_location(name, path) if path.is_file() else None
+        module = None
+        if spec is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module   # (its dataclasses look their module up there)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as error:  # noqa: BLE001  (a repro of more tests beats no report)
+                print(f"report.py: tools/mcp/shard.py did not load: {error!r}", file=sys.stderr)
+                module = None
+        _MCP_SHARD.append(module)
+    return _MCP_SHARD[0]
+
+
+def mcp_file_tests(path: Path) -> tuple[list[str], list[str], set[str]]:
+    """A test file's tests in run order (tools/mcp/run_tests.py: source order), its TESTS_INDEPENDENT patterns,
+    and which MCP_OPT_INS its code reads (a string constant of that name: os.environ.get("JASPER_SLOW_BUILD"))."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    except (OSError, SyntaxError, ValueError):
+        return [], [], set()
+    tests = [node.name for node in sorted((n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                                           and n.name.startswith("test_")), key=lambda n: n.lineno)]
+    reads = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value in MCP_OPT_INS}
+    shard = _load_mcp_shard()
+    try:
+        patterns = shard.independent_patterns(path) if shard else []
+    except (OSError, SyntaxError, ValueError):
+        patterns = []
+    return tests, patterns, reads
+
+
+def narrow_mcp(test_file: str, test: str | None, opt_ins: dict[str, str] | None = None,
+               tests_dir: Path | None = None) -> str:
+    """The command that runs one MCP test again as it ran. A file's tests share one editor and run in source
+    order, so a test also needs the ones before it: they are selected too (one -k each), unless the file's
+    TESTS_INDEPENDENT covers the test (it alone), and when that is every test of the file it runs whole.
+    The opt-ins the lane ran with that the file reads come first (without JASPER_SLOW_BUILD=1 its game
+    builds skip)."""
+    name = Path(test_file).name
+    path = f"tools/mcp/tests/{name}"
+    tests, patterns, reads = mcp_file_tests(Path(tests_dir or MCP_TESTS) / name)
+    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in (opt_ins or {}).items() if k in reads)
+    prefix = env + " " if env else ""
+    if not test:
+        return f"{prefix}tools/build.sh mcp-tests {path}"
+    selected = [test]
+    if test in tests and not any(fnmatch.fnmatchcase(test, p) for p in patterns):
+        selected = [t for t in tests[:tests.index(test)] if not any(fnmatch.fnmatchcase(t, p) for p in patterns)] + [test]
+        if selected == tests:
+            return f"{prefix}tools/build.sh mcp-tests {path}"
+    args = " ".join(f"-k {t}" for t in selected)
+    return f"{prefix}MCP_TEST_ARGS={shlex.quote(args)} tools/build.sh mcp-tests {path}"
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +433,8 @@ def parse_gtest_xml(path: Path, repro_base: str) -> tuple[dict, list[dict]]:
         root = ET.parse(path).getroot()
     except (ET.ParseError, OSError):
         return tests, failures
+    if root.tag == "testsuite":
+        return parse_ctest_junit(root, path, repro_base)
     if root.tag != "testsuites":
         return tests, failures
     for suite in root.iter("testsuite"):
@@ -313,8 +470,78 @@ def parse_gtest_xml(path: Path, repro_base: str) -> tuple[dict, list[dict]]:
     return tests, failures
 
 
-def parse_mcp_json(path: Path, repro_base: str, logs: list[Path] = ()) -> tuple[dict, list[dict], list[dict]]:
-    """run_tests.py --json: failed and crashed tests, the counts, and the files --suite ci left out."""
+PY_FRAME_RE = re.compile(r'^\s*File "(.+?)", line (\d+)')
+
+
+def parse_ctest_junit(root: ET.Element, path: Path, repro_base: str) -> tuple[dict, list[dict]]:
+    """CTest's JUnit (`ctest --output-junit`, tools/build.sh UNIT_CTEST), counted as tools/ci/gtest-gate.py
+    counts it; a failure's excerpt is the tail of the test's output, its location the last Python frame."""
+    tests = {"ran": 0, "failed": 0, "skipped": 0, "disabled": 0}
+    failures: list[dict] = []
+    for case in root.iter("testcase"):
+        name, status = case.get("name", "?"), case.get("status")
+        if status in ("disabled", "notrun"):
+            tests["disabled" if status == "disabled" else "skipped"] += 1
+            continue
+        tests["ran"] += 1
+        if status == "run" and case.find("failure") is None:
+            continue
+        tests["failed"] += 1
+        out = case.findtext("system-out") or ""
+        lines = [clean_line(line) for line in out.splitlines()]
+        frames = [m for m in (PY_FRAME_RE.match(line) for line in lines) if m]
+        # (CTest runs the script by a path through the test's own directory: tests/core/../crash/)
+        location = f"{posixpath.normpath(relative_path(frames[-1].group(1)))}:{frames[-1].group(2)}" if frames else ""
+        failures.append(make_failure("test", name, location, relative_text(tail(lines, EXCERPT_LINES)),
+                                     narrow_ctest(repro_base, path.stem, name)))
+    return tests, failures
+
+
+# what the editor's audio backends print to stderr on a machine with no sound card or JACK server (every CI
+# runner), dozens of lines into each failed test's editor stderr tail: harmless, and they buried the failure
+AUDIO_NOISE_RE = re.compile(r"^(?:ALSA lib [\w.-]+:\d+:\(\w+\) .*"
+                            r"|Cannot connect to server socket err = .*"
+                            r"|Cannot connect to server request channel"
+                            r"|jack server is not running or cannot be started"
+                            r"|JackShmReadWritePtr::~JackShmReadWritePtr - Init not done for -?\d+, skipping unlock)$")
+
+
+def without_audio_noise(lines: list[str]) -> list[str]:
+    """The lines without AUDIO_NOISE_RE's, one line saying how many went where the first was."""
+    kept, dropped, at = [], 0, -1
+    for line in lines:
+        if AUDIO_NOISE_RE.match(line.strip()):
+            dropped += 1
+            at = len(kept) if at < 0 else at
+        else:
+            kept.append(line)
+    if dropped:
+        kept.insert(at, f"({dropped} audio backend line{'s' if dropped != 1 else ''} left out: ALSA, JACK)")
+    return kept
+
+
+def mcp_excerpt(lines: list[str]) -> list[str]:
+    """A failed MCP test's output for its excerpt: without_audio_noise, and when still too long, the
+    traceback's last frame and the exception line, then the end of what follows (the editor's stderr tail,
+    newest last)."""
+    kept = without_audio_noise(lines)
+    if len(kept) <= EXCERPT_LINES:
+        return kept
+    frames = [i for i, line in enumerate(kept) if PY_FRAME_RE.match(line)]
+    start = frames[-1] if frames else 0
+    # the exception line: the first unindented line after the last frame (its source line and carets are indented)
+    end = next((i for i in range(start + 1, len(kept)) if kept[i][:1].strip()), start) if frames else start
+    # earlier frames, whole, while they fit in a third
+    head = min(i for i in frames + [start] if i >= start - max(0, EXCERPT_LINES // 3 - (end - start + 1)))
+    room = max(0, EXCERPT_LINES - (end + 1 - head) - 1)
+    rest = kept[end + 1:]
+    return kept[head:end + 1] + ([f"… {len(rest) - room} lines"] + rest[len(rest) - room:] if len(rest) > room else rest)
+
+
+def parse_mcp_json(path: Path, repro_base: str, logs: list[Path] = (), opt_ins: dict[str, str] | None = None,
+                   tests_dir: Path | None = None) -> tuple[dict, list[dict], list[dict]]:
+    """run_tests.py --json: failed and crashed tests, the counts, and the files --suite ci left out.
+    opt_ins: mcp_opt_ins of the lane, for the repro commands; tests_dir: where the test files are."""
     tests = {"ran": 0, "failed": 0, "skipped": 0, "disabled": 0}
     data = load_json(path, max_bytes=64 * 1024 * 1024)
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
@@ -334,8 +561,11 @@ def parse_mcp_json(path: Path, repro_base: str, logs: list[Path] = ()) -> tuple[
             tests["failed"] += 1
             file, _, test = name.partition("::")
             detail = str(r.get("detail", ""))
+            # a crash of the file's editor as it exited (tools/mcp/harness.py exit_crash): the whole file again
+            again = None if r.get("kind") == "exit_crash" else test
             failures.append(make_failure("test", name, f"tools/mcp/tests/{Path(file).name}",
-                                         relative_text(tail(detail.splitlines(), EXCERPT_LINES)), narrow_mcp(file, test)))
+                                         relative_text("\n".join(mcp_excerpt(detail.splitlines()))),
+                                         narrow_mcp(file, again, opt_ins, tests_dir)))
     log_lines = []
     for log in logs:
         log_lines += read_lines(log)
@@ -351,8 +581,8 @@ def parse_mcp_json(path: Path, repro_base: str, logs: list[Path] = ()) -> tuple[
             block = log_lines[start:end]
         tests["failed"] += 1
         failures.append(make_failure("test", f"{label} crashed", f"tools/mcp/tests/{file}" if file else "",
-                                     relative_text(tail(block, EXCERPT_LINES)) or label,
-                                     narrow_mcp(file, None) if file else repro_base))
+                                     relative_text(tail(without_audio_noise(block), EXCERPT_LINES)) or label,
+                                     narrow_mcp(file, None, opt_ins, tests_dir) if file else repro_base))
     left_out = [{"file": str(x.get("file", "")), "reason": str(x.get("reason", ""))}
                 for x in data.get("left_out") or [] if isinstance(x, dict)]
     return tests, failures, left_out
@@ -382,6 +612,11 @@ DEATH_RE = re.compile(r"Segmentation fault|Aborted|core dumped|Illegal instructi
                       r"^Killed$|terminate called|==\d+==ABORTING|exit (?:1[2-9]\d|[1-9]\d?)$|"
                       r"missing \(the test binary crashed, or never ran\)")
 SMOKE_STEP_RE = re.compile(r"^== (.+)$")
+# tools/ci/unit_split.py run --timeout: a test process still running after its limit, stopped in that test
+TIMEOUT_RE = re.compile(r"^unit_split: .+ stopped after (?P<seconds>\S+) s in (?P<test>\S+)$")
+# tools/ci/memory_watch.py: the kernel killed the test process for lack of memory. What the whole run had kept
+# is the cause, not the test it was in
+OOM_RE = re.compile(r"^memory_watch: (?P<what>out of memory: .+ in (?P<test>\S+) at .+)$")
 SANITIZER_RE = re.compile(r"^==\d+==ERROR: (?P<san>\w+Sanitizer): (?P<msg>.+)$|^WARNING: (?P<tsan>ThreadSanitizer): (?P<tmsg>.+?)(?: \(pid=\d+\))?$")
 UBSAN_RE = re.compile(r"^(?P<file>[^\s:][^:]*?):(?P<line>\d+):(?:\d+:)? runtime error: (?P<msg>.+)$")
 FRAME_RE = re.compile(r"^\s+#\d+ 0x[0-9a-f]+ in (?P<fn>.+?) (?P<file>[^\s()]+):(?P<line>\d+)(?::\d+)?$")
@@ -533,7 +768,10 @@ def gtest_runs(lines: list[str]) -> list[dict]:
         if end:
             outcome = "failed" if "FAILED" in end.group(0) else "skipped" if "SKIPPED" in end.group(0) else "ok"
             name = end.group(1)
-            if current is not None and name in (None, current["name"]):
+            # another thread's line spliced in after the name ("[       OK ] A.BRemoved ...") still ends
+            # A.B: a parent whose only result line it is stayed open to the end of the log, and every
+            # sanitizer report after it (a child's deliberate crash, a leak at exit) was its crash
+            if current is not None and (name is None or name.startswith(current["name"])):
                 name = current["name"]
                 close(i, outcome)
             for parent in [p for p in parents if p["name"] == name]:
@@ -568,11 +806,42 @@ def gtest_runs(lines: list[str]) -> list[dict]:
     for parent in parents:
         runs.append(parent)
     runs.sort(key=lambda r: r["start"])
+    stopped = {m.group("test"): m.group("seconds") for m in map(TIMEOUT_RE.match, lines) if m}
     for run in runs:
         if run["outcome"] == "unfinished":
             tail_lines = lines[run["start"] + 1:min(len(lines), run["end"] + 3)]
             run["died"] = any(DEATH_RE.search(l) for l in tail_lines)
+            run["stopped"] = stopped.get(run["name"], "")
     return runs
+
+
+# tools/mcp/run_tests.py's console: a test's result line, after the test's own output
+MCP_RESULT_RE = re.compile(r"^(PASS|FAIL|SKIP) (\S+\.py::\S+) \(\d+(?:\.\d+)?s\)")
+
+
+def mcp_test_owners(lines: list[str]) -> tuple[list[str], set[str]]:
+    """Which MCP test each line of a run_tests.py console belongs to ("" for none), and the tests that
+    failed: what a test prints comes before its result line, back to the result line before it (and the
+    indented detail under a FAIL), the chunk's "== " heading or the runner's plan line; a FAIL's detail is
+    the failed test's."""
+    owner, failed, start, detail_of = [""] * len(lines), set(), 0, ""
+    for i, line in enumerate(lines):
+        if detail_of and line.startswith("     "):
+            owner[i] = detail_of
+            start = i + 1
+            continue
+        detail_of = ""
+        m = MCP_RESULT_RE.match(line)
+        if m:
+            for k in range(start, i + 1):
+                owner[k] = m.group(2)
+            if m.group(1) == "FAIL":
+                failed.add(m.group(2))
+                detail_of = m.group(2)
+            start = i + 1
+        elif line.startswith(("== ", "run_tests: ")):
+            start = i + 1
+    return owner, failed
 
 
 def parse_log(path: Path, repro_base: str, transcripts: list[Path] = (), cancelled: bool = False,
@@ -596,14 +865,28 @@ def parse_log(path: Path, repro_base: str, transcripts: list[Path] = (), cancell
         for k in range(run["start"] + 1, run["end"]):
             owner_at[k] = run["name"]
     failed = set(failed_tests) | {r["name"] for r in runs if r["outcome"] == "failed"}
+    if not runs:
+        owner_at, mcp_failed = mcp_test_owners(lines)
+        failed |= mcp_failed
     consumed: set[int] = set()
+    out_of_memory = set()
+    for i, m in enumerate(map(OOM_RE.match, lines)):
+        if m:
+            out_of_memory.add(m.group("test"))
+            told = list(itertools.takewhile(lambda l: l.startswith(("memory_watch: ", "  ")), lines[i:i + EXCERPT_LINES]))
+            failures.append(make_failure("test", m.group("what"), "", "\n".join(told), repro))
     for run in runs:
-        if cancelled or run["outcome"] != "unfinished" or not run["died"]:
+        if cancelled or run["outcome"] != "unfinished" or not (run["died"] or run.get("stopped")):
+            continue
+        if run["name"] in out_of_memory:
             continue
         name, i, end = run["name"], run["start"], run["end"]
         after = lines[i + 1:end]
         consumed.update(range(i + 1, end))
         title, location = f"{name} crashed", ""
+        if run.get("stopped"):
+            # the timeout's kill, not a crash: its output ends with the process's threads
+            title = f"{name} hung: stopped after {run['stopped']} s"
         start = next((k for k, l in enumerate(after) if SANITIZER_RE.match(l)), None)
         if start is not None:
             m = SANITIZER_RE.match(after[start])
@@ -650,8 +933,8 @@ def parse_log(path: Path, repro_base: str, transcripts: list[Path] = (), cancell
         if not m:
             continue
         msg = m.group("msg")
-        if GATE_REPEATS_RE.match(msg) or "crashed, or never ran" in msg and any(
-                r["outcome"] == "unfinished" and (r["died"] or cancelled) for r in runs):
+        if GATE_REPEATS_RE.match(msg) or "crashed, or never ran" in msg and (out_of_memory or any(
+                r["outcome"] == "unfinished" and (r["died"] or r.get("stopped") or cancelled) for r in runs)):
             continue
         gate = m.group("gate")
         start = i
@@ -673,8 +956,8 @@ def parse_log(path: Path, repro_base: str, transcripts: list[Path] = (), cancell
     while i < len(lines) and len(primary) < DIAGNOSTICS:
         line = lines[i]
         if owner_at[i]:
-            # a test's own output (an importer's expected "error: ..."): its result is the XML's and the
-            # console's above, never a build's
+            # a test's own output (an importer's expected "error: ...", an MCP test's printed tool error):
+            # its result is the XML's, mcp.json's and the console's above, never a build's
             i += 1
             continue
         if GRADLE_RE.match(line):
@@ -779,7 +1062,7 @@ def collect(lane: str, results: Path, out: Path, env: dict | None = None) -> dic
                 add(counts)
                 failures += found
             elif path.suffix == ".json" and path.name.startswith("mcp") and "seconds" not in path.name:
-                counts, found, left = parse_mcp_json(path, repro, logs)
+                counts, found, left = parse_mcp_json(path, repro, logs, mcp_opt_ins(repro, env))
                 add(counts)
                 failures += found
                 left_out += left
@@ -812,6 +1095,42 @@ def collect(lane: str, results: Path, out: Path, env: dict | None = None) -> dic
         dropped = len(failures) - MAX_REPORT_FAILURES
         failures = failures[:MAX_REPORT_FAILURES] + [make_failure("infra", f"{dropped} more failures not kept", "", "", repro)]
 
+    saved_logs: dict[str, list[str]] = {}
+    for named in sorted(results.glob(f"{FAILED_LOGS_DIR}/*/test.txt"))[:MAX_FILES]:
+        test = (read_lines(named) or [""])[0].strip()
+        saved_logs.setdefault(test, []).extend(p.relative_to(results).as_posix() for p in sorted(named.parent.iterdir())
+                                                if p.is_file() and p.name != "test.txt")
+    for f in failures:
+        if f["kind"] == "test" and saved_logs.get(f["title"]):
+            f["logs"] = saved_logs[f["title"]][:4]
+
+    crash_reports, display_lost, report_times = [], [], {}
+    for path in files:
+        if not CRASH_FILE_RE.match(path.name):
+            continue
+        # where the report sits on the run's timeline (docs/crash-diagnostics.md: time_utc, frame), when it says
+        keys = dict(line.split(": ", 1) for line in read_lines(path)[:60] if REPORT_TIME_RE.match(line))
+        when = ", ".join(f"{k} {keys[k]}" for k in ("time_utc", "frame") if k in keys)
+        if when:
+            report_times[path.relative_to(results).as_posix()] = when
+        marker = path.parent / "harness.txt"
+        if marker.is_file() and DISPLAY_LOST_AT_SHUTDOWN in "".join(read_lines(marker)[:3]):
+            if path.name == "crash.txt":
+                display_lost.append(path.relative_to(results).as_posix())
+        else:
+            crash_reports.append(path.relative_to(results).as_posix())
+    build_ids, graphics = [], []
+    for path in files:
+        if path.name.endswith("build-ids.txt"):
+            for line in read_lines(path)[:20]:
+                key, _, value = line.strip().partition(": ")
+                if key in GRAPHICS_KEYS and value and len(graphics) < len(GRAPHICS_KEYS):
+                    graphics.append({"key": key, "value": value[:200]})
+                    continue
+                build_id, _, binary = line.strip().partition(" ")
+                if BUILD_ID_RE.match(build_id) and binary:
+                    build_ids.append({"id": build_id, "file": Path(binary).name})
+
     data = {
         "lane": lane,
         "status": status,
@@ -825,6 +1144,15 @@ def collect(lane: str, results: Path, out: Path, env: dict | None = None) -> dic
     }
     if left_out:
         data["left_out"] = left_out
+    if display_lost:
+        data["display_lost"] = display_lost[:20]
+    if report_times and (display_lost or crash_reports):
+        data["report_times"] = dict(list(report_times.items())[:40])
+    if crash_reports:
+        data["crash_reports"] = crash_reports[:20]
+        data["build_ids"] = build_ids[:10]
+        if graphics:
+            data["graphics"] = graphics
     try:
         tb = time_budget()
         summary = tb.lane_summary(lane, files, "\n".join(commands)) if tb else None
@@ -878,7 +1206,9 @@ def sanitise_report(data) -> dict | None:
         if isinstance(f, dict) and len(failures) < 500:
             failures.append({"kind": f.get("kind") if f.get("kind") in KINDS else "infra",
                              "title": text_field(f.get("title"), 2000), "location": text_field(f.get("location"), 500),
-                             "excerpt": text_field(f.get("excerpt"), 20000), "repro": text_field(f.get("repro"), 2000)})
+                             "excerpt": text_field(f.get("excerpt"), 20000), "repro": text_field(f.get("repro"), 2000),
+                             "logs": [text_field(a, 300) for a in f["logs"][:4] if isinstance(a, str)]
+                             if isinstance(f.get("logs"), list) else []})
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
     return {
         "lane": data["lane"], "status": status, "sha": text_field(data.get("sha"), 64),
@@ -893,6 +1223,21 @@ def sanitise_report(data) -> dict | None:
         "left_out": [{"file": text_field(x.get("file"), 300), "reason": text_field(x.get("reason"), 500)}
                      for x in (data.get("left_out") or [])[:200] if isinstance(x, dict)]
         if isinstance(data.get("left_out"), list) else [],
+        "crash_reports": [text_field(a, 300) for a in (data.get("crash_reports") or [])[:20] if isinstance(a, str)]
+        if isinstance(data.get("crash_reports"), list) else [],
+        "display_lost": [text_field(a, 300) for a in (data.get("display_lost") or [])[:20] if isinstance(a, str)]
+        if isinstance(data.get("display_lost"), list) else [],
+        "report_times": {text_field(k, 300): text_field(v, 100) for k, v in list(data["report_times"].items())[:40]
+                         if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(data.get("report_times"), dict) else {},
+        "build_ids": [{"id": b["id"], "file": text_field(b.get("file"), 100)}
+                      for b in (data.get("build_ids") or [])[:10]
+                      if isinstance(b, dict) and isinstance(b.get("id"), str) and BUILD_ID_RE.match(b["id"])]
+        if isinstance(data.get("build_ids"), list) else [],
+        "graphics": [{"key": g["key"], "value": text_field(g.get("value"), 200)}
+                     for g in (data.get("graphics") or [])[:len(GRAPHICS_KEYS)]
+                     if isinstance(g, dict) and g.get("key") in GRAPHICS_KEYS]
+        if isinstance(data.get("graphics"), list) else [],
         **({"time": sanitise_time(data["time"])} if isinstance(data.get("time"), dict) and sanitise_time(data["time"]) else {}),
     }
 
@@ -911,7 +1256,12 @@ def sanitise_time(data: dict) -> dict | None:
                 or not TIME_NAME_RE.match(f["name"]) or number_field(f.get("seconds")) is None or number_field(f.get("budget")) is None:
             continue
         over.append({"kind": f["kind"], "name": f["name"], "seconds": number_field(f["seconds"]), "budget": number_field(f["budget"])})
-    return {"suite": data["suite"], "seconds": int_field(data.get("seconds")), "complete": data.get("complete") is True, "over": over[:20]}
+    not_judged = {}
+    for key, count in (data.get("not_judged") if isinstance(data.get("not_judged"), dict) else {}).items():
+        if isinstance(key, str) and re.match(r"^[a-z_]{1,20}$", key) and isinstance(count, dict) and len(not_judged) < 10:
+            not_judged[key] = {"tests": int_field(count.get("tests")), "seconds": number_field(count.get("seconds")) or 0.0}
+    return {"suite": data["suite"], "seconds": int_field(data.get("seconds")), "complete": data.get("complete") is True, "over": over[:20],
+            "not_judged": not_judged}
 
 
 def load_reports(directory: Path) -> dict[str, dict]:
@@ -932,7 +1282,8 @@ def load_lanes(path: Path | None) -> dict:
     """lanes.json (tools/ci/plan_lanes.py), reduced to what render and check_gate read."""
     data = load_json(path) if path else None
     out = {"ok": False, "event": "", "full": False, "base": "", "lanes": {}, "shards": [], "not_in_ci": [], "unit_jobs": [],
-           "asan_jobs": [], "advisory_off": [], "build_only": [], "queue_off": [], "blocking": []}
+           "asan_jobs": [], "htmlui_jobs": [], "advisory_off": [], "build_only": [], "queue_off": [], "blocking": [],
+           "merge_only": ""}
     if not isinstance(data, dict) or not isinstance(data.get("lanes"), dict):
         return out
     out["ok"] = True
@@ -951,6 +1302,9 @@ def load_lanes(path: Path | None) -> dict:
     # the asan matrix's jobs (asan-<job> reports); a plan without them had one asan job
     if isinstance(data.get("asan_jobs"), list):
         out["asan_jobs"] = [j for j in data["asan_jobs"][:20] if isinstance(j, str) and ASAN_JOB_RE.match(j)]
+    # the htmlui matrix's jobs (their reports); a plan without them had one htmlui job
+    if isinstance(data.get("htmlui_jobs"), list):
+        out["htmlui_jobs"] = [j for j in data["htmlui_jobs"][:20] if isinstance(j, str) and HTMLUI_JOB_RE.match(j)]
     # the windows matrix's legs (windows-<part> reports); a plan without them had every leg
     if isinstance(data.get("windows_parts"), list):
         out["windows_parts"] = [p for p in WINDOWS_PARTS if p in data["windows_parts"]]
@@ -963,6 +1317,12 @@ def load_lanes(path: Path | None) -> dict:
     if out["event"] == "push" and not isinstance(data.get("build_only"), list):
         # a plan from before build_only: the push built every test tree without its tests
         out["build_only"] = ["unit", "asan", "htmlui", *TEST_REPORTS]
+    # a pull request's merge-only update planned light (tools/ci/merge_only.py): why
+    light = data.get("merge_only") if isinstance(data.get("merge_only"), dict) else {}
+    out["merge_only"] = text_field(light.get("why"), 300) if light.get("light") is True else ""
+    # a second machine compiles for the Windows editor job (plan_lanes.py windows_ahead)
+    ahead = data.get("windows_ahead") if isinstance(data.get("windows_ahead"), dict) else {}
+    out["windows_ahead"] = ahead.get("run") is True
     mcp = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
     out["shards"] = [s for s in (mcp.get("shards") or [])[:100] if isinstance(s, str) and re.match(r"^[0-9A-Za-z_-]{1,20}$", s)] \
         if isinstance(mcp.get("shards"), list) else []
@@ -1029,6 +1389,9 @@ def lane_label(lane: str, shards: list[str], unit_jobs: list[str] = ()) -> str:
     m = ASAN_REPORT_RE.match(lane)
     if m:
         return f"asan ({m.group(1)})"
+    m = re.match(r"^htmlui-([0-9]{1,2})$", lane)
+    if m:
+        return f"htmlui ({m.group(1)})"
     m = re.match(r"^windows-(.+)$", lane)
     if m:
         return f"windows ({m.group(1)})"
@@ -1039,23 +1402,26 @@ def lane_base(lane: str) -> str:
     for base in ("mcp", "windows"):
         if lane.startswith(base + "-"):
             return base
-    return "unit" if UNIT_REPORT_RE.match(lane) else "asan" if ASAN_REPORT_RE.match(lane) else lane
+    return "unit" if UNIT_REPORT_RE.match(lane) else "asan" if ASAN_REPORT_RE.match(lane) \
+        else "htmlui" if HTMLUI_JOB_RE.match(lane) else lane
 
 
 def lane_jobs(name: str, shards: list[str], unit_jobs: list[str] = (), asan_jobs: list[str] = (),
-              build_only: list[str] = (), windows_parts=None) -> list[str]:
+              build_only: list[str] = (), windows_parts=None, htmlui_jobs: list[str] = ()) -> list[str]:
     """The reports a planned lane makes: one per MCP shard, one per unit job (a test binary, or a part
-    of one), one per asan job (a test binary), one per Windows leg the plan builds (windows_parts; None:
-    every one) and windows-compile (and the editor leg's test run, but where lanes.json lists it under
-    build_only), else its own."""
+    of one), one per htmlui job (a shard of its tests), one per asan job (a test binary), one per
+    Windows leg the plan builds (windows_parts; None: every one) and windows-compile (and the editor
+    leg's test run, but where lanes.json lists it under build_only), else its own."""
     if name == "mcp" and shards:
         return [f"mcp-{s}" for s in shards]
     if name == "unit" and unit_jobs:
         return [f"unit-{j}" for j in unit_jobs]
     if name == "asan" and asan_jobs:
         return [f"asan-{j}" for j in asan_jobs]
+    if name == "htmlui" and htmlui_jobs:
+        return list(htmlui_jobs)
     if name == "windows":
-        parts = [p for p in WINDOWS_PARTS if windows_parts is None or p in windows_parts or p == "compile"]
+        parts = [p for p in WINDOWS_PARTS if windows_parts is None or p in windows_parts]
         return [f"windows-{p}" for p in parts] + [t for t in TEST_REPORTS if t not in build_only]
     return [name]
 
@@ -1074,7 +1440,7 @@ def render_failure(f: dict, run_url: str, where: str = "") -> list[str]:
     excerpt = [clip(l) for l in f["excerpt"].splitlines()]
     while excerpt and not excerpt[0].strip():
         excerpt.pop(0)
-    room = FAILURE_LINES - 5   # title, two fences, Reproduce, the "more lines" note
+    room = FAILURE_LINES - 5 - bool(f.get("logs"))   # title, two fences, Reproduce, the "more lines" note, the logs
     if excerpt:
         if len(excerpt) > room:
             cut = len(excerpt) - room
@@ -1084,6 +1450,8 @@ def render_failure(f: dict, run_url: str, where: str = "") -> list[str]:
         else:
             out += fence(excerpt)
     out.append(f"Reproduce{where}: {code(f['repro'])}" if f["repro"] else "Reproduce: see the job's log")
+    if f.get("logs"):
+        out.append("Editor logs: " + ", ".join(code(a) for a in f["logs"]))
     return out
 
 
@@ -1107,7 +1475,31 @@ def lane_parts(report: dict, label: str, run_url: str, title: str = "") -> tuple
     evidence = f"Evidence: artifact `test-results-{report['lane']}`"
     if logs:
         evidence += " (" + ", ".join(code(a) for a in logs) + ")"
-    return head, units, [evidence, ""], len(report["failures"])
+    return head, units, [evidence, *crash_lines(report), ""], len(report["failures"])
+
+
+def crash_lines(report: dict) -> list[str]:
+    """Where the lane's crash reports are in its results, and what symbolizes their frames; apart, the
+    displays lost while the harness was closing their editor."""
+    times = report.get("report_times") or {}
+
+    def listed(paths: list[str]) -> str:
+        more = f" and {len(paths) - CRASH_REPORTS_SHOWN} more" if len(paths) > CRASH_REPORTS_SHOWN else ""
+        return ", ".join(code(a) + (f" ({code(times[a])})" if times.get(a) else "")
+                         for a in paths[:CRASH_REPORTS_SHOWN]) + more + "."
+
+    crashes, lost = report.get("crash_reports") or [], report.get("display_lost") or []
+    lines = ["", "Display lost at shutdown (the harness was closing the editor; not a crash): " + listed(lost)] if lost else []
+    if not crashes:
+        return lines
+    lines += ["", "Crash reports: " + listed(crashes)]
+    ids = ", ".join(f"{code(b['file'])} {code(b['id'])}" for b in report.get("build_ids") or [])
+    lines.append(f"Their frames (`<module>+0x<offset>`): `addr2line -f -C -e <module> 0x<offset>`, the module from the "
+                 f"artifact `{SYMBOLS_ARTIFACT}` of this run" + (f", whose build IDs must be {ids}." if ids else "."))
+    graphics = report.get("graphics") or []
+    if graphics:
+        lines.append("The editors rendered with " + ", ".join(f"{g['key']} {code(g['value'])}" for g in graphics) + ".")
+    return lines
 
 
 def more_note(report_lane: str, hidden: int, run_url: str) -> list[str]:
@@ -1157,7 +1549,7 @@ def job_states(reports: dict[str, dict], lanes: dict, needs: dict) -> tuple[list
         if name in ("report", "check") or not lane["run"]:
             continue
         expected += lane_jobs(name, lanes["shards"], lanes["unit_jobs"], lanes["asan_jobs"], lanes["build_only"],
-                              lanes.get("windows_parts"))
+                              lanes.get("windows_parts"), lanes["htmlui_jobs"])
     expected += [name for name in reports if name not in expected]
     states: dict[str, str] = {}
     for name in expected:
@@ -1209,6 +1601,8 @@ def render(reports: dict[str, dict], lanes: dict, run_url: str, sha: str, adviso
     if lanes["event"] == "advisory":
         # one advisory run tests every push since the last one (tools/ci/plan_lanes.py)
         lead += f"Advisory tests of the changes since `{lanes['base'][:7]}`: " if lanes["base"] else "Advisory tests: "
+    light = [f"**Light run** (only `changes`, `lint` and `Check`): {md(lanes['merge_only'])}", ""] \
+        if lanes.get("merge_only") else []
 
     def lane_section(name: str, title: str = "") -> tuple[str, tuple]:
         report = reports.get(name)
@@ -1226,7 +1620,8 @@ def render(reports: dict[str, dict], lanes: dict, run_url: str, sha: str, adviso
             if not lane["run"]:
                 passed.append(f"{name} (skipped: {md(lane['why']) or 'not needed'})")
                 continue
-            for n in lane_jobs(name, shards, unit_jobs, asan_jobs, lanes["build_only"], lanes.get("windows_parts")):
+            for n in lane_jobs(name, shards, unit_jobs, asan_jobs, lanes["build_only"], lanes.get("windows_parts"),
+                               lanes["htmlui_jobs"]):
                 if states.get(n) == "success":
                     tests = reports[n]["tests"]["ran"] if n in reports else 0
                     label = lane_label(n, shards, unit_jobs)
@@ -1262,12 +1657,15 @@ def render(reports: dict[str, dict], lanes: dict, run_url: str, sha: str, adviso
     if advisory_red:
         banner = ["> **advisory (rollout): failing** — " + " · ".join(lane_label(n, shards, unit_jobs) for n in advisory_red)
                   + " (shown, not counted: `ADVISORY_LANES`)", ""]
+    if lanes.get("windows_ahead"):
+        banner += ["`windows (editor, ahead)` only helps `windows (editor)` compile sooner. Red or cancelled, it blocks nothing "
+                   "and needs no fix: the editor job builds everything itself.", ""]
     banner += time_section(reports, lambda n: lane_label(n, shards, unit_jobs))
 
     if not red:
         verdict = f"✅ CI passed on `{sha_short}`: {jobs} jobs" if not missing else \
             f"⚠️ CI finished on `{sha_short}`: {jobs} jobs, {len(missing)} without a report (the `Check` status decides)"
-        head = [COMMENT_MARKER, f"{lead}{verdict}, {minutes(seconds)} · {run_link}", ""]
+        head = [COMMENT_MARKER, f"{lead}{verdict}, {minutes(seconds)} · {run_link}", ""] + light
         details = ["<details><summary>Lanes</summary>", ""]
         for name, lane in lanes["lanes"].items():
             if name in ("report", "check"):
@@ -1275,7 +1673,8 @@ def render(reports: dict[str, dict], lanes: dict, run_url: str, sha: str, adviso
             if not lane["run"]:
                 details.append(f"- {name}: skipped ({md(lane['why']) or 'not needed'})")
                 continue
-            for n in lane_jobs(name, shards, unit_jobs, asan_jobs, lanes["build_only"], lanes.get("windows_parts")):
+            for n in lane_jobs(name, shards, unit_jobs, asan_jobs, lanes["build_only"], lanes.get("windows_parts"),
+                               lanes["htmlui_jobs"]):
                 state = {"success": "passed", "missing": "no report"}.get(states.get(n, "missing"), states.get(n, ""))
                 details.append(f"- {lane_label(n, shards, unit_jobs)}: {state}{count_note(reports[n]) if n in reports else ''}")
         for name in expected:
@@ -1288,7 +1687,7 @@ def render(reports: dict[str, dict], lanes: dict, run_url: str, sha: str, adviso
         return assemble(head, banner, parts, details)
 
     head = [COMMENT_MARKER,
-            f"{lead}❌ CI failed on `{sha_short}` — {len(red)} of {jobs} jobs · {run_link} · {minutes(seconds)}", ""]
+            f"{lead}❌ CI failed on `{sha_short}` — {len(red)} of {jobs} jobs · {run_link} · {minutes(seconds)}", ""] + light
     parts += [lane_section(name) for name in red]
     return assemble(head, banner, parts, [""] + footer())
 
@@ -1306,14 +1705,22 @@ def time_section(reports: dict[str, dict], label) -> list[str]:
     if budget is None:
         return []
     lines = []
+    not_judged: dict[str, dict] = {}
     for name, t in sorted(times.items()):
         if t["over"]:
             lines += [f"{md(label(name))}:"] + tb.render(t["over"], t["suite"])
+        for key, count in t.get("not_judged", {}).items():
+            entry = not_judged.setdefault(key, {"tests": 0, "seconds": 0.0})
+            entry["tests"] += count["tests"]
+            entry["seconds"] += count["seconds"]
     for total in tb.check_totals(budget, list(times.values())):
         lines += tb.render([total], total["name"])
+    # (what took no cap is counted, so that nothing leaves the report silently)
+    note = tb.render_not_judged(not_judged)
     if not lines:
-        return []
-    return ["**Test time over budget** (advisory, not counted by `Check`; `tools/ci/time-budget.json`):", ""] + lines[:60] + [""]
+        return [f"**Test time**: nothing over budget. {note}", ""] if note else []
+    return ["**Test time over budget** (advisory, not counted by `Check`; `tools/ci/time-budget.json`):", ""] + lines[:60] \
+        + ([note] if note else []) + [""]
 
 
 # ---------------------------------------------------------------------------
@@ -1446,6 +1853,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--lane", required=True)
     c.add_argument("--results", type=Path, default=Path("build/test-results"))
     c.add_argument("--out", type=Path)
+    b = sub.add_parser("build-ids", help="write the GNU build ID of each binary, a line each: <id|none> <path>")
+    b.add_argument("binaries", nargs="+", type=Path)
+    b.add_argument("--out", type=Path, required=True)
     r = sub.add_parser("render", help="the PR comment from every lane's report")
     r.add_argument("--reports", type=Path, required=True)
     r.add_argument("--lanes", type=Path, required=True)
@@ -1457,7 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--started-at", default="", help="the run's start (ISO 8601), for its duration")
     r.add_argument("--prefix", default="", help='text before the verdict ("Removed from the merge queue:")')
     r.add_argument("--out", type=Path, required=True)
-    r.add_argument("--github-output", type=Path, help="append failing=<jobs failed, cancelled or without a report>")
+    r.add_argument("--github-output", type=Path, help="append failing=<jobs failed, cancelled or without a report> and tested=<tests that ran>")
     p = sub.add_parser("post", help="upsert the PR comment")
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--pr", type=int)
@@ -1482,6 +1892,17 @@ def main(argv: list[str] | None = None) -> int:
         data = collect(args.lane, args.results, out)
         print(f"report.py: {args.lane} {data['status']}: {len(data['failures'])} failures, {data['tests']['ran']} tests ran -> {out}")
         return 0
+    if args.command == "build-ids":
+        lines = []
+        for binary in args.binaries:
+            try:
+                lines.append(f"{gnu_build_id(binary) or 'none'} {binary}")
+            except Exception as error:  # noqa: BLE001  (a record, never the shard's failure)
+                lines.append(f"none {binary} ({error.strerror if isinstance(error, OSError) else repr(error)})")
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print("report.py: build IDs\n" + "\n".join(lines))
+        return 0
     if args.command == "render":
         advisory = args.advisory
         if args.advisory_from:
@@ -1494,10 +1915,11 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(body, encoding="utf-8")
         if args.github_output:
-            _, states = job_states(load_reports(args.reports), load_lanes(args.lanes), needs if isinstance(needs, dict) else {})
+            reports = load_reports(args.reports)
+            _, states = job_states(reports, load_lanes(args.lanes), needs if isinstance(needs, dict) else {})
             failing = sum(state in ("failure", "cancelled", "missing") for state in states.values())
             with args.github_output.open("a", encoding="utf-8") as f:
-                f.write(f"failing={failing}\n")
+                f.write(f"failing={failing}\ntested={sum(r['tests']['ran'] for r in reports.values())}\n")
         print(f"report.py: wrote {args.out} ({len(body)} characters)")
         return 0
     if args.command == "post":

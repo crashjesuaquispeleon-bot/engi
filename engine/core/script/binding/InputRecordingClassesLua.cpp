@@ -144,7 +144,8 @@ namespace {
         return 1;
     }
 
-    // InputRecording.stop([path]) -> path | nil, err; the file is written on a job
+    // InputRecording.stop([path]) -> path | nil, err; the file is written before it returns (a
+    // recording is small), so a script may read it at once
     int luaStop(lua_State* L){
         std::string error;
         std::string path;
@@ -168,17 +169,14 @@ namespace {
                 error = "no recording runs (InputRecording.start first)";
                 return false;
             }
-            const std::string systemPath = FileData::getSystemPath(path);
-            jobs::submit([recorded, systemPath, path]() {
-                std::string text, why;
-                if (!input::writeScript(*recorded->toScript(), text, why)) {
-                    Log::error("InputRecording.stop: %s not written: %s", path.c_str(), why.c_str());
-                    return;
-                }
-                const io::WriteResult result = io::writeFileAtomic(watch::pathFromUtf8(systemPath), text);
-                if (!result.written())
-                    Log::error("InputRecording.stop: %s not written: %s", path.c_str(), result.message.c_str());
-            }, {jobs::Lane::Background, jobs::GateClass::Default, "input-recording-write"});
+            std::string text, why;
+            if (!input::writeScript(*recorded->toScript(), text, why)) {
+                Log::error("InputRecording.stop: %s not written: %s", path.c_str(), why.c_str());
+                return true;
+            }
+            const io::WriteResult result = io::writeFileAtomic(watch::pathFromUtf8(FileData::getSystemPath(path)), text);
+            if (!result.written())
+                Log::error("InputRecording.stop: %s not written: %s", path.c_str(), result.message.c_str());
             return true;
         }();
         if (!ok) return pushNilError(L, "InputRecording.stop: " + error);
@@ -335,6 +333,16 @@ namespace {
         return 1;
     }
 
+    // InputRecording.marker(name) -> true | nil, err: a named moment of the recording that runs, which
+    // the editor's replay runs to and benchmarks split at (replay-transport-and-benchmark.md R3, R4)
+    int luaMarker(lua_State* L){
+        if (lua_type(L, 1) != LUA_TSTRING) return pushNilError(L, "InputRecording.marker: name must be a string");
+        std::string error;
+        if (!input::InputRecorder::marker(lua_tostring(L, 1), error)) return pushNilError(L, "InputRecording.marker: " + error);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+
     // InputReplay.diverged: nil, or {frame, differences, comparable}
     luabridge::LuaRef replayDiverged(const InputReplayLua* self, lua_State* L){
         if (!self->replay || self->replay->report().divergedAtFrame < 0) {
@@ -407,6 +415,8 @@ void LuaBinding::registerInputRecordingClasses(lua_State *L){
         .addProperty("frame", &luaFrame)
         // checkpoint(name, value) -> true | nil, err: a game value the checkpoints sample and compare
         .addFunction("checkpoint", &luaCheckpoint)
+        // marker(name) -> true | nil, err: a named moment of the recording that runs (Run To, benchmark segments)
+        .addFunction("marker", &luaMarker)
         .endNamespace();
 
     luabridge::getGlobalNamespace(L)

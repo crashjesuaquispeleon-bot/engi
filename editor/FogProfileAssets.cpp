@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "FogProfileAssets.h"
+#include "io/watch/FileWatcher.h"
 
 #include "Project.h"
 #include "Scene.h"
@@ -9,6 +10,10 @@
 #include "component/FogZoneComponent.h"
 #include "util/FileUtils.h"
 #include "asset/ExcludedFolders.h"
+#include "util/AssetDatabase.h"
+#include "asset/AssetIndex.h"
+#include "asset/DepEdge.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <fstream>
@@ -62,8 +67,8 @@ std::vector<fogprofiles::ProjectFogProfile> jasperengine::editor::fogprofiles::l
     for (fs::recursive_directory_iterator it(assets, fs::directory_options::skip_permission_denied, error), end; it != end; it.increment(error)) {
         if (error) break;
         const fs::path& file = it->path();
-        // hidden folders (.git, editor caches) hold no project profiles
-        if (it->is_directory(error) && ((!file.filename().empty() && file.filename().string()[0] == '.') || ExcludedFolders::isExcluded(file))) {
+        // hidden folders (.git, editor caches), build trees and node_modules hold no project profiles
+        if (it->is_directory(error) && (watch::isExcludedName(FileUtils::pathToUtf8(file.filename())) || ExcludedFolders::isExcluded(file))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -202,7 +207,7 @@ fogprofiles::FogProfileUsers jasperengine::editor::fogprofiles::profileUsers(Pro
     for (SceneProject* sceneProject : project.getScenesAndPrefabStages()) {
         if (!sceneProject->scene) continue;
         if (!sceneProject->filepath.empty()) openFiles.insert(project.normalizeToProjectRelative(sceneProject->filepath).generic_string());
-        if (const PrefabStage* stage = project.getPrefabStage(sceneProject->id))
+        if (const PrefabStage* stage = project.prefabs().getPrefabStage(sceneProject->id))
             openFiles.insert(project.normalizeToProjectRelative(stage->assetPath).generic_string());
     }
     users.indexReady = project.getAssetIndex().isOpen() && project.getAssetIndex().isReady();

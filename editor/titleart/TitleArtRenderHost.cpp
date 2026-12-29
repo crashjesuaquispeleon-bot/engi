@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "TitleArtRenderHost.h"
+#include "TitlePreviewQueue.h"
 
+#include "EditorHost.h"
 #include "Project.h"
 #include "asset/Guid.h"
 #include "asset/AssetFileWrite.h"
@@ -11,6 +13,7 @@
 #include "texture/TexturePrepare.h"
 #include "titleart/TitleArtHash.h"
 #include "titleart/render/TitleGpu.h"
+#include "util/Scheduler.h"
 #include "util/AssetDatabase.h"
 #include "util/FontFace.h"
 #include "util/FontRegistry.h"
@@ -66,6 +69,7 @@ titleart::ResolvedTitleAsset EditorTitleAssetResolver::resolve(const titleart::T
     titleart::ResolvedTitleAsset out;
     if (ref.empty()) return out;
     std::lock_guard<std::mutex> guard(lock);
+    if (retired) return out;
     std::string projectPathOfRef;
     if (database) {
         const AssetDatabase::Resolution resolution =
@@ -91,11 +95,11 @@ titleart::ResolvedTitleAsset EditorTitleAssetResolver::resolve(const titleart::T
 }
 
 std::shared_ptr<FontFace> EditorTitleAssetResolver::loadFont(const titleart::ResolvedTitleAsset& asset, int faceIndex, std::string* error) const {
-    if (!asset.found) {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!asset.found || retired) {
         if (error) *error = "the font is missing";
         return nullptr;
     }
-    std::lock_guard<std::mutex> guard(lock);
     // keyed by the content revision too: an edited font file loads again
     const auto key = std::make_pair(asset.path + "@" + std::to_string(asset.revision), faceIndex);
     auto it = fonts.find(key);
@@ -115,7 +119,7 @@ std::shared_ptr<FontFace> EditorTitleAssetResolver::loadFont(const titleart::Res
 }
 
 bool EditorTitleAssetResolver::readBytes(const titleart::ResolvedTitleAsset& asset, std::vector<uint8_t>& out, std::string* error) const {
-    if (!asset.found) {
+    if (!asset.found || isRetired()) {
         if (error) *error = "the file is missing";
         return false;
     }
@@ -129,7 +133,7 @@ bool EditorTitleAssetResolver::readBytes(const titleart::ResolvedTitleAsset& ass
 }
 
 bool EditorTitleAssetResolver::loadImage(const titleart::ResolvedTitleAsset& asset, titleart::TitleImageData& out, std::string* error) const {
-    if (!asset.found) {
+    if (!asset.found || isRetired()) {
         if (error) *error = "the image is missing";
         return false;
     }
@@ -144,6 +148,18 @@ bool EditorTitleAssetResolver::loadImage(const titleart::ResolvedTitleAsset& ass
     out.height = rgba.height;
     out.rgba = rgba.data;
     return true;
+}
+
+bool EditorTitleAssetResolver::isRetired() const {
+    std::lock_guard<std::mutex> guard(lock);
+    return retired;
+}
+
+void EditorTitleAssetResolver::retire() {
+    std::lock_guard<std::mutex> guard(lock);
+    retired = true;
+    fonts.clear();
+    builtin.reset();
 }
 
 std::shared_ptr<FontFace> EditorTitleAssetResolver::builtinFont() const {
@@ -161,6 +177,7 @@ std::vector<titleart::ResolvedTitleAsset> EditorTitleAssetResolver::projectAsset
     std::vector<std::pair<std::string, std::string>> found;
     {
         std::lock_guard<std::mutex> guard(lock);
+        if (retired) return out;
         database->forEachAsset([&](const AssetDatabase::AssetInfo& info) {
             if (info.type == wanted) found.push_back({info.path, info.guid.str()});
         });
@@ -186,11 +203,19 @@ struct TitleArtRenderHost::Backend {
 };
 
 TitleArtRenderHost::TitleArtRenderHost() = default;
-TitleArtRenderHost::~TitleArtRenderHost() = default;
+TitleArtRenderHost::~TitleArtRenderHost() {
+    if (idleTrimTimer) scheduler().cancel(idleTrimTimer);
+}
 
 TitleArtRenderHost& TitleArtRenderHost::editor() {
     static TitleArtRenderHost host;
     return host;
+}
+
+void TitleArtRenderHost::retireResolver() {
+    if (!projectResolver) return;
+    projectResolver->retire();
+    retiredResolvers.push_back(std::move(projectResolver));
 }
 
 titleart::TitleArtRenderer& TitleArtRenderHost::rendererInstance() {
@@ -202,6 +227,7 @@ const EditorTitleAssetResolver* TitleArtRenderHost::resolver(Project* project) {
     if (!project) return nullptr;
     const fs::path path = project->getProjectPath();
     if (!projectResolver || resolverProject != project || resolverPath != path) {
+        retireResolver();
         projectResolver = std::make_unique<EditorTitleAssetResolver>(&project->getAssetDatabase(), path, project->getAssetsPath());
         resolverProject = project;
         resolverPath = path;
@@ -217,6 +243,7 @@ std::unique_ptr<titleart::TitleRenderJob> TitleArtRenderHost::begin(Project* pro
     if (!request.assets) request.assets = resolver(project);
     std::unique_ptr<titleart::TitleRenderJob> job = rendererInstance().begin(request);
     if (!job) error = "the renderer refused the request";
+    armIdleTrim();
     return job;
 }
 
@@ -375,12 +402,28 @@ const titleart::RendererStats* TitleArtRenderHost::stats() const {
     return backend ? &backend->renderer.stats() : nullptr;
 }
 
+void TitleArtRenderHost::armIdleTrim() {
+    if (!backend || scheduler().isActive(idleTrimTimer)) return;
+    idleTrimRenders = backend->renderer.rendersBegun();
+    idleTrimTimer = scheduler().after(IDLE_TRIM_SECONDS, [this]() {
+        idleTrimTimer = TimerHandle();
+        if (!backend) return;
+        // a render began meanwhile, or a job is still alive: look again later; trimmed, nothing
+        // stays armed (an idle editor is not woken again until the next render)
+        if (backend->renderer.rendersBegun() != idleTrimRenders || !backend->renderer.trimIfIdle()) armIdleTrim();
+    }, TimeDomain::Real);
+}
+
 void TitleArtRenderHost::trim() {
     if (backend) backend->renderer.trim();
 }
 
 void TitleArtRenderHost::reset() {
-    projectResolver.reset();
+    if (idleTrimTimer) scheduler().cancel(idleTrimTimer);
+    idleTrimTimer = TimerHandle();
+    // the preview jobs begun with this resolver read it on their later steps: they go first
+    TitlePreviewQueue::editor().cancelEverything();
+    retireResolver();
     resolverProject = nullptr;
     resolverPath.clear();
     trim();

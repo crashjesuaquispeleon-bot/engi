@@ -18,6 +18,8 @@
 #include "dialogue/DialogueVariables.h"
 #include "dialogue/DialogueWindow.h"
 #include "graph/GraphDocument.h"
+#include "project/ProjectSettingsTypes.h"
+#include "project/ProjectSettings.h"
 
 #include <filesystem>
 #include <fstream>
@@ -41,8 +43,10 @@ namespace {
 
         void SetUp() override {
             editor::test::ensureEngine();
-            std::string error;
-            ASSERT_TRUE(project.createProjectAt(dir.path() / "DialogueWindow", "DialogueWindow", &error)) << error;
+            const fs::path root = dir.path() / "DialogueWindow";
+            fs::create_directories(root / "assets");
+            std::ofstream(root / "project.yaml") << "name: DialogueWindow\nassetsDir: assets\n";
+            ASSERT_TRUE(project.loadProject(root, false));
             Engine::setAsyncLoading(false);
             dialogues::install(&project);
             window = std::make_unique<DialogueWindow>(&project);
@@ -74,7 +78,7 @@ namespace {
             GraphDocument::closeAll();
             dialogues::uninstall();
             dialogue::Handlers::clear();
-            project.releaseScenes();
+            editor::test::closeProject(project);
         }
         const graph::Graph& graph() { return window->getDocument()->graph(); }
         CommandHistory* history() { return project.getProjectCommandHistory(); }
@@ -110,8 +114,9 @@ TEST_F(DialogueWindowTest, InspectorFieldEditIsOneUndoStep) {
     EXPECT_EQ(graph().findNode("n2")->params["options"][2].value("id", std::string()), "o3");
     EXPECT_EQ(graph().findNode("n2")->params.value("next_sub_id", 0), 4);
     ASSERT_TRUE(history()->undo());
-    EXPECT_EQ(graph().findNode("n2")->params["options"].size(), 2u);
+    ASSERT_EQ(graph().findNode("n2")->params["options"].size(), 2u);
     EXPECT_EQ(graph().findNode("n2")->params.value("next_sub_id", 0), 3);
+    ASSERT_EQ(graph().findNode("n2")->params["options"][1].value("style", std::string()), "exit");
     ASSERT_TRUE(history()->undo());
     EXPECT_FALSE(graph().findNode("n2")->params["options"][1].contains("style"));
     ASSERT_TRUE(history()->undo());
@@ -193,7 +198,7 @@ TEST_F(DialogueWindowTest, ProblemsStripFixDeclaresVariable) {
     // an undeclared prefix, with prefixes declared: Fix declares it in Project Settings, one undo step
     DialogueSettings settings;
     settings.actionPrefixes.push_back({"quest", "", ""});
-    project.getDialogueSettings() = settings;
+    project.settings().getDialogueSettings() = settings;
     const GraphEditorWindow::Problem* prefix = nullptr;
     const std::vector<GraphEditorWindow::Problem> withPrefixes = window->problems();
     for (const GraphEditorWindow::Problem& problem : withPrefixes) {
@@ -201,10 +206,10 @@ TEST_F(DialogueWindowTest, ProblemsStripFixDeclaresVariable) {
     }
     ASSERT_NE(prefix, nullptr);
     ASSERT_TRUE(window->fixProblem(*prefix));
-    ASSERT_EQ(project.getDialogueSettings().actionPrefixes.size(), 2u);
-    EXPECT_EQ(project.getDialogueSettings().actionPrefixes[1].name, "shop");
+    ASSERT_EQ(project.settings().getDialogueSettings().actionPrefixes.size(), 2u);
+    EXPECT_EQ(project.settings().getDialogueSettings().actionPrefixes[1].name, "shop");
     ASSERT_TRUE(history()->undo());
-    EXPECT_EQ(project.getDialogueSettings().actionPrefixes.size(), 1u);
+    EXPECT_EQ(project.settings().getDialogueSettings().actionPrefixes.size(), 1u);
 }
 
 }  // namespace DialogueWindowTest_cpp

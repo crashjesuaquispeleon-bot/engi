@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "animation/ClipReport.h"
+#include "io/watch/FileWatcher.h"
 #include "component/Transform.h"
 #include "animation/ClipOptimize.h"
 #include "animation/ClipStatistics.h"
@@ -15,6 +16,7 @@
 #include "CommandLine.h"
 #include "log/Logger.h"
 #include "io/AtomicFile.h"
+#include "io/FileData.h"
 #include "navigation/NavigationFindings.h"
 #include "util/FileUtils.h"
 
@@ -75,6 +77,7 @@
 #include "subsystem/TransformPropagation.h"
 #include "texture/TextureCli.h"
 #include "texture/TextureCookQueue.h"
+#include "model/ModelAudit.h"
 #include "util/EditorScripts.h"
 #include "htmlui/HtmlUiImportCli.h"
 #include "texsynth/SynthesisCli.h"
@@ -116,6 +119,13 @@
 #include "shader/ShaderVariantCompiler.h"
 #include "unity/UnityParticleImport.h"
 #include "asset/ExcludedFolders.h"
+#include "asset/AssetIndex.h"
+#include "util/AssetDatabase.h"
+#include "asset/MissingAssetTracker.h"
+#include "util/Prefab.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -313,6 +323,7 @@ static void printMainUsage(const std::string& commandName) {
         << "  " << commandName << " export [options]         Export a project.\n"
         << "  " << commandName << " build [options]          Build a game for a platform (a prebuilt player, or from source).\n"
         << "  " << commandName << " players list|install|download|remove  The prebuilt player runtimes.\n"
+        << "  " << commandName << " bundle info|check|create-key  Content bundles: a file's contents and signature, what a set resolves to, the key.\n"
         << "  " << commandName << " toolchains list|install|remove  The toolchains native builds need (Android, emsdk, Linux, Visual Studio, Xcode).\n"
         << "  " << commandName << " publish <action>         Prepare, verify and ship releases (Steam, Steam Deck).\n"
         << "  " << commandName << " reflect --emit-runtime-fields <file>  The cooked scenes' field tables (engine development).\n"
@@ -405,6 +416,12 @@ static void printBenchmarkUsage(const std::string& commandName) {
         << "      --lit-quality <standard|high> Override the scene's Lit Quality.\n"
         << "      --play             Measure the scene playing (Play: scripts, animation, physics run)\n"
         << "                         as the Game view draws it, instead of the Scene view in edit mode.\n"
+        << "      --input <file.input.json>  Replay a recording (implies --play): its scene, seed and fixed\n"
+        << "                         delta, unpaced; --warmup frames draw it held at frame 0, then every\n"
+        << "                         replayed frame is measured: \"frameMs\", \"segments\" (split at its\n"
+        << "                         checkpoints and markers) and \"worstFrames\" by frame. Not with --frames.\n"
+        << "      --compare <result.json>  Add the deltas against an earlier result (\"compare\") and print them\n"
+        << "                         to stderr.\n"
         << "      --name <label>     Label written into the JSON result.\n"
         << "      --out <path>       Write JSON to this file in addition to stdout.\n"
         << "      --ui-stats         Add the scene's HTML UI statistics (draws, merged runs, stencil draws,\n"
@@ -415,8 +432,8 @@ static void printBenchmarkUsage(const std::string& commandName) {
         << "      --profile          Record the measured frames in the profiler (its overhead included).\n"
         << "      --gpu-quirk <name:on|off>  Force a GPU quirk on or off for the run (repeatable).\n"
         << "  -h, --help             Show this help.\n\n"
-        << "--project, --out and --profile-capture are absolute or relative to the current directory.\n"
-        << "Vsync is forced off. The scene camera is used for the capture.\n";
+        << "--project, --out, --compare and --profile-capture are absolute or relative to the current directory;\n"
+        << "--input is too, else relative to the project. Vsync is forced off. The scene camera is used for the capture.\n";
 }
 
 static void printShadersUsage(const std::string& commandName) {
@@ -741,10 +758,10 @@ int CommandLine::runExportCommand(int argc, char** argv, const char* executableN
 
     ExportConfig config;
     config.targetDir = options.targetDir;
-    config.assetsDir = options.assetsDir.empty() ? project.getAssetsDir() : options.assetsDir;
-    config.luaDir    = options.luaDir.empty()    ? project.getLuaDir()    : options.luaDir;
+    config.assetsDir = options.assetsDir.empty() ? project.settings().getAssetsDir() : options.assetsDir;
+    config.luaDir    = options.luaDir.empty()    ? project.settings().getLuaDir()    : options.luaDir;
     config.startSceneId = resolveStartSceneId(project, options.startScene);
-    config.packNativeResources = project.shouldPackNativeResources();
+    config.packNativeResources = project.settings().shouldPackNativeResources();
     config.allowMissingAssets = options.allowMissingAssets;
     config.developmentBuild = options.developmentBuild;
     config.selectedBackends   = options.backends;
@@ -753,8 +770,8 @@ int CommandLine::runExportCommand(int argc, char** argv, const char* executableN
     // What the Build Settings window adds to and removes from the collected shaders, as an
     // export from the window does; an explicit --shader list is the whole set
     if (options.shaderKeys.empty()) {
-        config.shaderAdditions = project.getShaderOverrides().additions;
-        config.shaderExclusions = project.getShaderOverrides().exclusions;
+        config.shaderAdditions = project.shaders().getShaderOverrides().additions;
+        config.shaderExclusions = project.shaders().getShaderOverrides().exclusions;
     }
 
     if (!options.startScene.empty() && config.startSceneId == 0) {
@@ -940,7 +957,7 @@ static YAML::Node worldValues(const Transform& transform) {
     };
     YAML::Node node;
     node["position"] = vector({transform.worldPosition.x, transform.worldPosition.y, transform.worldPosition.z});
-    node["rotation"] = vector({transform.worldRotation.w, transform.worldRotation.x, transform.worldRotation.y, transform.worldRotation.z});
+    node["rotation"] = Stream::encodeQuaternion(transform.worldRotation);
     node["scale"] = vector({transform.worldScale.x, transform.worldScale.y, transform.worldScale.z});
     YAML::Node matrix(YAML::NodeType::Sequence);
     matrix.SetStyle(YAML::EmitterStyle::Flow);
@@ -997,11 +1014,11 @@ static void writeSceneDump(Project& project, const fs::path& outPath, bool world
                         scene->isEntityCreated(target) ? EntityPath::of(scene, target, &paths) : "<missing " + std::to_string(target) + ">";
                 }
             }
-            std::string prefab = project.findPrefabPathFor(sceneProject.id, entity).generic_string();
+            std::string prefab = project.prefabs().findPrefabPathFor(sceneProject.id, entity).generic_string();
             if (!prefab.empty()) node["prefab"] = prefab;
-            if (project.isMissingPrefab(sceneProject.id, entity)) node["missingPrefab"] = true;
+            if (project.prefabs().isMissingPrefab(sceneProject.id, entity)) node["missingPrefab"] = true;
             // what the owning instance level overrides of it
-            const Prefab::ObjectOverrides overrides = project.getPrefabObjectOverrides(sceneProject.id, entity);
+            const Prefab::ObjectOverrides overrides = project.prefabs().getPrefabObjectOverrides(sceneProject.id, entity);
             if (!overrides.empty()) {
                 YAML::Node o;
                 for (const auto& [type, names] : overrides.properties) {
@@ -1016,11 +1033,11 @@ static void writeSceneDump(Project& project, const fs::path& outPath, bool world
             if (nodes.count(path)) path += "@" + std::to_string(entity);
             nodes[path] = node;
         }
-        const PrefabStage* stage = project.getPrefabStage(sceneProject.id);
+        const PrefabStage* stage = project.prefabs().getPrefabStage(sceneProject.id);
         out << YAML::BeginMap << YAML::Key << "name" << YAML::Value
             << (stage ? "Prefab Mode: " + stage->assetPath.generic_string() : sceneProject.name);
         if (stage) {
-            out << YAML::Key << "modified" << YAML::Value << project.hasUnsavedPrefabStage(sceneProject.id);
+            out << YAML::Key << "modified" << YAML::Value << project.prefabs().hasUnsavedPrefabStage(sceneProject.id);
             if (stage->inContext()) {
                 const SceneProject* context = project.getScene(stage->contextSceneId);
                 out << YAML::Key << "context" << YAML::Value << (context ? context->name : std::string("?"));
@@ -1052,7 +1069,7 @@ static Entity findDumpEntity(Project& project, const YAML::Node& op, SceneProjec
     const bool inStage = op["stage"] && op["stage"].as<bool>();
     std::vector<SceneProject*> candidates;
     if (inStage) {
-        if (PrefabStage* stage = project.getActivePrefabStage()) candidates.push_back(&stage->sceneProject);
+        if (PrefabStage* stage = project.prefabs().getActivePrefabStage()) candidates.push_back(&stage->sceneProject);
     } else {
         for (SceneProject& sceneProject : project.getScenes()) candidates.push_back(&sceneProject);
     }
@@ -1101,7 +1118,7 @@ static Entity findDumpEntity(Project& project, const YAML::Node& op, SceneProjec
 //       autoSave {value} | tickPrefab {wait, editing} (the per-frame upkeep: Auto Save) |
 //       undoStage / redoStage | setCmd {entity, component, property, value: Vector3},
 //       createChild {entity, name}, deleteEntity {entity} (through the undo history),
-//       create {scene | stage: true, name, kind: empty|box|sphere|light|sun|text|image|ui_document, position};
+//       create {scene | stage: true, name, kind: empty|box|sphere|light|sun|text|text_3d|image|ui_document, position};
 //       `stage: true` makes `entity` a path in the shown stage
 // "@/x" in an op's path: x next to the ops file
 static fs::path sceneDumpOpsDir;
@@ -1117,7 +1134,7 @@ static EntityCreationType creationKind(const YAML::Node& op) {
     static const std::map<std::string, EntityCreationType> kinds = {
         {"empty", EntityCreationType::GAMEOBJECT}, {"box", EntityCreationType::BOX},
         {"sphere", EntityCreationType::SPHERE}, {"light", EntityCreationType::POINT_LIGHT},
-        {"sun", EntityCreationType::DIRECTIONAL_LIGHT}, {"text", EntityCreationType::TEXT},
+        {"sun", EntityCreationType::DIRECTIONAL_LIGHT}, {"text", EntityCreationType::TEXT}, {"text_3d", EntityCreationType::TEXT_3D},
         {"image", EntityCreationType::IMAGE}, {"ui_document", EntityCreationType::UI_DOCUMENT},
     };
     const std::string kind = op["kind"] ? op["kind"].as<std::string>() : std::string("empty");
@@ -1190,7 +1207,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
                         Out::error("Failed to start scene: %s", e.what());
                         return false;
                     }
-                    played.playPrefabState = project.capturePlayPrefabState(&played);
+                    played.playPrefabState = project.prefabs().capturePlayPrefabState(&played);
                     const std::vector<Entity> alive = played.scene->getEntityList();
                     played.playStateEntities = std::set<Entity>(alive.begin(), alive.end());
                     played.playStateModified = played.isModified;
@@ -1222,7 +1239,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         }
         if (name == "usage") {
             // the Prefabs dialog's usage scan (F)
-            for (const auto& [key, usage] : project.collectPrefabUsage()) {
+            for (const auto& [key, usage] : project.prefabs().collectPrefabUsage()) {
                 std::cout << "  usage " << usage.path.generic_string() << " guid " << (usage.guid.empty() ? "-" : usage.guid) << ":";
                 for (const PrefabSceneUsage& scene : usage.scenes) {
                     std::cout << " [" << scene.sceneName << (scene.loaded ? "" : " closed") << " instances " << scene.instances
@@ -1236,7 +1253,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             continue;
         }
         if (name == "refresh") {
-            project.refreshPrefabInstances(op["prefab"].as<std::string>(), op["reload"] && op["reload"].as<bool>());
+            project.prefabs().refreshPrefabInstances(op["prefab"].as<std::string>(), op["reload"] && op["reload"].as<bool>());
             continue;
         }
         if (name == "undo") {
@@ -1269,13 +1286,13 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             PrefabComponent link;
             link.name = prefabPath.stem().string();
             link.path = prefabPath.string();
-            link.guid = project.getPrefabGuid(prefabPath);
+            link.guid = project.prefabs().getPrefabGuid(prefabPath);
             first->scene->addComponent<PrefabComponent>(spawned, link);
             first->entities.push_back(spawned);
             if (op["name"]) {
                 first->scene->setEntityName(spawned, op["name"].as<std::string>());
             }
-            project.importPrefab(first, &first->entities, prefabPath, spawned, false);
+            project.prefabs().importPrefab(first, &first->entities, prefabPath, spawned, false);
             continue;
         }
         if (name == "renameFile" || name == "deleteFile") {
@@ -1331,9 +1348,9 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             // the variant chain of a prefab, its direct variants (E)
             const fs::path prefab = op["prefab"].as<std::string>();
             std::cout << "  chain " << prefab.generic_string() << ":";
-            for (const fs::path& path : project.getPrefabVariantChain(prefab)) std::cout << " " << path.generic_string();
-            std::cout << "\n  fileBase " << project.getPrefabFileBase(prefab).generic_string() << "\n  variants:";
-            for (const fs::path& path : project.findPrefabVariantsOf(prefab)) std::cout << " " << path.generic_string();
+            for (const fs::path& path : project.prefabs().getPrefabVariantChain(prefab)) std::cout << " " << path.generic_string();
+            std::cout << "\n  fileBase " << project.prefabs().getPrefabFileBase(prefab).generic_string() << "\n  variants:";
+            for (const fs::path& path : project.prefabs().findPrefabVariantsOf(prefab)) std::cout << " " << path.generic_string();
             std::cout << "\n";
             continue;
         }
@@ -1353,7 +1370,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         // ---- Prefab Mode ----
         if (name == "openPrefab" && !op["entity"]) {
             // from the Project window: in isolation
-            if (!project.openPrefabStage(op["prefab"].as<std::string>())) {
+            if (!project.prefabs().openPrefabStage(op["prefab"].as<std::string>())) {
                 std::cout << "  (failed)\n";
             }
             continue;
@@ -1364,18 +1381,18 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             static const std::map<std::string, int> choices = {{"ask", 0}, {"save", 1}, {"discard", 2}, {"cancel", 3}};
             const std::string choice = op["choice"] ? op["choice"].as<std::string>() : std::string("ask");
             const size_t depth = op["depth"] ? op["depth"].as<size_t>() : 0;
-            project.closePrefabStages(depth, [](bool closed) {
+            project.prefabs().closePrefabStages(depth, [](bool closed) {
                 std::cout << "  " << (closed ? "closed" : "cancelled") << "\n";
             }, choices.count(choice) ? choices.at(choice) : 0);
             continue;
         }
         if (name == "savePrefab") {
-            PrefabStage* stage = project.getActivePrefabStage();
-            std::cout << "  " << (stage && project.savePrefabStage(stage->sceneProject.id) ? "saved" : "(failed)") << "\n";
+            PrefabStage* stage = project.prefabs().getActivePrefabStage();
+            std::cout << "  " << (stage && project.prefabs().savePrefabStage(stage->sceneProject.id) ? "saved" : "(failed)") << "\n";
             continue;
         }
         if (name == "autoSave") {
-            project.setPrefabAutoSave(op["value"].as<bool>());
+            project.prefabs().setPrefabAutoSave(op["value"].as<bool>());
             continue;
         }
         if (name == "tickPrefab") {
@@ -1383,7 +1400,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             if (op["wait"]) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(op["wait"].as<float>() * 1000.0f)));
             }
-            project.updatePrefabStages(op["editing"] && op["editing"].as<bool>());
+            project.prefabs().updatePrefabStages(op["editing"] && op["editing"].as<bool>());
             continue;
         }
         if (name == "create") {
@@ -1391,7 +1408,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             // makes it: kind empty|box|sphere|light, at `position`
             SceneProject* target = nullptr;
             if (op["stage"] && op["stage"].as<bool>()) {
-                PrefabStage* stage = project.getActivePrefabStage();
+                PrefabStage* stage = project.prefabs().getActivePrefabStage();
                 target = stage ? &stage->sceneProject : nullptr;
             } else {
                 for (SceneProject& candidate : project.getScenes()) {
@@ -1424,10 +1441,10 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             continue;
         }
         if (name == "undoStage" || name == "redoStage") {
-            if (PrefabStage* stage = project.getActivePrefabStage()) {
+            if (PrefabStage* stage = project.prefabs().getActivePrefabStage()) {
                 CommandHistory* history = CommandHandle::get(stage->sceneProject.id);
                 if (name == "undoStage") history->undo(); else history->redo();
-                project.notePrefabStageChange(stage->sceneProject.id);  // the editor's onSceneModified
+                project.prefabs().notePrefabStageChange(stage->sceneProject.id);  // the editor's onSceneModified
             }
             continue;
         }
@@ -1451,9 +1468,9 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         }
         if (name == "openPrefab") {
             // from an instance (Hierarchy / Inspector Open): in context unless inContext: false
-            const std::string prefab = op["prefab"] ? op["prefab"].as<std::string>() : project.findPrefabPathFor(sceneProject->id, entity).generic_string();
+            const std::string prefab = op["prefab"] ? op["prefab"].as<std::string>() : project.prefabs().findPrefabPathFor(sceneProject->id, entity).generic_string();
             const bool inContext = !op["inContext"] || op["inContext"].as<bool>();
-            if (!project.openPrefabStage(prefab, sceneProject->id, entity, inContext)) {
+            if (!project.prefabs().openPrefabStage(prefab, sceneProject->id, entity, inContext)) {
                 std::cout << "  (failed)\n";
             }
             continue;
@@ -1478,7 +1495,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
                 command = new DeleteEntityCmd(&project, sceneProject->id, entity);
             }
             CommandHandle::get(sceneProject->id)->addCommandNoMerge(command);
-            project.notePrefabStageChange(sceneProject->id);
+            project.prefabs().notePrefabStageChange(sceneProject->id);
             continue;
         }
         Scene* scene = sceneProject->scene;
@@ -1556,11 +1573,11 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         }
         if (name == "canApply") {
             std::string reason;
-            const bool can = project.canApplyPrefabOverride(sceneProject->id, entity, type, properties,
+            const bool can = project.prefabs().canApplyPrefabOverride(sceneProject->id, entity, type, properties,
                 op["target"] ? fs::path(op["target"].as<std::string>()) : fs::path(), &reason);
             std::cout << "  canApply: " << (can ? "yes" : "no") << (reason.empty() ? std::string() : " (" + reason + ")") << "\n";
             std::cout << "  targets:";
-            for (const fs::path& target : project.getPrefabApplyTargets(sceneProject->id, entity)) {
+            for (const fs::path& target : project.prefabs().getPrefabApplyTargets(sceneProject->id, entity)) {
                 std::cout << " " << target.generic_string();
             }
             std::cout << "\n";
@@ -1595,7 +1612,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             // to `target` (empty: each to its own prefab) or reverted
             std::vector<std::unique_ptr<Command>> steps;
             const fs::path target = op["target"] ? fs::path(op["target"].as<std::string>()) : fs::path();
-            for (const PrefabRemovalInfo& removal : project.getPrefabRemovals(sceneProject->id, entity)) {
+            for (const PrefabRemovalInfo& removal : project.prefabs().getPrefabRemovals(sceneProject->id, entity)) {
                 if (name == "applyRemovals") {
                     steps.emplace_back(new ApplyPrefabRemovalCmd(&project, sceneProject->id, removal.path, removal.instanceRoot, removal.registryEntity, target));
                 } else {
@@ -1608,9 +1625,9 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         if (name == "levels") {
             // the prefab levels a GameObject roots and the apply targets of it (E)
             std::cout << "  levels:";
-            for (const fs::path& path : project.getInstanceRootLevels(sceneProject->id, entity)) std::cout << " " << path.generic_string();
+            for (const fs::path& path : project.prefabs().getInstanceRootLevels(sceneProject->id, entity)) std::cout << " " << path.generic_string();
             std::cout << "\n  targets:";
-            for (const fs::path& path : project.getPrefabApplyTargets(sceneProject->id, entity)) std::cout << " " << path.generic_string();
+            for (const fs::path& path : project.prefabs().getPrefabApplyTargets(sceneProject->id, entity)) std::cout << " " << path.generic_string();
             std::cout << "\n";
             continue;
         }
@@ -1655,7 +1672,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
         if (name == "preview") {
             // what a prefab thumbnail renders: an instance in a scene of its own, listed
             Scene previewScene;
-            const Entity root = project.instantiatePrefabPreview(&previewScene, op["prefab"].as<std::string>());
+            const Entity root = project.prefabs().instantiatePrefabPreview(&previewScene, op["prefab"].as<std::string>());
             std::map<Entity, std::string> paths;
             std::vector<std::string> names;
             for (Entity previewEntity : previewScene.getEntityList()) {
@@ -1757,7 +1774,7 @@ static bool runSceneDumpOps(Project& project, const YAML::Node& ops) {
             }
             Catalog::updateEntity(scene, entity, data.updateFlags);
             // an instance edit: an override (Unity semantics, section 12)
-            project.recordPrefabEdit(sceneProject->id, entity, type, {property});
+            project.prefabs().recordPrefabEdit(sceneProject->id, entity, type, {property});
             sceneProject->isModified = true;
             continue;
         }
@@ -2181,6 +2198,7 @@ struct CheckOptions {
     bool particles = false;
     bool vfx = false;
     bool materials = false;
+    bool models = false;
     bool poseTemplates = false;
     std::string failOn = "fail";
     bool sprites = false;
@@ -2202,13 +2220,15 @@ void printCheckUsage(const std::string& commandName) {
         << "  -p, --project <path>     Project directory or project.yaml file (absolute, or relative to the\n"
         << "                           current directory).\n"
         << "      --lua                Lua scripts: syntax, and the top level run in an isolated Lua state\n"
-        << "                           (as the editor reads script properties).\n"
+        << "                           (as the editor reads script properties); a game test file declares\n"
+        << "                           its cases with the Test API, and no case runs.\n"
         << "      --shaders            Shader forks: compiled as the editor compiles them.\n"
         << "      --cpp                C++ scripts: configured and built like Play does (slow the first time).\n"
         << "      --ui                 HTML/CSS UI documents: the compatibility diagnostics (dropped or rewritten\n"
         << "                           constructs, missing or remote files) with file:line:col, code and fix.\n"
         << "      --textures           Textures: import problems (a reference that does not fit the texture's\n"
-        << "                           type, a size block formats cannot take, a format the data does not fit)\n"
+        << "                           type, a size block formats cannot take, a format the data does not fit,\n"
+        << "                           an .hdr or .exr whose stored settings have no type)\n"
         << "                           and synthesized textures (PNGs with a jasper.synthesis recipe) whose\n"
         << "                           sources changed or went missing since (regenerate them).\n"
         << "      --anims              Animation clips (.anim): the format, with line:col for JSON errors and the\n"
@@ -2247,7 +2267,12 @@ void printCheckUsage(const std::string& commandName) {
         << "                           <project>/pose-templates: a file that does not parse or is no template (errors),\n"
         << "                           parse warnings, joint limits off, angles outside the joint limits, a grounded\n"
         << "                           pose with a leftover lift (warnings).\n"
-        << "      --fail-on <verdict>  fail (default) or warn: --particles and --vfx report WARN rows as errors too.\n"
+        << "      --models             Models (glTF, FBX and OBJ): the Model Audit's issues for Desktop, as inspect_models\n"
+        << "                           and Window > Analysis > Mesh Optimization Audit give them (an open mesh's holes,\n"
+        << "                           a cook that fails, LODs, compression...). Cooks are read from the project's model\n"
+        << "                           cache; a model it lacks is cooked into it first (a line each). Not in --hook.\n"
+        << "      --fail-on <verdict>  fail (default) or warn: --particles and --vfx report WARN rows as errors too, and\n"
+        << "                           --models its warnings.\n"
         << "      --sprites            Sprites: legacy sprites with inline frames (scene or prefab, GameObject, texture,\n"
         << "                           frame count; info) and Sprite Atlas problems (missing members, a frame larger\n"
         << "                           than the max size: errors; a source packed by two atlases: a warning).\n"
@@ -2257,10 +2282,10 @@ void printCheckUsage(const std::string& commandName) {
         << "                           when the project's Pixel Art Mode is on; given files, only the findings of the\n"
         << "                           changed scenes, of the changed images that are pixel art and of project.yaml.\n"
         << "      --all                Lua, shaders, C++, UI, textures, clips, clip quality, vertex animations, normal maps,\n"
-        << "                           videos, sprites, particle effects, Visual Effects, Procedural Materials, pixel art,\n"
-        << "                           titles and pose templates.\n"
-        << "                           Default: --lua --shaders --ui --textures --anims --vat --normals --videos --titles\n"
-        << "                           (and --pixel-art in Pixel Art Mode).\n"
+        << "                           videos, sprites, particle effects, Visual Effects, Procedural Materials, models,\n"
+        << "                           pixel art, titles and pose templates.\n"
+        << "                           Default: --lua --shaders --ui --textures --anims --vat --normals --videos --titles,\n"
+        << "                           the graph half of --materials (no bakes) and --pixel-art in Pixel Art Mode.\n"
         << "      --files <paths...>   Only these files (absolute, or relative to the current directory or\n"
         << "                           the project); files outside the project or of other kinds are ignored.\n"
         << "                           A .vat or .vat.glb checks the Vertex Animation; another file checks the\n"
@@ -2329,6 +2354,8 @@ bool parseCheckArgs(int argc, char** argv, CheckOptions& options, std::string& e
             options.poseTemplates = true;
         } else if (arg == "--materials") {
             options.materials = true;
+        } else if (arg == "--models") {
+            options.models = true;
         } else if (arg == "--fail-on") {
             if (!requireValue(argc, argv, i, options.failOn, error)) return false;
             if (options.failOn != "fail" && options.failOn != "warn") {
@@ -2432,7 +2459,7 @@ bool isVatMeshFile(const std::string& rel) {
 bool isHookTrackedFile(const std::string& rel) {
     if (Util::isLuaFile(rel) || Util::isShaderFile(rel) || Util::isHeaderFile(rel) || Util::isSourceFile(rel)) return true;
     if (ProjectChecks::isUiFile(rel)) return true;
-    if (Util::isGuidJsonAssetFile(rel) || isVatMeshFile(rel)) return true;
+    if (Util::isGuidJsonAssetFile(rel) || isVatMeshFile(rel) || Util::isProceduralMaterialFile(rel)) return true;
     const std::string ext = fs::path(rel).extension().string();
     return ext == ".c" || ext == ".inl";
 }
@@ -2441,7 +2468,7 @@ std::map<std::string, HookStamp> scanHookFiles(const fs::path& root) {
     std::map<std::string, HookStamp> files;
     static const std::vector<std::string> extensions = {".lua", ".vert", ".frag", ".glsl", ".h", ".hh", ".hpp", ".hxx",
                                                         ".cpp", ".cc", ".cxx", ".c", ".inl", ".html", ".htm", ".css", ".anim",
-                                                        ".vat", ".glb", ".mask", ".controller"};
+                                                        ".vat", ".glb", ".mask", ".controller", ".procmat"};
     for (const fs::path& file : ProjectChecks::findProjectFiles(root, extensions)) {
         std::error_code ec;
         HookStamp stamp;
@@ -2572,7 +2599,19 @@ fs::path canonicalOr(const fs::path& path) {
 // stdout carries only the findings
 class QuietOutput {
 public:
+    // a line on the terminal's stderr while quiet (check --models' cooks can take minutes)
+    static void say(const std::string& line) {
+        const std::string text = line + "\n";
+        const int fd = active ? active->savedErr : 2;
+#if defined(_WIN32)
+        if (fd >= 0) (void)_write(fd, text.data(), (unsigned)text.size());
+#else
+        if (fd >= 0) (void)!write(fd, text.data(), text.size());
+#endif
+    }
+
     QuietOutput() {
+        active = this;
         // the logger writes the console from its own thread: what came before goes out first
         Logger::flush();
         std::cout.flush();
@@ -2600,6 +2639,7 @@ public:
 #endif
     }
     ~QuietOutput() {
+        if (active == this) active = nullptr;
         // and what was logged while quiet is written while the descriptors still point at null
         Logger::flush();
         std::cout.flush();
@@ -2616,6 +2656,7 @@ public:
     }
 
 private:
+    static inline QuietOutput* active = nullptr;
     int savedOut = -1;
     int savedErr = -1;
 };
@@ -2983,7 +3024,7 @@ fs::path findServedCopy(const fs::path& assets, const std::string& url) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(assets, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string entry = it->path().filename().string();
-        if (it->is_directory(ec) && !entry.empty() && (entry[0] == '.' || entry == "build" || ExcludedFolders::isExcluded(it->path()))) {
+        if (it->is_directory(ec) && (watch::isExcludedName(entry) || ExcludedFolders::isExcluded(it->path()))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -3034,8 +3075,11 @@ VideoCheck checkVideoPlayers(const fs::path& root) {
                 }
                 continue;
             }
-            const fs::path video = fs::path(value).is_absolute() ? fs::u8path(value) : (assets / fs::u8path(value)).lexically_normal();
+            fs::path video = fs::path(value).is_absolute() ? jasperengine::editor::FileUtils::pathFromUtf8(value) : (assets / jasperengine::editor::FileUtils::pathFromUtf8(value)).lexically_normal();
             std::error_code ec;
+            // "assets/video/a.webm" plays as "video/a.webm" (VideoSourceFactory::create)
+            if (const std::string stripped = jasperengine::FileData::withoutAssetsFolder(value); !stripped.empty() && !fs::is_regular_file(video, ec))
+                video = (assets / jasperengine::editor::FileUtils::pathFromUtf8(stripped)).lexically_normal();
             if (!fs::is_regular_file(video, ec)) {
                 check.findings.push_back({"videos", rel, 0, 0, "warning", "a Video Player's " + std::string(url ? "url" : "clip") + " '" + value +
                                           "' is not in the project", "video-missing"});
@@ -3138,7 +3182,7 @@ void checkAnimAssetFiles(const fs::path& root, const std::vector<fs::path>& mask
         anim::ControllerClipInfo info;
         anim::SubClipReference reference;
         const bool subClip = anim::parseSubClipReference(clip, reference);
-        const fs::path target = (assets / fs::u8path(subClip ? reference.model : clip)).lexically_normal();
+        const fs::path target = (assets / jasperengine::editor::FileUtils::pathFromUtf8(subClip ? reference.model : clip)).lexically_normal();
         std::error_code ec;
         if (!fs::is_regular_file(target, ec)) {
             info.error = subClip ? "the model " + reference.model + " does not exist" : "the file does not exist (paths are relative to the assets folder)";
@@ -3189,7 +3233,7 @@ void checkAnimAssetFiles(const fs::path& root, const std::vector<fs::path>& mask
         auto follow = [&](std::string& stored, const std::string& guid, const std::string& what) {
             if (stored.empty() || guid.empty() || anim::isSubClipReference(stored)) return;
             const auto found = projectGuids.find(guid);
-            const fs::path target = (assets / fs::u8path(stored)).lexically_normal();
+            const fs::path target = (assets / jasperengine::editor::FileUtils::pathFromUtf8(stored)).lexically_normal();
             if (found == projectGuids.end() || found->second == target) return;
             const std::string foundRel = ProjectChecks::projectRelative(root, found->second);
             std::error_code ec;
@@ -3212,7 +3256,7 @@ void checkAnimAssetFiles(const fs::path& root, const std::vector<fs::path>& mask
         for (size_t l = 0; l < data.layers.size(); l++) {
             const anim::LayerDef& layer = data.layers[l];
             const std::string& mask = layer.mask.path;
-            const fs::path maskFile = (assets / fs::u8path(mask)).lexically_normal();
+            const fs::path maskFile = (assets / jasperengine::editor::FileUtils::pathFromUtf8(mask)).lexically_normal();
             std::error_code ec;
             if (!mask.empty() && !fs::is_regular_file(maskFile, ec)) {
                 check.findings.push_back({"anim", rel, 0, 0, "error", "layers[" + std::to_string(l) + "].mask: '" + mask +
@@ -3351,7 +3395,7 @@ ClipCheck checkClipFiles(const fs::path& root, const std::vector<fs::path>& file
         std::set<std::tuple<std::string, std::string, std::string>> assetsReported;
         for (const PlayerAssetReference& reference : assetReferences) {
             if (!assetsReported.insert({reference.what, reference.path, reference.guid}).second) continue;
-            const fs::path target = (assets / fs::u8path(reference.path)).lexically_normal();
+            const fs::path target = (assets / jasperengine::editor::FileUtils::pathFromUtf8(reference.path)).lexically_normal();
             const std::string what = "an Animation Player's " + reference.what + " '" + reference.path + "'";
             auto named = reference.guid.empty() ? assetGuids.end() : assetGuids.find(reference.guid);
             std::error_code ec;
@@ -3376,7 +3420,8 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
                    const std::vector<std::string>& textureFiles, bool texturesWanted,
                    const std::vector<fs::path>& vatFiles, bool vatWanted, bool animQualityWanted,
                    const std::vector<fs::path>& particleFiles, bool particlesWanted, const std::vector<fs::path>& vfxFiles, bool vfxWanted,
-                   const std::string& failOn, bool pixelArtWanted, const PixelArtChanged* pixelArtChanged) {
+                   const std::string& failOn, bool pixelArtWanted, const PixelArtChanged* pixelArtChanged,
+                   const std::vector<fs::path>& modelFiles, bool modelsWanted) {
     CheckRun run;
     EditorHostOverrideGuard hostOverride(nullptr);
     Out::setConsoleWindow(nullptr);
@@ -3420,7 +3465,11 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
                 continue;
             }
             lua_State* L = ProjectChecks::newIsolatedLuaState(luaRoot, engineGlobals);
-            const ProjectChecks::LuaScriptCheck check = ProjectChecks::checkLuaScript(code, ProjectChecks::projectRelative(root, file), L);
+            // a game test file declares its cases with the Test API run_tests binds (#972)
+            const fs::path testRoot = ProjectChecks::gameTestRootOf(root, file);
+            const std::string rel = ProjectChecks::projectRelative(root, file);
+            const ProjectChecks::LuaScriptCheck check = testRoot.empty() ? ProjectChecks::checkLuaScript(code, rel, L)
+                                                                         : ProjectChecks::checkGameTestScript(code, rel, L, testRoot);
             ProjectChecks::closeIsolatedLuaState(L);
             run.findings.insert(run.findings.end(), check.findings.begin(), check.findings.end());
             run.findings.insert(run.findings.end(), check.warnings.begin(), check.warnings.end());
@@ -3428,7 +3477,8 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
         run.checked.push_back({"lua", count});
     }
 
-    if (shadersWanted || cppWanted || texturesWanted || vatWanted || animQualityWanted || particlesWanted || vfxWanted || pixelArtWanted) {
+    if (shadersWanted || cppWanted || texturesWanted || vatWanted || animQualityWanted || particlesWanted || vfxWanted || pixelArtWanted ||
+            modelsWanted) {
         // checks only read the project: no lock, an open editor is fine, and no file is written
         // (a project from before GUIDs keeps its identities in memory; no GUID upgrade of
         // prefabs or clips)
@@ -3444,6 +3494,37 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
             if (!scenes[i].filepath.empty() && !scenes[i].scene) {
                 project.loadScene(scenes[i].filepath, false, false, true);
             }
+        }
+    }
+
+    if (modelsWanted) {
+        // the Model Audit's rows (#585): the issues inspect_models gives, from the cook cache
+        std::vector<std::string> paths;
+        for (const fs::path& file : modelFiles)
+            if (project.isInsideAssetsPath(file)) paths.push_back(project.normalizeToAssetsRelative(file).generic_string());
+        // (given files none of which is in the assets: nothing to check, not every model)
+        if (modelFiles.empty() || !paths.empty()) {
+            const ModelCheckRun models = ModelAudit::check(project, paths, ModelFamily::Desktop, [](const std::string& line) {
+                QuietOutput::say("models: " + line);
+            });
+            for (const ModelAuditRow& row : models.rows) {
+                const nlohmann::json json = ModelAudit::toJson(row, false);
+                for (const nlohmann::json& issue : json["issues"]) {
+                    ProjectChecks::Finding f;
+                    f.tool = "models";
+                    f.path = row.projectPath;
+                    f.severity = issue.value("severity", std::string());
+                    if (f.severity == "warning" && failOn == "warn") f.severity = "error";
+                    f.code = issue.value("code", std::string());
+                    f.message = issue.value("message", std::string());
+                    if (issue.contains("fix"))
+                        f.suggestion = issue["fix"].value("tool", std::string()) + " " + issue["fix"]["arguments"].dump();
+                    run.findings.push_back(f);
+                }
+            }
+            run.checked.push_back({"models", models.rows.size()});
+            QuietOutput::say("models: " + std::to_string(models.rows.size()) + " checked; cooks: " + std::to_string(models.cached) +
+                             " read from the cache, " + std::to_string(models.cooked) + " cooked now");
         }
     }
 
@@ -3478,7 +3559,7 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
                 run.findings.push_back({"particles", rel, 0, 0, "error", error});
                 continue;
             }
-            request.qa = project.getParticleQaSettings();
+            request.qa = project.settings().getParticleQaSettings();
             if (!ParticleEffectPreview::runCpu(request, report, error)) {
                 run.findings.push_back({"particles", rel, 0, 0, "error", error});
                 continue;
@@ -3576,6 +3657,15 @@ CheckRun runChecks(int argc, char** argv, const fs::path& root, const std::vecto
         for (const pixelart::PixelProblem& problem : problems)
             run.findings.push_back({"pixel_art", "", 0, 0, "error", problem.message, "PIXELART-" + problem.kind, problem.fix});
         addPixelArtFindings(result, run.findings, run.pixelArtFixable);
+        // a fresh clone does not list another checkout's out-of-build scenes: the run says it skipped them
+        if (!input.unlistedScenes.empty()) {
+            run.pixelArt["unlisted_scenes"] = pixelart::unlistedScenesJson(input.unlistedScenes);
+            std::string names;
+            for (size_t i = 0; i < input.unlistedScenes.size() && i < 10; i++) names += (i ? ", " : "") + input.unlistedScenes[i];
+            run.findings.push_back({"pixel_art", "", 0, 0, "info",
+                                    std::to_string(input.unlistedScenes.size()) + " scene file(s) the project's scene list does not name were not checked: " + names,
+                                    "PIXELART-unlisted_scenes", "check_pixel_art {scenes: [<path>]} checks one"});
+        }
         size_t checked = 0;
         for (const pixelart::RuleResult& rule : result.rules) checked += (size_t)rule.checked;
         run.checked.push_back({"pixel_art", checked});
@@ -3699,13 +3789,18 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
     const bool particles = options.particles || options.all;
     const bool vfxChecks = options.vfx || options.all;
     const bool materials = options.materials || options.all;
+    // #607: a graph the bake would refuse fails the default set (and --hook) too; --materials adds its bakes
+    bool materialGraphs = materials;
+    // a whole-project check that may cook: never in --hook
+    const bool models = (options.models || options.all) && !options.hook;
     const bool poseTemplates = (options.poseTemplates || options.all) && !options.hook;
     const bool sprites = options.sprites || options.all;
     bool pixelArt = options.pixelArt || options.all;
     if (!options.lua && !options.shaders && !options.cpp && !options.ui && !options.textures && !options.anims && !options.vat && !options.normals &&
-        !options.videos && !options.animQuality && !options.particles && !options.vfx && !options.materials && !options.sprites && !options.pixelArt &&
+        !options.videos && !options.animQuality && !options.particles && !options.vfx && !options.materials && !options.models && !options.sprites &&
+        !options.pixelArt &&
         !options.titles && !options.poseTemplates && !options.all) {
-        lua = shaders = ui = textures = anims = vatAssets = normals = videos = titles = true;
+        lua = shaders = ui = textures = anims = vatAssets = normals = videos = titles = materialGraphs = true;
         // S42 R24: in the default set (and so in --hook) while Pixel Art Mode is on
         pixelArt = pixelArtModeOn(options.project);
     }
@@ -3746,6 +3841,7 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
     std::vector<fs::path> particleFiles;
     std::vector<fs::path> vfxFiles;
     std::vector<fs::path> materialFiles;    // .procmat files and PNGs (baked ones)
+    std::vector<fs::path> modelFiles;       // .gltf, .glb, .fbx and .obj
     bool cppFiles = false;
     bool stringFiles = false;   // a String Table, a translation, or a file that names keys (R21a)
     std::vector<std::string> checkedNames;   // project-relative, for the hook log
@@ -3786,6 +3882,8 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
                 if (particles) particleFiles.push_back(path);
             } else if (Util::isVfxFile(name)) {
                 if (vfxChecks) vfxFiles.push_back(path);
+            } else if (isModelSource(name) || isObjModel(name)) {
+                if (models) modelFiles.push_back(path);
             }
             {
                 const std::string extension = rel.extension().string();
@@ -3800,7 +3898,7 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
             // a Title Art document, or a PNG baked from one
             if (titles && (Util::isTitleArtFile(name) || Util::isImageFile(name))) titleFiles.push_back(path);
             // a Procedural Material, or a PNG it baked
-            if (materials && (Util::isProceduralMaterialFile(name) || Util::isImageFile(name))) materialFiles.push_back(path);
+            if ((materialGraphs && Util::isProceduralMaterialFile(name)) || (materials && Util::isImageFile(name))) materialFiles.push_back(path);
             if (pixelArt) {
                 // assets-relative (the assets directory may be the project's own); an image's meta is the image
                 const std::string assetsDir = ProjectChecks::assetsRootFromProjectFile(root).lexically_relative(root).generic_string();
@@ -3839,7 +3937,8 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
                                          : pixelArt;
     const bool particlesWanted = fileMode ? !particleFiles.empty() : particles;
     const bool vfxWanted = fileMode ? !vfxFiles.empty() : vfxChecks;
-    const bool materialsWanted = fileMode ? !materialFiles.empty() : materials;
+    const bool materialsWanted = fileMode ? !materialFiles.empty() : materialGraphs;
+    const bool modelsWanted = fileMode ? !modelFiles.empty() : models;
 
     // The UI check is pure parsing (no engine): first, and the engine starts only for the others
     ProjectChecks::UiCheck uiCheck;
@@ -3850,11 +3949,12 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
     CheckRun run;
     // a whole-project check that loads the models (the engine and the project, no scene)
     const bool animQualityWanted = animQuality && !fileMode;
-    if (luaWanted || shadersWanted || cppWanted || texturesWanted || vatWanted || animQualityWanted || particlesWanted || vfxWanted || pixelArtWanted) {
+    if (luaWanted || shadersWanted || cppWanted || texturesWanted || vatWanted || animQualityWanted || particlesWanted || vfxWanted || pixelArtWanted ||
+            modelsWanted) {
         QuietOutput quiet;
         run = runChecks(argc, argv, root, luaFiles, luaWanted, !fileMode, shaderFiles, shadersWanted, cppWanted, textureFiles, texturesWanted,
                         vatFiles, vatWanted, animQualityWanted, particleFiles, particlesWanted, vfxFiles, vfxWanted, options.failOn, pixelArtWanted,
-                        fileMode ? &pixelArtChanged : nullptr);
+                        fileMode ? &pixelArtChanged : nullptr, modelFiles, modelsWanted);
     }
     if (!run.fatal.empty()) {
         std::cerr << commandName << " check: " << run.fatal << "\n";
@@ -3912,7 +4012,7 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
     }
     if (materialsWanted) {
         // the graphs planned and the PNGs' recipe chunks: no engine, no device
-        const procmat::MaterialsCheck materialsCheck = procmat::checkMaterials(root, fileMode ? materialFiles : std::vector<fs::path>());
+        const procmat::MaterialsCheck materialsCheck = procmat::checkMaterials(root, fileMode ? materialFiles : std::vector<fs::path>(), materials);
         run.findings.insert(run.findings.end(), materialsCheck.findings.begin(), materialsCheck.findings.end());
         run.checked.push_back({"materials", materialsCheck.graphs + materialsCheck.bakes});
     }
@@ -3932,7 +4032,7 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
     if (sprites && !fileMode) {
         // S45 R22: the scene, prefab and atlas files (YAML, JSON, image headers): no engine
         // the project's assets folder: its project.yaml's, else the default (the project folder)
-        std::string assetsDir = Project::defaultAssetsDir;
+        std::string assetsDir = ProjectSettings::defaultAssetsDir;
         try {
             const YAML::Node projectYaml = YAML::LoadFile((root / "project.yaml").string());
             if (projectYaml["assetsDir"]) assetsDir = projectYaml["assetsDir"].as<std::string>();
@@ -4033,7 +4133,7 @@ int runCheck(int argc, char** argv, const std::string& commandName) {
         const std::map<std::string, std::string> units = {{"lua", "file"}, {"shaders", "fork"}, {"cpp", "script"}, {"ui", "file"},
                                                           {"textures", "recipe"}, {"texture_imports", "texture"}, {"anims", "clip"}, {"anim_quality", "clip"},
                                                           {"vat", "file"}, {"navigation", "surface"},
-                                                          {"normals", "map"}, {"videos", "Video Player"}, {"titles", "title"}, {"materials", "file"}, {"sprites", "file"},
+                                                          {"normals", "map"}, {"videos", "Video Player"}, {"titles", "title"}, {"materials", "file"}, {"models", "model"}, {"sprites", "file"},
                                                           {"pose_templates", "template"},
                                                           {"pixel_art", "item"}};
         for (const auto& [category, count] : run.checked) {
@@ -4104,7 +4204,7 @@ int CommandLine::bakeProceduralMaterialOnCpu(int argc, char** argv, const fs::pa
         procmat::MaterialImages images;
         for (const procmat::OutputImage& image : result.outputs) images.outputs[image.name] = image;
         procmat::CheckRequest request;
-        request.qa = project.getProcMatQaSettings();
+        request.qa = project.settings().getProcMatQaSettings();
         const qa::Json report = procmat::ProceduralChecks::report(images, request);
         if (qa::reaches(report.value("verdict", ""), failOn)) {
             for (const qa::Json& row : report["checks"]) std::cerr << qa::rowLine(row) << "\n";
@@ -4209,7 +4309,7 @@ namespace {
                 break;
             const fs::path& path = it->path();
             const std::string name = path.filename().string();
-            if (it->is_directory(ec) && (name == "build" || name == "out" || (!name.empty() && name[0] == '.') || ExcludedFolders::isExcluded(path))) {
+            if (it->is_directory(ec) && (watch::isExcludedName(name) || name == "out" || ExcludedFolders::isExcluded(path))) {
                 it.disable_recursion_pending();
                 continue;
             }

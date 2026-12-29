@@ -11,6 +11,8 @@
 #include "support/EditorTestSupport.h"
 
 #include "TempDir.h"
+#include "util/AssetDatabase.h"
+#include "organisation/AssetLabels.h"
 
 #include <gtest/gtest.h>
 

@@ -9,6 +9,7 @@ the texture's colour."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import struct
 import time
@@ -55,6 +56,31 @@ async def console_mark(ed: Editor) -> None:
     ed._console_cursor = cursor
 
 
+async def watched_save(ed: Editor, path: str, data: bytes, edit=None) -> None:
+    """Arm the log listener before writing. No call can pick up the edit for the watcher."""
+    await console_mark(ed)
+    message = "[Hot Reload] Reloaded " + (path if edit is None else "")
+    waiting = asyncio.create_task(ed.call("wait_for_log", since=ed._console_cursor, contains=message))
+    try:
+        # Our editor has no other pending requests. Once deferred, the listener has completed
+        # its own file sync. Only the editor's normal frame pump sees the following writes.
+        while not waiting.done() and not (await ed.call("editor_status"))["waiting_calls"]:
+            pass
+        ed.check(not waiting.done(), f"the listener finished before the edit of {path}")
+        if edit is not None:
+            # Unloaded additions and removals have no reload log. Write the board texture
+            # last, as a marker in the same folder and watcher stream.
+            edit()
+        safe_save(ed.project / path, data)
+        event = await waiting
+        ed.check(not event["timed_out"] and any(message in e["message"] for e in event["entries"]),
+                 f"no watcher reload for {path}: {event}")
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+
+
 def prefab_guid(path: Path) -> str | None:
     """The GUID a .prefab file carries (its `guid:` line)."""
     for line in path.read_text().splitlines():
@@ -89,12 +115,11 @@ def close(a, b, tol: int = 3) -> bool:
     return all(abs(int(x) - int(y)) <= tol for x, y in zip(a, b))
 
 
-async def wait_centre(ed: Editor, want, seconds: float = 5.0) -> tuple:
-    deadline = time.monotonic() + seconds
-    got = await centre(ed)
-    while not close(got, want) and time.monotonic() < deadline:
-        time.sleep(0.2)
+async def wait_centre(ed: Editor, want) -> tuple:
+    for _ in range(25):
         got = await centre(ed)
+        if close(got, want):
+            break
     return got
 
 
@@ -107,6 +132,7 @@ async def test_setup_sprite_with_texture(ed: Editor):
     ed.check_eq(made["path"], TEX)
     scene = await ed.call("create_scene", name="HotReload", type="2d")
     STATE["scene"] = scene["scene"]["id"]
+    await ed.call("create_entity", scene=STATE["scene"], type="camera", name="Main Camera", select=False)  # no-camera spec: its own camera
     sprite = await ed.call("create_entity", scene=STATE["scene"], type="sprite", name="Board", values={
         "sprite": {"width": 8000, "height": 8000},
         "transform": {"position": [-4000, -4000, 0]},
@@ -121,13 +147,7 @@ async def test_setup_sprite_with_texture(ed: Editor):
 
 async def test_external_texture_edit_reloads(ed: Editor):
     """AC11: a safe-save of the PNG reloads it without any MCP call."""
-    await console_mark(ed)
-    safe_save(ed.project / TEX, png_bytes(GREEN))
-    time.sleep(1.5)   # no MCP call: only the watcher can reload it
-    asked = time.time()
-    entries = await ed.console_since(contains="[Hot Reload] Reloaded " + TEX)
-    ed.check(entries, "no [Hot Reload] line for the texture")
-    ed.check(min(e["time"] for e in entries) < asked, f"the reload happened before the call: {entries!r} (asked {asked})")
+    await watched_save(ed, TEX, png_bytes(GREEN))
     fw = watcher(await status(ed))
     ed.check(fw["last_reload"] and fw["last_reload"]["path"] == TEX and fw["last_reload"]["ok"], f"last_reload: {fw!r}")
     got = await centre(ed)
@@ -167,7 +187,7 @@ async def test_editor_save_no_echo(ed: Editor):
     echoes = watcher(await status(ed))["echoes_suppressed"]
     await console_mark(ed)
     await ed.call("update_material", path="materials/hr.material", values={"baseColorFactor": [0, 0, 1, 1]})
-    time.sleep(2.0)
+    # The next call drains the journal, including the write ledger.
     r = await status(ed)
     ed.check(external(r) is None, f"the save came back as external: {external(r)!r}")
     lines = await ed.console_since(contains="[Hot Reload]")
@@ -207,7 +227,6 @@ async def test_auto_refresh_off(ed: Editor):
         await status(ed)
         await console_mark(ed)
         safe_save(ed.project / TEX, png_bytes(YELLOW))
-        time.sleep(1.5)
         # this call's pick-up applies what waited; its status counts what waited for it
         r = await status(ed)
         fw = watcher(r)
@@ -221,9 +240,8 @@ async def test_auto_refresh_off(ed: Editor):
         ed.check(close(got, YELLOW), f"yellow after the call: {got}")
     finally:
         await ed.call("sync_files", auto_refresh=True, full=False)
-    safe_save(ed.project / TEX, png_bytes(GREEN))
-    time.sleep(1.0)
-    await wait_centre(ed, GREEN)
+    await watched_save(ed, TEX, png_bytes(GREEN))
+    ed.check(close(await centre(ed), GREEN), "refresh resumed")
 
 
 async def test_external_add_delete_rename(ed: Editor):
@@ -242,15 +260,16 @@ async def test_external_add_delete_rename(ed: Editor):
         return [a if isinstance(a, str) else a.get("path") for a in out.get("entries", [])]
 
     png = ed.project / "assets/hr/added.png"
-    safe_save(png, png_bytes(RED, 8))
-    time.sleep(1.5)
+    await watched_save(ed, TEX, png_bytes(YELLOW), lambda: safe_save(png, png_bytes(RED, 8)))
     await status(ed)
     ed.check("assets/hr/added.png" in await listed("assets/**/added*.png"), "added")
 
-    os.replace(png, png.with_name("renamed.png"))
-    prefab = ed.project / "prefabs/hr.prefab"
-    os.replace(prefab, prefab.with_name("hr_renamed.prefab"))
-    time.sleep(1.5)
+    def rename():
+        os.replace(png, png.with_name("renamed.png"))
+        prefab = ed.project / "prefabs/hr.prefab"
+        os.replace(prefab, prefab.with_name("hr_renamed.prefab"))
+
+    await watched_save(ed, TEX, png_bytes(BLUE), rename)
     await status(ed)
     ed.check("assets/hr/renamed.png" in await listed("assets/**/renamed*.png"), "renamed png")
     ed.check(not await listed("assets/**/added*.png"), "the old name is gone")
@@ -258,8 +277,7 @@ async def test_external_add_delete_rename(ed: Editor):
     listing = await ed.call("list_assets", pattern="prefabs/*.prefab")
     ed.check([e["path"] for e in listing["entries"]] == ["prefabs/hr_renamed.prefab"], f"listed under its new name: {listing!r}")
 
-    png.with_name("renamed.png").unlink()
-    time.sleep(1.5)
+    await watched_save(ed, TEX, png_bytes(GREEN), png.with_name("renamed.png").unlink)
     await status(ed)
     ed.check(not await listed("assets/**/renamed*.png"), "removed")
 
@@ -297,13 +315,7 @@ async def test_external_lut_edit_reloads(ed: Editor):
     try:
         got = await wait_centre(ed, BLUE)
         ed.check(close(got, BLUE, 12), f"the grade maps the sprite to blue: {got}")
-        await console_mark(ed)
-        safe_save(ed.project / LUT, cube_bytes(YELLOW))
-        time.sleep(1.5)   # no MCP call: only the watcher can reload it
-        asked = time.time()
-        entries = await ed.console_since(contains="[Hot Reload] Reloaded " + LUT)
-        ed.check(entries, "no [Hot Reload] line for the LUT")
-        ed.check(min(e["time"] for e in entries) < asked, f"the reload happened before the call: {entries!r} (asked {asked})")
+        await watched_save(ed, LUT, cube_bytes(YELLOW))
         got = await wait_centre(ed, YELLOW)
         ed.check(close(got, YELLOW, 12), f"the grade follows the edited .cube: {got}")
     finally:
@@ -319,7 +331,6 @@ async def test_external_terrain_layer_edit_reloads(ed: Editor):
     scene = (await ed.call("create_scene", name="TerrainLayer", type="3d"))["scene"]["id"]
 
     async def surface() -> tuple:
-        await ed.call("wait", frames=4)
         r = await ed.call_raw("screenshot", {"view": "scene", "scene": scene, "max_width": 128}, timeout=300)
         ed.check(not r.is_error and r.images, f"no scene screenshot: {r.text[:300]}")
         _, _, rgba = pngdiff.decode(r.images[0][0])
@@ -332,11 +343,11 @@ async def test_external_terrain_layer_edit_reloads(ed: Editor):
     def is_red(rgb) -> bool:
         return rgb[0] > rgb[2] + 20
 
-    async def wait_surface(wanted, seconds: float = 30.0) -> tuple:
-        deadline = time.monotonic() + seconds
-        got = await surface()
-        while not wanted(got) and time.monotonic() < deadline:
+    async def wait_surface(wanted) -> tuple:
+        for _ in range(120):
             got = await surface()
+            if wanted(got):
+                break
         return got
 
     terrain = (await ed.call("create_entity", scene=scene, name="Ground", type="terrain",
@@ -349,13 +360,9 @@ async def test_external_terrain_layer_edit_reloads(ed: Editor):
     got = await wait_surface(is_blue)
     ed.check(is_blue(got), f"the terrain draws its blue layer: {got}")
 
-    await console_mark(ed)
-    safe_save(ed.project / layer, png_bytes(RED))
-    time.sleep(1.5)   # no MCP call: only the watcher can reload it
+    await watched_save(ed, layer, png_bytes(RED))
     got = await wait_surface(is_red)
     ed.check(is_red(got), f"the terrain draws the layer's new image: {got}")
-    entries = await ed.console_since(contains="[Hot Reload] Reloaded " + layer)
-    ed.check(entries, "no [Hot Reload] line for the layer image")
 
     # the broken file: its reload fails, the terrain keeps the image it draws
     await console_mark(ed)
@@ -374,10 +381,15 @@ async def test_reload_hitch(ed: Editor):
     """AC19: a 2048x2048 PNG reloaded 20 times at 200 ms intervals while the view redraws
     continuously (the scene plays): the reload adds no frame more than 16 ms over the run's
     median, against the same loop of calls without a reload (on a loaded runner with Mesa the
-    editor has spikes of its own); each reload within 500 ms."""
+    editor has spikes of its own); each reload within 500 ms. A functional run checks that no save
+    is missed and that the view keeps redrawing, which five reloads and no control loop show."""
     ed.require_tools("play", "set_properties")
+    bench = harness.perf_slack() > 0
+    rounds = 20 if bench else 5
     big = ed.project / "assets/hr/big.png"
-    safe_save(big, png_bytes(RED, 2048))
+    # Measure the reload from the save. Compress the same two source images only once.
+    images = (png_bytes(GREEN, 2048), png_bytes(RED, 2048))
+    safe_save(big, images[1])
     await ed.call("set_properties", scene=STATE["scene"], entity=STATE["sprite"],
                   values={"mesh": {"submeshes[0].material.baseColorTexture": "assets/hr/big.png"}})
     await status(ed)
@@ -396,35 +408,40 @@ async def test_reload_hitch(ed: Editor):
         return out
 
     try:
+        cursor = (await ed.call("read_console", limit=1))["next_cursor"]
         await ed.call("editor_status")   # frame_ms from here on
-        for run in ("control", "reload"):
-            for i in range(20):
+        for run in (("control", "reload") if bench else ("reload",)):
+            for i in range(rounds):
                 before = (await stat(run))["file_watcher"]["reloads"]
                 t0 = time.monotonic()
                 if run == "reload":
-                    safe_save(big, png_bytes(GREEN if i % 2 == 0 else RED, 2048))
-                reloaded = False
-                while time.monotonic() - t0 < (5.0 if run == "reload" else 0.25):
-                    if (await stat(run))["file_watcher"]["reloads"] > before:
-                        reloaded = True
-                        break
-                    time.sleep(0.02)
+                    safe_save(big, images[i % 2])
+                # In Play only the watcher reloads the scene texture. The control observes
+                # the same log and frame counters without changing the file.
+                event = await ed.call("wait_for_log", since=cursor, contains="[Hot Reload] Reloaded assets/hr/big.png",
+                                      timeout_ms=5000 if run == "reload" else 250)
+                cursor = event["next_cursor"]
+                after = (await stat(run))["file_watcher"]["reloads"]
                 if run == "reload":
                     latencies.append(time.monotonic() - t0)
-                    missed += 0 if reloaded else 1
-                time.sleep(0.2)
+                    missed += int(event["timed_out"] or after <= before)
+                # AC19 paces the workload at 200 ms intervals while the game keeps drawing.
+                await ed.call("wait", seconds=0.2)
             await stat(run)
     finally:
         await ed.call("play", action="stop")
         await ed.call("play", action="set", auto_pause=True)
-    control, reload = run_stats(runs["control"]), run_stats(runs["reload"])
-    print(f"     [hitch] control {control[0]} frames, median {control[1]:.1f} ms, max {control[2]:.1f} ms; "
-          f"reload {reload[0]} frames, median {reload[1]:.1f} ms, max {reload[2]:.1f} ms; "
+    reload = run_stats(runs["reload"])
+    print(f"     [hitch] reload {reload[0]} frames, median {reload[1]:.1f} ms, max {reload[2]:.1f} ms; "
           f"reload latency max {max(latencies) * 1000:.0f} ms")
-    ed.check(reload[0] >= 100, f"the view redrew continuously: {reload[0]} frames")
-    ed.check(missed == 0, f"{missed} of the 20 saves were not reloaded within 5 s: latencies (s) {latencies!r}")
+    ed.check(reload[0] >= 5 * rounds, f"the view redrew continuously: {reload[0]} frames")
+    ed.check(missed == 0, f"{missed} of the {rounds} saves were not reloaded within 5 s: latencies (s) {latencies!r}")
     # R22-R24's budgets are wall-clock ones: the benchmark run enforces them (harness.over_budget);
     # on a shared builder the neighbours' load makes frames of 60-100 ms with or without a reload
+    if not bench:
+        return
+    control = run_stats(runs["control"])
+    print(f"     [hitch] control {control[0]} frames, median {control[1]:.1f} ms, max {control[2]:.1f} ms")
     hitch = (reload[2] - reload[1]) - max(0.0, control[2] - control[1])
     slow = harness.over_budget("AC19 reload frame hitch over the run's own spikes", {"hitch": hitch}, 16.0, "ms")
     ed.check(not slow, f"a reload frame hitched {hitch:.1f} ms over the run's own spikes: control {control}, reload {reload}")
@@ -452,22 +469,17 @@ async def test_open_scene_takes_changed_file(ed: Editor):
         found = await ed.call("find_entities", scene=sid, name=name)
         return bool(find_key(found, "entities"))
 
-    async def open_after_change(data: bytes, args: dict, error: str | None = None):
-        """Writes the file as another program, then opens the scene until the editor has seen the change
-        (the watcher's pick-up is asynchronous): the result with disk_change, or the error naming `error`"""
+    async def open_after_change(data: bytes):
         safe_save(ed.project / path, data)
-        deadline = time.monotonic() + 15.0
-        while True:
-            r = await ed.call_raw("open_scene", {"scene": path, **args})
-            if (error and r.is_error and error in r.text) or (not r.is_error and "disk_change" in r.structured):
-                return r
-            ed.check(time.monotonic() < deadline and (error or not r.is_error), f"the change on disk was not taken: {r.text}")
-            time.sleep(0.3)
+        # Flush the external edit before asking for the same open scene exactly once.
+        await status(ed)
+        return await ed.call_raw("open_scene", {"scene": path})
 
     # a generator rewrote it (the older version, with its GameObject renamed: content the editor
     # never wrote, so no echo of its own save): the open copy has no edits
     ed.check(await has("Second"), "the open copy is the editor's until it is opened again")
-    r = await open_after_change(only_first.replace(b"First", b"Outside"), {})
+    r = await open_after_change(only_first.replace(b"First", b"Outside"))
+    ed.check(not r.is_error, r.text)
     ed.check_eq(r.structured.get("disk_change"), "reloaded", r.text)
     ed.check(await has("Outside") and not await has("Second"), "open_scene took the file")
 
@@ -475,12 +487,35 @@ async def test_open_scene_takes_changed_file(ed: Editor):
     # version the editor never wrote, so no echo of its own save)
     await ed.call("create_entity", scene=sid, type="empty", name="Unsaved", select=False)
     ed.check(b"Second" in with_second, "the saved file names the GameObject")
-    await open_after_change(with_second.replace(b"Second", b"Renamed"), {}, error="unsaved")
+    refused = await open_after_change(with_second.replace(b"Second", b"Renamed"))
+    ed.check(refused.is_error and "unsaved" in refused.text, refused.text)
     ed.check(await has("Unsaved"), "a refused open keeps the edits")
+    # nor does a save write over it (#1599)
+    theirs = (ed.project / path).read_bytes()
+    for args in ({"scene": sid}, {"all": True}):
+        refused = await ed.call_raw("save_scene", args)
+        ed.check(refused.is_error and f"{path} was not written" in refused.text and "allow_data_loss" in refused.text, refused.text)
+        ed.check((ed.project / path).read_bytes() == theirs, "the file is the other program's")
+    # and Play runs it from memory
+    played = await ed.call("play", action="start", scene=sid)
+    ed.check_eq([(s["scene"], s["why"]) for s in played.get("not_saved", [])], [("Reopened", "changed_on_disk")], played)
+    ed.check("discard" in played.get("next", "") and "allow_data_loss" in played["next"], played)
+    ed.check((ed.project / path).read_bytes() == theirs, "Play leaves the file alone")
+    await ed.call("play", action="stop")
+    ed.check(await has("Unsaved"), "the edits are there after Stop")
     r = await ed.call_raw("open_scene", {"scene": path, "unsaved": "discard"})
     ed.check(not r.is_error, r.text)
     ed.check_eq(r.structured.get("disk_change"), "reloaded", r.text)
     ed.check(await has("Renamed") and not await has("Unsaved"), "discard took the file")
+
+    # the open copy over the file, by both calls that say so
+    for tool, args, name in (("open_scene", {"scene": path, "unsaved": "save"}, "Kept"), ("save_scene", {"scene": sid, "allow_data_loss": True}, "Forced")):
+        await ed.call("create_entity", scene=sid, type="empty", name=name, select=False)
+        safe_save(ed.project / path, only_first)
+        await status(ed)
+        r = await ed.call_raw(tool, args)
+        ed.check(not r.is_error and "was not written" not in r.text, r.text)
+        ed.check(name.encode() in (ed.project / path).read_bytes(), f"{tool} wrote the open copy")
 
     # no change on disk: opening it again only selects it
     r = await ed.call_raw("open_scene", {"scene": path})
@@ -493,17 +528,19 @@ async def test_bulk_checkout(ed: Editor):
     lines, reloads done within 10 s, the editor answering throughout."""
     root = ed.project / "assets/bulk"
     files = [root / f"d{i // 500}" / f"f{i}.txt" for i in range(10000)]
+    for folder in sorted({p.parent for p in files}):
+        folder.mkdir(parents=True, exist_ok=True)
     for i, p in enumerate(files):
-        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(i))
     # S04 gives a new asset its identity (a .meta) the first time the database sees it; a
     # checkout brings the metas along, so the burst measured below changes files it knows
-    first = time.monotonic()
-    while time.monotonic() - first < 60.0:
+    for _ in range(3600):
         fw = (await ed.call("editor_status"))["file_watcher"]
         if fw["pending"] == 0 and fw["reloading"] == 0:
             break
-        time.sleep(0.2)
+        await ed.call("wait", frames=2)
+    else:
+        ed.fail(f"the initial file set never settled: {fw}")
     known = await ed.call("resolve_asset", asset="assets/bulk/d0/f0.txt")
     ed.check(known.get("exists"), f"the bulk files are assets: {known!r}")
     await console_mark(ed)
@@ -546,6 +583,7 @@ async def test_polling_backend():
         ed.check_eq(made["path"], TEX)
         scene = await ed.call("create_scene", name="HotReload", type="2d")
         STATE["scene"] = scene["scene"]["id"]
+        await ed.call("create_entity", scene=STATE["scene"], type="camera", name="Main Camera", select=False)  # no-camera spec: its own camera
         await ed.call("create_entity", scene=STATE["scene"], type="sprite", name="Board", values={
             "sprite": {"width": 8000, "height": 8000},
             "transform": {"position": [-4000, -4000, 0]},
@@ -554,17 +592,10 @@ async def test_polling_backend():
         ed.check(close(await wait_centre(ed, RED), RED), "red")
         fw = watcher(await status(ed))
         ed.check_eq(fw["state"], "polling", f"polling: {fw!r}")
-        await console_mark(ed)
-        safe_save(ed.project / TEX, png_bytes(GREEN))
-        # interval 1 s + the settle: within interval + 500 ms, with the margin of a busy runner
-        time.sleep(2.0)
-        asked = time.time()
-        entries = await ed.console_since(contains="[Hot Reload] Reloaded " + TEX)
-        ed.check(entries and min(e["time"] for e in entries) < asked, f"reloaded by the poller: {entries!r}")
+        await watched_save(ed, TEX, png_bytes(GREEN))
         ed.check(close(await centre(ed), GREEN), "green")
         png = ed.project / "assets/hr/added.png"
-        safe_save(png, png_bytes(RED, 8))
-        time.sleep(2.0)
+        await watched_save(ed, TEX, png_bytes(BLUE), lambda: safe_save(png, png_bytes(RED, 8)))
         out = await ed.call("list_assets", pattern="assets/**/added*.png")
         names = [a if isinstance(a, str) else a.get("path") for a in out.get("entries", [])]
         ed.check("assets/hr/added.png" in names, f"added: {out!r}")

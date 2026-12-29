@@ -34,6 +34,10 @@ namespace jasperengine{
         static void remove(const std::string& id);
         // also the id's sampler variants
         static void invalidate(const std::string& id);
+        // Whether a GPU texture of the id (or of a sampler variant) is stale: it waits to be made
+        // again from the id's pixels, so they must stay until it is (one CPU reader's release
+        // would make it load the image again)
+        static bool isStale(const std::string& id);
 
         // Goes up when an image can be made where it could not before: a GPU texture made, pixels
         // pooled or replaced, a generator registered (TextureDataPool). A material that bound a
@@ -45,6 +49,20 @@ namespace jasperengine{
         // place (get with data: its old view is gone from every binding holding it). Whoever bound
         // one looks at its textures then (Texture::isRenderOutdated) and binds the outdated again.
         static uint32_t getRebindEpoch();
+
+        // Script pixel writes (docs/specs/texture-pixel-writes.md). Texture::apply queues its id
+        // with its pixels when they changed since their last upload; flushPixelUploads, at the top
+        // of RenderSystem::update on the main thread, puts each queued id's whole RGBA8 level 0 into
+        // a stream image made in place of every GPU texture of the id (one per sampler), at most
+        // once a frame. A refused upload (the frame's stream budget) waits for the next frame.
+        // Nothing queued: one atomic load.
+        static void queuePixelUpload(const std::string& id, const std::shared_ptr<std::array<TextureData,6>>& data);
+        static void flushPixelUploads();
+        // the stream images written by flushPixelUploads so far (tests)
+        static uint64_t getPixelUploadCount();
+        // a script wrote pixels of the id and applied them (Texture::apply); one atomic load while
+        // no script ever did
+        static bool hasAppliedPixels(const std::string& id);
 
         // necessary for engine shutdown
         static void clear();

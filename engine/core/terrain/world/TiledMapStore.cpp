@@ -22,23 +22,25 @@ namespace {
     // R30, D11: the tiles of a large edit as they were before it, and as they were before its undo
     class TiledLargeEdit final : public TerrainLargeEdit {
     public:
-        TiledLargeEdit(TiledMapStore& store, std::vector<std::pair<TileCoord, std::shared_ptr<WorldTile>>> before)
-            : store(store), before(std::move(before)) {}
+        explicit TiledLargeEdit(std::vector<std::pair<TileCoord, std::shared_ptr<WorldTile>>> before): before(std::move(before)) {}
 
-        void undo() override {
+        void undo(TerrainMapStore& maps) override {
+            TiledMapStore* store = maps.tiled();
+            if (!store) return;
             after.clear();
             for (const auto& [coord, data] : before) {
-                after.emplace_back(coord, cloneTile(store.tiles().tile(coord)));
+                after.emplace_back(coord, cloneTile(store->tiles().tile(coord)));
             }
-            for (const auto& [coord, data] : before) store.restoreTile(coord, std::make_shared<WorldTile>(*data));
+            for (const auto& [coord, data] : before) store->restoreTile(coord, std::make_shared<WorldTile>(*data));
         }
 
-        void redo() override {
-            for (const auto& [coord, data] : after) store.restoreTile(coord, data ? std::make_shared<WorldTile>(*data) : nullptr);
+        void redo(TerrainMapStore& maps) override {
+            TiledMapStore* store = maps.tiled();
+            if (!store) return;
+            for (const auto& [coord, data] : after) store->restoreTile(coord, data ? std::make_shared<WorldTile>(*data) : nullptr);
         }
 
     private:
-        TiledMapStore& store;
         std::vector<std::pair<TileCoord, std::shared_ptr<WorldTile>>> before;
         std::vector<std::pair<TileCoord, std::shared_ptr<WorldTile>>> after;
     };
@@ -46,31 +48,36 @@ namespace {
     // Over the cap with allow_no_undo: the edit runs and its step holds nothing to restore
     class UnrecordedLargeEdit final : public TerrainLargeEdit {
     public:
-        void undo() override {}
-        void redo() override {}
+        void undo(TerrainMapStore&) override {}
+        void redo(TerrainMapStore&) override {}
     };
 
     // R29, R86: the tiles a write made, removed on undo and put back as they were on redo
     class CreatedTilesHook final : public TerrainStoreUndoHook {
     public:
-        CreatedTilesHook(TiledMapStore& store, std::vector<TileCoord> tiles): store(store), tiles(std::move(tiles)) {}
+        explicit CreatedTilesHook(std::vector<TileCoord> tiles): tiles(std::move(tiles)) {}
 
-        void undo() override {
+        std::span<const TileCoord> madeTiles() const override { return tiles; }
+
+        void undo(TerrainMapStore& maps) override {
+            TiledMapStore* store = maps.tiled();
+            if (!store) return;
             kept.assign(tiles.size(), nullptr);
             for (size_t i = tiles.size(); i-- > 0;) {
-                kept[i] = cloneTile(store.tiles().tile(tiles[i]));
-                store.dropTile(tiles[i]);
+                kept[i] = cloneTile(store->tiles().tile(tiles[i]));
+                store->dropTile(tiles[i]);
             }
         }
 
-        void redo() override {
+        void redo(TerrainMapStore& maps) override {
+            TiledMapStore* store = maps.tiled();
+            if (!store) return;
             for (size_t i = 0; i < tiles.size(); i++) {
-                if (kept[i]) store.restoreTile(tiles[i], kept[i]);
+                if (kept[i]) store->restoreTile(tiles[i], kept[i]);
             }
         }
 
     private:
-        TiledMapStore& store;
         std::vector<TileCoord> tiles;
         std::vector<std::shared_ptr<WorldTile>> kept;
     };
@@ -141,7 +148,7 @@ std::vector<TileCoord> MemoryTileAccess::takeChanged() {
 
 // ------------------------------------------------------------------ TiledMapStore
 
-TiledMapStore::TiledMapStore(const WorldLattice& lattice, const WorldMaps& maps, TileAccess& access, TiledStoreOptions options)
+TiledMapStore::TiledMapStore(const WorldLattice& lattice, WorldMaps& maps, TileAccess& access, TiledStoreOptions options)
     : worldLattice(lattice), worldMaps(maps), access(&access), storeOptions(options) {}
 
 TiledMapStore::MapGeometry TiledMapStore::geometry(MapId map) const {
@@ -295,12 +302,17 @@ std::shared_ptr<WorldTile> TiledMapStore::makeTile(TileCoord coord) {
 }
 
 bool TiledMapStore::canCreate(TileCoord tile, std::string* why) const {
+    TileCoord low, high;
+    const bool hasBox = access->bounds(low, high);
+    return fitsLimits(tile, hasBox, low, high, why);
+}
+
+bool TiledMapStore::fitsLimits(TileCoord tile, bool hasBox, TileCoord low, TileCoord high, std::string* why) const {
     if (!tile.addressable() || !tileWithinLimit(worldLattice, tile)) {
         if (why) *why = "tile (" + std::to_string(tile.x) + ", " + std::to_string(tile.z) + ") is past the world's limit of +-16384 m";
         return false;
     }
-    TileCoord low, high;
-    if (access->bounds(low, high)) {
+    if (hasBox) {
         const int width = std::max<int>(high.x, tile.x) - std::min<int>(low.x, tile.x) + 1;
         const int length = std::max<int>(high.z, tile.z) - std::min<int>(low.z, tile.z) + 1;
         if (width > storeOptions.maxBoxTiles || length > storeOptions.maxBoxTiles) {
@@ -379,8 +391,8 @@ void TiledMapStore::syncGutters(TileCoord coord) {
     // what each gutter texel should hold: a present neighbour's sample, else this tile's border
     std::vector<std::pair<int, uint16_t>> wanted;
     for (int j = 0; j <= last; j++) {
-        for (int i = 0; i <= last; i++) {
-            if (i != 0 && i != last && j != 0 && j != last) continue;
+        // (every write comes here for nine tiles: only the ring is walked, not the tile)
+        for (int i = 0; i <= last; i += j == 0 || j == last ? 1 : last) {
             const int lx = i - 1, lz = j - 1;
             int xs[2], zs[2];
             const int xCount = holders(lx, xs), zCount = holders(lz, zs);
@@ -413,8 +425,7 @@ int TiledMapStore::seamErrors(TileCoord coord, bool repair) {
     const int n = worldLattice.tileQuads;
     int errors = 0;
     for (int j = 0; j <= n; j++) {
-        for (int i = 0; i <= n; i++) {
-            if (i != 0 && i != n && j != 0 && j != n) continue;
+        for (int i = 0; i <= n; i += j == 0 || j == n ? 1 : n) {
             const int sx = coord.x * n + i, sz = coord.z * n + j;
             const uint16_t mine = access->tile(coord)->sample(i + 1, j + 1);
             // the holder with the lowest (x, z) decides
@@ -749,6 +760,49 @@ TexelRect TiledMapStore::preferredBlock(MapId map) const {
     return TexelRect{geo.origin, geo.origin, geo.period, geo.period};
 }
 
+std::vector<TexelRect> TiledMapStore::blocksOf(MapId map, TexelRect rect, bool makes) const {
+    std::vector<TexelRect> blocks;
+    if (rect.empty()) return blocks;
+    const MapGeometry geo = geometry(map);
+    // as writeStored: a hole never makes a tile
+    const bool mayMake = makes && storeOptions.autoAddTiles && map.kind != MapKind::Hole;
+    TileCoord low, high;
+    const bool hasBox = access->bounds(low, high);
+    if (!hasBox && !mayMake) return blocks;
+    int firstX = floorDiv(rect.x - geo.origin, geo.period), lastX = floorDiv(rect.right() - 1 - geo.origin, geo.period);
+    int firstZ = floorDiv(rect.y - geo.origin, geo.period), lastZ = floorDiv(rect.bottom() - 1 - geo.origin, geo.period);
+    if (!mayMake) {
+        // the present tiles, and the cells past them that start with their shared border
+        const int past = geo.shared ? 1 : 0;
+        firstX = std::max<int>(firstX, low.x);
+        lastX = std::min<int>(lastX, high.x + past);
+        firstZ = std::max<int>(firstZ, low.z);
+        lastZ = std::min<int>(lastZ, high.z + past);
+    }
+    const auto add = [&](const TexelRect& part) {
+        const TexelRect block = intersect(part, rect);
+        if (!block.empty()) blocks.push_back(block);
+    };
+    for (int z = firstZ; z <= lastZ; z++) {
+        for (int x = firstX; x <= lastX; x++) {
+            const TileCoord coord(x, z);
+            const TexelRect cell{geo.origin + x * geo.period, geo.origin + z * geo.period, geo.period, geo.period};
+            if (access->present(coord) || (mayMake && fitsLimits(coord, hasBox, low, high, nullptr))) {
+                add(cell);
+                continue;
+            }
+            if (!geo.shared) continue;
+            // an absent tile's first column and row are its present neighbours' last ones
+            const bool left = access->present(TileCoord(x - 1, z));
+            const bool above = access->present(TileCoord(x, z - 1));
+            if (left) add(TexelRect{cell.x, cell.y, 1, cell.h});
+            if (above) add(TexelRect{cell.x + (left ? 1 : 0), cell.y, cell.w - (left ? 1 : 0), 1});
+            if (!left && !above && access->present(TileCoord(x - 1, z - 1))) add(TexelRect{cell.x, cell.y, 1, 1});
+        }
+    }
+    return blocks;
+}
+
 std::unique_ptr<TerrainLargeEdit> TiledMapStore::beginLarge(MapId map, TexelRect rect) {
     const LargeEditPrediction prediction = predictLarge(map, rect);
     if (!prediction.large) return nullptr;
@@ -757,12 +811,12 @@ std::unique_ptr<TerrainLargeEdit> TiledMapStore::beginLarge(MapId map, TexelRect
     for (const TileCoord& coord : tilesOf(map, grow(rect, 1))) {
         if (std::shared_ptr<WorldTile> copy = cloneTile(access->tile(coord))) before.emplace_back(coord, std::move(copy));
     }
-    return std::make_unique<TiledLargeEdit>(*this, std::move(before));
+    return std::make_unique<TiledLargeEdit>(std::move(before));
 }
 
 std::unique_ptr<TerrainStoreUndoHook> TiledMapStore::takeUndoHook() {
     if (created.empty()) return nullptr;
     std::vector<TileCoord> tiles = std::move(created);
     created.clear();
-    return std::make_unique<CreatedTilesHook>(*this, std::move(tiles));
+    return std::make_unique<CreatedTilesHook>(std::move(tiles));
 }

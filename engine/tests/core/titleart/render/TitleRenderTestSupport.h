@@ -20,6 +20,9 @@
 #include "titleart/render/TitleArtRenderer.h"
 #include "titleart/render/TitleContent.h"
 #include "titleart/render/TitleGpu.h"
+#include "titleart/runtime/TitleArtLive.h"
+#include "titleart/runtime/TitleArtScheduler.h"
+#include "jobs/JobSystem.h"
 
 #include <gtest/gtest.h>
 
@@ -31,7 +34,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace jasperengine::titleart::test {
@@ -350,29 +352,95 @@ namespace jasperengine::titleart::test {
 
     // ---- running a job ----
 
-    // frames until the job is done (its programs compile on the way, a cold shader cache takes
-    // a while on a software device); false on failure or after three minutes, ten times that
-    // under a sanitizer (testsupport::timeScale): a render without float targets builds its
-    // 1024 environment on the CPU twin, in the one Background slot of a 4-core runner's three
-    // workers, which took 340 s under ASan (a job slow, not hung). The frames are not
-    // limited unless a test asks: on a fast GPU a million frames that wait for the shader worker
-    // took 1.5 s, less than a cold process's first compiles
+    // What a stuck title wait may be waiting for, for its failure message
+    inline std::string titleCreationPending() {
+        const GpuCreationStats stats = SystemRender::getGpuCreationStats();
+        return std::to_string(RuntimeShaderCompiler::getPendingCount()) + " shader variants compiling, " +
+               std::to_string(stats.pendingShaders) + " shaders and " + std::to_string(stats.pendingPipelines) +
+               " pipelines being created";
+    }
+
+    inline double titleSecondsSince(std::chrono::steady_clock::time_point since) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+    }
+
+    // A cold GPU can pump many empty frames while the shader worker compiles a program.
+    // Only tests observing a particular frame supply a limit. A job that runs no step for
+    // guardSeconds fails naming the step it waits on.
     inline ::testing::AssertionResult runJob(TitleRenderJob& job, const StepBudget& budget = {},
-                                             int maxFrames = std::numeric_limits<int>::max()) {
-        const auto start = std::chrono::steady_clock::now();
-        const auto limit = std::chrono::duration<double>(180.0 * testsupport::timeScale());
-        for (int i = 0; i < maxFrames && std::chrono::steady_clock::now() - start < limit; i++) {
+                                             int maxFrames = std::numeric_limits<int>::max(),
+                                             double guardSeconds = testsupport::hangGuardSeconds()) {
+        auto progressed = std::chrono::steady_clock::now();
+        for (int i = 0; i < maxFrames; i++) {
             SystemRender::updateGpuCreation();
             RuntimeShaderCompiler::beginFrame();
-            const bool done = job.step(budget);
+            StepReport report;
+            const bool done = job.step(budget, &report);
             SystemRender::commit();
             if (done) return ::testing::AssertionSuccess();
             if (job.failed()) return ::testing::AssertionFailure() << "the job failed: " << job.error();
-            // a step waiting on a program a GPU driver compiles on its worker (S32): the clock bounds the wait,
-            // not the frame count (a hardware GPU spins through a million empty frames in a second)
-            if (job.waiting()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (report.steps > 0) {
+                progressed = std::chrono::steady_clock::now();
+            } else if (titleSecondsSince(progressed) >= guardSeconds) {
+                return ::testing::AssertionFailure()
+                       << "the job ran no step for " << testsupport::secondsText(guardSeconds) << ", at frame " << i + 1 << " (" << job.passesDone() << " of "
+                       << job.passesTotal() << " passes): step '" << job.nextStepLabel() << "' "
+                       << (job.waiting() ? "is not ready" : "ran nothing") << "; " << titleCreationPending();
+            }
+            // A 3D environment can occupy the only Background slot. Leave wider gates open
+            // so the CPU renderer can use its parallelFor helpers.
+            if (job.waiting() && !job.meshReports().empty() && jobs::system().getGate().maxBackground() == 1) {
+                if (!testsupport::SingleBackgroundSlot{}.drain())
+                    return ::testing::AssertionFailure() << "the Background slot did not drain at frame " << i + 1 << ", before step '"
+                                                         << job.nextStepLabel() << "'";
+            }
         }
         return ::testing::AssertionFailure() << "the job did not finish (" << job.passesDone() << " of " << job.passesTotal() << " passes)";
+    }
+
+    inline bool runJob(TitleRenderJob& job, std::string& error) {
+        const ::testing::AssertionResult ran = runJob(job);
+        if (!ran) error = ran.message();
+        return ran;
+    }
+
+    inline constexpr uint32_t TITLE_UNLIMITED_BUDGET_US = 1000000000u;
+
+    // Run the same frame sequence as a visible live title. Some callers inspect a partial frame
+    // or give a job a smaller budget to exercise the scheduler's slicing. A title that runs no
+    // step for guardSeconds fails the test with what it shows as pending.
+    inline int runLiveFrames(TitleArtLive& live, const TitleJobFactory& factory, uint32_t budgetUs = TITLE_UNLIMITED_BUDGET_US,
+                             int maxFrames = std::numeric_limits<int>::max(),
+                             double guardSeconds = testsupport::hangGuardSeconds()) {
+        TitleLiveLimits limits;
+        TitleScheduleContext context;
+        context.factory = factory;
+        context.budgetUs = budgetUs;
+        double clock = 0.0;
+        int frames = 0;
+        auto progressed = std::chrono::steady_clock::now();
+        while (live.hasWork() && frames < maxFrames) {
+            SystemRender::updateGpuCreation();
+            RuntimeShaderCompiler::beginFrame();
+            const TitleFrameReport report = TitleArtScheduler::schedule({&live}, context);
+            SystemRender::commit();
+            size_t cache = 0;
+            clock += 1.0 / 60.0;
+            live.endFrame(clock, 1.0 / 60.0, limits, cache);
+            frames++;
+            if (report.steps > 0 || report.liveComposes > 0) {
+                progressed = std::chrono::steady_clock::now();
+            } else if (live.hasWork() && titleSecondsSince(progressed) >= guardSeconds) {
+                ADD_FAILURE() << "the title ran no step for " << testsupport::secondsText(guardSeconds) << ", at frame " << frames << ": its status is '"
+                              << live.status().pending << "'" << (live.runnable() ? "" : ", not runnable")
+                              << (live.liveWaiting() ? ", a live compose waiting" : "") << "; " << titleCreationPending();
+                return frames;
+            }
+            if (live.has3D() && report.steps == 0 && live.hasWork() && jobs::system().getGate().maxBackground() == 1) {
+                if (!testsupport::SingleBackgroundSlot{}.drain()) return frames;
+            }
+        }
+        return frames;
     }
 
     struct Pixels {
@@ -381,8 +449,30 @@ namespace jasperengine::titleart::test {
         std::vector<uint8_t> bytes;         // RGBA8 images: the bytes
         bool premultiplied = false;
 
-        const float* at(int x, int y) const { return &rgba[((size_t)y * width + x) * 4]; }
+        // read back whole: the size says so (a failed readback leaves a blank image, never a short one)
+        bool complete() const { return width > 0 && height > 0 && rgba.size() == (size_t)width * height * 4; }
+        const float* at(int x, int y) const {
+            static const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (!complete() || x < 0 || y < 0 || x >= width || y >= height) {
+                ADD_FAILURE() << "pixel (" << x << ", " << y << ") of a " << width << "x" << height << " image holding "
+                              << rgba.size() / 4 << " pixels";
+                return none;
+            }
+            return &rgba[((size_t)y * width + x) * 4];
+        }
     };
+
+    // a target's RGBA8 pixels into `out` (its width and height set): a failed readback fails the test and
+    // leaves a blank image of that size, so what reads it next cannot index past an empty one
+    inline void readTargetPixels(TextureRender& texture, Pixels& out) {
+        const size_t size = (size_t)std::max(out.width, 0) * std::max(out.height, 0) * 4;
+        const bool read = jasperengine::test::readTexture(texture, out.width, out.height, out.bytes) && out.bytes.size() == size;
+        EXPECT_TRUE(read) << "the " << out.width << "x" << out.height << " image was not read back";
+        if (!read) out.bytes.assign(size, 0);
+        out.rgba.clear();
+        out.rgba.reserve(size);
+        for (uint8_t b : out.bytes) out.rgba.push_back(b / 255.0f);
+    }
 
     inline Pixels readImage(const TitleImage& image) {
         Pixels out;
@@ -395,8 +485,7 @@ namespace jasperengine::titleart::test {
             return out;
         }
         if (image.format == ColorFormat::RGBA) {
-            EXPECT_TRUE(jasperengine::test::readTexture(target->texture(), image.width, image.height, out.bytes));
-            for (uint8_t b : out.bytes) out.rgba.push_back(b / 255.0f);
+            readTargetPixels(target->texture(), out);
             return out;
         }
         std::vector<uint8_t> raw;
@@ -409,6 +498,10 @@ namespace jasperengine::titleart::test {
             }
         } else {
             for (uint8_t b : raw) out.rgba.push_back(b / 255.0f);
+        }
+        if (!out.complete()) {
+            ADD_FAILURE() << "the " << image.width << "x" << image.height << " image was not read back whole";
+            out.rgba.assign((size_t)std::max(image.width, 0) * std::max(image.height, 0) * 4, 0.0f);
         }
         return out;
     }
@@ -438,7 +531,8 @@ namespace jasperengine::titleart::test {
 
     inline Difference compare(const Pixels& a, const Pixels& b, double over = 8.0) {
         Difference d;
-        if (a.width != b.width || a.height != b.height || a.rgba.size() != b.rgba.size()) {
+        if (!a.complete() || !b.complete()) ADD_FAILURE() << "an image of the comparison was not read back";
+        if (a.width != b.width || a.height != b.height || !a.complete() || !b.complete()) {
             d.mean = d.max = d.overFraction = 1e9;
             return d;
         }

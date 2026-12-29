@@ -43,12 +43,15 @@ namespace tinygltf {
 namespace jasperengine{
 
     struct InstanceData;
+    struct ModelSkinBinding;
+    struct SpriteSheetData;
     struct SpriteSlicedMesh;
     struct SpriteFrame;
     struct SpriteFrameGeometryInput;
     struct ObjModelData;
     struct Submesh;
     struct TerrainFoliageLayer;
+    class EntityRegistry;
 
     class JASPERENGINE_API MeshSystem : public SubSystem {
 
@@ -64,6 +67,8 @@ namespace jasperengine{
 
         // Files that already failed to load, so createOrUpdateModel stops retrying them.
         std::set<std::string> failedModelLoads;
+        // Removed Parts (#1061): what a load said about a model's list, said once (by model file and text)
+        std::set<std::string> removedPartsLogged;
 
         static void decodeGLTFImage(tinygltf::Image& image, size_t index, int maxDimension);
         static void decodeGLTFImagesParallel(tinygltf::Model& model, int maxDimension);
@@ -168,7 +173,13 @@ namespace jasperengine{
         Matrix4 getGLTFNodeMatrix(int nodeIndex, ModelComponent& model);
         Matrix4 getGLTFMeshGlobalMatrix(int nodeIndex, ModelComponent& model, std::map<int, int>& nodesParent);
         Matrix4 getGLTFInverseBindMatrix(const ModelComponent& model, int skinIndex, size_t jointIndex);
-        bool buildGLTFNodeHierarchy(Entity entity, ModelComponent& model, const std::map<int, int>& nodesParent);
+        // `removed`: the nodes it makes no GameObject for (Removed Parts), by glTF index; empty: none
+        bool buildGLTFNodeHierarchy(Entity entity, ModelComponent& model, const std::map<int, int>& nodesParent,
+                                    int collapsedRoot, const std::vector<bool>& removed = std::vector<bool>());
+        // The nodes of `model.removedParts` this load leaves out (empty: none), with what it says once
+        std::vector<bool> loadRemovedParts(Entity entity, const ModelComponent& model, const std::string& filename,
+                                           bool useChildEntities, bool skipEntities);
+        void logRemovedPartsOnce(const std::string& filename, const std::string& text);
         // Children left without a node stay in the scene, dropped from the mapping
         void remapMeshNodesByName(ModelComponent& model, const std::vector<int>& meshNodes);
         // A reload keeping a scene's GameObjects pairs its node and bone ones with the file's nodes
@@ -179,6 +190,9 @@ namespace jasperengine{
         // a bone still at its saved bind pose moves to the file's
         void refreshBoneBinds(ModelComponent& model);
         void buildGLTFSkinBindings(Entity entity, ModelComponent& model);
+        void restoreWear(ModelComponent& model);
+        void buildWearFollow(Entity entity, ModelComponent& model);
+        void markSkinDirty(const ModelSkinBinding& binding);
         Entity generateSketetalStructure(Entity entity, ModelComponent& model, int nodeIndex, int skinIndex);
         TextureFilter convertFilter(int filter, TextureFilter unset);
         TextureWrap convertWrap(int wrap);
@@ -196,9 +210,16 @@ namespace jasperengine{
 
 
     public:
+        // Wear on Skeleton (anim::matchWear): applies or removes each model's Root Bone Source; update
+        // runs it every frame (public: the tests drive it)
+        void updateWear();
+
         // Sprite:playTag (S44 R38): the tag's frames at the sheet's durations, at the tag's speed; a
         // step longer than the tag goes round whole loops (or ends it) at once
         static void stepSpriteTag(SpriteComponent& sprite, double dt);
+        // starts the sheet's tag `name` on the sprite; false (one error listing the sheet's tags)
+        // when the sheet has none of that name
+        static bool startSpriteTag(SpriteComponent& sprite, const SpriteSheetData& sheet, const std::string& name, float speed);
         MeshSystem(Scene* scene);
         virtual ~MeshSystem();
 
@@ -213,6 +234,19 @@ namespace jasperengine{
         // the inline frame whose rect a legacy sprite shows, whoever set it (setFrame, a clip, a
         // sprite animation): the first of equal rects; -1 when the rect is none of its frames
         static int shownInlineFrame(const SpriteComponent& sprite, const MeshComponent& mesh);
+        // #1006: the size a sprite draws at in pixels, built or not: width and height, an axis at 0
+        // its native size (the frame shown of its sheet, else of its texture, the file's header
+        // read when the texture is not loaded yet); 0 on an axis with nothing to measure
+        static Vector2 spriteDrawnPixels(const SpriteComponent& sprite, const MeshComponent* mesh);
+        // the same in world units, as the quad (its Size, else the pixels over its Pixels Per Unit)
+        static Vector2 spriteDrawnWorldSize(const SpriteComponent& sprite, const MeshComponent* mesh);
+        // the quad's local bounds around its pivot in world units, unflipped; false with nothing drawn
+        static bool spriteLocalBounds(const SpriteComponent& sprite, const MeshComponent* mesh, Vector2& minOut, Vector2& maxOut);
+        // the same three for a GameObject's Sprite and its mesh (callers need no component header);
+        // (0, 0) and false without a Sprite
+        static Vector2 spriteDrawnPixels(EntityRegistry* registry, Entity entity);
+        static Vector2 spriteDrawnWorldSize(EntityRegistry* registry, Entity entity);
+        static bool spriteLocalBounds(EntityRegistry* registry, Entity entity, Vector2& minOut, Vector2& maxOut);
         // What a Terrain needs of its height and blend maps, whatever a file said: a save and the
         // generated code hold them too (the editor applies them on load and before a save)
         static void applyTerrainMapSettings(TerrainComponent& terrain);
@@ -257,7 +291,7 @@ namespace jasperengine{
         static void restorePbrExtensions(const MaterialPbrExtensions& saved, OutOfLineValue<MaterialPbrExtensions>& loaded);
         // true when a frame of another size needs the sprite rebuilt for its texture scale factor
         static bool changesSpriteInset(const SpriteComponent& sprite, const Rect& oldRect, const Rect& newRect);
-        // true when a sprite sized by its frame (#549, SpriteComponent::isAutoSized) shows a frame of
+        // true when a legacy sprite with a native axis (#549: width or height 0) shows a frame of
         // another size (a normalized rect)
         static bool changesSpriteAutoSize(const SpriteComponent& sprite, const MeshComponent& mesh, const Rect& newRect);
         // The handedness (tangent w) of the flat 2D meshes (sprite, sprite grid, MeshPolygon,
@@ -315,9 +349,19 @@ namespace jasperengine{
         // mesh of the running scenes uses it (cooked scenes carry each submesh's material with
         // its asset path); false when no mesh of them links that asset. A linear walk of the meshes
         static bool findLinkedMaterial(const std::string& path, Material& out);
+        // #978: a linked .material (incoming.name set) on a renderer whose picture is its
+        // component's (a Sprite, a Tilemap, a tilemap layer) leaves the renderer its own base colour
+        // texture, as Unity feeds a SpriteRenderer's sprite per renderer: one material serves
+        // sprites of different textures and atlas frames. A renderer without a texture of its own
+        // (no image, and not a sheet sprite) takes the file's. Every other field, and any other renderer, takes the file's values
+        static void keepRendererTexture(EntityRegistry* registry, Entity entity, const Material& current, Material& incoming);
+        // the renderers keepRendererTexture serves: a Sprite, a Tilemap or a tilemap layer
+        static bool drawsComponentTexture(EntityRegistry* registry, Entity entity);
+        // reserveVertices, reserveIndices (dynamic only): room kept in the buffers, so a later call
+        // that fits is written in place (Mesh::setGeometry)
         bool createMesh(MeshComponent& mesh, const std::vector<Vector3>& positions, const std::vector<Vector3>& normals,
                         const std::vector<Vector2>& uvs, const std::vector<Vector4>& colors, const std::vector<uint32_t>& indices,
-                        bool dynamic, std::string& error);
+                        bool dynamic, std::string& error, unsigned int reserveVertices = 0, unsigned int reserveIndices = 0);
         bool canMergeStaticModel(const ModelComponent& model, std::string* reason = nullptr) const;
         bool canEditModelHierarchy(const ModelComponent& model, std::string* reason = nullptr) const;
         // Whether a part or local group can move without breaking the model's animation.
@@ -326,6 +370,64 @@ namespace jasperengine{
         std::map<int, Entity> getModelNodeDefaultParents(Entity modelEntity, const ModelComponent& model) const;
         // The glTF node name, empty when the file has none or the model is not loaded
         static std::string getModelNodeName(const ModelComponent& model, int nodeIdx);
+        // Collapse Single Root (spec S94 F51): the scene's one root node an FBX import marks (the
+        // scene's extras) as the model's own GameObject: its transform is the model entity's, its
+        // children hang from the model entity. -1 without the marker, or when the node cannot be
+        // the model's (not the scene's only root, or a joint of a skin).
+        static constexpr const char* GLTF_COLLAPSED_ROOT_KEY = "jasperengineModelRoot";
+        static int getCollapsedRootNode(const tinygltf::Model& gltf);
+        // Removed Parts (#1061, ModelComponent::removedParts): which nodes a list leaves out, from
+        // the nodes' names, children and the collapsed root (-1: none). An entry is a node's path
+        // relative to the model root (anim::modelNodePaths), else a node name the file has once; it
+        // leaves out its node and every node under it. `nodes` is by glTF index; `unmatched` the
+        // entries no node matched (kept: a later file may have them); `matched` each entry's node or -1
+        struct RemovedParts {
+            std::vector<bool> nodes;
+            std::vector<int> matched;
+            std::vector<std::string> unmatched;
+            bool any() const {
+                for (bool node : nodes) if (node) return true;
+                return false;
+            }
+        };
+        static RemovedParts resolveRemovedParts(const std::vector<std::string>& names, const std::vector<std::vector<int>>& children,
+                                                int collapsedRoot, const std::vector<std::string>& parts);
+        static RemovedParts resolveRemovedParts(const tinygltf::Model& gltf, const std::vector<std::string>& parts);
+        // Why `removed` (resolveRemovedParts' nodes of `gltf`) cannot be left out of `model`, with what
+        // to do instead; empty when it can. `clipEntities`: the model's own clip GameObjects exist
+        // (their tracks point at the nodes' GameObjects). A load leaves the list out when it gets one.
+        static std::string removedPartsRefusal(const tinygltf::Model& gltf, const ModelComponent& model,
+                                               const std::vector<bool>& removed, bool clipEntities);
+        // The path the list names node `nodeIdx` of `gltf` by (anim::modelNodePaths); empty when out of range
+        static std::string getModelNodePath(const tinygltf::Model& gltf, int nodeIdx);
+        // Keep Only This Part: the entries that leave out every node but `nodeIdx`, the nodes above it
+        // (they hold it) and the nodes under it; the highest node of each branch left out, in file order
+        static std::vector<std::string> removedPartsKeepingOnly(const tinygltf::Model& gltf, int nodeIdx);
+        // The one rule of a model's root values (spec S94 F51), for a new model and for a placed one
+        // whose import collapsed its root: each of the GameObject's position, rotation and scale
+        // still at its default (zero, identity, one) takes the root's value; one the scene set keeps
+        // its own (a Unity instance stores only what it overrides). Returns the fields taken.
+        // release is its reverse, for a root that becomes a GameObject of its own again: a field
+        // holding the root's value goes back to its default. Returns the fields given back.
+        static constexpr uint8_t ROOT_POSITION = 1;
+        static constexpr uint8_t ROOT_ROTATION = 2;
+        static constexpr uint8_t ROOT_SCALE = 4;
+        static uint8_t takeRootTransform(Transform& transform, const Matrix4& root);
+        static uint8_t releaseRootTransform(Transform& transform, const Matrix4& root);
+        // What the rule does, or did, to a placed GameObject's Transform, without changing it: the
+        // fields it takes (collapsing) or gives back, counting a field that already holds the root's
+        // value as moved. False without a Transform.
+        static bool previewRootTransform(Scene* scene, Entity entity, const Matrix4& root, bool collapsing, uint8_t& moved);
+        // The local Transform a load gives the GameObject of node `nodeIdx` of `gltf`: in the node
+        // hierarchy its node's own values, as a flat part its node's whole matrix under the model
+        // (a skinned node and a collapsed root stay at identity: the skeleton or the model places them)
+        Matrix4 getModelPartRest(const std::shared_ptr<tinygltf::Model>& gltf, int nodeIdx, bool nodeHierarchy);
+        // The same rule for a part a reimport keeps (the editor's ModelLoadCmd): each of its
+        // position, rotation and scale still at the old file's value takes the new file's; one the
+        // scene set keeps its own. Returns the fields taken (ROOT_POSITION...).
+        static uint8_t takePartTransform(Transform& part, const Matrix4& oldRest, const Matrix4& newRest);
+        // The fields of a part's Transform that hold `rest`'s values (ROOT_POSITION...)
+        static uint8_t restFields(const Transform& part, const Matrix4& rest);
         // What a model's submesh was built from (Submesh::sourcePrimitive): the primitive of its
         // node's mesh, or an OBJ's .mtl material, its material's name, and an FBX import's material
         // slot (-1 without). The loads list them last first (submesh i of n is primitive n-1-i; an
@@ -498,6 +600,12 @@ namespace jasperengine{
         // game, where the check costs nothing.
         static void setModelImportGate(std::function<bool(const std::string& filename)> gate);
         static bool isModelImportPending(const std::string& filename);
+        // The editor's answer for any model about to load: true while the cook it draws from changes
+        // its geometry (Scale Factor, lossy compression) and has not landed, so the model does not
+        // load its source at another size (#1138). Asked every frame while true (the model stays
+        // loading); none in a game.
+        static void setModelCookGate(std::function<bool(const std::string& filename)> gate);
+        static bool isModelCookPending(const std::string& filename);
         void cancelAsyncModelLoads();
         static void cancelAllAsyncModelLoads();
         bool isAsyncModelLoadPending(Entity entity, const std::string& filename) const;

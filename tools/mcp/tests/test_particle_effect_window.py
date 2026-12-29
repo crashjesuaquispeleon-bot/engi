@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 
 from harness import Editor
+import ui_input
 from ui_input import Ui
 
 CI = True
@@ -91,7 +92,7 @@ def file_bytes(ed: Editor) -> tuple[bytes, bytes]:
 
 async def open_fire(ed: Editor, ui: Ui) -> None:
     """Fire.particles selected in the Project window, then Assets > Open (what a double-click runs)"""
-    await ed.call("focus_window", window="project")
+    await ui.focus_window("project")
     for _ in range(12):
         await ui.frames(4)
         items = ed.ui_items()
@@ -100,7 +101,7 @@ async def open_fire(ed: Editor, ui: Ui) -> None:
             break
         for folder in ("fx", "assets"):
             if "project.file." + folder in items:
-                await ui.double_click(centre(ui, items["project.file." + folder]))
+                await ui.double_click(centre(ui, items["project.file." + folder]), until=ui_input.project_folder_open(ed, folder))
                 break
     else:
         ed.fail(f"the Project window never lists Fire.particles: {sorted(ed.ui_items())}")

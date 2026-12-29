@@ -9,9 +9,12 @@
 
 #include "TitleDesignerWindow.h"
 #include "util/TextFit.h"
+#include "Theme.h"
+#include "util/Responsive.h"
 
 #include "Project.h"
 #include "command/CommandHistory.h"
+#include "command/UndoPrompt.h"
 #include "command/UndoTimeline.h"
 #include "command/type/WriteFilesCmd.h"
 #include "external/IconsFontAwesome6.h"
@@ -30,7 +33,7 @@ namespace {
 
     // the document text a step leaves (its WriteFilesCmd's content for the file), null when it
     // did not write it
-    const std::string* stepText(const UndoEntry* entry, const fs::path& file) {
+    const std::string* documentText(const UndoEntry* entry, const fs::path& file) {
         if (!entry || !entry->cmd) return nullptr;
         if (std::string(entry->cmd->typeName()) != "WriteFilesCmd") return nullptr;
         return static_cast<const WriteFilesCmd*>(entry->cmd.get())->contentOf(file);
@@ -59,7 +62,7 @@ void TitleDesignerWindow::drawHistory() {
     std::vector<Row> rows;
     for (size_t i = 0; i < all.size(); i++) {
         if (!all[i].project) continue;
-        if (stepText(all[i].entry, file)) rows.push_back({all[i].entry, all[i].applied, i});
+        if (documentText(all[i].entry, file)) rows.push_back({all[i].entry, all[i].applied, i});
     }
     ImGui::BeginChild("##historylist", ImVec2(0, 0), false);
     // "(Opened)": before the first step of this document
@@ -70,12 +73,12 @@ void TitleDesignerWindow::drawHistory() {
             historyJumpEntry = 0;
             historyInterleaved.clear();
             for (size_t i = rows.front().timelineIndex; i < all.size(); i++) {
-                if (all[i].applied && all[i].entry && !stepText(all[i].entry, file)) historyInterleaved.push_back(all[i].entry->name());
+                if (all[i].applied && all[i].entry && !documentText(all[i].entry, file)) historyInterleaved.push_back(all[i].entry->name());
             }
             if (historyInterleaved.empty()) {
                 std::string why;
                 const uint64_t before = rows.front().timelineIndex > 0 ? all[rows.front().timelineIndex - 1].entry->info.id : 0;
-                if (!UndoTimeline::jumpTo(scene, before, &why)) reportError(why);
+                if (!UndoPrompt::jumpTo(scene, before, &why)) reportError(why);
             } else {
                 historyJumpEntry = ~0ull;
                 ImGui::OpenPopup("##interleaved");
@@ -93,9 +96,12 @@ void TitleDesignerWindow::drawHistory() {
         std::string label = std::string(icon) + " " + row.entry->name();
         if (origin.kind == UndoOriginKind::Agent && !origin.client.empty()) label += "  (" + origin.client + ")";
         if (!row.applied) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        const bool clicked = ImGui::Selectable((label + "##h").c_str(), false);
+        // the name gives way to the time at the row's end
+        const float timeWidth = ImGui::CalcTextSize(time).x;
+        const float rowStart = ImGui::GetCursorPosX(), rowWidth = ImGui::GetContentRegionAvail().x;
+        const bool clicked = ImGui::Selectable((textfit::line(label, std::max(1.0f, rowWidth - timeWidth - ImGui::GetStyle().ItemSpacing.x)) + "###h").c_str(), false);
         if (!row.applied) ImGui::PopStyleColor();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 60.0f);
+        ImGui::SameLine(rowStart + std::max(0.0f, rowWidth - timeWidth));
         ImGui::TextDisabled("%s", time);
         if (ImGui::IsItemHovered() || ImGui::IsItemHovered(ImGuiHoveredFlags_RectOnly)) hoveredNow = row.entry->info.id;
         if (clicked) {
@@ -106,12 +112,12 @@ void TitleDesignerWindow::drawHistory() {
             const size_t to = undoing ? all.size() : row.timelineIndex;
             for (size_t i = from; i < to; i++) {
                 const bool counts = undoing ? all[i].applied : !all[i].applied;
-                if (counts && all[i].entry && !stepText(all[i].entry, file)) historyInterleaved.push_back(all[i].entry->name());
+                if (counts && all[i].entry && !documentText(all[i].entry, file)) historyInterleaved.push_back(all[i].entry->name());
             }
             historyJumpEntry = row.entry->info.id;
             if (historyInterleaved.empty()) {
                 std::string why;
-                if (!UndoTimeline::jumpTo(scene, historyJumpEntry, &why)) reportError(why);
+                if (!UndoPrompt::jumpTo(scene, historyJumpEntry, &why)) reportError(why);
                 historyJumpEntry = 0;
             } else {
                 ImGui::OpenPopup("##interleaved");
@@ -127,7 +133,7 @@ void TitleDesignerWindow::drawHistory() {
             std::string why;
             const uint64_t target = historyJumpEntry == ~0ull ? (rows.front().timelineIndex > 0 ? all[rows.front().timelineIndex - 1].entry->info.id : 0)
                                                              : historyJumpEntry;
-            if (!UndoTimeline::jumpTo(scene, target, &why)) reportError(why);
+            if (!UndoPrompt::jumpTo(scene, target, &why)) reportError(why);
             historyJumpEntry = 0;
             ImGui::CloseCurrentPopup();
         }
@@ -138,7 +144,7 @@ void TitleDesignerWindow::drawHistory() {
             for (const Row& row : rows) {
                 if (row.entry->info.id == historyJumpEntry) entry = row.entry;
             }
-            if (const std::string* text = stepText(entry, file)) {
+            if (const std::string* text = documentText(entry, file)) {
                 std::string error;
                 if (!doc.commitText(*text, "Restore Title Version '" + entry->name() + "'", &error)) reportError(error);
             }
@@ -156,7 +162,7 @@ void TitleDesignerWindow::drawHistory() {
         } else {
             for (const Row& row : rows) {
                 if (row.entry->info.id != hoveredNow) continue;
-                if (const std::string* text = stepText(row.entry, file)) {
+                if (const std::string* text = documentText(row.entry, file)) {
                     titledesigner::PreviewItem item;
                     item.kind = titledesigner::PreviewItem::Kind::HistoryVersion;
                     item.id = std::to_string(hoveredNow);

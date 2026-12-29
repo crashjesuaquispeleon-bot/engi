@@ -5,7 +5,7 @@
 
 #include "Log.h"
 #include "System.h"
-#include "io/Data.h"
+#include "io/ContentFiles.h"
 #include "render/SystemRender.h"
 #include "texture/TextureData.h"
 
@@ -28,7 +28,10 @@ namespace {
         std::string providerFamily;
         CookedTextures::CpuReadHandler cpuReadHandler;
         std::unordered_map<std::string, std::string> cpuReadFailures;
+        CookedTextures::CpuCopyHandler cpuCopyHandler;
         bool loaded = false;
+        // the content generation the index was read at: a mount reads it again
+        uint64_t generation = 0;
         std::string family;
         std::unordered_map<std::string, CookedTextureEntry> entries;
     };
@@ -53,16 +56,13 @@ namespace {
             else if (name == "cpu") out |= TEXTURE_FLAG_CPU_READABLE;
             else if (name == "streamable") out |= TEXTURE_FLAG_STREAMABLE;
             else if (name == "cube") out |= TEXTURE_FLAG_CUBE;
+            else if (name == "ggx") out |= TEXTURE_FLAG_GGX;
         }
         return out;
     }
 
-    bool readCookedIndex(const std::string& family, std::unordered_map<std::string, CookedTextureEntry>& out){
-        const std::string dir = std::string(CookedTextures::kCookedDir) + "/" + family + "/";
-        Data file;
-        if (file.open((dir + "index.json").c_str()) != FileErrors::FILEDATA_OK)
-            return false;
-        const std::string text = file.readString();
+    // one copy of the index into `out`, its entries over those of the copies before it
+    bool parseCookedIndex(const std::string& dir, const std::string& text, std::unordered_map<std::string, CookedTextureEntry>& out){
         const nlohmann::json index = nlohmann::json::parse(text, nullptr, false);
         if (index.is_discarded() || !index.is_object() || !index.contains("textures") || !index["textures"].is_object()){
             Log::error("Cooked texture index %sindex.json is not valid", dir.c_str());
@@ -88,25 +88,37 @@ namespace {
         return true;
     }
 
+    void readCookedIndex(const std::string& family, std::unordered_map<std::string, CookedTextureEntry>& out){
+        const std::string dir = std::string(CookedTextures::kCookedDir) + "/" + family + "/";
+        ContentFiles::readIndex(dir + "index.json", [&](const std::string& text){ parseCookedIndex(dir, text, out); });
+    }
+
 #if defined(__ANDROID__)
     bool cookedIndexExists(const std::string& family){
-        Data file;
-        return file.open((std::string(CookedTextures::kCookedDir) + "/" + family + "/index.json").c_str()) == FileErrors::FILEDATA_OK;
+        return ContentFiles::exists(std::string(CookedTextures::kCookedDir) + "/" + family + "/index.json");
     }
 #endif
 
-    // first use: the build's family and its index (Android without ASTC takes android_etc2
-    // when the export shipped it)
+    std::string selectCookedFamily(){
+#if defined(__ANDROID__)
+        if (!SystemRender::isTextureFormatSupported(GpuTextureFormat::ASTC_4x4) && cookedIndexExists("android_etc2"))
+            return "android_etc2";
+#endif
+        return CookedTextures::defaultFamily();
+    }
+
+    // first use, and the first after a mount: the build's family and its index (Android without
+    // ASTC takes android_etc2 when the export shipped it)
     void ensureCookedIndex(CookedState& s){
-        if (s.loaded)
+        if (s.loaded && s.generation == ContentFiles::generation())
             return;
         s.loaded = true;
-        s.family = CookedTextures::defaultFamily();
+        s.generation = ContentFiles::generation();
+        s.entries.clear();
+        s.family = selectCookedFamily();
 #if defined(__ANDROID__)
-        if (!SystemRender::isTextureFormatSupported(GpuTextureFormat::ASTC_4x4) && cookedIndexExists("android_etc2")){
+        if (s.family == "android_etc2")
             Log::print("This GPU has no ASTC: loading the android_etc2 textures");
-            s.family = "android_etc2";
-        }
 #endif
         readCookedIndex(s.family, s.entries);
     }
@@ -129,8 +141,11 @@ std::string CookedTextures::activeFamily(){
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.provider)
         return s.providerFamily;
-    ensureCookedIndex(s);
-    return s.family;
+    // A compatibility check can precede graphics setup. Do not pin its answer as the
+    // texture index for the first draw, or parse a whole index just to compare a catalog.
+    if (s.loaded && s.generation == ContentFiles::generation())
+        return s.family;
+    return selectCookedFamily();
 }
 
 bool CookedTextures::find(const std::string& sourcePath, CookedTextureEntry& out){
@@ -182,6 +197,35 @@ void CookedTextures::requireCpuReadable(const std::string& sourcePath){
     // outside the lock, as find() calls the provider
     if (handler)
         handler(key);
+}
+
+void CookedTextures::setCpuCopyHandler(CpuCopyHandler handler){
+    CookedState& s = cookedState();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.cpuCopyHandler = std::move(handler);
+}
+
+bool CookedTextures::hasCpuCopyHandler(){
+    CookedState& s = cookedState();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return (bool)s.cpuCopyHandler;
+}
+
+bool CookedTextures::requireCpuCopy(const std::string& sourcePath){
+    const std::string key = normalize(sourcePath);
+    if (key.empty())
+        return false;
+    CpuCopyHandler handler;
+    {
+        CookedState& s = cookedState();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.cpuCopyHandler)
+            return false;
+        handler = s.cpuCopyHandler;
+    }
+    // outside the lock, as find() calls the provider
+    handler(key);
+    return true;
 }
 
 bool CookedTextures::hasCpuReadHandler(){
@@ -252,7 +296,8 @@ std::string CookedTextures::normalize(const std::string& path){
         if (i) out += '/';
         out += parts[i];
     }
-    return out;
+    // the version with the file's values is an entry of its own
+    return TextureData::isFileValuesPath(path) && !out.empty() ? TextureData::buildFileValuesPath(out) : out;
 }
 
 void CookedTextures::reset(){

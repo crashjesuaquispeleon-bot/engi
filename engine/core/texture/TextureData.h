@@ -26,6 +26,9 @@ namespace jasperengine {
     inline constexpr uint32_t TEXTURE_FLAG_CPU_READABLE = 1u << 4;     // never block-compressed (Read/Write, CPU slots)
     inline constexpr uint32_t TEXTURE_FLAG_STREAMABLE = 1u << 5;       // the quality setting and the budget may drop its mips
     inline constexpr uint32_t TEXTURE_FLAG_CUBE = 1u << 6;
+    // a cube whose mips are a GGX-prefiltered chain (docs/specs/baked-probes-and-indirect.md R27): a
+    // reflection probe binds it as its prefiltered map
+    inline constexpr uint32_t TEXTURE_FLAG_GGX = 1u << 7;
 
     class JASPERENGINE_API TextureData {
     private:
@@ -62,6 +65,9 @@ namespace jasperengine {
         int fullLevelCount;     // levels of the cooked file
         // RGBA8 faces for CPU readers of compressed or float data (IBL from a cooked sky)
         std::shared_ptr<std::array<TextureData, 6>> cpuCopy;
+        // moves on with every pixel write of a script (Texture::setPixel...): TexturePool uploads
+        // a written texture when it differs from what it uploaded last
+        uint32_t pixelRevision;
 
         void addFloatCpuView();
         int getNearestPowerOfTwo(int size);
@@ -71,8 +77,6 @@ namespace jasperengine {
         int getWalkablePixelSize(const char* operation) const;
         static bool looksLikeSvg(Data* filedata);
         bool loadSvgTexture(Data* filedata);
-        // levels -> a plain malloc'd level 0, before an edit of the pixels
-        void detachLevels();
         // a KTX2 in memory; decodeToPixels: compressed levels decoded for the CPU (level 0 only)
         bool loadKtx2Bytes(const unsigned char* bytes, unsigned int length, bool decodeToPixels, uint32_t firstLevel,
                            const TextureFormatSupport* support, bool lowMemoryFallback, std::string* error);
@@ -135,6 +139,14 @@ namespace jasperengine {
         // otherwise returns cleanPath unchanged.
         static std::string buildSvgScalePath(const std::string& cleanPath, float scale);
 
+        // A float image (.hdr, .exr) has two versions: display-encoded, like every colour the shaders
+        // decode, and the file's values, which a shader's `@texture ... linear` slot reads. The second goes
+        // by "<path>?fileValues" in the pool and in a build's cooked index; parseSvgScalePath takes this
+        // suffix off too. Never stored: the slot that reads a Texture decides (Texture::setFileValues).
+        static bool isFloatImagePath(const std::string& path);
+        static std::string buildFileValuesPath(const std::string& cleanPath);
+        static bool isFileValuesPath(const std::string& path);
+
         static bool loadCubeMapFromSingleFile(const char* filename, std::array<TextureData, 6>& data);
         // loadCubeMapFromSingleFile from the file's bytes
         static bool loadCubeMapFromSingleFileData(const char* filename, unsigned char* bytes, unsigned int length, std::array<TextureData, 6>& data);
@@ -154,6 +166,12 @@ namespace jasperengine {
         void fitSize(int xOffset, int yOffset, int newWidth, int newHeight);
 
         void flipVertical();
+
+        // levels -> a plain malloc'd level 0, before an edit of the pixels (its storage goes
+        // when its last copy lets it go)
+        void detachLevels();
+        void notePixelsWritten();
+        uint32_t getPixelRevision() const;
 
         // Gives fully transparent pixels next to visible ones the color of their neighbors,
         // which linear filtering would otherwise blend in as a dark outline

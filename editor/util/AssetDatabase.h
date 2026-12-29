@@ -29,6 +29,7 @@
 
 #pragma once
 
+#include "asset/AssetFileWrite.h"
 #include "asset/AssetType.h"
 #include "asset/Guid.h"
 #include "asset/SubAssetKeys.h"
@@ -40,6 +41,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_set>
 #include <mutex>
@@ -51,18 +53,35 @@
 #include <unordered_map>
 #include <vector>
 
+namespace jasperengine::editor::assetio {
+    struct ReadStamp;
+}
+
 namespace jasperengine::editor {
+
+    struct AssetChange {
+        // Modified: the file's content changed outside the editor, same GUID
+        enum class Type { Added, Removed, Moved, Modified };
+        Type type = Type::Added;
+        std::string guid;
+        std::filesystem::path path;     // project-relative; for Removed the last one it had
+        std::filesystem::path oldPath;  // Moved only
+    };
+
+    // How a reference resolved (S04 R10)
+    enum class AssetResolvedBy { Live, Former, SubAsset, LegacyPath, PathFallback, Missing };
+
+    struct AssetResolution {
+        AssetResolvedBy by = AssetResolvedBy::Missing;
+        Guid guid;                      // the live GUID (of the sub-asset for a sub-asset)
+        std::string path;               // project-relative; "<container>#<key>" for a sub-asset
+        AssetType type = AssetType::Unknown;
+        bool found() const { return by != AssetResolvedBy::Missing; }
+    };
 
     class AssetDatabase {
     public:
-        struct Change {
-            // Modified: the file's content changed outside the editor, same GUID
-            enum class Type { Added, Removed, Moved, Modified };
-            Type type = Type::Added;
-            std::string guid;
-            std::filesystem::path path;     // project-relative; for Removed the last one it had
-            std::filesystem::path oldPath;  // Moved only
-        };
+        using Change = AssetChange;
 
         struct SubAsset {
             std::string key;
@@ -83,15 +102,8 @@ namespace jasperengine::editor {
             uint64_t contentHash = 0;
         };
 
-        // How a reference resolved (S04 R10)
-        enum class ResolvedBy { Live, Former, SubAsset, LegacyPath, PathFallback, Missing };
-        struct Resolution {
-            ResolvedBy by = ResolvedBy::Missing;
-            Guid guid;                      // the live GUID (of the sub-asset for a sub-asset)
-            std::string path;               // project-relative; "<container>#<key>" for a sub-asset
-            AssetType type = AssetType::Unknown;
-            bool found() const { return by != ResolvedBy::Missing; }
-        };
+        using ResolvedBy = AssetResolvedBy;
+        using Resolution = AssetResolution;
 
         // A meta whose asset is gone (the file moved without it, or was deleted outside the editor)
         struct OrphanMeta {
@@ -133,7 +145,19 @@ namespace jasperengine::editor {
         // In-file identity with the former GUIDs (`formerGuids:` right after `guid:`); a flow
         // style document is parsed when read and written again in block style, identity first
         static bool readInFileIdentity(const std::filesystem::path& fullPath, Guid& guid, std::vector<Guid>& formerGuids);
-        static bool writeInFileIdentity(const std::filesystem::path& fullPath, const Guid& guid, const std::vector<Guid>& formerGuids);
+        // `yieldToFile` (an identity the database chose): nothing is written over a valid GUID the file
+        // holds by now, nor into a file that is empty or does not parse (another program is writing
+        // it, or it is not that asset yet); false and *yielded set, as writeIdentity's metas
+        // `seen`: the file's size and modification time when it was found without its identity, or
+        // when it was last seen still; another stamp now means its writer is still going, and the
+        // write yields too
+        // (no member initializers: a default argument of this class names it before the class is complete)
+        struct SeenStamp {
+            uint64_t size;
+            std::filesystem::file_time_type time;
+        };
+        static bool writeInFileIdentity(const std::filesystem::path& fullPath, const Guid& guid, const std::vector<Guid>& formerGuids,
+                                        bool yieldToFile = false, bool* yielded = nullptr, std::optional<SeenStamp> seen = std::nullopt);
 
         // ---- lifecycle
 
@@ -164,6 +188,15 @@ namespace jasperengine::editor {
         // The temporary siblings of atomic writes the last open() walked past (the project's
         // orphan sweep uses this walk instead of one of its own)
         std::vector<std::filesystem::path> takeTemporaryFiles();
+        // The files the last open() found that are new since the session the cache was written in
+        // (not in it, and not a cached asset moved): the Added changes a refresh reports for a file
+        // arriving while the project is open. None without a current cache (a first open, a fresh
+        // clone, an older editor's project: nothing tells what is new) or in a read-only session.
+        std::vector<Change> takeOpenChanges();
+        // The cached assets the last open() found at another path (renamed while the project was closed), as Moved: for
+        // the files that name an asset in their text and are not loaded with a scene. Without a current cache nothing
+        // tells what moved: every asset, with no oldPath. None in a read-only session
+        std::vector<Change> takeOpenMoves();
         bool isOpen() const;
         // the project's volume ignores the case of names (Windows, macOS by default): detected per project at open()
         bool isCaseInsensitive() const { return caseInsensitive; }
@@ -200,6 +233,10 @@ namespace jasperengine::editor {
 
         // Bumped by every change; listeners (Missing Assets, the dependency index) compare it
         uint64_t getVersion() const;
+        // Bumped by the changes of which assets there are, where, and of the GUIDs and sub-assets that
+        // lead to them: equal, every GUID resolves as it did. An asset's file written again where it is
+        // (every scene save) leaves it
+        uint64_t getPlacesVersion() const;
 
         // ---- queries (string GUIDs: the prefab code's form)
 
@@ -224,6 +261,13 @@ namespace jasperengine::editor {
         // The live asset (or "<container>#<key>" sub-asset) at a path
         // A path under the assets directory (a shader fork's assets-relative spelling)
         Resolution resolveInAssetsDir(const std::string& assetsRelativePath) const;
+        // #998: a project-relative path that names the assets directory twice ("assets/assets/x",
+        // an assets-relative reference written project-relative) and names no asset: the asset
+        // at the path with the second one taken out, of the expected type (Unknown: any)
+        Resolution resolveDoubledAssetsDir(const std::string& projectRelativePath, AssetType expected) const;
+        // The same for a file with no identity (a video): the path without the second assets
+        // folder, or the path as it is when it names the folder once or a file is there
+        std::string withoutDoubledAssetsDir(const std::string& projectRelativePath) const;
         Resolution lookupPath(const std::string& projectRelativePath) const;
 
         std::vector<OrphanMeta> getOrphanMetas() const;
@@ -262,13 +306,41 @@ namespace jasperengine::editor {
         // Where the database knows a path by: project-relative, through the links the last scan found
         std::filesystem::path toRelative(const std::filesystem::path& path) const;
         const std::filesystem::path& getProjectPath() const { return projectPath; }
-        // Stops a scan's walk through links after this many entries (the bound of S68 R7; tests)
-        static void setLinkedEntryLimitForTesting(size_t limit);
-        // A meta deleted while its file stays is written again by a refresh at least this long
-        // after the one that found it gone (1 s; tests shorten it), see metaRestores
-        static void setMetaRestoreDelayForTesting(std::chrono::milliseconds delay);
-        // A deleted meta whose file stays is due to be written again: the editor's poll walks the disk
-        bool isMetaRestoreDue() const;
+        // Writes the metas deleted while their files stayed (metasMissing), with the GUIDs the
+        // database kept for them; returns how many. Only the editor's own moments call it (an
+        // explicit sync, a save, a move or a commit, close()), never a refresh: a folder being
+        // deleted file by file looks the same as a meta deleted alone
+        size_t writeMissingMetas();
+        // The tracked files whose meta is gone, waiting for writeMissingMetas (project-relative)
+        std::vector<std::string> missingMetas() const;
+
+        // A GUID the database chose for a file (a new file without one, a copy with its original's)
+        // goes into the file only once the file was seen the same, by size and time, for this long:
+        // another program may still be writing it, and a replacement of what is there so far would
+        // take the rest of its bytes. Until then the GUID is kept in memory, and dropped when the
+        // file shows one of its own. The editor's own writes do not wait, nor do files found by
+        // open() that were last written before that long. `clock`: the tests'. Set before open()
+        using SettleClock = std::function<std::chrono::steady_clock::time_point()>;
+        static constexpr std::chrono::milliseconds SETTLE_TIME{2000};
+        static void setSettling(std::chrono::milliseconds time, SettleClock clock = {});
+        // The same wait for the other lines the editor puts into a file by itself (a scene's id)
+        struct Stillness {
+            assetio::ReadStamp stamp;                         // the file when last looked at
+            std::chrono::steady_clock::time_point since;      // when it was first seen like that
+            bool seen = false;
+        };
+        // The file kept still for SETTLE_TIME since `known` was first asked about, was last written that long
+        // before it, or is as the editor wrote it: another program is not in the middle of writing it
+        static bool keptStill(const std::filesystem::path& file, Stillness& known);
+        // A file waiting that long has to be looked at again: the next refresh writes its GUID
+        bool identitiesDue() const;
+        // The files whose GUID, or a .meta's sub-assets, are in memory only until they keep still (project-relative)
+        std::vector<std::string> waitingIdentities() const;
+        // The asset at `path` is one of them, and its file is not what it was when last looked at
+        bool changedWhileWaiting(const std::filesystem::path& path) const;
+        // The GUID the file of such an asset showed later, when it was not `guid`; null otherwise.
+        // Known until the project closes: a reference made meanwhile holds the one that was dropped
+        Guid replacementOf(const Guid& guid) const;
 
         // The content hashes still being computed in the background (tests and the bench wait)
         void waitForBackgroundWork();
@@ -279,7 +351,7 @@ namespace jasperengine::editor {
     private:
         // One read, edit and write; *superseded: the file changed between the read and the write
         static bool writeInFileIdentityOnce(const std::filesystem::path& fullPath, const Guid& guid, const std::vector<Guid>& formerGuids,
-                                            bool* superseded);
+                                            bool* superseded, bool yieldToFile, bool* yielded, std::optional<SeenStamp> seen);
         struct Entry {
             std::string path;                 // project-relative, as on disk
             AssetType type = AssetType::Unknown;
@@ -294,6 +366,7 @@ namespace jasperengine::editor {
             bool hasMeta = false;
             bool hasContentHash = false;
             uint64_t contentHash = 0;
+            bool guidInMemory = false;             // chosen for a file that never held it yet (in-file identity)
         };
 
         // The editor saves scenes (and their prefabs) on a background thread too
@@ -302,6 +375,7 @@ namespace jasperengine::editor {
         std::filesystem::path assetsDir;
         bool caseInsensitive = false;
         std::atomic<uint64_t> version{0};
+        std::atomic<uint64_t> placesVersion{0};
         // the metas open()'s walk found, while it reads identities (no existence check each)
         const std::unordered_set<std::string>* walkMetas = nullptr;
         // the atomic-write temporaries the last open() walked past (takeTemporaryFiles)
@@ -315,6 +389,8 @@ namespace jasperengine::editor {
         std::unordered_map<Guid, std::string> byFormer;      // former guid -> key
         std::unordered_map<Guid, std::pair<std::string, std::string>> bySubAsset; // sub-asset guid -> key, sub key
         std::map<std::string, OrphanMeta> orphans;           // key(meta path) -> orphan
+        std::vector<Change> openChanges;                     // takeOpenChanges()
+        std::vector<Change> openMoves;                       // takeOpenMoves()
         std::map<std::string, Entry> orphanLast;             // key(asset path) -> what the cache knew of an orphan's asset
         std::vector<RedirectConflict> conflicts;
         std::shared_ptr<const LinkTable> links;              // read lock-free (std::atomic_load): the background walk uses it too
@@ -327,13 +403,29 @@ namespace jasperengine::editor {
         std::set<std::string> warnedLinks;                   // each link left out, warned about once
         std::unordered_map<std::string, std::string> hardLinks;   // key(a hard link's path) -> key of the tracked path of that file
         std::set<std::string> readOnlyLinked;                // key -> assets getReadOnlyLinkedAssets lists
+        // metas a write yielded to (another program wrote them meanwhile): read again by the next
+        // refresh, whatever their stamp says (#704)
+        mutable std::set<std::string> metasToReread;
         std::set<std::string> warnedReadOnly;                // the linked folders reported in the log
-        // key -> when refresh may write again the meta of a tracked file found without it, the
-        // file itself unchanged. Not at once: a folder deleted file by file (a file manager, rm -rf) may take the meta before the
-        // file, and a meta written back in between is left behind in a folder that cannot go. Only
-        // by a refresh that found nothing else changed in the file's folder, so a delete still
-        // going on there waits; close() writes what is still due.
-        std::map<std::string, std::chrono::steady_clock::time_point> metaRestores;
+        // keys of tracked sidecar files found without their meta: the GUID stays in memory and
+        // writeMissingMetas() writes it. No refresh does: a folder deleted file by file (a file
+        // manager, rm -rf) may take the meta before the file, and a meta written back in between is
+        // left behind in a folder that cannot go
+        std::set<std::string> metasMissing;
+        // key -> a file the database chose a GUID for and has not written it into (SETTLE_TIME)
+        struct Waiting {
+            SeenStamp stamp;                                  // the identity file's when last looked at
+            std::chrono::steady_clock::time_point since;      // when it was first seen like that
+            Guid guid;                                        // the one chosen
+        };
+        mutable std::unordered_map<std::string, Waiting> waiting;
+        // key -> an asset whose meta, changed moments ago by another program, still gets its sub-assets (#1714)
+        mutable std::unordered_map<std::string, Stillness> metasWaiting;
+        void countWaiting() const { waitingCount = waiting.size() + metasWaiting.size(); }
+        mutable std::atomic<size_t> waitingCount{0};          // identitiesDue() asks every frame
+        std::unordered_map<Guid, Guid> replacedGuids;         // replacementOf()
+        bool opening = false;                                 // open(): a file's age is enough
+        bool importingCopy = false;   // importAssets of a copy the editor made
 
         // background content hashing
         // background content hashes and cache writes: one S06 strand (Background lane, FIFO,
@@ -353,7 +445,8 @@ namespace jasperengine::editor {
 
         std::filesystem::path cacheDir() const;
         std::filesystem::path cacheFile() const;
-        void loadCache(std::map<std::string, Entry>& cached) const;
+        // true when the cache is the current one from a previous session (not the pre-S04 one)
+        bool loadCache(std::map<std::string, Entry>& cached) const;
         void saveCache() const;
         // what saveCache() writes, copied under the lock; written without it (the background thread)
         struct CacheSnapshot {
@@ -415,14 +508,47 @@ namespace jasperengine::editor {
 
         // Reads what identity a file has on disk (in-file key, or its meta); false when none
         bool readIdentity(const std::string& relative, AssetType type, Entry& entry, const Entry* cached) const;
-        // Writes an entry's identity (in-file line or meta, keeping the meta's other sections)
-        bool writeIdentity(const Entry& entry) const;
+        // Writes an entry's identity (in-file line or meta, keeping the meta's other sections).
+        // A meta is never put over one another program wrote since it was read (#704): a new one
+        // is created only while still absent, an existing one replaced only while unchanged, and
+        // what changed meanwhile is read again and the identity put into it. `yieldToFile`: the
+        // caller decided the identity without a meta (identify, restoreIdentity), so a meta that is
+        // there now with another GUID (written by another program meanwhile), or one still being
+        // written, is not written over: false, *yielded set, and adoptFileIdentity reads it. The
+        // same for an in-file identity (writeInFileIdentity's `yieldToFile`). With `yielded`, an
+        // in-file identity also waits for a file that may still be written (keepsStill): false,
+        // *yielded set, and the entry keeps the GUID in memory
+        bool writeIdentity(const Entry& entry, bool yieldToFile = false, bool* yielded = nullptr,
+                           std::optional<SeenStamp> seen = std::nullopt) const;
+        // writeIdentity for a change the database makes by itself to a meta that is there and parses (its
+        // sub-assets): not while another program may still be writing the rest of it. False then, and a
+        // later refresh reads the meta again and writes it
+        bool writeSettledMeta(const Entry& entry) const;
+        // The file of an in-file identity was the same for SETTLE_TIME, or the editor wrote it: the
+        // GUID can go in, unless the file stops being *stamp. Otherwise it is noted in `waiting`
+        bool keepsStill(const Entry& entry, std::optional<SeenStamp>& stamp) const;
+        bool isWaiting(const Entry& entry) const;
+        // The entry's stamps after writeIdentity of an identity the database chose (*yielded): what a
+        // waiting file was looked at with, so a change since is seen
+        void settleStamp(Entry& entry, bool written, bool yielded);
+        void forgetWaiting(const std::string& key) const;
+        // The stamp the walk took of an entry's file (writeInFileIdentity's `seen`); none for a folder
+        // asset, whose walk stamp is its folder's and not its manifest's
+        static std::optional<SeenStamp> seenStampOf(const Entry& entry);
+        // After a yielded write: the identity the meta on disk gives, under the duplicate rule (a
+        // GUID another asset has makes this one a copy: a new GUID, the meta's other sections kept)
+        bool adoptFileIdentity(Entry& entry);
+        // A meta modified moments ago that does not parse: another program is writing it
+        static bool metaBeingWritten(const assetio::ReadStamp& read);
         // The file's stamp after writeIdentity (`written`: it returned true). An in-file
         // identity is read back: when the file no longer holds it (another program saved it
         // right after the write), the stamp is left unknown so the next refresh reads it again
         // instead of taking that save as identified.
         void stampAfterIdentityWrite(Entry& entry, bool written) const;
-        // Sub-assets of a model file matched against the ones it had (§6.4)
+        // `unsettled` (a yielded in-file identity that adoptFileIdentity could not read): the next
+        // refresh reads the file again once it changes, or at once when it parses by now
+        void forgetStampOfUnsettled(Entry& entry, bool unsettled) const;
+        // Sub-assets of a model file matched against the entry's own, then the ones `previous` had (§6.4)
         bool refreshSubAssets(Entry& entry, const Entry* previous) const;
 
         // Tracked files and metas below a path (the path itself when it is a file), relative
@@ -440,7 +566,10 @@ namespace jasperengine::editor {
         void collectOrphans(const std::vector<std::string>& metas, const std::map<std::string, Entry>& cached,
                             const std::unordered_set<std::string>* presentKeys = nullptr);
         // A new identity for a file that has none (R3), written to disk
-        Entry identify(const std::string& relative, AssetType type, const std::string& preferredGuid);
+        // `seen`: the file's stamp when the walk found it without identity (writeInFileIdentity)
+        // `previous`: the identity the session cache kept for it (its sub-asset GUIDs and former GUIDs)
+        Entry identify(const std::string& relative, AssetType type, const std::string& preferredGuid,
+                       std::optional<SeenStamp> seen = std::nullopt, const Entry* previous = nullptr);
 
         void queueHash(const std::string& relative);
         void stopHashing();

@@ -1153,6 +1153,22 @@
    "label": "Texture Scale",
    "path": "textureScaleFactor",
    "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
   }
  ],
  "camera#0": [
@@ -1631,6 +1647,22 @@
    "label": "Filter",
    "path": "framebufferFilter",
    "read_only": false
+  },
+  {
+   "component": "camera",
+   "group": "Render Target",
+   "kind": "Enum",
+   "label": "Update Mode",
+   "path": "updateMode",
+   "read_only": false
+  },
+  {
+   "component": "camera",
+   "group": "Render Target",
+   "kind": "Bool",
+   "label": "Render Shadows",
+   "path": "renderShadows",
+   "read_only": false
   }
  ],
  "color_tween#0": [
@@ -1930,6 +1962,14 @@
    "kind": "Bool",
    "label": "Contribute Baked Lighting",
    "path": "contributeBakedLighting",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
    "read_only": false
   },
   {
@@ -2909,6 +2949,30 @@
    "label": "Texture Scale",
    "path": "textureScaleFactor",
    "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Clip Children",
+   "path": "clipChildren",
+   "read_only": false
   }
  ],
  "input_field#0": [
@@ -3078,6 +3142,30 @@
    "kind": "Float",
    "label": "Texture Scale",
    "path": "textureScaleFactor",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Clip Children",
+   "path": "clipChildren",
    "read_only": false
   },
   {
@@ -4818,6 +4906,14 @@
   },
   {
    "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
    "group": "Submesh 0",
    "kind": "Material",
    "label": "Material",
@@ -5056,6 +5152,14 @@
    "kind": "Bool",
    "label": "Contribute Baked Lighting",
    "path": "contributeBakedLighting",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
    "read_only": false
   },
   {
@@ -5340,6 +5444,30 @@
    "kind": "Float",
    "label": "Texture Scale",
    "path": "textureScaleFactor",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Clip Children",
+   "path": "clipChildren",
    "read_only": false
   },
   {
@@ -6192,6 +6320,30 @@
    "kind": "Float",
    "label": "Texture Scale",
    "path": "textureScaleFactor",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Clip Children",
+   "path": "clipChildren",
    "read_only": false
   },
   {
@@ -7189,6 +7341,30 @@
    "read_only": false
   },
   {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Float",
+   "label": "Pixels Per Unit Multiplier",
+   "path": "pixelsPerUnitMultiplier",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Children Inside Margins",
+   "path": "childrenInsideMargins",
+   "read_only": false
+  },
+  {
+   "component": "image",
+   "group": "Nine-patch rect",
+   "kind": "Bool",
+   "label": "Clip Children",
+   "path": "clipChildren",
+   "read_only": false
+  },
+  {
    "component": "scrollbar",
    "group": "",
    "kind": "LocalEntity",
@@ -7776,6 +7952,14 @@
   },
   {
    "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
    "group": "Submesh 0",
    "kind": "Material",
    "label": "Material",
@@ -8176,6 +8360,94 @@
    "kind": "Bool",
    "label": "Contribute Baked Lighting",
    "path": "contributeBakedLighting",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 0",
+   "kind": "Material",
+   "label": "Material",
+   "path": "submeshes[0].material",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 0",
+   "kind": "Bool",
+   "label": "Face Culling",
+   "path": "submeshes[0].faceCulling",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 0",
+   "kind": "Bool",
+   "label": "Texture Shadow",
+   "path": "submeshes[0].textureShadow",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 0",
+   "kind": "Enum",
+   "label": "Primitive",
+   "path": "submeshes[0].primitiveType",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 0",
+   "kind": "Vector4",
+   "label": "Texture Rect",
+   "path": "submeshes[0].textureRect",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 1",
+   "kind": "Material",
+   "label": "Material",
+   "path": "submeshes[1].material",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 1",
+   "kind": "Bool",
+   "label": "Face Culling",
+   "path": "submeshes[1].faceCulling",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 1",
+   "kind": "Bool",
+   "label": "Texture Shadow",
+   "path": "submeshes[1].textureShadow",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 1",
+   "kind": "Enum",
+   "label": "Primitive",
+   "path": "submeshes[1].primitiveType",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Submesh 1",
+   "kind": "Vector4",
+   "label": "Texture Rect",
+   "path": "submeshes[1].textureRect",
    "read_only": false
   },
   {
@@ -8764,6 +9036,14 @@
    "kind": "Bool",
    "label": "Contribute Baked Lighting",
    "path": "contributeBakedLighting",
+   "read_only": false
+  },
+  {
+   "component": "mesh",
+   "group": "Lighting",
+   "kind": "Enum",
+   "label": "Light Probes",
+   "path": "lightProbeUsage",
    "read_only": false
   },
   {

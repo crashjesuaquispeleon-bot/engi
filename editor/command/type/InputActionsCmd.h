@@ -5,6 +5,7 @@
 
 #include "command/Command.h"
 #include "Project.h"
+#include "input/InputManagerFormat.h"
 
 #include <filesystem>
 #include <string>
@@ -40,6 +41,8 @@ namespace jasperengine::editor{
         void undo() override;
 
         std::vector<Touched> touchedPaths(bool undo) const override;
+        std::vector<StepFile> stepFiles(bool undo) const override;
+        bool writesOnlyFiles() const override { return true; }
         bool affectsStructure() const override { return false; }
         std::string describe() const override { return label; }
         const char* typeName() const override { return "InputActionsCmd"; }

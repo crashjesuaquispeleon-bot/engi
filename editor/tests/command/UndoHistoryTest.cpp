@@ -6,6 +6,11 @@
 
 #include "UndoFakeCommand.h"
 #include "util/BackgroundRelease.h"
+#include "support/EditorTestSupport.h"
+
+#include "io/AssetIOService.h"
+#include "jobs/JobSystem.h"
+#include "jobs/Primitives.h"
 
 #include "command/CommandGroup.h"
 #include "command/CommandNames.h"
@@ -15,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <type_traits>
 
 namespace UndoHistoryTest_cpp {
@@ -40,6 +46,11 @@ namespace {
     protected:
         UndoStatics statics;
         FakeState state;
+
+        void TearDown() override {
+            // A local history can queue its last command on destruction. UndoFake still needs state.
+            if (CommandHistory::deferReleases) CommandHistory::flushReleased();
+        }
 
         UndoFake* make(const std::string& name, int value, int mergeKey = 0) {
             auto* cmd = new UndoFake(state, name, value);
@@ -387,6 +398,52 @@ TEST_F(CommandHistoryTests, BackgroundRelease) {
     CommandHandle::remove(4242);
     ASSERT_EQ(sink.size(), 1u);
     EXPECT_EQ(sink[0]->name(), "cleared");
+}
+
+// The end of each editor test waits until what it handed to BackgroundRelease is freed: a value whose
+// destructor is held keeps it waiting past the bound, released it ends
+TEST(BackgroundReleaseWait, WaitsForWhatWasHandedOverWithABound) {
+    ASSERT_TRUE(waitForBackgroundReleases(10.0)) << "an earlier test left a release";
+    auto held = std::make_shared<jobs::Event>();
+    auto freed = std::make_shared<jobs::Event>();
+    auto freedOn = std::make_shared<std::thread::id>();
+    // (held with a bound: a release run on the caller would otherwise wait here for good)
+    BackgroundRelease::release(std::shared_ptr<int>(new int(1), [held, freed, freedOn](int* value) {
+        *freedOn = std::this_thread::get_id();
+        held->waitFor(10000.0);
+        delete value;
+        freed->set();
+    }));
+    EXPECT_FALSE(waitForBackgroundReleases(0.05)) << "the held release is still on its strand at the bound";
+    EXPECT_FALSE(freed->isSet());
+    held->set();
+    EXPECT_TRUE(waitForBackgroundReleases(10.0)) << "released, it ends";
+    ASSERT_TRUE(freed->isSet());
+    EXPECT_NE(*freedOn, std::this_thread::get_id()) << "freed on the strand, not on the caller (a restarted job system's strand)";
+}
+
+// A job system restarted in the process (a recreated Android activity; tests that run on a
+// single-threaded one) gets a strand of its own: the first one's, on the shut-down system, would
+// free every value on the caller from then on (#1342: the hold above then waited on the main thread
+// for good)
+TEST(BackgroundReleaseWait, AJobSystemStartedAgainFreesOffTheCaller) {
+    BackgroundRelease::release(std::make_shared<int>(0));
+    ASSERT_TRUE(waitForBackgroundReleases(10.0)) << "the strand of the running job system";
+    AssetIOService::instance().stop();
+    jobs::shutdown();
+    jobs::initialize(jobs::Config{});
+    AssetIOService::instance().start();
+
+    auto freed = std::make_shared<jobs::Event>();
+    auto freedOn = std::make_shared<std::thread::id>();
+    BackgroundRelease::release(std::shared_ptr<int>(new int(1), [freed, freedOn](int* value) {
+        *freedOn = std::this_thread::get_id();
+        delete value;
+        freed->set();
+    }));
+    EXPECT_TRUE(waitForBackgroundReleases(10.0));
+    ASSERT_TRUE(freed->waitFor(10000.0));
+    EXPECT_NE(*freedOn, std::this_thread::get_id()) << "freed on the caller: the strand is the shut-down job system's";
 }
 
 TEST_F(CommandHistoryTests, DeferredReleaseWaitsForFlush) {

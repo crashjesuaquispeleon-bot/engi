@@ -86,6 +86,10 @@ bool ObjectRender::isReady() const{
     return backend.isReady();
 }
 
+bool ObjectRender::isViewDrawn() const{
+    return backend.isViewDrawn();
+}
+
 bool ObjectRender::isDrawWaiting() const{
     return backend.isDrawWaiting();
 }
@@ -94,12 +98,36 @@ uint32_t ObjectRender::getWaitingDrawCount(){
     return SokolObject::getWaitingDrawCount();
 }
 
-bool ObjectRender::prewarmWith(ShaderRender* shader){
-    return backend.prewarmWith(shader);
+void ObjectRender::tagSubmission(){
+    backend.tagSubmission();
+}
+
+uint32_t ObjectRender::getTaggedSubmissionCount(){
+    return SokolObject::getTaggedSubmissionCount();
+}
+
+void ObjectRender::watchWindowOnlyDraws(bool watch){
+    SokolObject::watchWindowOnlyDraws(watch);
+}
+
+uint32_t ObjectRender::getWindowOnlyDrawCount(){
+    return SokolObject::getWindowOnlyDrawCount();
+}
+
+const std::string& ObjectRender::describeWindowOnlyDraws(){
+    return SokolObject::describeWindowOnlyDraws();
+}
+
+bool ObjectRender::prewarmWith(ShaderRender* shader, ShaderData* current, const ObjectRender* predicted){
+    return backend.prewarmWith(shader, current, predicted ? &predicted->backend : nullptr);
 }
 
 uint32_t ObjectRender::getPipelineId(PipelineType pipType) const{
     return backend.getPipelineId(pipType);
+}
+
+uint32_t ObjectRender::getPipelineSortKey(PipelineType pipType) const{
+    return backend.getPipelineSortKey(pipType);
 }
 
 void ObjectRender::setImmediatePipelines(bool immediate){
@@ -125,6 +153,10 @@ bool ObjectRender::endLoadDynamic(PrimitiveType primitiveType, IndexType indexTy
 
 bool ObjectRender::beginDraw(const PipelineState& state){
     return backend.beginDraw(state);
+}
+
+bool ObjectRender::isStateReady(const PipelineState& state){
+    return backend.isStateReady(state);
 }
 
 bool ObjectRender::loadAlike(const ObjectRender& source, ShaderRender* shader){
@@ -160,10 +192,10 @@ void ObjectRender::applyUniformBlock(int slot, unsigned int count, void* data){
     backend.applyUniformBlock(slot, count, data);
 }
 
-void ObjectRender::draw(unsigned int baseElement, unsigned int vertexCount, unsigned int instanceCount){
+bool ObjectRender::draw(unsigned int baseElement, unsigned int vertexCount, unsigned int instanceCount){
     // a draw skipped for want of uniform or descriptor buffer space is not counted
     if (!backend.draw(baseElement, vertexCount, instanceCount))
-        return;
+        return false;
 
     uint64_t triangles = 0;
     if (primitiveType == PrimitiveType::TRIANGLES)
@@ -172,6 +204,7 @@ void ObjectRender::draw(unsigned int baseElement, unsigned int vertexCount, unsi
         triangles = vertexCount - 2;
     const uint64_t instances = instanceCount > 0 ? instanceCount : 1;
     Engine::addDrawStats(instanceCount, triangles * instances, (uint64_t)vertexCount * instances);
+    return true;
 }
 
 void ObjectRender::addBatchInstanceAttributes(const int* locations, int count, BatchLayout layout){
@@ -234,6 +267,17 @@ int ObjectRender::getLivePipelineCount(){
 
 int ObjectRender::getUnfedVertexInputLoads(){
     return SokolObject::getUnfedVertexInputLoads();
+}
+
+std::string ObjectRender::describeVertexInputs(const ShaderData& shaderData, uint32_t locations){
+    return SokolObject::describeVertexInputs(shaderData, locations);
+}
+
+ObjectRender::LoadOwnerScope::LoadOwnerScope(const LoadOwner& owner): previous(SokolObject::swapLoadOwner(&owner)){
+}
+
+ObjectRender::LoadOwnerScope::~LoadOwnerScope(){
+    SokolObject::swapLoadOwner(previous);
 }
 
 int ObjectRender::getLoadingDescCount(){

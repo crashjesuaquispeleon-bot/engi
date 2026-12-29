@@ -14,8 +14,10 @@
 #include "component/LightComponent.h"
 #include "component/LocalVolumetricFogComponent.h"
 #include "component/FogZoneComponent.h"
+#include "component/PostProcessingVolumeComponent.h"
 #include "component/MirrorComponent.h"
 #include "component/ReflectionProbeComponent.h"
+#include "component/LightProbeGroupComponent.h"
 #include "component/ShadowCaster2DComponent.h"
 #include "component/SkyboxComponent.h"
 #include "component/VolumetricCloudsComponent.h"
@@ -416,6 +418,32 @@ namespace {
                  .tooltip = "The Fog Profile whose set fields blend over the scene's fog while the camera is in the zone. None: no effect."),
     };
 
+    // ---------------------------------------------------------------- Post-processing Volume
+
+    // Size and Blend Distance mean nothing to a Global volume
+    bool postVolumeHasShape(const void* owner){
+        return static_cast<const PostProcessingVolumeComponent*>(owner)->shape != PostProcessingVolumeShape::GLOBAL;
+    }
+
+    constexpr FieldDesc kPostProcessingVolumeFields[] = {
+        JE_FIELD(PostProcessingVolumeComponent, shape, .enumDesc = &enums::kPostProcessingVolumeShape, .label = "Mode",
+                 .tooltip = "Global applies everywhere; a Box or a Sphere in the GameObject's space (its Transform moves, turns and "
+                            "scales it) applies by where the camera is."),
+        JE_FIELD(PostProcessingVolumeComponent, size, .unit = Unit::Meters, .tooltip = "The shape's size before the Transform's scale.",
+                 .visibleIf = &postVolumeHasShape),
+        JE_FIELD(PostProcessingVolumeComponent, blendDistance, .unit = Unit::Meters, .min = 0.0f,
+                 .tooltip = "How far outside the shape the volume's look starts fading in as the camera comes closer. 0: it switches "
+                            "at the surface.",
+                 .visibleIf = &postVolumeHasShape),
+        JE_FIELD(PostProcessingVolumeComponent, priority,
+                 .tooltip = "Volumes apply in ascending priority over the scene's Post-processing: a higher one wins where they overlap."),
+        JE_FIELD(PostProcessingVolumeComponent, weight, .min = 0.0f, .max = 1.0f,
+                 .tooltip = "How much of the volume's look applies inside it (0..1)."),
+        JE_FIELD(PostProcessingVolumeComponent, profile, .ops = &ops::AssetRefIfSet, .flags = OmitIfDefault,
+                 .asset = AssetKind::PostProcessingProfile, .label = "Profile",
+                 .tooltip = "The Post-processing Profile whose ticked fields blend over the scene's Post-processing. None: no effect."),
+    };
+
     // ---------------------------------------------------------------- Volumetric Clouds
 
     constexpr FieldDesc kVolumetricCloudsFields[] = {
@@ -469,6 +497,10 @@ namespace {
         JE_FIELD(ReflectionProbeComponent, includeSky, .updateFlags = kProbeCapture),
         JE_FIELD(ReflectionProbeComponent, cullingMask, .ops = &ops::LayerMask, .updateFlags = kProbeCapture),
         JE_FIELD(ReflectionProbeComponent, texture, .updateFlags = kProbeCapture, .asset = AssetKind::Cubemap),
+        // docs/specs/baked-probes-and-indirect.md R22, R26: the bake sets it, not an edit
+        JE_FIELD(ReflectionProbeComponent, bakedTexture, .flags = OmitIfDefault | ReadOnly, .updateFlags = kProbeCapture,
+                 .asset = AssetKind::Cubemap, .label = "Baked Texture",
+                 .tooltip = "The cube texture the scene's bake captured for this Baked probe (Generate Lighting writes it)."),
     };
 
     void reflectionProbePostDecode(void* comp, const DecodeContext&) {
@@ -542,6 +574,13 @@ const ComponentDesc kFogZoneDesc{
     .hasEnabled = false, .structural = true, JE_COMPONENT_ACCESS(FogZoneComponent),
 };
 
+const ComponentDesc kPostProcessingVolumeDesc{
+    .type = ComponentType::PostProcessingVolumeComponent, .cppName = "PostProcessingVolumeComponent", .key = "postprocessingvolume",
+    .displayName = "Post-processing Volume", .icon = ICON_FA_FILM,
+    .body = JE_STRUCT_DESC(PostProcessingVolumeComponent, "PostProcessingVolumeComponent", kPostProcessingVolumeFields),
+    .hasEnabled = false, .structural = true, JE_COMPONENT_ACCESS(PostProcessingVolumeComponent),
+};
+
 const ComponentDesc kVolumetricCloudsDesc{
     .type = ComponentType::VolumetricCloudsComponent, .cppName = "VolumetricCloudsComponent", .key = "volumetricclouds",
     .displayName = "Volumetric Clouds", .icon = ICON_FA_CLOUD,
@@ -555,6 +594,23 @@ const ComponentDesc kMirrorDesc{
     .hasEnabled = false, .structural = true, JE_COMPONENT_ACCESS(MirrorComponent),
     // adding/removing a mirror toggles the inverted-culling pipeline baked into meshes
     .structuralUpdateFlags = UpdateFlags_Scene_Mesh_Reload,
+};
+
+namespace {
+    // docs/specs/baked-probes-and-indirect.md R11: bake data, nothing to update at run time
+    constexpr FieldDesc kLightProbeGroupFields[] = {
+        JE_FIELD(LightProbeGroupComponent, size, .unit = Unit::Meters, .min = 0.0f,
+                 .tooltip = "The box's size, centred on the GameObject and scaled by it (needs a bake)."),
+        JE_FIELD(LightProbeGroupComponent, spacing, .unit = Unit::Meters, .min = 0.25f, .max = 16.0f,
+                 .tooltip = "Metres between the probes the bake places in the box (needs a bake)."),
+    };
+}
+
+const ComponentDesc kLightProbeGroupDesc{
+    .type = ComponentType::LightProbeGroupComponent, .cppName = "LightProbeGroupComponent", .key = "lightprobegroup",
+    .displayName = "Light Probe Group", .icon = ICON_FA_BRAILLE,
+    .body = JE_STRUCT_DESC(LightProbeGroupComponent, "LightProbeGroupComponent", kLightProbeGroupFields),
+    .hasEnabled = false, .structural = true, JE_COMPONENT_ACCESS(LightProbeGroupComponent),
 };
 
 const ComponentDesc kReflectionProbeDesc{

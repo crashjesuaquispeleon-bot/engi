@@ -164,7 +164,7 @@ Steam Deck.
 - **R3. Cooked scenes and prefabs.**
   - The editor writes `scenes/<id>.jscn` and `prefabs/<id>.jpfb` (format in D2) from the same
     in-memory entities that `Factory` sees after `loadAndSaveAllScenes()`, including baked prefabs
-    (`Project::bakePrefabsForExport`).
+    (`ProjectPrefabs::bakePrefabsForExport`).
   - Asset references are resolved paths (S04 §6.8). Editor-only components and `NoSave` fields are
     never written.
   - The runtime `CookedSceneLoader` creates entities and components and attaches Lua scripts with
@@ -407,7 +407,18 @@ Steam Deck.
       - prepare copies it into `symbols/<target>/game`. A build without one gets
         `W-BUILD-SYMBOLS`.
       - Android's Gradle strips the libraries it packages itself. A release bundle carries their
-        symbols for Play (`debugSymbolLevel 'FULL'`).
+        symbols for Play at Project Settings > Android > Debug Symbols (`android.debugSymbols`):
+        Debugging (`full`, the default: function names, files and lines), Public (`symbol_table`:
+        function names) or Disabled (`none`). The editor's own native build makes them as the Android
+        Gradle plugin does (`llvm-objcopy --only-keep-debug` into `.dbg`, `--strip-debug` into
+        `.sym`); the template and Export-as-project builds get the level in `build.gradle`. A
+        level other than Full enters a release template's fingerprint. A prebuilt player's bundle
+        carries no symbols at any level.
+      - `W-ANDROID-SYMBOLS-SIZE` (a warning) when a bundle's native debug symbols are over 800 MB
+        compressed in it or 1.6 GB uncompressed: Play Console Help documents 800 MB, and
+        developer.android.com/build/include-native-symbols 1.6 GB, neither saying which size.
+      - An Android Compile build copies each ABI's unstripped library into `build/symbols/<abi>/`
+        and keeps that folder the same way, whichever engine library it links.
   - Re-validates, writes `release.json` (D11), and renames the staging dir to `<releasesDir>/<name>`.
   - Refuses an existing release name, and release storage that overlaps a build dir.
 - **R24. `publish verify <release>`.** Re-runs R30 on `content/<target>` and compares
@@ -876,7 +887,7 @@ S14/S14b, S15, S19-S28 and S31. What the tree has now, and what S30 does about i
   field, navigation agents…) need no hand-written runtime codec, only the generic table path.
 - **S09** `--log-level` is already parsed by `Engine::systemInit` (`startGameLogger`); the
   player's LaunchOptions accept and forward it rather than parse it twice.
-- **S15** Development Build (`ExportConfig::developmentBuild`, `Project::isDevelopmentBuild`,
+- **S15** Development Build (`ExportConfig::developmentBuild`, `ProjectSettings::isDevelopmentBuild`,
   `JASPERENGINE_DEVELOPMENT_BUILD`, `--profile*` flags): the `development` flavour is that.
 - **S28** crash reporting is installed by `Engine::systemInit` for every non-editor build
   (`startGameDiagnostics`); its product name comes from the `JASPERENGINE_WINDOW_TITLE`
@@ -1152,6 +1163,19 @@ follow-up stream, not S30.
 
 ### Integrator notes
 
+- Android: a game that quits (`Engine.quit`, `System.quit`: the activity finishes) now ends its
+  process once its engine run has ended (Player > Android > End Process On Quit,
+  `android.endProcessOnQuit`, default on). Before, Android kept the process cached and the next
+  launch ran the game's `init()` again over what the first run left in globals and statics (a
+  native game's `Scene scene;`: "Component added to same entity more than once", its scripts dead).
+  MainActivity ends it (`_exit(0)`, logged `the game quit: its process ends`; ApplicationExitInfo
+  records a self exit) only when the quitting activity ran the engine, is finishing and not
+  changing its configuration, and no other activity of the app is alive or waiting; Home, the task
+  switcher, a system kill or a configuration change never end it. Off: the process stays, as
+  before (for an SDK whose background work or Service needs it). The meta-data
+  `jasperengine.endProcessOnQuit` carries it on every route (the prebuilt player's manifest marker,
+  the SDK template, the source export's and Compile's manifest; `ANDROID_END_PROCESS_ON_QUIT` for
+  `tools/build.sh android`).
 - `tools/web/browser_gate.py` now **fails** a run that asked for `--screenshot` when the page gave
   none (`Page.captureScreenshot` timed out or returned nothing). Before, it skipped the image
   silently, and a baseline without `rgb` passed without any frame being checked. Gates of other
@@ -1245,3 +1269,16 @@ headless run never exited). `LSMinimumSystemVersion` of an export is 12.0, the b
 Left: dsymutil skips liblexbor.a members with duplicate names (`tag.c.o`, `error.c.o`), so those
 lexbor objects have no debug information in the player's dSYM; the glcore macOS runtime and the
 iOS xcframework template were not run.
+
+## Deviations
+
+- **2026-12-11: `game.json` schema 2 and prefab identity (D4, content-bundles R12).** D4's
+  `game.json` is schema 1, which lists prefabs by build-local id (`"prefabs":[{"id":1,...,
+  "file":"prefabs/1.jpfb"}]`). Since content format 1.15 a prefab is known by its GUID:
+  `game.json` is schema 2 and lists `"prefabs":[{"guid":"…","name":"…","file":"prefabs/<guid>.jpfb"}]`,
+  a cooked prefab's header id is 0, and every build is content format 1.15 (a runtime of 1.14 or
+  older is never paired with it). A player refuses a schema 1 `game.json` and asks for a new build.
+  A build of a project with a bundle signing key also writes `bundles/index.json` and
+  `bundles/<name>.json` beside `game.json` (docs/specs/content-bundles.md R11). The D4 example above
+  stays as the record of what S30 shipped; `engine/core/player/PlayerConfig.cpp` is the current
+  shape.

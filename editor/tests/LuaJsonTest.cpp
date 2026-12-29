@@ -303,6 +303,7 @@ TEST_F(LuaJsonTest, RoundTripOverACorpus) {
 TEST_F(LuaJsonTest, CppApiForOtherFeatures) {
     // toJson / push (http bodies, native bridge payloads)
     ASSERT_EQ(run("cppValue = {name = 'x', list = {1, 2}, empty = {}, none = Json.null}"), "");
+    const int before = lua_gettop(L);
     lua_getglobal(L, "cppValue");
     nlohmann::json out;
     std::string error;
@@ -310,7 +311,7 @@ TEST_F(LuaJsonTest, CppApiForOtherFeatures) {
     options.emptyAsObject = true;
     ASSERT_TRUE(LuaJson::toJson(L, -1, out, options, error)) << error;
     EXPECT_EQ(out.dump(), "{\"empty\":{},\"list\":[1,2],\"name\":\"x\",\"none\":null}");
-    EXPECT_EQ(lua_gettop(L), 1) << "the stack is left as it was";
+    EXPECT_EQ(lua_gettop(L), before + 1) << "the stack is left as it was";
     lua_pop(L, 1);
 
     // invalid UTF-8 replaced at conversion: the json dumps without an error handler
@@ -382,7 +383,7 @@ TEST_F(LuaJsonTest, DecodesAMegabyteQuickly) {
     if (const double slack = jasperengine::editor::test::perfSlack(); slack > 0.0) {
         EXPECT_LT(ms, 300.0 * slack);
     }
-    EXPECT_EQ(eval("return tostring(Json.encode(Json.decode(bigText)) == Json.encode(Json.decode(Json.encode(Json.decode(bigText)))))"), "true");
+    EXPECT_EQ(eval("local encoded = Json.encode(Json.decode(bigText)) return tostring(encoded == Json.encode(Json.decode(encoded)))"), "true");
     lua_pushnil(L);
     lua_setglobal(L, "bigText");
 }

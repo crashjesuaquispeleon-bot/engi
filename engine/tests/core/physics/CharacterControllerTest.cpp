@@ -581,4 +581,226 @@ TEST_F(CharacterControllerTest, RootMotionVelocityConsumedInFixedSteps){
     EXPECT_EQ(log.count(D_LOG_WARN, "not finite"), 1u);
 }
 
+// #560: moveKinematic, a scripted path (a mantle, a ladder): where move steps up, sticks to the
+// floor, stops at steep slopes or skips short moves, it keeps to the path; it still collides,
+// pushes and reports hits, and both return the part of the motion that was blocked
+TEST_F(CharacterControllerTest, MoveKinematicKeepsToAScriptedPath){
+    floor();
+    // a 0.2 m high landing up to x = 1 they start on, and a wall at x = 4
+    body(Vector3(-2.0f, 0.1f, 0.0f), Vector3(6.0f, 0.2f, 12.0f), BodyType::STATIC);
+    body(Vector3(4.5f, 1.5f, 0.0f), Vector3(1.0f, 3.0f, 12.0f), BodyType::STATIC);
+    const Entity walker = controller(Vector3(0.0f, 0.2f, -3.0f));
+    const Entity scripted = controller(Vector3(0.0f, 0.2f, 3.0f));
+    CharacterController byMove(scene.get(), walker);
+    CharacterController byPath(scene.get(), scripted);
+    steps(5);
+    std::vector<ControllerColliderHit> hits;
+    physics->onControllerColliderHit.add("test", std::function<void(Entity, ControllerColliderHit)>([&](Entity entity, ControllerColliderHit hit){
+        if (entity == scripted) hits.push_back(hit);
+    }));
+    // off the landing: move sticks down to the floor (stepOffset 0.3), the path keeps its height
+    const Vector3 stepMotion = Vector3(2.0f, 0.0f, 0.0f) * CHARACTER_CONTROLLER_DT;
+    steps(75, [&](){
+        byMove.move(stepMotion);
+        byPath.moveKinematic(stepMotion);
+    });
+    ASSERT_GT(position(walker).x, 2.0f);
+    ASSERT_GT(position(scripted).x, 2.0f);
+    EXPECT_NEAR(foot(walker), 0.0f, 0.02f) << "move sticks to the floor";
+    EXPECT_NEAR(foot(scripted), 0.2f, 0.02f) << "moveKinematic keeps to the path";
+    EXPECT_FALSE(byPath.isGrounded());
+    hits.clear();
+
+    // into the wall: both stopped, the whole step returned as blocked, the hit reported
+    int flags = 0;
+    Vector3 walkerBlocked;
+    Vector3 blocked;
+    steps(60, [&](){
+        byMove.move(stepMotion, &walkerBlocked);
+        flags = byPath.moveKinematic(stepMotion, &blocked);
+    });
+    EXPECT_NEAR(position(walker).x, 4.0f - 0.4f, 0.05f);
+    EXPECT_NEAR(position(scripted).x, 4.0f - 0.4f, 0.05f);
+    EXPECT_NEAR(walkerBlocked.x, stepMotion.x, 1e-3f);
+    EXPECT_NEAR(blocked.x, stepMotion.x, 1e-3f);
+    EXPECT_TRUE(flags & CharacterCollision_Sides) << flags;
+    ASSERT_FALSE(hits.empty());
+    EXPECT_NEAR(hits.back().normal.x, -1.0f, 0.05f);
+    physics->onControllerColliderHit.remove("test");
+
+    // short steps: move skips what is under minMoveDistance (0.001), a path goes on
+    const float startMove = position(walker).z;
+    const float startPath = position(scripted).z;
+    steps(40, [&](){
+        byMove.move(Vector3(0.0f, 0.0f, 0.0005f));
+        byPath.moveKinematic(Vector3(0.0f, 0.0f, 0.0005f));
+    });
+    EXPECT_NEAR(position(walker).z - startMove, 0.0f, 1e-4f);
+    EXPECT_NEAR(position(scripted).z - startPath, 0.02f, 1e-3f);
+}
+
+TEST_F(CharacterControllerTest, MoveKinematicStopsUnderACeilingAndPushesLikeMove){
+    floor();
+    // a mantle up 1.5 m under a ceiling whose underside is 2.5 m up: the feet stop at 0.7 m
+    body(Vector3(0.0f, 2.75f, 0.0f), Vector3(4.0f, 0.5f, 4.0f), BodyType::STATIC);
+    const Entity climber = controller(Vector3(0.0f, 0.0f, 0.0f));
+    CharacterController cc(scene.get(), climber);
+    steps(5);
+    Vector3 blocked;
+    float blockedUp = 0.0f;
+    bool above = false;
+    steps(30, [&](){
+        above = (cc.moveKinematic(Vector3(0.0f, 1.5f / 30.0f, 0.0f), &blocked) & CharacterCollision_Above) || above;
+        blockedUp += blocked.y;
+    });
+    EXPECT_TRUE(above);
+    EXPECT_NEAR(foot(climber), 0.7f, 0.05f);
+    EXPECT_NEAR(blockedUp, 0.8f, 0.06f) << "what the ceiling kept it from";
+
+    // a 10 kg box in its way is pushed as by move
+    for (bool kinematic : {false, true}){
+        SCOPED_TRACE(kinematic ? "moveKinematic" : "move");
+        const float lane = kinematic ? 10.0f : 6.0f;
+        const Entity box = body(Vector3(1.5f, 0.25f, lane), Vector3(0.5f, 0.5f, 0.5f), BodyType::DYNAMIC, Quaternion::IDENTITY, 80.0f);
+        const Entity pusher = controller(Vector3(0.0f, 0.0f, lane));
+        CharacterController mover(scene.get(), pusher);
+        steps(10);
+        const float start = position(box).x;
+        steps(60, [&](){
+            const Vector3 motion = Vector3(2.0f, 0.0f, 0.0f) * CHARACTER_CONTROLLER_DT;
+            if (kinematic) mover.moveKinematic(motion); else mover.move(motion);
+        });
+        EXPECT_GT(position(box).x - start, 0.5f);
+    }
+}
+
+// A move on a delta shorter than Jolt's CharacterVirtual minimum (mMinTimeRemaining, 1e-4 s: a
+// slow-motion time scale or a Hit-Stop frame) goes as far as the same motion on a longer delta: N
+// moves of motion m on a 50 us delta end where one move of N x m on N x 50 us does
+TEST_F(CharacterControllerTest, MoveOnADeltaShorterThanJoltsMinimum){
+    floor();
+    const Entity shortSteps = controller(Vector3(0.0f, 0.0f, 0.0f));
+    const Entity oneStep = controller(Vector3(0.0f, 0.0f, 5.0f));
+    CharacterController shortController(scene.get(), shortSteps);
+    CharacterController oneController(scene.get(), oneStep);
+    steps(30);
+    ASSERT_TRUE(shortController.isGrounded());
+    ASSERT_TRUE(oneController.isGrounded());
+    const Vector3 shortStart = position(shortSteps);
+    const Vector3 oneStart = position(oneStep);
+
+    constexpr int MOVES = 20;
+    constexpr float SHORT_DT = 5.0e-5f;
+    const Vector3 motion(0.01f, 0.0f, 0.0f);
+    // moveDelta() is the fixed step inside the fixed phase
+    resolveTransforms();
+    Input::beginFixedStep();
+    Engine::setUpdateTime(SHORT_DT);
+    for (int i = 0; i < MOVES; i++)
+        shortController.move(motion);
+    Engine::setUpdateTime(SHORT_DT * MOVES);
+    oneController.move(motion * (float)MOVES);
+    Engine::setUpdateTime(CHARACTER_CONTROLLER_DT);
+    Input::endFixedStep();
+    resolveTransforms();
+
+    const Vector3 shortMoved = position(shortSteps) - shortStart;
+    const Vector3 oneMoved = position(oneStep) - oneStart;
+    EXPECT_NEAR(oneMoved.x, 0.2f, 2.0e-3f) << "the reference move";
+    EXPECT_NEAR(shortMoved.x, oneMoved.x, 2.0e-3f) << "the short-delta moves were lost";
+    EXPECT_NEAR(shortMoved.y, oneMoved.y, 2.0e-3f);
+}
+
+// Short-delta moves on a dynamic body weigh on it as the true delta does: Jolt adds the
+// character's weight x the swept time to its ground, so 20 moves of 50 us give it what one of 1 ms
+// does, not 20 ms of weight. The moves press down (as simpleMove's fall does): a character that
+// walks off its contact point in the move leaves no weight in Jolt
+TEST_F(CharacterControllerTest, ShortDeltaMovesWeighOnADynamicGroundByTheirDelta){
+    floor();
+    const Entity shortGround = body(Vector3(0.0f, 0.5f, 0.0f), Vector3(4.0f, 1.0f, 4.0f), BodyType::DYNAMIC, Quaternion::IDENTITY, 10.0f);
+    const Entity oneGround = body(Vector3(0.0f, 0.5f, 10.0f), Vector3(4.0f, 1.0f, 4.0f), BodyType::DYNAMIC, Quaternion::IDENTITY, 10.0f);
+    const Entity shortSteps = controller(Vector3(0.0f, 1.0f, 0.0f));
+    const Entity oneStep = controller(Vector3(0.0f, 1.0f, 10.0f));
+    CharacterController shortController(scene.get(), shortSteps);
+    CharacterController oneController(scene.get(), oneStep);
+    steps(60);
+    ASSERT_TRUE(shortController.isGrounded());
+    ASSERT_TRUE(oneController.isGrounded());
+    ASSERT_EQ(component(shortSteps).groundEntity, shortGround);
+    ASSERT_EQ(component(oneStep).groundEntity, oneGround);
+    Rigidbody shortBody(scene.get(), shortGround);
+    Rigidbody oneBody(scene.get(), oneGround);
+    const float shortBefore = shortBody.getLinearVelocity().y;
+    const float oneBefore = oneBody.getLinearVelocity().y;
+
+    constexpr int MOVES = 20;
+    constexpr float SHORT_DT = 5.0e-5f;
+    const Vector3 motion(0.0f, -0.001f, 0.0f);
+    resolveTransforms();
+    Input::beginFixedStep();
+    Engine::setUpdateTime(SHORT_DT);
+    for (int i = 0; i < MOVES; i++)
+        shortController.move(motion);
+    Engine::setUpdateTime(SHORT_DT * MOVES);
+    oneController.move(motion * (float)MOVES);
+    Engine::setUpdateTime(CHARACTER_CONTROLLER_DT);
+    Input::endFixedStep();
+
+    // 70 kg x 9.81 m/s2 x 1 ms on 160 kg: about -4.3 mm/s
+    const float oneChange = oneBody.getLinearVelocity().y - oneBefore;
+    const float shortChange = shortBody.getLinearVelocity().y - shortBefore;
+    EXPECT_NEAR(oneChange, -70.0f * 9.81f * 1.0e-3f / 160.0f, 5.0e-4f) << "the reference weight";
+    EXPECT_NEAR(shortChange, oneChange, 5.0e-4f) << "the short moves weighed for longer than their delta";
+}
+
+// Each move reports its velocity over the active fixed step, even when the step changes.
+TEST_F(CharacterControllerTest, MoveOnAMillisecondOrMoreIsSweptOverItsDelta){
+    floor();
+    const Entity walker = controller(Vector3(0.0f, 0.0f, 0.0f));
+    CharacterController cc(scene.get(), walker);
+    steps(30);
+    ASSERT_TRUE(cc.isGrounded());
+    const Vector3 start = position(walker);
+    resolveTransforms();
+    Input::beginFixedStep();
+    cc.move(Vector3(0.05f, -0.01f, 0.02f));
+    EXPECT_NEAR(cc.getVelocity().x, 3.0f, 0.1f);
+    Engine::setUpdateTime(1.0e-3f);
+    cc.move(Vector3(0.002f, -0.001f, 0.0f));
+    EXPECT_NEAR(cc.getVelocity().x, 2.0f, 0.1f);
+    Engine::setUpdateTime(CHARACTER_CONTROLLER_DT);
+    Input::endFixedStep();
+    EXPECT_NEAR(position(walker).x - start.x, 0.052f, 1.0e-3f);
+    EXPECT_NEAR(position(walker).z - start.z, 0.02f, 1.0e-3f);
+    EXPECT_TRUE(cc.isGrounded());
+}
+
+TEST_F(CharacterControllerTest, AMoveAfterMoveKinematicStartsFromItsEnd){
+    // falling with simpleMove, then held up by a path (a ladder): the next simpleMove falls from
+    // rest, not at the speed of the fall before, and lands grounded on the floor, not through it
+    floor();
+    const Entity player = controller(Vector3(0.0f, 3.0f, 0.0f));
+    CharacterController cc(scene.get(), player);
+    steps(20, [&](){ cc.simpleMove(Vector3(0.0f, 0.0f, 0.0f)); });
+    ASSERT_LT(component(player).velocity.y, -2.0f) << "falling";
+    steps(10, [&](){ cc.moveKinematic(Vector3(0.0f, (2.0f - foot(player)) / 3.0f, 0.0f)); });
+    const float held = foot(player);
+    ASSERT_NEAR(held, 2.0f, 0.05f);
+    EXPECT_FALSE(cc.isGrounded());
+    step([&](){ cc.simpleMove(Vector3(0.0f, 0.0f, 0.0f)); });
+    EXPECT_LT(held - foot(player), 0.01f) << "fell at the old speed";
+    steps(90, [&](){ cc.simpleMove(Vector3(0.0f, 0.0f, 0.0f)); });
+    EXPECT_TRUE(cc.isGrounded());
+    EXPECT_NEAR(foot(player), 0.0f, 0.05f);
+
+    // a path onto a ledge ends standing on it: the next move walks on along its top
+    body(Vector3(3.0f, 0.5f, 0.0f), Vector3(4.0f, 1.0f, 4.0f), BodyType::STATIC);
+    steps(10, [&](){ cc.moveKinematic(Vector3(0.0f, (1.05f - foot(player)) / 3.0f, 0.0f)); });
+    steps(20, [&](){ cc.moveKinematic(Vector3(1.6f / 20.0f, 0.0f, 0.0f)); });
+    ASSERT_GT(position(player).x, 1.3f);
+    steps(30, [&](){ cc.simpleMove(Vector3(1.0f, 0.0f, 0.0f)); });
+    EXPECT_TRUE(cc.isGrounded());
+    EXPECT_NEAR(foot(player), 1.0f, 0.05f) << "on the ledge, not through it";
+}
+
 }  // namespace CharacterControllerTest_cpp

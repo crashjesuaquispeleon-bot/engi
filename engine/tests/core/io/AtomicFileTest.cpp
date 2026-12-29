@@ -5,6 +5,8 @@
 // AC1-AC4)
 
 #include "io/AtomicFile.h"
+#include "jobs/Primitives.h"
+#include "support/ManualClock.h"
 #include "support/TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -116,6 +118,8 @@ TEST(AtomicFile, ReplacesExistingBytes){
     EXPECT_EQ(TestTempDir::read(target), "new");
     ASSERT_TRUE(io::writeFileAtomic(target, "", {io::Durability::Cache}).ok());
     EXPECT_EQ(TestTempDir::read(target), "");
+    // (macOS swaps the temp with the target, then removes what the swap left at the temp's name)
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
 }
 
 // AC1: every failing step leaves the previous bytes and no temporary sibling
@@ -156,6 +160,7 @@ TEST(AtomicFile, FailureKeepsTarget){
     }
 
     // the rename fails all five attempts
+    test::ManualClock clock;
     TestTempDir::write(target, oldBytes);
     auto calls = std::make_shared<int>(0);
     FaultInjectorGuard guard([calls](std::string_view step, const fs::path&) -> std::error_code {
@@ -179,18 +184,18 @@ TEST(AtomicFile, RetryThenSucceeds){
     TestTempDir dir("atomic");
     const fs::path target = dir / "settings.yaml";
     TestTempDir::write(target, "old");
+    test::ManualClock clock;
     auto calls = std::make_shared<int>(0);
-    FaultInjectorGuard guard([calls](std::string_view step, const fs::path&) -> std::error_code {
-        if (step != "rename")
+    FaultInjectorGuard guard([calls, target, &clock](std::string_view step, const fs::path& path) -> std::error_code {
+        if (step != "rename" || path != target)
             return {};
+        EXPECT_EQ(clock.elapsed, std::chrono::milliseconds(200 * *calls));
         return ++(*calls) <= 2 ? std::make_error_code(std::errc::device_or_resource_busy) : std::error_code();
     });
-    const auto start = std::chrono::steady_clock::now();
     const io::WriteResult result = io::writeFileAtomic(target, "new");
-    const auto elapsed = std::chrono::steady_clock::now() - start;
     ASSERT_TRUE(result.ok()) << result.message;
     EXPECT_EQ(result.attempts, 3);
-    EXPECT_GE(elapsed, std::chrono::milliseconds(400));
+    EXPECT_EQ(clock.elapsed, std::chrono::milliseconds(400));
     EXPECT_EQ(TestTempDir::read(target), "new");
 }
 
@@ -202,12 +207,19 @@ TEST(AtomicFile, RetryWhileTargetHeldOpen){
     TestTempDir::write(target, "old");
     HANDLE held = ::CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     ASSERT_NE(held, INVALID_HANDLE_VALUE);
-    std::thread closer([held]{
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        ::CloseHandle(held);
-    });
-    const io::WriteResult result = io::writeFileAtomic(target, "new");
-    closer.join();
+    io::AtomicWriteOptions options;
+    options.retryDelay = std::chrono::milliseconds(0);
+    int attempts = 0;
+    options.shouldCancel = [&]{
+        // Keep the real Windows sharing violation for exactly the first rename.
+        if (++attempts == 2){
+            ::CloseHandle(held);
+            held = INVALID_HANDLE_VALUE;
+        }
+        return false;
+    };
+    const io::WriteResult result = io::writeFileAtomic(target, "new", options);
+    if (held != INVALID_HANDLE_VALUE) ::CloseHandle(held);
     ASSERT_TRUE(result.ok()) << result.message;
     EXPECT_GE(result.attempts, 2);
     EXPECT_EQ(TestTempDir::read(target), "new");
@@ -218,12 +230,12 @@ TEST(AtomicFile, NonRetryableErrorFailsAtOnce){
     TestTempDir dir("atomic");
     const fs::path target = dir / "x.txt";
     TestTempDir::write(target, "old");
+    test::ManualClock clock;
     FaultInjectorGuard guard(failNth("rename", 1, std::make_error_code(std::errc::cross_device_link)));
     const io::WriteResult result = io::writeFileAtomic(target, "new");
     EXPECT_EQ(result.error, io::WriteError::Replace);
-    // the only wait is before a retry: one attempt is no wait (a wall-clock bound failed a loaded
-    // Windows runner at 228 ms)
     EXPECT_EQ(result.attempts, 1);
+    EXPECT_EQ(clock.elapsed, std::chrono::milliseconds(0));
     EXPECT_EQ(TestTempDir::read(target), "old");
 }
 
@@ -241,11 +253,109 @@ TEST(AtomicFile, CancelStopsRetries){
     io::AtomicWriteOptions options;
     options.retryDelay = std::chrono::milliseconds(1);
     options.shouldCancel = [calls]{ return *calls >= 2; };
+    test::ManualClock clock;
     const io::WriteResult result = io::writeFileAtomic(target, "new", options);
     EXPECT_EQ(result.error, io::WriteError::Cancelled);
     EXPECT_EQ(*calls, 2);
+    EXPECT_EQ(clock.elapsed, std::chrono::milliseconds(1)) << "cancel before paying for another retry";
     EXPECT_EQ(TestTempDir::read(target), "old");
     EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+}
+
+// #1630: a target its holder changed while a retry waited is asked about again before the rename
+TEST(AtomicFile, CancelIsAskedAgainAfterTheWaitForARetry){
+    TestTempDir dir("atomic");
+    const fs::path target = dir / "x.txt";
+    TestTempDir::write(target, "old");
+    test::ManualClock clock;
+    FaultInjectorGuard guard(failNth("rename", 1, std::make_error_code(std::errc::permission_denied)));
+    io::AtomicWriteOptions options;
+    options.retryDelay = std::chrono::milliseconds(1);
+    options.shouldCancel = [&clock]{ return clock.elapsed > std::chrono::milliseconds(0); };
+    const io::WriteResult result = io::writeFileAtomic(target, "new", options);
+    EXPECT_EQ(result.error, io::WriteError::Cancelled);
+    EXPECT_EQ(result.attempts, 1);
+    EXPECT_EQ(TestTempDir::read(target), "old");
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+}
+
+// #1630: a target that cannot be read yet is waited for like one that cannot be replaced yet
+TEST(AtomicFile, BeforeReplaceIsRetriedOrStopsTheWrite){
+    TestTempDir dir("atomic");
+    const fs::path target = dir / "x.txt";
+    TestTempDir::write(target, "old");
+    test::ManualClock clock;
+    io::AtomicWriteOptions options;
+    options.retryDelay = std::chrono::milliseconds(1);
+    int asked = 0;
+    options.beforeReplace = [&asked]{ return ++asked < 3 ? std::make_error_code(std::errc::permission_denied) : std::error_code(); };
+    io::WriteResult result = io::writeFileAtomic(target, "new", options);
+    EXPECT_TRUE(result.ok()) << result.message;
+    EXPECT_EQ(asked, 3);
+    EXPECT_EQ(clock.elapsed, std::chrono::milliseconds(2));
+    EXPECT_EQ(TestTempDir::read(target), "new");
+
+    options.beforeReplace = [&asked]{ asked++; return std::make_error_code(std::errc::permission_denied); };
+    asked = 0;
+    result = io::writeFileAtomic(target, "newer", options);
+    EXPECT_EQ(result.error, io::WriteError::Replace);
+    EXPECT_EQ(asked, options.attempts);
+
+    options.beforeReplace = [&asked]{ asked++; return std::make_error_code(std::errc::operation_canceled); };
+    asked = 0;
+    result = io::writeFileAtomic(target, "newer", options);
+    EXPECT_EQ(result.error, io::WriteError::Cancelled);
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(TestTempDir::read(target), "new");
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+}
+
+// createOnly (#704): a file that must not exist yet is created, never put over one another program
+// created, even at the very moment of the publish
+TEST(AtomicFile, CreateOnlyCreatesAnAbsentFile){
+    TestTempDir dir("atomic");
+    const fs::path target = dir / "new.meta";
+    io::AtomicWriteOptions options;
+    options.createOnly = true;
+    const io::WriteResult result = io::writeFileAtomic(target, "guid: mine\n", options);
+    EXPECT_EQ(result.error, io::WriteError::None);
+    EXPECT_EQ(TestTempDir::read(target), "guid: mine\n");
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+}
+
+TEST(AtomicFile, CreateOnlyLeavesAnExistingFile){
+    TestTempDir dir("atomic");
+    const fs::path target = dir / "there.meta";
+    TestTempDir::write(target, "guid: theirs\nimport: {}\n");
+    io::AtomicWriteOptions options;
+    options.createOnly = true;
+    const io::WriteResult result = io::writeFileAtomic(target, "guid: mine\n", options);
+    EXPECT_EQ(result.error, io::WriteError::Exists);
+    EXPECT_FALSE(result.ok());
+    EXPECT_EQ(TestTempDir::read(target), "guid: theirs\nimport: {}\n");
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+    // the same bytes: nothing to do, as for any write
+    options.skipIfUnchanged = true;
+    EXPECT_EQ(io::writeFileAtomic(target, "guid: theirs\nimport: {}\n", options).error, io::WriteError::Unchanged);
+}
+
+TEST(AtomicFile, CreateOnlyLosesToAFileCreatedJustBeforeThePublish){
+    TestTempDir dir("atomic");
+    const fs::path target = dir / "race.meta";
+    // another program creates it after the check, right before the rename
+    io::setPrePublishListener([&](const fs::path& published){
+        if (published.filename() == target.filename()) TestTempDir::write(target, "guid: theirs\n");
+    });
+    io::AtomicWriteOptions options;
+    options.createOnly = true;
+    const io::WriteResult result = io::writeFileAtomic(target, "guid: mine\n", options);
+    io::setPrePublishListener(nullptr);
+    EXPECT_EQ(result.error, io::WriteError::Exists);
+    EXPECT_EQ(TestTempDir::read(target), "guid: theirs\n") << "what the other program wrote stays";
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
+    // a plain write replaces it, as before
+    EXPECT_TRUE(io::writeFileAtomic(target, "guid: mine\n").ok());
+    EXPECT_EQ(TestTempDir::read(target), "guid: mine\n");
 }
 
 // AC3
@@ -311,6 +421,7 @@ TEST(AtomicFile, UnchangedKeepsMtime){
     const io::WriteResult changed = io::writeFileAtomic(target, "different", options);
     EXPECT_EQ(changed.error, io::WriteError::None);
     EXPECT_EQ(TestTempDir::read(target), "different");
+    EXPECT_TRUE(temporarySiblings(dir.path()).empty());
 }
 
 // AC4: readers only ever see one complete payload
@@ -327,17 +438,25 @@ TEST(AtomicFile, ConcurrentWriters){
         bytes += payload(kBody, (char)(thread * 7 + write));
         return bytes;
     };
-    ASSERT_TRUE(io::writeFileAtomic(target, make(0, 0), {io::Durability::Cache}).ok());
+    ASSERT_TRUE(io::writeFileAtomic(target, make(0, kWrites), {io::Durability::Cache}).ok());
 
     std::atomic<bool> done{false};
+    jobs::Semaphore published;
+    jobs::Event sampled;
     std::atomic<int> badReads{0};
     std::atomic<int> reads{0};
     std::thread reader([&]{
-        while (!done.load()){
+        // Observe the first batch before a fast writer can replace it again.
+        for (int t = 0; t < kThreads; t++) published.acquire();
+        do {
             const std::string bytes = TestTempDir::read(target);
+            if (reads.load() == 0){
+                EXPECT_FALSE(bytes.empty());
+                sampled.set();
+            }
             if (bytes.empty())
                 continue; // Windows: the file can be momentarily unopenable during a replace
-            reads++;
+            const bool firstRead = reads++ == 0;
             const size_t first = bytes.find(':');
             const size_t second = bytes.find(':', first + 1);
             if (first == std::string::npos || second == std::string::npos){
@@ -346,9 +465,12 @@ TEST(AtomicFile, ConcurrentWriters){
             }
             const int thread = std::stoi(bytes.substr(0, first));
             const int write = std::stoi(bytes.substr(first + 1, second - first - 1));
+            if (firstRead){
+                EXPECT_EQ(write, 0);
+            }
             if (bytes != make(thread, write))
                 badReads++;
-        }
+        } while (!done.load());
     });
 
     std::atomic<int> failedWrites{0};
@@ -362,6 +484,10 @@ TEST(AtomicFile, ConcurrentWriters){
             for (int w = 0; w < kWrites; w++){
                 if (!io::writeFileAtomic(target, make(t, w), options).ok())
                     failedWrites++;
+                if (w == 0){
+                    published.release();
+                    sampled.wait();
+                }
             }
         });
     }

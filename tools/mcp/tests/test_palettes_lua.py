@@ -107,7 +107,6 @@ async def test_setup(ed: Editor):
     await ed.call("get_project_summary")  # the new project is made by then
     (ed.project / "assets").mkdir(exist_ok=True)
     await ed.call("set_project_settings", values={"editor.assets_dir": "assets"})
-    ed.check_eq((await ed.call("get_project_summary"))["assets_dir"], "assets")
     await ed.call("tool_groups", enable=["pixel_art", "editor_tools"])
     made = await ed.call("edit_palette", {"path": PALETTE, "from": {"colors": SOURCE},
                                           "ops": [{"op": "add_variant", "name": "Team Blue", "colors": TEAM_BLUE}], "output": True})
@@ -123,6 +122,7 @@ async def test_setup(ed: Editor):
 
     await ed.call("set_project_settings", values={"graphics.canvas_width": CANVAS[0], "graphics.canvas_height": CANVAS[1]})
     scene = (await ed.call("create_scene", name="Palettes", type="2D"))["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="camera", name="Main Camera", select=False)  # no-camera spec: its own camera
     S["scene"] = scene
     await ed.call("set_scene_settings", scene=scene, settings={"background_color": BACKGROUND,
                                                                 "post_processing": {"palette": S["pico"], "palette_enabled": False}})

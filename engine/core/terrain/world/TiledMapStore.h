@@ -102,7 +102,8 @@ namespace jasperengine::terraincore {
 
     class JASPERENGINE_API TiledMapStore final : public TerrainMapStore {
     public:
-        TiledMapStore(const WorldLattice& lattice, const WorldMaps& maps, TileAccess& access, TiledStoreOptions options = {});
+        // `maps` stays the owner's and outlives the store: a map made here is one of the world's
+        TiledMapStore(const WorldLattice& lattice, WorldMaps& maps, TileAccess& access, TiledStoreOptions options = {});
 
         const WorldLattice& lattice() const { return worldLattice; }
         const WorldMaps& maps() const { return worldMaps; }
@@ -146,8 +147,11 @@ namespace jasperengine::terraincore {
         Vector2 worldOfTexel(MapId map, int x, int y) const override;
         Vector2 texelOfWorld(MapId map, float localX, float localZ) const override;
         TexelRect preferredBlock(MapId map) const override;
+        bool sparse() const override { return true; }
+        std::vector<TexelRect> blocksOf(MapId map, TexelRect rect, bool makes) const override;
         std::unique_ptr<TerrainLargeEdit> beginLarge(MapId map, TexelRect rect) override;
         std::unique_ptr<TerrainStoreUndoHook> takeUndoHook() override;
+        TiledMapStore* tiled() override { return this; }
 
         // Used by the undo hook and the large edit's restore
         void restoreTile(TileCoord tile, std::shared_ptr<WorldTile> data);
@@ -165,6 +169,8 @@ namespace jasperengine::terraincore {
 
         MapGeometry geometry(MapId map) const;
         void defaultTexel(MapId map, uint8_t* out) const;
+        // canCreate against a box of tiles already at hand; hasBox false for a world with none
+        bool fitsLimits(TileCoord tile, bool hasBox, TileCoord low, TileCoord high, std::string* why) const;
         // The map of a tile a texel goes to; allocated with the default when allocate, else null
         TileMap* tileMap(WorldTile& tile, MapId map, bool allocate);
         const TileMap* tileMap(const WorldTile& tile, MapId map) const;
@@ -174,7 +180,7 @@ namespace jasperengine::terraincore {
         void markDirty(MapId map, TexelRect rect);
 
         WorldLattice worldLattice;
-        WorldMaps worldMaps;
+        WorldMaps& worldMaps;
         TileAccess* access;
         TiledStoreOptions storeOptions;
         std::vector<std::pair<MapId, TexelRect>> dirty;

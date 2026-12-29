@@ -460,6 +460,30 @@ function(jasperengine_enginelib_first_difference out archive_text build_text)
                 set(${out} "the engine file ${path} differs from the archive's" PARENT_SCOPE)
                 return()
             endif()
+            # an Android API level the range above does not take: which side is which, and what fits
+            if(archiveLine MATCHES "^toolchain-target ([^ ]+) android-([0-9]+) (.*)$")
+                set(archiveAbi "${CMAKE_MATCH_1}")
+                set(archiveLevel "${CMAKE_MATCH_2}")
+                set(archiveStl "${CMAKE_MATCH_3}")
+                set(buildAbi "")
+                if(buildLine MATCHES "^toolchain-target ([^ ]+) android-([0-9]+) (.*)$")
+                    set(buildAbi "${CMAKE_MATCH_1}")
+                    set(buildLevel "${CMAKE_MATCH_2}")
+                    set(buildStl "${CMAKE_MATCH_3}")
+                endif()
+                if("${buildAbi}" STREQUAL "${archiveAbi}" AND "${buildStl}" STREQUAL "${archiveStl}")
+                    if(buildLevel LESS archiveLevel)
+                        string(CONCAT message "this game's minSdk is ${buildLevel} and the archive is built for android-${archiveLevel}: it links "
+                            "only into a game whose minSdk is ${archiveLevel} or higher (Project Settings > Android > Min SDK)")
+                    else()
+                        string(CONCAT message "this game's minSdk is ${buildLevel} and the ${archiveAbi} archive is built for android-${archiveLevel}: "
+                            "a 32-bit archive built below android-24 links only into a game of its own level (an archive of this "
+                            "editor's release is built for android-24)")
+                    endif()
+                    set(${out} "${message}" PARENT_SCOPE)
+                    return()
+                endif()
+            endif()
             if(NOT kind MATCHES "^[a-z]+-define$")
                 set(kind "${buildKind}")
             endif()
@@ -510,11 +534,43 @@ function(jasperengine_enginelib_first_difference out archive_text build_text)
     set(${out} "" PARENT_SCOPE)
 endfunction()
 
-# A universal Apple archive holds every slice a game of one of them links (S102 Deviations (o)): the
-# build's toolchain-arch line becomes the archive's when the SDK is the same and each of the build's
-# architectures is one of the archive's. Any other difference stays, for the mismatch to name.
+# The toolchain lines in which a game's configure may differ from its archive's and still link it; the
+# build's line becomes the archive's, any other difference stays, for the mismatch to name:
+#   - Apple: a universal archive holds every slice a game of one of them links (S102 Deviations (o)):
+#     the same SDK, and each of the build's architectures one of the archive's.
+#   - Android: the NDK runs code built for an API level on every higher one, so an archive of
+#     android-N links into a game whose minSdk is N or higher, with the same ABI and STL (and NDK:
+#     toolchain-ndk, compared exactly). The engine has no __ANDROID_API__ code of its own; the vendored
+#     guards pick, at the archive's level, paths that still exist at the game's (miniaudio's audio
+#     thread scheduling, spirv-cross's radix lookup, tinyxml2's fseeko), and none changes a layout a
+#     per-game unit sees. A 32-bit archive also needs android-24 or higher: with _FILE_OFFSET_BITS=64
+#     (lua, basisu, tinyxml2) bionic declares the large-file functions (fseeko, ftello, fgetpos,
+#     fsetpos, funopen as their *64 names) from 24 on, the same way at every level from there, so
+#     an archive below 24 matches only its own level (S102 Deviations (t), (v)).
 function(jasperengine_enginelib_fit_architectures out archive_text build_text)
     set(${out} "${build_text}" PARENT_SCOPE)
+    if(archive_text MATCHES "\ntoolchain-target ([^ \n]+) android-([0-9]+) ([^\n]*)\n")
+        set(archiveAbi "${CMAKE_MATCH_1}")
+        set(archiveLevel "${CMAKE_MATCH_2}")
+        set(archiveStl "${CMAKE_MATCH_3}")
+        if(NOT build_text MATCHES "\ntoolchain-target ([^ \n]+) android-([0-9]+) ([^\n]*)\n")
+            return()
+        endif()
+        set(buildAbi "${CMAKE_MATCH_1}")
+        set(buildLevel "${CMAKE_MATCH_2}")
+        set(buildStl "${CMAKE_MATCH_3}")
+        set(buildLine "toolchain-target ${buildAbi} android-${buildLevel} ${buildStl}")
+        set(levelFits TRUE)
+        if(NOT "${archiveAbi}" MATCHES "^(arm64-v8a|x86_64)$" AND "${archiveLevel}" LESS 24)
+            set(levelFits FALSE)
+        endif()
+        if("${buildAbi}" STREQUAL "${archiveAbi}" AND "${buildStl}" STREQUAL "${archiveStl}"
+           AND levelFits AND NOT "${buildLevel}" LESS "${archiveLevel}")
+            string(REPLACE "\n${buildLine}\n" "\ntoolchain-target ${archiveAbi} android-${archiveLevel} ${archiveStl}\n" fitted "${build_text}")
+            set(${out} "${fitted}" PARENT_SCOPE)
+        endif()
+        return()
+    endif()
     if(NOT archive_text MATCHES "\ntoolchain-arch ([^ \n]*) ([^\n]*)\n")
         return()
     endif()
@@ -637,7 +693,7 @@ function(jasperengine_enginelib_write_manifest)
     foreach(variable JASPERENGINE_PHYSICS_2D JASPERENGINE_PHYSICS_3D JASPERENGINE_NAVIGATION JASPERENGINE_NOISE
             JASPERENGINE_RUNTIME_SHADERS JASPERENGINE_HTMLUI JASPERENGINE_VIDEO JASPERENGINE_SOUND_LAYER JASPERENGINE_VOXEL
             JASPERENGINE_TERRAIN_WORLD JASPERENGINE_TERRAIN_EDIT JASPERENGINE_TITLE_ART JASPERENGINE_TITLE_ART_3D
-            JASPERENGINE_TITLE_ART_MESHER JASPERENGINE_DIALOGUE JASPERENGINE_VFX JASPERENGINE_INPUT_SCRIPTS JASPERENGINE_DEVELOPMENT_BUILD
+            JASPERENGINE_TITLE_ART_MESHER JASPERENGINE_DIALOGUE JASPERENGINE_VFX JASPERENGINE_INPUT_SCRIPTS JASPERENGINE_BUNDLES JASPERENGINE_DEVELOPMENT_BUILD
             JASPERENGINE_PROFILER JASPERENGINE_CRASH_HANDLER JASPERENGINE_CRASH_HANG_WATCHDOG)
         if(DEFINED ${variable})
             string(JSON cache SET "${cache}" "${variable}" "\"${${variable}}\"")

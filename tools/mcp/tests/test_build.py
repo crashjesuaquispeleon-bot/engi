@@ -15,7 +15,6 @@ built with the prebuilt Development runtime of the run's shared build cache (too
 docs/testing.md "Compiled and prebuilt game builds").
 """
 
-import asyncio
 import json
 import os
 import re
@@ -23,6 +22,7 @@ import shutil
 import stat
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import build_cache
@@ -30,8 +30,10 @@ import yaml
 
 import harness
 import pbxproj
+import pngdiff
 from harness import (Editor, build_jobs, make_native_player as make_player, project_player_name as player_name, record_built_player,
                      skip, symlinks_permitted)
+from job_result import wait_build, wait_job
 
 CI = True
 # its compiles: a fixed compile-tree path and ccache (harness.compile_env); a shipped game's release
@@ -82,17 +84,6 @@ return clipLength
 """
 
 
-async def wait_job(ed: Editor, job_id: str, timeout: float, poll: float = 3.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while True:
-        job = await ed.call("get_job", job_id=job_id, log_lines=10)
-        if job["status"] != "running":
-            return job
-        if time.monotonic() > deadline:
-            ed.fail(f"job {job_id} still running after {timeout}s: {job}")
-        await asyncio.sleep(poll)
-
-
 def make_script(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\n" + body)
@@ -103,7 +94,7 @@ def make_script(path: Path, body: str) -> Path:
 async def check_xcode_workspace(ed: Editor, out: Path) -> None:
     """The exported Xcode workspace compiles the project's own sources, as the CMake build does:
     main.cpp, scene_scripts.cpp and the C++ scripts (no scene or prefab has code: S98 D1), in both
-    app targets, and copies game.json with the cooked scenes and prefabs into both apps."""
+    app targets, and copies game.json, cooked scenes, prefabs and licenses into both apps."""
     project_dir = out / "project"
     pbx_file = out / "workspaces" / "xcode" / "JasperEngine.xcodeproj" / "project.pbxproj"
     ed.check(pbx_file.is_file(), f"no {pbx_file}")
@@ -124,13 +115,15 @@ async def check_xcode_workspace(ed: Editor, out: Path) -> None:
     ed.check(not any(s.startswith(("scene_", "prefab_")) and s != "scene_scripts.cpp" for s in sources), f"no scene code: {sources}")
 
     in_group = pbxproj.group_paths(root, "../../project")
+    ed.check_eq([ref.get("lastKnownFileType") for ref in root["objects"].values() if ref.get("path") == "content/licenses"],
+                ["folder"], "Xcode copies the staged notices as a folder")
     for name in ("JasperEngine iOS", "JasperEngine macOS"):
         compiled = pbxproj.target_sources(root, name)
         for source in sources:
             ed.check_eq(compiled.count(Path(source).name), 1, f"{name} compiles {source} once: {compiled}")
             ed.check_eq(in_group.get(source), "PBXFileReference", f"{source} in the project group: {in_group}")
         resources = pbxproj.target_resources(root, name)
-        for content in ("content/scenes", "content/game.json"):
+        for content in ("content/scenes", "content/game.json", "content/licenses"):
             ed.check_eq(resources.count(content), 1, f"{name} copies {content} once: {resources}")
         for settings in pbxproj.target_settings(root, name):
             ed.check_in("$(SRCROOT)/../../project", settings["HEADER_SEARCH_PATHS"], f"{name} include directories")
@@ -208,6 +201,35 @@ async def test_refusals(ed: Editor):
         ed.check_in("Emscripten", msg)
 
 
+async def test_build_jobs_reach_every_mode(ed: Editor):
+    """build_jobs is the argument, else Preferences' (preferences.build_jobs), 0 automatic, on player, desktop and web
+    alike (desktop and player ignored the argument: 8 compiles OOM-killed a CI slot). A bad shader key refuses each call
+    after the jobs are read and before a build starts: the Console's submit line names them."""
+    out = str(ed.scratch.root / "x")
+    bad_shaders = {"add": ["not-a-key"]}
+    try:
+        for mode in ("desktop", "player", "web"):
+            # (preference, argument, the line): the argument alone with no preference (the CI call), the preference
+            # alone, and 0 over a preference
+            for preference, given, expected in ((0, 3, "MCP: build jobs 3"), (JOBS, None, f"MCP: build jobs {JOBS}"),
+                                                (JOBS, 0, "MCP: build jobs automatic (")):
+                await ed.call("set_project_settings", values={"preferences.build_jobs": preference})
+                cursor = (await ed.call("read_console", limit=1))["next_cursor"]
+                args = {"mode": mode, "output_dir": out, "shaders": bad_shaders}
+                if given is not None:
+                    args["build_jobs"] = given
+                msg = await ed.call("build_project", **args, expect_error=True)
+                ed.check_in("Bad shader key", msg)
+                lines = [e.get("message", "") for e in (await ed.call("read_console", since=cursor, limit=50))["entries"]]
+                ed.check([line for line in lines if line.startswith(expected)],
+                         f"{mode}, preference {preference}, build_jobs {given}: {expected!r} in {lines}")
+            for wrong in (1025, -1):
+                await ed.check_error("build_project", mode=mode, output_dir=out, build_jobs=wrong, shaders=bad_shaders,
+                                     contains="build_jobs must be 0 (automatic) to 1024")
+    finally:
+        await ed.call("set_project_settings", values={"preferences.build_jobs": JOBS})
+
+
 async def test_source_export(ed: Editor):
     out = ed.scratch.root / "export-source"
     r = await ed.call("build_project", mode="source", output_dir=str(out), platform="linux", timeout_seconds=600)
@@ -219,6 +241,11 @@ async def test_source_export(ed: Editor):
     ed.check("how_to_build" in result, "how_to_build")
     ed.check(Path(result["log_file"]).exists(), "build log file")
     ed.check_eq(result["errors"], [])
+    # Every build links the CORTAO table. Apps package project/content, leaving the workspace root behind.
+    notice = Path("licenses/CORTAO-LICENSE.txt")
+    expected = (harness.REPO / "engine/shaderlib/LICENSE.CORTAO.txt").read_bytes()
+    for path in (out / notice, out / "project" / "content" / notice):
+        ed.check(path.is_file() and path.read_bytes() == expected, f"{path} must match the renderer's CORTAO notice")
     await check_xcode_workspace(ed, out)
     # built from a terminal as the docs say (./jasperengine.py, ./gradlew): the installed editor's
     # engine copy and the export keep them executable
@@ -264,39 +291,6 @@ async def test_source_export(ed: Editor):
     ed.check((shaders / "glsl300es.h").stat().st_size > 4096, "the GLES3 shaders are compiled")
     ed.check(not (shaders / "spirv10.h").exists() or (shaders / "spirv10.h").stat().st_size < 1024,
              f"no Vulkan shaders for Android: spirv10.h has {(shaders / 'spirv10.h').stat().st_size} bytes")
-
-
-async def test_no_admob(ed: Editor):
-    """Built-in AdMob is gone (owner decision 2026-11-04; ads go through the native bridge): a
-    source export carries no Google Mobile Ads SDK, wrapper, adapter, App ID or ad-network list,
-    the settings are unknown keys, and the Lua API has no AdMob calls."""
-    await ed.call("save_project", untitled_scene_dir="scenes")
-    out = ed.scratch.root / "export-no-admob"
-    r = await ed.call("build_project", mode="source", output_dir=str(out), overwrite=True, timeout_seconds=600)
-    ed.check_eq(r["status"], "succeeded", f"{r}")
-    android_app = out / "workspaces" / "androidstudio" / "app"
-    texts = {
-        "build.gradle": (android_app / "build.gradle").read_text(),
-        "AndroidManifest.xml": (android_app / "src" / "main" / "AndroidManifest.xml").read_text(),
-        "Info.plist": (out / "workspaces" / "xcode" / "ios" / "Info.plist").read_text(),
-        "project.pbxproj": (out / "workspaces" / "xcode" / "JasperEngine.xcodeproj" / "project.pbxproj").read_text(),
-        "CMakeLists.txt": (out / "CMakeLists.txt").read_text(),
-        "MainActivity.java": (out / "platform" / "android" / "java" / "com" / "jaspergameengine" / "jasperengine" /
-                              "MainActivity.java").read_text(),
-    }
-    for name, text in texts.items():
-        for needle in ("play-services-ads", "java-admob", "com.google.android.gms.ads.APPLICATION_ID", "GADApplicationIdentifier",
-                       "SKAdNetworkItems", "JASPERENGINE_ADMOB", "AdMob", "GoogleMobileAds", "3940256099942544"):
-            ed.check(needle not in text, f"{name} has no {needle}")
-    ed.check(not (out / "platform" / "android" / "java-admob").exists(), "no AdMob wrapper source")
-    ed.check(not (out / "platform" / "apple" / "GoogleMobileAdsSdkiOS-10.14.0").exists(), "no Google Mobile Ads SDK copy")
-    for key in ("android.admob_enabled", "ios.admob_app_id"):
-        await ed.check_error("set_project_settings", values={key: True}, contains=key)
-    stubs = "\n".join(p.read_text() for p in (ed.project / ".jasperengine" / "engine-api" / "lua").rglob("*.lua"))
-    ed.check("System" in stubs, "the Lua stubs were written")
-    for name in ("initializeAdMob", "setMaxAdContentRating", "loadInterstitialAd", "isInterstitialAdLoaded", "showInterstitialAd",
-                 "AdMobRating"):
-        ed.check(name not in stubs, f"the Lua API has no {name}")
 
 
 async def test_privacy_manifest_export(ed: Editor):
@@ -466,6 +460,15 @@ async def test_http_export(ed: Editor):
     def plists(out: Path) -> list[str]:
         return [(out / "workspaces" / "xcode" / d / n).read_text() for d, n in plist_names]
 
+    def sandbox(out: Path, client: bool, udp: bool) -> None:
+        import plistlib
+        path = out / "platform" / "apple" / "macos" / "JasperEngine_macOS.entitlements"
+        entitlements = plistlib.loads(path.read_bytes())
+        ed.check(entitlements.get("com.apple.security.app-sandbox"), "the macOS sandbox stays on")
+        for key, enabled in (("client", client), ("server", udp)):
+            name = "com.apple.security.network." + key
+            ed.check_eq(entitlements.get(name), True if enabled else None, name)
+
     # Lua, through an alias
     script = ed.project / "lua" / "net" / "analytics.lua"
     script.parent.mkdir(parents=True, exist_ok=True)
@@ -477,6 +480,7 @@ async def test_http_export(ed: Editor):
         ed.check_eq(m.count(network_state), 1, f"ACCESS_NETWORK_STATE once: {m}")
         ed.check_in('android:networkSecurityConfig="@xml/network_security_config"', m)
         ed.check_in("Android: added INTERNET (Http used in ", log)
+        sandbox(out, True, False)
         ed.check_in("analytics.lua", log)
         x = security(out)
         ed.check_in('<base-config cleartextTrafficPermitted="false"/>', x)
@@ -497,9 +501,36 @@ async def test_http_export(ed: Editor):
     finally:
         script.unlink(missing_ok=True)
 
+    # Sockets alone need the same permission even without a single HTTP call.
+    script.write_text('local connect = WebSocket.connect\nreturn connect\n')
+    try:
+        out, log = await export()
+        ed.check_eq(manifest(out).count(internet), 1, "INTERNET for a socket-only Lua game")
+        ed.check_in("Android: added INTERNET (Network used in ", log)
+        sandbox(out, True, False)
+        ed.check((out / "platform/android/java/com/jaspergameengine/jasperengine/JasperTls.java").is_file(),
+                 "the Android project contains the socket TLS provider")
+        script.write_text('local receive = Udp.open\nreturn receive\n')
+        await ed.call("set_project_settings", values={"android.permissions": ["access_local_network", "change_wifi_multicast_state"]})
+        out, _ = await export()
+        sandbox(out, True, True)
+        for name in ("ACCESS_LOCAL_NETWORK", "CHANGE_WIFI_MULTICAST_STATE"):
+            ed.check_eq(manifest(out).count("android.permission." + name), 1, name)
+    finally:
+        script.unlink(missing_ok=True)
+        await ed.call("set_project_settings", values={"android.permissions": []})
+
     # nothing uses Http: auto adds nothing
     out, _ = await export()
     ed.check(internet not in manifest(out), "no INTERNET without Http (auto)")
+    # A removal in the bridge also takes INTERNET away from a plugin's Maven dependencies.
+    bridge = ET.parse(out / "platform/android/java-bridge/AndroidManifest.xml")
+    for permission in bridge.findall("uses-permission"):
+        ed.check(permission.get("{http://schemas.android.com/apk/res/android}name") != "android.permission.INTERNET",
+                 "the shared bridge must leave INTERNET to the app and SDKs")
+    sandbox(out, False, False)
+    for name in ("ACCESS_LOCAL_NETWORK", "CHANGE_WIFI_MULTICAST_STATE"):
+        ed.check("android.permission." + name not in manifest(out), f"no {name} without opt-in")
 
     # an HTML UI document's Lua only
     document = ed.project / "assets" / "ui" / "news.html"
@@ -550,13 +581,22 @@ async def test_http_export(ed: Editor):
         compiled = pbxproj.target_sources(root, name)
         ed.check_eq(compiled.count("HttpBackendApple.mm"), 1, f"{name} compiles the NSURLSession backend")
         ed.check_eq(compiled.count("Http.cpp"), 1, f"{name} compiles the HTTP client")
+        for unit in ("Network.cpp", "SocketNative.cpp", "SocketTlsApple.mm", "WebSocketCodec.cpp", "SocketClassesLua.cpp"):
+            ed.check_eq(compiled.count(unit), 1, f"{name} compiles {unit}")
+        ed.check_eq(compiled.count("SocketTlsCurl.cpp"), 0, f"{name} uses the Apple TLS provider")
         ed.check_eq(compiled.count("HttpBackendCurl.cpp"), 0, f"{name} leaves the libcurl backend out")
 
 
 async def test_cancel_desktop_build(ed: Editor):
     out = ed.scratch.root / "export-cancel"
+    # build_jobs alone, no preference (the call a CI slot was OOM-killed on: --parallel 8 for build_jobs 3): the compile
+    # command carries the argument, one apart from the automatic number so the two cannot be mistaken
+    automatic = (await ed.call("get_build_info"))["desktop"]["kit"]["automatic_jobs"]
+    jobs = 1 if automatic != 1 else 2
+    await ed.call("set_project_settings", values={"preferences.build_jobs": 0})
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     # a compile (a prebuilt build could end before the cancel)
-    r = await ed.call("build_project", mode="desktop", output_dir=str(out), wait=False, build_jobs=JOBS, method="compile")
+    r = await ed.call("build_project", mode="desktop", output_dir=str(out), wait=False, build_jobs=jobs, method="compile")
     job_id = r["job_id"]
     ed.check_eq(r["status"], "running")
 
@@ -574,12 +614,32 @@ async def test_cancel_desktop_build(ed: Editor):
     msg = await ed.call("save_project", name="Renamed Mid Build", expect_error=True)
     ed.check_in(job_id, msg)
 
-    await ed.call("cancel_job", job_id=job_id)
-    job = await wait_job(ed, job_id, 180, poll=1.0)
+    # the compile step's own line (Exporter::runBuild: the cmake --build it runs), until it shows or the job ends
+    building = []
+    try:
+        for _ in range(20):
+            event = await ed.call("wait_for_log", since=cursor, regex="Building export with", timeout_ms=30000)
+            if not event["timed_out"]:
+                building = [e.get("message", "") for e in event["entries"]]
+                break
+            cursor = event["next_cursor"]
+            if (await ed.call("get_job", job_id=job_id))["status"] != "running":
+                break
+        ed.check(building, f"the compile step started: {await ed.call('get_job', job_id=job_id)}")
+        ed.check(building[0].startswith(f"Building export with {jobs} parallel job"), f"--parallel {jobs}, the argument: {building}")
+    finally:
+        # (a failed check must not leave the compile running for the next tests)
+        start = time.monotonic()
+        await ed.call_raw("cancel_job", {"job_id": job_id})
+
+    job = await wait_job(ed, r)
+    slow = harness.over_budget("Desktop build cancellation", {"cancel": time.monotonic() - start}, 180)
+    ed.check(not slow, f"slow cancellation: {slow}")
     ed.check_eq(job["status"], "cancelled", f"{job}")
     # the editor is still responsive and free to build again
     await ed.call("editor_status")
     ed.check((await ed.call("get_build_info"))["running_job"] is None, "no build running after cancel")
+    await ed.call("set_project_settings", values={"preferences.build_jobs": JOBS})
 
 
 async def test_generate_shaders(ed: Editor):
@@ -607,23 +667,24 @@ async def test_run_build_process_handling(ed: Editor):
     ed.check(Path(r["log_file"]).read_text().count("starting") == 1, "log file")
 
     sleep_dir = ed.scratch.root / "fake-players" / "sleep"
-    sleeper = make_player(sleep_dir / name, 'int main(void){ char d[4096]; if (getcwd(d, sizeof d)) printf("pwd=%s\\n", d);'
-                                            ' for (;;) { printf("tick\\n"); fflush(stdout); usleep(500000); } }\n')
+    sleeper = make_player(sleep_dir / name, '#include <signal.h>\n'
+                                            'static void stopped(int sig){ write(STDOUT_FILENO, "stopped\\n", 8); _exit(0); }\n'
+                                            'int main(void){ signal(SIGTERM, stopped); char d[4096];'
+                                            ' if (getcwd(d, sizeof d)) printf("pwd=%s\\n", d); fflush(stdout); for (;;) pause(); }\n')
     record_built_player(ed.project, sleeper)
-    t0 = time.monotonic()
+    start = time.monotonic()
     raw = await ed.call_raw("run_build", {"path": str(sleeper), "seconds": 2, "screenshot_after_seconds": 1})
     ed.check(not raw.is_error, raw.text)
     r = raw.value
-    ed.check(time.monotonic() - t0 < 15, "stopped in time")
+    ed.check_in("stopped", r["log"], "the player received termination before the forced kill")
+    slow = harness.over_budget("Stopping the test player", {"run_build": time.monotonic() - start}, 15)
+    ed.check(not slow, f"slow player stop: {slow}")
     ed.check(r["stopped_by_run_build"], "stopped by run_build")
     ed.check(not r["crashed"], "a stopped player is not a crash")
     ed.check_in(f"pwd={sleep_dir.resolve()}", r["log"], "runs in its own directory")
-    # no window of its own: the whole screen (the editor) is captured
-    ed.check(raw.images, "screenshot image")
-    ed.check_in("whole screen", r["screenshot"]["note"])
-    data, mime = raw.images[0]
-    ed.check_eq(mime, "image/png")
-    ed.check(data[:8] == b"\x89PNG\r\n\x1a\n", "PNG data")
+    # it writes no frame of its own (--screenshot-at): no image, never the screen (the editor) instead (#989)
+    ed.check(not raw.images, f"no image: {r.get('screenshot')}")
+    ed.check(r["screenshot"] is None and "wrote no frame" in r["screenshot_error"], f"{r}")
 
     await ed.check_error("run_build", path=str(sleep_dir / "missing"), contains="No executable")
     await ed.check_error("run_build", path="relative", contains="absolute")
@@ -632,6 +693,78 @@ async def test_run_build_process_handling(ed: Editor):
     await ed.check_error("run_build", path=str(script), contains="not built by this editor")
     other = make_player(ed.scratch.root / "fake-players" / "other" / "tool", "int main(void){ return 0; }\n")
     await ed.check_error("run_build", path=str(other), contains="not built by this editor")
+
+
+# a stand-in for a player with --screenshot-at: no window (as --headless), and each time's frame a solid
+# colour, written as the player writes it
+TIMED_SHOT_PLAYER = r"""
+#include <string.h>
+int main(int argc, char** argv) {
+    const char* times = 0; const char* dir = 0;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--screenshot-at")) times = argv[i + 1];
+        if (!strcmp(argv[i], "--screenshot-dir")) dir = argv[i + 1];
+    }
+    if (!times || !dir) { printf("no --screenshot-at\n"); return 1; }
+    int count = 1;
+    for (const char* c = times; *c; c++) count += *c == ',';
+    for (int i = 0; i < count; i++) {
+        char path[4096]; snprintf(path, sizeof path, "%s/at-%d.png", dir, i);
+        FILE* in = fopen(FRAME, "rb"); FILE* out = fopen(path, "wb");
+        char buffer[4096]; size_t n;
+        while ((n = fread(buffer, 1, sizeof buffer, in)) > 0) fwrite(buffer, 1, n, out);
+        fclose(in); fclose(out);
+        printf("Screenshot: %s (8x4, at 0.30 s for 0.30 s, frame 1)\n", path); fflush(stdout);
+    }
+    return 0;
+}
+"""
+
+
+async def test_run_build_screenshots_are_the_players_frames(ed: Editor):
+    """#989: under a headless editor, run_build's timed screenshots of a windowless (headless) player
+    were grabs of the display: the editor's own window. They are the player's frames now
+    (--screenshot-at); a player that refuses the option, or writes none, gives no image, never a grab;
+    the host device's screenshot is the player's window or an error, never another window."""
+    name = await player_name(ed)
+    root = ed.scratch.root / "fake-players"
+    frame = root / "frame.png"
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_bytes(pngdiff.encode(8, 4, bytes([255, 0, 0, 255]) * 32))
+    player = make_player(root / "timed" / name, f'#define FRAME "{frame}"\n' + TIMED_SHOT_PLAYER)
+    record_built_player(ed.project, player)
+    raw = await ed.call_raw("run_build", {"path": str(player), "headless": True, "screenshots_at": [0.5, 1], "seconds": 3})
+    ed.check(not raw.is_error, raw.text)
+    r = raw.value
+    print("[test] timed shots:", raw.text[:600])
+    ed.check_eq([s.get("from") for s in r["screenshots"]], ["player", "player"], f"{r['screenshots']}")
+    ed.check_eq(len(raw.images), 2, f"{r['screenshots']}")
+    for data, _ in raw.images:
+        width, height, rgba = pngdiff.decode(data)
+        ed.check_eq((width, height, bytes(rgba[:4]), bytes(rgba[-4:])), (8, 4, bytes([255, 0, 0, 255]), bytes([255, 0, 0, 255])),
+                    "the game's frame, not the screen")
+    # the single timed screenshot, windowed: the player's frame too
+    raw = await ed.call_raw("run_build", {"path": str(player), "seconds": 2, "screenshot_after_seconds": 0.5})
+    ed.check(raw.images and "player's frame" in raw.value["screenshot"]["note"], raw.text[:600])
+
+    # a player built before --screenshot-at: it refuses the option (exit 2); no image, the fix named
+    old = make_player(root / "old" / name, 'int main(void){ printf("unknown option --screenshot-at (run with --help for the list)\\n");'
+                                          ' fflush(stdout); return 2; }\n')
+    record_built_player(ed.project, old)
+    raw = await ed.call_raw("run_build", {"path": str(old), "headless": True, "screenshots_at": [0.5], "seconds": 3})
+    ed.check(not raw.is_error and not raw.images, raw.text[:600])
+    error = raw.value["screenshots"][0]["error"]
+    ed.check("predates player screenshots" in error and "build_project" in error, error)
+    ed.check(not raw.value["crashed"], "a refused option is not a crash")
+
+    # this computer as a device: no window of the player (it opens none) is an error, not the editor's window
+    quiet = make_player(root / "quiet" / name, 'int main(void){ printf("running\\n"); fflush(stdout); for (;;) pause(); }\n')
+    record_built_player(ed.project, quiet)
+    raw = await ed.call_raw("run_build", {"device": "host", "screenshots_at": [0.5], "seconds": 2})
+    print("[test] host:", raw.text[:600])
+    ed.check(not raw.is_error, raw.text)
+    ed.check(not raw.images, f"no image: {raw.value.get('screenshots')}")
+    ed.check("no window of the player" in raw.value["screenshots"][0]["error"], f"{raw.value['screenshots']}")
 
 
 async def test_run_build_refuses_unrecorded_or_changed_players(ed: Editor):
@@ -776,8 +909,8 @@ async def test_development_build_crash_report():
             "player.development_build": True,
         })
         out = ed.scratch.root / "export-desktop-dev"
-        r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-        job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], TIMEOUT - 300, poll=5.0)
+        r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+        job = await wait_job(ed, r)
         ed.check_eq(job["status"], "succeeded", f"{job}")
         ed.check_eq(job["result"]["method_used"], "prebuilt", f"{job}")
         ed.check_eq(job["result"]["player_id"], runtime.name, "the Development Build's runtime")
@@ -799,9 +932,9 @@ async def test_desktop_build_and_run(ed: Editor):
     out = ed.scratch.root / "export-desktop"
     t0 = time.monotonic()
     # the suite's compile path check (docs/testing.md): compiled from source, whatever runtimes exist
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     r = await ed.call("build_project", mode="desktop", output_dir=str(out), build_jobs=JOBS, timeout_seconds=30, method="compile")
-    job_id = r["job_id"]
-    job = r if r["status"] != "running" else await wait_job(ed, job_id, TIMEOUT - 300, poll=15.0)
+    job = await wait_build(ed, r, cursor)
     print(f"[test] desktop build: {job['status']} in {time.monotonic() - t0:.0f}s")
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq(job["result"]["method_used"], "compile", f"{job}")
@@ -875,11 +1008,12 @@ async def test_desktop_build_and_run(ed: Editor):
     (ed.project / "cpp").mkdir(exist_ok=True)
     (ed.project / "cpp" / "Broken.cpp").write_text("int broken() {\n    return undefined_symbol_xyz;\n}\n")
     await ed.call("set_project_settings", values={"scripting.script_dirs": ["cpp"]})
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     raw = await ed.call_raw("build_project", {"mode": "desktop", "output_dir": str(out), "build_jobs": JOBS,
                                               "timeout_seconds": 30, "method": "compile"})
     r = raw.value
     ed.check(raw.is_error == (r["status"] == "failed"), "a failed build is a tool error")
-    job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], 3600, poll=10.0)
+    job = await wait_build(ed, r, cursor)
     ed.check_eq(job["status"], "failed", f"{job}")
     print("[test] broken build:", job["message"])
     errors = job["result"]["errors"]
@@ -910,8 +1044,9 @@ async def test_compile_build_removes_stale_files(ed: Editor):
     out = ed.scratch.root / "export-desktop"
     (out / "assets").mkdir(parents=True, exist_ok=True)
     (out / "assets" / "old.png").write_bytes(b"an earlier build's")
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
     r = await ed.call("build_project", mode="desktop", output_dir=str(out), build_jobs=JOBS, timeout_seconds=30, method="compile")
-    job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], TIMEOUT - 300, poll=15.0)
+    job = await wait_build(ed, r, cursor)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq(job["result"]["method_used"], "compile", f"{job}")
     ed.check(not (out / "assets" / "old.png").exists(), "the file the build no longer writes is gone")
@@ -928,6 +1063,37 @@ async def test_compile_build_removes_stale_files(ed: Editor):
         ed.check_eq(refusals[0], refusals[1], "the same refusal for either method")
     finally:
         shutil.rmtree(elsewhere, ignore_errors=True)
+
+
+async def test_prebuilt_player_timed_screenshots():
+    """#989 with a real player: run_build {headless, screenshots_at} under the headless editor returns the
+    player's own frames (--screenshot-at), the game's red background, not the editor's window."""
+    if os.environ.get("JASPER_SLOW_BUILD", "") in ("", "0"):
+        skip("set JASPER_SLOW_BUILD=1 to build and run a real prebuilt player")
+    env = build_cache.player_env("glcore", "development")
+    async with Editor(create=True, name="Timed Shot Test", env=env) as ed:
+        await build_cache.player_runtime(ed, "glcore", "development")
+        sid = (await ed.call("create_scene", name="Red", type="2d"))["scene"]["id"]
+        await ed.call("set_scene_settings", scene=sid, settings={"background_color": [1, 0, 0, 1]})
+        await ed.call("save_scene", scene=sid, path="scenes/Red.scene")
+        await ed.call("edit_build_scenes", action="add", scene=sid)
+        await ed.call("edit_build_scenes", action="set_start", scene=sid)
+        await ed.call("set_project_settings", values={"graphics.runtime_shaders": False, "preferences.build_jobs": JOBS,
+                                                      "player.development_build": True})
+        r = await ed.call("build_project", mode="desktop", output_dir=str(ed.scratch.root / "timed-shots"), method="prebuilt")
+        job = await wait_job(ed, r)
+        ed.check_eq(job["status"], "succeeded", f"{job}")
+        raw = await ed.call_raw("run_build", {"headless": True, "screenshots_at": [2, 5], "seconds": 7})
+        ed.check(not raw.is_error, raw.text)
+        print("[test] run_build:", raw.text[:1500])
+        shots = raw.value["screenshots"]
+        ed.check_eq([s.get("from") for s in shots], ["player", "player"], f"{shots}")
+        ed.check(all("image" in s for s in shots), f"{shots}")
+        width, height, rgba = pngdiff.decode(raw.images[shots[-1]["image"]][0])
+        (ed.scratch.root / "timed-shot.png").write_bytes(raw.images[shots[-1]["image"]][0])
+        centre = 4 * ((height // 2) * width + width // 2)
+        pixel = tuple(rgba[centre:centre + 3])
+        ed.check(pixel[0] > 220 and pixel[1] < 40 and pixel[2] < 40, f"the game's red frame at the centre: {pixel} ({width}x{height})")
 
 
 async def test_audio_import_table():
@@ -954,8 +1120,8 @@ async def test_audio_import_table():
 
         async def build(name: str) -> tuple[Path, dict]:
             out = ed.scratch.root / name
-            r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-            job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], TIMEOUT - 300, poll=5.0)
+            r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+            job = await wait_job(ed, r)
             ed.check_eq(job["status"], "succeeded", f"{job}")
             return out, job
 

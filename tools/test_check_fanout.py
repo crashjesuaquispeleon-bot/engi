@@ -1,13 +1,16 @@
 """Tests of tools/check_fanout.py (python3 -I tools/test_check_fanout.py): the limits' red and green,
-what counts as a unit of the editor. No build tree."""
+what counts as a unit of the editor, its verdicts in CI's report. No build tree."""
 
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
 import check_fanout  # noqa: E402
+import report  # noqa: E402
 
 DEPS = """\
 CMakeFiles/jasperengine-editor-objects.dir/editor/A.cpp.o: #deps 3, deps mtime 1 (VALID)
@@ -63,6 +66,38 @@ class FanOut(unittest.TestCase):
         median = check_fanout.check_limits([("a.h", typical + 1, 0), ("b.h", typical + 1, 0), ("c.h", 1, 0)])
         self.assertEqual(len(median), 1)
         self.assertIn("typical", median[0])
+
+    def test_header_limits(self):
+        # over every unit of the tree, not the editor's alone; a header that moved away is an error
+        header = check_fanout.COMPONENT_DIR + "Transform.h"
+        fan = check_fanout.fan_out(check_fanout.parse_deps(DEPS, Path("/src/build/linux/editor"), self.root))
+        with mock.patch.object(check_fanout, "HEADER_LIMITS", {header: 3}):
+            self.assertEqual(check_fanout.check_header_limits(fan, self.root), [])
+        with mock.patch.object(check_fanout, "HEADER_LIMITS", {header: 2}):
+            self.assertEqual(check_fanout.check_header_limits(fan, self.root), [f"{header} rebuilds 3 units (its limit 2)"])
+        with mock.patch.object(check_fanout, "HEADER_LIMITS", {"engine/core/Gone.h": 5}):
+            gone = check_fanout.check_header_limits(fan, self.root)
+        self.assertEqual(len(gone), 1)
+        self.assertIn("engine/core/Gone.h has a limit and does not exist", gone[0])
+
+    def test_the_limited_headers_exist(self):
+        for header in check_fanout.HEADER_LIMITS:
+            self.assertTrue((check_fanout.ROOT / header).is_file(), header)
+
+    def test_verdicts_in_the_ci_report(self):
+        # the linux lane's log of the check: each limit a failure of its own, with the fix and the command
+        self.assertEqual(check_fanout.verdict_lines([]), [])
+        command = "tools/build.sh exec linux python3 -I tools/check_fanout.py"
+        failures = check_fanout.check_limits([("a.h", check_fanout.WORST_LIMIT + 1, 0), ("b.h", 99, 0), ("c.h", 99, 0)])
+        log = Path(self.tmp.name) / "linux-fanout.log"
+        log.write_text("\n".join([f"$ {command}", "check_fanout: 3000 units, worst 151 (a.h)"]
+                                 + check_fanout.verdict_lines(failures)) + "\n")
+        found = report.parse_log(log, "WERROR=1 tools/build.sh linux")
+        self.assertEqual([f["title"] for f in found], [f"{check_fanout.GATE}: {failure}" for failure in failures])
+        for failure in found:
+            self.assertEqual(failure["kind"], "gate")
+            self.assertEqual(failure["repro"], command)
+            self.assertIn("engine/core/ecs/ComponentFwd.h", failure["excerpt"])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ agree where they meet (design record: `docs/specs/S12-atmosphere.md`):
 - **Volumetric fog**: an option of the height fog. Near the camera the same medium is
   raymarched with the sun's shadows (light shafts), Local Volumetric Fog volumes, a density
   noise and point and spot lights, shadowed when they cast shadows. Past its Distance the analytic height fog
-  continues, so the two meet without a seam.
+  continues, still with the sun's shadows, so the two meet without a seam.
 - **Fog Profiles and Fog Zones**: a fog look as an asset shared by every Fog linked to it, and
   places (a cave) that blend their own look in as the camera comes near.
 - **Volumetric clouds**: a Volumetric Clouds component; raymarched clouds lit by the sun and the
@@ -120,7 +120,7 @@ zones, and goes at Stop (`fog:clearOverride(field)` and `fog:clearOverrides()` d
 | Inspector | Field | Meaning |
 |---|---|---|
 | Enabled | `volumetric` | the main camera raymarches the fog near it (Atmosphere Quality Low and up) |
-| Distance | `volumetricDistance` | how far it marches (m); the analytic fog continues beyond |
+| Distance | `volumetricDistance` | how far it marches (m); beyond, the analytic fog continues with the sun's shadows, without noise, volumes or fog lights |
 | Light Shafts | `lightShafts` | shadows darken the fog: the main directional light's and the fog lights' (each must cast shadows) |
 | Noise Intensity, Noise Scale, Wind | `noiseIntensity`, `noiseScale`, `wind` | a drifting 3D density noise, faded out over the last fifth of the Distance |
 | Quality Override | `qualityOverride` | caps this fog's tier below the project's (never raises it) |
@@ -135,8 +135,16 @@ depth-aware denoise (5×5 at Low, 3×3 at Medium and High) removes the pattern, 
 opaque scene. Every surface takes the analytic fog over its whole ray; the composite then puts
 the marched fog in place of the analytic fog's near part (up to the Distance), so where the two
 are the same medium (no shadow, volume or noise) the image is exactly the analytic fog's, and
-nothing is fogged twice. Transparent surfaces keep the analytic fog (no light shafts or volumes on
-them), and refractive shaders see the fogged scene.
+nothing is fogged twice. Behind the Distance the march adds only the sun's light of the analytic
+fog, with a quarter of its steps and one shadow tap each, up to the surface or the shadow distance
+(past that the fog is lit, as the surfaces are): a dark room longer than the Distance stays dark, and
+the lit fog outside its window stays lit. Refractive shaders see the fogged scene.
+
+Transparent surfaces, particles, outlines and Text Meshes draw after that. At Medium and High they take the
+same volumetric fog at their own depth, with its shadows, volumes and lights, from 16 depths marched in a pass of
+its own (up to 2.3 MB at High, 1.5 at Medium) that runs only while one of them is in view. At Low they keep the
+analytic fog, which the sun lights in a closed room too: use Medium there, or a dark fog without
+Directional Inscattering.
 
 ### Local Volumetric Fog
 
@@ -196,6 +204,7 @@ tiered. Components cap it downward with Quality Override.
 | Volumetric fog resolution / steps | 1/4 per axis, 16 | 1/2, 32 | 1/2, 64 |
 | Local lights / volumes | 1 / 2 | 2 / 4 | 4 / 8 |
 | Sun shadow taps per step / denoise | 1 / 5×5 | 2 / 3×3 | 2 / 3×3 |
+| Sun shadow steps past the Distance | 4 | 8 | 16 |
 | Clouds (Automatic) | Sky Map 256², 8 frames, 32 + 3 steps, no erosion | Sky Map 512², 4 frames, 64 + 4 steps | Screen ¼ resolution, 96 + 6 steps |
 
 Low-resolution targets are RGBA16F where the device renders and filters them, else RGBA8 with the
@@ -246,7 +255,8 @@ scaled to 1080p (view-sized targets only). Raw data:
 | Clouds Medium (Sky Map) | 107.5 ms | 43.2% | 4.8% | 74 | 7.4 MB (≤ 16) | over 9× |
 | Clouds High (Screen) | 57.7 ms | 23.2% | 15.0% | 40 | 3.9 MB (≤ 24) | over 1.5× |
 
-Every VRAM budget holds. By this method the marches (volumetric fog at every tier, clouds Medium
+The VRAM column is without the volumetric fog's copy of the scene colour (8.3 MB), which takes Low and
+Medium over their budgets. By this method the marches (volumetric fog at every tier, clouds Medium
 and High) exceed their time budgets. The method weighs per-pixel work against a frame whose cost
 on a CPU rasteriser is mostly elsewhere, and a software 3D-texture fetch costs many times a
 GPU's, so it overstates fragment-bound passes; it does not prove a GPU budget either way. AC10's
@@ -320,9 +330,16 @@ or a main camera. Compare it after a change instead of a screenshot.
 
 ## Limits
 
-- The fog and cloud composites blend in the engine's display space, as transparent surfaces do:
-  exact where the fog is opaque or absent, an approximation in between.
+- The clouds, and the volumetric fog over the sky, blend in the engine's display space, as
+  transparent surfaces do: exact where the fog is opaque or absent, an approximation in between.
 - Sky pixels behind volumetric fog take the marched fog in front of them on top of the sky fill.
-- Transparent surfaces take the analytic fog: no light shafts or volumes on them.
+- Transparent surfaces, particles, outlines and Text Meshes read the volumetric fog at 16 depths (Medium and
+  High). A narrow curtain of light starts up to a metre early on them, and a large one behind it can show faint
+  rings. At Low they take the analytic fog: no shafts, no volumes. Past the volumetric Distance the sun's shadow is in
+  their fog too, up to the shadow distance (Medium and High); volumes and other lights are not, as on opaque surfaces.
+- A transparent Lit surface with so many maps and light features that no texture unit is left keeps the
+  analytic fog, as at Low (the export log says "no volumetric fog slices").
 - Volumetric fog and Screen clouds draw for the main camera only; other cameras get the analytic
   fog, the sky fill and the Sky Map clouds.
+- Past the volumetric Distance the sun's shadows have few steps: many narrow light shafts there look
+  noisier than within it, most at Low. Raise the Distance to cover them.

@@ -28,6 +28,7 @@
 #include "tilemap/import/TiledImporter.h"
 #include "util/FileUtils.h"
 #include "util/ProjectFileWrites.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -549,7 +550,7 @@ namespace jasperengine::editor::tilemapimport {
                 const GridComponent* grid = sceneProject->scene->findComponent<GridComponent>(entity);
                 if (!grid || !grid->linked || grid->importSource.path.empty()) continue;
                 PrefabObjectRef ref;
-                if (project.findPrefabObject(sceneProject->id, entity, ref)) continue;   // an instance follows its prefab
+                if (project.prefabs().findPrefabObject(sceneProject->id, entity, ref)) continue;   // an instance follows its prefab
                 linked.emplace_back(sceneProject->id, entity);
             }
         }

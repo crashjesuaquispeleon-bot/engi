@@ -8,17 +8,28 @@
 #include "Scene.h"
 #include "asset/AssetRefSchema.h"
 #include "asset/AssetTypes.h"
+#include "asset/ModelSubAssets.h"
 #include "asset/TextReferences.h"
+#include "bundle/BundleDefinition.h"
+#include "bundle/LuaPathPatterns.h"
+#include "cook/BuildReport.h"
 #include "media/VideoFormats.h"
 #include "pixelart/BitmapFont.h"
 #include "util/EditorScripts.h"
 #include "util/FileUtils.h"
 #include "util/Util.h"
 
+#include "tiny_obj_loader.h"
 #include "yaml-cpp/yaml.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
+#include <limits>
+#include <map>
+#include <sstream>
+#include <unordered_map>
 
 using namespace jasperengine;
 using namespace jasperengine::editor;
@@ -30,6 +41,12 @@ namespace {
     std::string strippingJoin(const std::string& root, const std::string& path) {
         const fs::path joined = root.empty() ? FileUtils::pathFromUtf8(path) : FileUtils::pathFromUtf8(root) / FileUtils::pathFromUtf8(path);
         return FileUtils::pathToGenericUtf8(joined.lexically_normal());
+    }
+
+    // Lua and C++ sources, and data files: they always ship whole, so a file their text names counts
+    bool isLiteralSource(const AssetDatabase::AssetInfo& info) {
+        return info.type == AssetType::Script || info.type == AssetType::DataAsset || info.type == AssetType::Dialogue ||
+               (info.type == AssetType::Data && FileUtils::pathFromUtf8(info.path).extension() == ".json");
     }
 
 }
@@ -54,6 +71,100 @@ AssetStrippingSettings editor::withBuildGlob(const AssetStrippingSettings& setti
     return changed;
 }
 
+std::vector<std::string> editor::literalPathCandidates(std::string literal, const AssetIndex::Roots& roots) {
+    std::vector<std::string> candidates;
+    if (literal.empty() || literal.size() > 1024 || literal.find_first_of("\n\r\\") != std::string::npos) return candidates;
+    literal = literal.substr(0, literal.find('?'));
+    std::vector<std::string> bases = {roots.assetsDir, std::string(), roots.luaDir};
+    if (literal.rfind("asset://", 0) == 0) {
+        literal = literal.substr(8);
+        bases = {roots.assetsDir};
+    } else if (literal.rfind("lua://", 0) == 0) {
+        literal = literal.substr(6);
+        bases = {roots.luaDir};
+    }
+    if (literal.empty() || literal[0] == '/' || literal.find(':') != std::string::npos || FileUtils::pathFromUtf8(literal).extension().empty()) return candidates;
+    for (const std::string& base : bases) {
+        std::string candidate = strippingJoin(base, literal);
+        if (candidate.rfind("..", 0) != 0) candidates.push_back(std::move(candidate));
+    }
+    return candidates;
+}
+
+std::set<std::string> editor::filesNamedByLiterals(const Project& project) {
+    std::vector<std::pair<std::string, bool>> sources;   // path, whether it is a UI document
+    project.getAssetDatabase().forEachAsset([&](const AssetDatabase::AssetInfo& info) {
+        const bool document = info.type == AssetType::UIDocument;
+        if (document || isLiteralSource(info)) sources.emplace_back(info.path, document);
+    });
+    std::set<std::string> files;
+    const AssetIndex::Roots roots = project.getAssetRoots();
+    const fs::path projectPath = project.getProjectPath();
+    for (const auto& [path, document] : sources) {
+        const fs::path absolute = projectPath / FileUtils::pathFromUtf8(path);
+        const bool lua = absolute.extension() == ".lua";
+        std::string text;
+        if (EditorScripts::isEditorOnlyScript(absolute, projectPath) || !assetio::readFile(absolute, text)) continue;
+        if (document) text = TextReferences::inlineLua(text);
+        for (const std::string& literal : TextReferences::scanStringLiterals(text, lua || document)) {
+            for (const std::string& candidate : literalPathCandidates(literal, roots)) {
+                std::error_code ec;
+                if (!fs::exists(projectPath / FileUtils::pathFromUtf8(candidate), ec)) continue;
+                files.insert(candidate);
+                break;
+            }
+        }
+    }
+    return files;
+}
+
+std::vector<std::string> editor::bitmapFontFiles(const std::string& projectRelative, const std::string& assetsDir) {
+    std::vector<std::string> files;
+    if (!Util::isBitmapFontFile(projectRelative)) return files;
+    const std::string assetsRelative = assetsDir.empty() ? projectRelative : FileUtils::pathToGenericUtf8(FileUtils::pathFromUtf8(projectRelative).lexically_relative(FileUtils::pathFromUtf8(assetsDir)));
+    if (std::shared_ptr<::jasperengine::pixelart::BitmapFont> font = ::jasperengine::pixelart::BitmapFont::load(assetsRelative)) {
+        for (const std::string& dependency : font->getDependencies()) files.push_back(strippingJoin(assetsDir, dependency));
+    }
+    return files;
+}
+
+std::vector<std::string> editor::objTextureFiles(const std::string& projectRelative, const fs::path& projectPath) {
+    std::vector<std::string> files;
+    const fs::path relative = FileUtils::pathFromUtf8(projectRelative);
+    std::string extension = FileUtils::pathToUtf8(relative.extension());
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    ModelContents contents;
+    if (extension != ".obj" || !scanModelFile(projectPath / relative, contents)) return files;
+    const fs::path folder = relative.parent_path();
+    for (const std::string& library : contents.uris) {
+        std::string text;
+        if (!assetio::readFile(projectPath / folder / FileUtils::pathFromUtf8(library), text)) continue;
+        std::istringstream stream(text);
+        std::map<std::string, int> names;
+        std::vector<tinyobj::material_t> materials;
+        std::string warning, error;
+        tinyobj::LoadMtl(&names, &materials, &stream, &warning, &error);
+        for (const tinyobj::material_t& material : materials) {
+            for (std::string texture : {material.diffuse_texname, material.normal_texname, material.emissive_texname, material.ambient_texname}) {
+                // MeshSystem's resolveObjTexture: a path of the author's disk is read by its name beside the model
+                std::replace(texture.begin(), texture.end(), '\\', '/');
+                texture.erase(texture.find_last_not_of(" \t\r") + 1);
+                if (texture.size() >= 2 && std::isalpha(static_cast<unsigned char>(texture[0])) && texture[1] == ':') texture.erase(0, 2);
+                texture.erase(0, std::min(texture.size(), texture.find_first_not_of('/')));
+                for (const std::string& candidate : {texture, texture.substr(texture.find_last_of('/') + 1)}) {
+                    if (candidate.empty()) continue;
+                    const fs::path file = (folder / FileUtils::pathFromUtf8(candidate)).lexically_normal();
+                    std::error_code ec;
+                    if (!fs::is_regular_file(projectPath / file, ec)) continue;
+                    files.push_back(FileUtils::pathToGenericUtf8(file));
+                    break;
+                }
+            }
+        }
+    }
+    return files;
+}
+
 bool editor::AssetStrippingPlan::isStrippable(const std::string& projectRelative, const std::string& assetsDir) {
     const AssetTypeInfo* info = AssetTypes::find(FileUtils::pathFromUtf8(projectRelative), FileUtils::pathFromUtf8(assetsDir));
     if (!info) return VideoFormats::isVideoPath(projectRelative);
@@ -64,7 +175,7 @@ bool editor::AssetStrippingPlan::isStrippable(const std::string& projectRelative
         case AssetType::VertexAnimation: case AssetType::AnimatorController: case AssetType::AvatarMask:
         case AssetType::AnimationMontage: case AssetType::AsepriteSprite: case AssetType::Tileset: case AssetType::SoundEvent:
         case AssetType::TitleArt: case AssetType::VoxelVolume: case AssetType::Mesh: case AssetType::TileRules:
-        case AssetType::VisualEffect:
+        case AssetType::VisualEffect: case AssetType::Video:
             return true;
         default:
             return false;
@@ -72,78 +183,220 @@ bool editor::AssetStrippingPlan::isStrippable(const std::string& projectRelative
 }
 
 std::string editor::AssetStrippingPlan::leftOutReason(const std::string& projectRelative) const {
-    if (const std::string* glob = buildglob::firstMatch(settings.exclude, projectRelative)) return "excluded: " + *glob;
+    if (const std::string* glob = excludedBy(settings, projectRelative)) return "excluded: " + *glob;
+    if (restricted()) return outsideRestriction(projectRelative) ? "not in " + *restriction : "";
     if (!referencedOnly() || kept.count(projectRelative) || !isStrippable(projectRelative, assetsDir)) return "";
     if (buildglob::firstMatch(settings.alwaysInclude, projectRelative)) return "";
     return "unreferenced";
 }
 
-void editor::AssetStrippingPlan::keep(const std::string& projectRelative) {
-    kept.insert(projectRelative);
+const std::string* editor::AssetStrippingPlan::excludedBy(const AssetStrippingSettings& settings, const std::string& projectRelative) {
+    return buildglob::firstMatch(settings.exclude, projectRelative);
 }
 
-editor::AssetStrippingPlan editor::AssetStrippingPlan::make(Project& project) {
+void editor::AssetStrippingPlan::keep(const std::string& projectRelative) {
+    // A linked texture cannot widen a bundle beyond the files in its manifest.
+    if (!restricted()) kept.insert(projectRelative);
+}
+
+editor::AssetStrippingPlan editor::AssetStrippingPlan::forBundles(const AssetStrippingSettings& settings, const std::string& bundles,
+                                                                std::set<std::string> files) {
     AssetStrippingPlan plan;
-    plan.settings = project.getAssetStripping();
-    const AssetIndex::Roots roots = project.getAssetRoots();
-    plan.assetsDir = roots.assetsDir;
-    if (!plan.referencedOnly()) return plan;
+    plan.settings = settings;
+    plan.restriction = bundles;
+    plan.kept = std::move(files);
+    return plan;
+}
 
-    AssetIndex& index = project.getAssetIndex();
-    index.waitUntilReady();
-    const AssetDatabase& database = project.getAssetDatabase();
-    const fs::path projectPath = project.getProjectPath();
+bool editor::AssetStrippingPlan::outsideRestriction(const std::string& projectRelative) const {
+    if (!restriction) return false;
+    if (kept.count(projectRelative)) return false;
+    // a folder (a folder asset, a walk's directory) that holds one of the files
+    const std::string folder = projectRelative + "/";
+    const auto next = kept.lower_bound(folder);
+    return next == kept.end() || next->compare(0, folder.size(), folder) != 0;
+}
 
+std::vector<std::string> editor::AssetStrippingPlan::broadRuntimePathWarnings() const {
+    std::vector<std::string> messages;
+    for (const RuntimePathKept& entry : runtimeKept) {
+        if (!entry.broad) continue;
+        messages.push_back(entry.script + ":" + std::to_string(entry.line) + " builds a path at runtime (" + entry.pattern +
+                           ") too broad to tell what it loads: Referenced Only keeps the " + std::to_string(entry.count) + " asset(s) it may name, " +
+                           BuildReport::formatBytes(entry.bytes) + ". Name the folder in the script (\"/ui/icons/\" .. name) so only it ships, or leave out what "
+                           "the game never loads with Exclude From Build (Project Settings > Player > Build).");
+    }
+    return messages;
+}
+
+struct editor::AssetStrippingPlan::Builder::State {
+    AssetStrippingPlan plan;
+    AssetIndex::Roots roots;
+    AssetIndex* index = nullptr;
+    std::unordered_map<Guid, std::vector<DepEdge>> overlay;
+    const AssetDatabase* database = nullptr;
+    fs::path projectPath;
     std::vector<std::string> queue;
-    auto add = [&](std::string path) {
+    size_t next = 0;
+    // the sources and Always Include matches (gathered by the first step), then the queue
+    bool seeded = false;
+    std::vector<std::string> seeds;
+    size_t nextSeed = 0;
+    std::vector<std::string> shippedLua;   // scripts, and documents with inline Lua
+    size_t nextLua = 0;
+    bool bundlePaths = false;
+    bool finished = false;
+
+    void add(std::string path) {
         const size_t hash = path.find('#');
         if (hash != std::string::npos) path.erase(hash);
         path = strippingJoin(std::string(), path);
         if (path.empty() || path == "." || path == ".." || path.rfind("../", 0) == 0) return;
         if (plan.kept.insert(path).second) queue.push_back(path);
-    };
-    auto exists = [&](const std::string& path) {
+    }
+
+    bool exists(const std::string& path) const {
         std::error_code ec;
         return fs::exists(projectPath / FileUtils::pathFromUtf8(path), ec);
-    };
-    // D3: a literal that names a file keeps it: relative to the assets folder (what the engine's
-    // loaders take), to the project, or to the Lua folder; "asset://" and "lua://" name their root
-    auto addLiteral = [&](std::string literal) {
-        if (literal.empty() || literal.size() > 1024 || literal.find_first_of("\n\r\\") != std::string::npos) return;
-        literal = literal.substr(0, literal.find('?'));
-        std::vector<std::string> bases = {roots.assetsDir, std::string(), roots.luaDir};
-        if (literal.rfind("asset://", 0) == 0) {
-            literal = literal.substr(8);
-            bases = {roots.assetsDir};
-        } else if (literal.rfind("lua://", 0) == 0) {
-            literal = literal.substr(6);
-            bases = {roots.luaDir};
-        }
-        if (literal.empty() || literal[0] == '/' || literal.find(':') != std::string::npos || FileUtils::pathFromUtf8(literal).extension().empty()) return;
-        for (const std::string& base : bases) {
-            const std::string candidate = strippingJoin(base, literal);
-            if (candidate.rfind("..", 0) != 0 && exists(candidate)) {
+    }
+
+    // D3: a literal that names a file keeps it
+    void addLiteral(const std::string& literal) {
+        for (const std::string& candidate : literalPathCandidates(literal, roots)) {
+            if (exists(candidate)) {
                 add(candidate);
                 return;
             }
         }
-    };
-    auto follow = [&](const DepEdge& edge) {
+    }
+
+    void follow(const DepEdge& edge) {
         if (!edge.target.isNull()) {
-            const AssetDatabase::Resolution found = database.resolve(edge.target, edge.targetPath, edge.expected, true);
+            const AssetDatabase::Resolution found = database->resolve(edge.target, edge.targetPath, edge.expected, true);
             if (found.found()) {
                 add(found.path);
                 return;
             }
         }
         if (!edge.targetPath.empty() && exists(edge.targetPath)) add(edge.targetPath);
-    };
+    }
+
+    void followDependencies(const Guid& guid) {
+        const auto loaded = overlay.find(guid);
+        if (loaded != overlay.end()) {
+            for (const DepEdge& edge : loaded->second) follow(edge);
+        } else {
+            for (const DepEdge& edge : index->fileEdgesOf(guid)) follow(edge);
+        }
+    }
+
+    // a path a shipped script builds at runtime ("/ui/icons/" .. name .. ".png") names no asset the
+    // index can follow: every strippable asset it may name ships, a broad pattern's whole prefix
+    // with them (losing an asset a game loads is worse than shipping a few it does not)
+    void keepRuntimePaths() {
+        std::vector<std::pair<std::string, AssetIndex::RuntimePath>> patterns;
+        for (; nextLua < shippedLua.size(); nextLua++) {
+            const std::string& script = shippedLua[nextLua];
+            AssetDatabase::AssetInfo info;
+            if (!database->getInfo(FileUtils::pathFromUtf8(script), info)) continue;
+            for (const AssetIndex::RuntimePath& pattern : index->runtimePathsOf(info.guid)) patterns.emplace_back(script, pattern);
+        }
+        if (patterns.empty()) return;
+        std::vector<RuntimePathKept> found(patterns.size());
+        for (size_t p = 0; p < patterns.size(); p++) {
+            found[p].script = patterns[p].first;
+            found[p].line = patterns[p].second.line;
+            found[p].pattern = patterns[p].second.prefix + "*" + patterns[p].second.suffix;
+            found[p].broad = patterns[p].second.broad;
+        }
+        database->forEachAsset([&](const AssetDatabase::AssetInfo& info) {
+            // (what Exclude From Build leaves out does not ship, so it is not counted)
+            if (!isStrippable(info.path, plan.assetsDir) || buildglob::firstMatch(plan.settings.exclude, info.path)) return;
+            bool matched = false;
+            for (size_t p = 0; p < patterns.size(); p++) {
+                if (!patterns[p].second.matches(info.path)) continue;
+                std::error_code ec;
+                const uintmax_t bytes = fs::file_size(projectPath / FileUtils::pathFromUtf8(info.path), ec);
+                found[p].count++;
+                found[p].bytes += ec ? 0 : static_cast<uint64_t>(bytes);
+                matched = true;
+            }
+            if (matched) add(info.path);
+        });
+        for (RuntimePathKept& kept : found) {
+            if (kept.count > 0 || kept.broad) plan.runtimeKept.push_back(std::move(kept));
+        }
+        std::sort(plan.runtimeKept.begin(), plan.runtimeKept.end(), [](const RuntimePathKept& a, const RuntimePathKept& b) {
+            return a.script != b.script ? a.script < b.script : a.line < b.line;
+        });
+    }
+
+    // one file of the closure: its index edges, the literals of a source, a bitmap font's files
+    void visit(const std::string& path) {
+        AssetDatabase::AssetInfo info;
+        const bool known = database->getInfo(FileUtils::pathFromUtf8(path), info);
+        // a Preset is editor-only (a Preset Manager row names it in project.yaml): what it references
+        // is no root of a build (scene-check-presets-build-content R33)
+        if (known && info.type == AssetType::Preset) return;
+        if (known && AssetIndex::isReferrerType(info.type, path)) {
+            followDependencies(info.guid);
+        }
+        std::string extension = FileUtils::pathToUtf8(FileUtils::pathFromUtf8(path).extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool document = known && info.type == AssetType::UIDocument && extension != ".css";
+        if ((known && info.type == AssetType::Script) || extension == ".json" || document) {
+            std::string text;
+            if (assetio::readFile(projectPath / FileUtils::pathFromUtf8(path), text)) {
+                if (document) {
+                    text = TextReferences::inlineLua(text);
+                    if (!text.empty()) shippedLua.push_back(path);
+                }
+                // Use the exporter's fixed paths for bundled Lua, including a constant
+                // joined to a suffix. The index handles runtime patterns separately.
+                const bool lua = extension == ".lua" || document;
+                if (bundlePaths && lua && text.find("..") != std::string::npos) {
+                    const LuaPathScan scan = scanLuaPaths(text);
+                    for (const LuaPathLiteral& literal : scan.fixed) addLiteral(literal.text);
+                    if (scan.parsed) return;
+                }
+                for (const std::string& literal : TextReferences::scanStringLiterals(text, lua)) addLiteral(literal);
+            }
+        }
+        for (const std::string& file : bitmapFontFiles(path, roots.assetsDir)) add(file);
+        for (const std::string& file : objTextureFiles(path, projectPath)) add(file);
+    }
+};
+
+editor::AssetStrippingPlan::Builder::Builder(Project& project) : state(std::make_unique<State>()) {
+    State& s = *state;
+    s.plan.settings = project.settings().getAssetStripping();
+    s.roots = project.getAssetRoots();
+    s.plan.assetsDir = s.roots.assetsDir;
+    if (!s.plan.referencedOnly()) {
+        s.finished = true;
+        return;
+    }
+    // Play checks the project before any individual cook. Include each bundle's
+    // extra roots in this plan only, without changing the project's settings.
+    for (const BundleEntry& entry : bundles::view(project.getProjectPath())) {
+        if (!entry.readable) continue;
+        s.bundlePaths = true;
+        const auto& extra = entry.definition.extraPaths;
+        s.plan.settings.alwaysInclude.insert(s.plan.settings.alwaysInclude.end(), extra.begin(), extra.end());
+    }
+    s.index = &project.getAssetIndex();
+    s.index->waitUntilReady();
+    // Collecting the overlay walks every loaded scene and prefab. Do it once for this
+    // plan, including when Play spreads its visits across several frames.
+    s.overlay = s.index->overlayEdges();
+    s.database = &project.getAssetDatabase();
+    s.projectPath = project.getProjectPath();
 
     // the build's scenes and what project.yaml names (its scene list and standalone prefabs as
     // edges; the window icon, the audio mixer and every other path as literals)
     for (const SceneProject& scene : project.getScenes()) {
         // a scene opened without being listed is in no build (S98 REQ-28)
-        if (!scene.filepath.empty() && scene.inBuild) add(FileUtils::pathToGenericUtf8(project.normalizeToProjectRelative(projectPath / scene.filepath)));
+        if (!scene.filepath.empty() && scene.inBuild) s.add(FileUtils::pathToGenericUtf8(project.normalizeToProjectRelative(s.projectPath / scene.filepath)));
     }
     // a scene never saved ships as the editor holds it (S98 REQ-4), and the index has no file of it
     for (SceneProject& scene : project.getScenes()) {
@@ -151,57 +404,78 @@ editor::AssetStrippingPlan editor::AssetStrippingPlan::make(Project& project) {
         AssetRefSchema::forEachAssetRef(*scene.scene, [&](AssetRef& ref, const AssetRefSite& site) {
             DepEdge edge;
             edge.target = ref.guid;
-            edge.targetPath = AssetIndex::toProjectRelative(roots, site.base, ref.path);
+            edge.targetPath = AssetIndex::toProjectRelative(s.roots, site.base, ref.path);
             edge.expected = site.expected;
-            follow(edge);
+            edge.kind = site.kind;
+            AssetIndex::followDoubledAssetsDir(*s.database, edge);
+            s.follow(edge);
         });
     }
-    for (const DepEdge& edge : index.dependenciesOf(AssetIndex::projectReferrer(), 1)) follow(edge);
+    s.followDependencies(AssetIndex::projectReferrer());
     try {
         std::function<void(const YAML::Node&)> walk = [&](const YAML::Node& node) {
-            if (node.IsScalar()) addLiteral(node.Scalar());
+            if (node.IsScalar()) s.addLiteral(node.Scalar());
             else if (node.IsSequence()) for (const YAML::Node& item : node) walk(item);
             else if (node.IsMap()) for (const auto& item : node) walk(item.second);
         };
-        walk(YAML::LoadFile(FileUtils::pathToUtf8(projectPath / "project.yaml")));
+        walk(YAML::LoadFile(FileUtils::pathToUtf8(s.projectPath / "project.yaml")));
     } catch (const std::exception&) {
         // an unreadable project.yaml names nothing more
     }
-    // Lua and C++ sources ship whole, so what they name counts (and data files, which ship)
-    std::vector<std::string> seeds;
-    database.forEachAsset([&](const AssetDatabase::AssetInfo& info) {
-        const bool source = info.type == AssetType::Script ||
-                            (info.type == AssetType::Data && FileUtils::pathFromUtf8(info.path).extension() == ".json");
-        if (source || buildglob::firstMatch(plan.settings.alwaysInclude, info.path)) seeds.push_back(info.path);
-    });
-    for (const std::string& path : seeds) {
-        const fs::path absolute = projectPath / FileUtils::pathFromUtf8(path);
-        if (FileUtils::pathFromUtf8(path).extension() == ".lua" && EditorScripts::isEditorOnlyScript(absolute, projectPath)) continue;
-        add(path);
-    }
+}
 
-    for (size_t i = 0; i < queue.size(); i++) {
-        const std::string path = queue[i];
-        AssetDatabase::AssetInfo info;
-        const bool known = database.getInfo(FileUtils::pathFromUtf8(path), info);
-        if (known && AssetIndex::isReferrerType(info.type, path)) {
-            for (const DepEdge& edge : index.dependenciesOf(info.guid, 1)) follow(edge);
+editor::AssetStrippingPlan::Builder::~Builder() = default;
+
+bool editor::AssetStrippingPlan::Builder::step(double budgetMs) {
+    State& s = *state;
+    if (s.finished) return true;
+    const auto start = std::chrono::steady_clock::now();
+    auto over = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() >= budgetMs; };
+    // Lua and C++ sources ship whole, so what they name counts (and data files, Data Assets and
+    // Dialogues, which ship: a script may load one by a path no text spells out)
+    if (!s.seeded) {
+        s.database->forEachAsset([&](const AssetDatabase::AssetInfo& info) {
+            if (isLiteralSource(info) || buildglob::firstMatch(s.plan.settings.alwaysInclude, info.path)) s.seeds.push_back(info.path);
+        });
+        s.seeded = true;
+        if (over()) return false;
+    }
+    while (s.nextSeed < s.seeds.size()) {
+        const std::string& path = s.seeds[s.nextSeed++];
+        const fs::path absolute = s.projectPath / FileUtils::pathFromUtf8(path);
+        if (FileUtils::pathFromUtf8(path).extension() == ".lua") {
+            if (EditorScripts::isEditorOnlyScript(absolute, s.projectPath)) continue;
+            s.shippedLua.push_back(path);
         }
-        std::string extension = FileUtils::pathToUtf8(FileUtils::pathFromUtf8(path).extension());
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if ((known && info.type == AssetType::Script) || extension == ".json") {
-            std::string text;
-            if (assetio::readFile(projectPath / FileUtils::pathFromUtf8(path), text)) {
-                for (const std::string& literal : TextReferences::scanStringLiterals(text, extension == ".lua")) addLiteral(literal);
-            }
+        s.add(path);
+        if (over()) return false;
+    }
+    // (a document the queue reaches may bring runtime paths of its own)
+    while (s.nextLua < s.shippedLua.size() || s.next < s.queue.size()) {
+        if (s.nextLua < s.shippedLua.size()) {
+            s.keepRuntimePaths();
+            if (over()) return false;
         }
-        // a bitmap font's sheets and TrueType file are not in the index
-        if (Util::isBitmapFontFile(path)) {
-            const std::string assetsRelative = roots.assetsDir.empty() ? path : FileUtils::pathToGenericUtf8(FileUtils::pathFromUtf8(path).lexically_relative(FileUtils::pathFromUtf8(roots.assetsDir)));
-            if (std::shared_ptr<::jasperengine::pixelart::BitmapFont> font = ::jasperengine::pixelart::BitmapFont::load(assetsRelative)) {
-                for (const std::string& dependency : font->getDependencies()) add(strippingJoin(roots.assetsDir, dependency));
-            }
+        while (s.next < s.queue.size()) {
+            const std::string path = s.queue[s.next++];
+            s.visit(path);
+            if (over() && s.next < s.queue.size()) return false;
         }
     }
-    return plan;
+    s.finished = true;
+    return true;
+}
+
+bool editor::AssetStrippingPlan::Builder::done() const {
+    return state->finished;
+}
+
+editor::AssetStrippingPlan editor::AssetStrippingPlan::Builder::take() {
+    return std::move(state->plan);
+}
+
+editor::AssetStrippingPlan editor::AssetStrippingPlan::make(Project& project) {
+    Builder builder(project);
+    builder.step(std::numeric_limits<double>::infinity());
+    return builder.take();
 }

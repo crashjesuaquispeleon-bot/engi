@@ -7,6 +7,7 @@
 #include "EntityHandle.h"
 #include "component/AnimatorComponent.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,8 @@ namespace jasperengine{
         float speed = 1.0f;             // the state's speed times its speed parameter
         bool mirror = false;            // the state's Mirror (humanoid playback)
         bool footIK = false;            // the state's Foot IK (humanoid playback)
+        int variation = -1;             // the state's Variations: the clip in play (0-based), -1 when none
+        std::string variationClip;      // its path
     };
 
     // Unity's Animator (docs/animator.md, docs/specs/S21-animation.md D16): parameters, states,
@@ -57,8 +60,9 @@ namespace jasperengine{
         // a Bool, or a Trigger: true while it is set and no transition has taken it yet
         bool getBool(const std::string& name) const;
         // a trigger stays set until a transition that tests it is taken (Unity's rule), however
-        // late; with maxAge, one no transition took within maxAge seconds of the Animator's time
-        // is reset then (maxAge <= 0: no limit)
+        // late; with maxAge > 0, one no transition took within maxAge seconds of the Animator's
+        // time is reset then; maxAge 0: the next update's transitions take it or it is reset at that
+        // update's end (owner decision 2026-12-08, #556: 0 was no limit); maxAge < 0: no limit
         void setTrigger(const std::string& name);
         void setTrigger(const std::string& name, float maxAge);
         void resetTrigger(const std::string& name);
@@ -89,6 +93,8 @@ namespace jasperengine{
         int getLayerCount() const;
         std::string getLayerName(int layer) const;
         int getLayerIndex(const std::string& name) const;
+        // restarts the generator of the states' Variations: the same seed replays the same picks
+        void setRandomSeed(double seed);
         // before the controller loaded, the weight waits for it (by layer index); a layer the
         // controller does not have is warned once
         void setLayerWeight(int layer, float weight);
@@ -147,15 +153,18 @@ namespace jasperengine{
         void setLookAt(const Vector3& position);
         void setLookAt(const Vector3& position, float weight);
 
-        // the evaluated pose of a bone, world space; zero / identity when the bone is unknown
-        // (warned once) or nothing was evaluated yet. A bone is a humanoid slot name (snake_case:
+        // the evaluated pose of a bone, world space (Unity's GetBoneTransform). Empty (nil in Lua)
+        // until the rig is bound (while the model loads), and for a bone the rig does not
+        // have: that one is warned once with the nearest names the rig has (owner decision
+        // 2026-12-08, #587: it gave zero / identity). hasBone answers false, without a warning, in
+        // every case these are empty for. A bone is a humanoid slot name (snake_case:
         // hips, spine, chest, upper_chest, neck, head, left_shoulder, left_upper_arm,
         // left_lower_arm, left_hand, left_upper_leg, left_lower_leg, left_foot, left_toes and
         // their right_ twins), a path relative to the Animator's GameObject
         // ("Armature/Hips/Spine"), or the name of one bone when no other bone of the rig has it
         // ("mixamorig:RightHand")
-        Vector3 getBonePosition(const std::string& bone) const;
-        Quaternion getBoneRotation(const std::string& bone) const;
+        std::optional<Vector3> getBonePosition(const std::string& bone) const;
+        std::optional<Quaternion> getBoneRotation(const std::string& bone) const;
         bool hasBone(const std::string& bone) const;
 
         void setSpeed(float speed);
@@ -184,7 +193,7 @@ namespace jasperengine{
     private:
         anim::AnimatorInstance* runtime() const;
         void unknown(const std::string& what, const std::string& name) const;
-        // an unknown bone, warned once with the names a bone can have
+        // an unknown bone, warned once with the nearest names the rig has
         void unknownBone(const std::string& bone) const;
         // a layer index of the bound controller; else the layer (`name`, or the index) is warned
         // as an unknown one

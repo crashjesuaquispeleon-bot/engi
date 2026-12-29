@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -51,6 +52,12 @@ namespace jasperengine::editor {
             // false (Material Creation Mode None): no material and no texture is made or looked for,
             // every primitive draws with the default material
             bool createMaterials = true;
+            // Collapse Single Root (spec S94 F51, Unity's Preserve Hierarchy off): the FBX root is not
+            // written, the file's top nodes are the scene's roots, and a single one is marked as
+            // the model's own GameObject (MeshSystem::GLTF_COLLAPSED_ROOT_KEY)
+            bool collapseSingleRoot = false;
+            // The hash of a file's contents, asked for each texture file before it is read
+            std::function<std::string(const std::filesystem::path& path)> hashFile;
         };
 
         // The custom vertex attribute that numbers the corners that share a smoothed normal
@@ -63,12 +70,15 @@ namespace jasperengine::editor {
         // The .glb contents, with extras in its asset info; empty on failure
         std::vector<unsigned char> write(const tinygltf::Value& extras);
 
-        // Texture files the .glb was made from. Linked ones are referenced by a URI relative to the FBX.
-        const std::set<std::filesystem::path>& getDependencies() const;
+        // Texture files the .glb was made from, with their hash (Options::hashFile) from before they were
+        // read. Linked ones are referenced by a URI relative to the FBX.
+        const std::map<std::filesystem::path, std::string>& getDependencies() const;
         bool isLinked(const std::filesystem::path& path) const;
         // Every texture file the FBX names and where it was found
         std::vector<TextureLookup> getTextureLookups() const;
         const std::vector<std::string>& getWarnings() const;
+        // What the Console tells without a warning: why Collapse Single Root kept a level
+        const std::vector<std::string>& getNotes() const;
 
         // Prefers a copy inside the assets, then one found by name near the FBX; empty when there is none
         static std::filesystem::path findTextureFile(const TextureRef& texture, const std::filesystem::path& fbxPath,
@@ -94,9 +104,14 @@ namespace jasperengine::editor {
         bool createMaterials = true;
         std::vector<std::string> warnings;
         std::set<std::string> warned;
+        std::vector<std::string> notes;
+        // Collapse Single Root: the FBX root is left out (every node index after it moves down one),
+        // and the one top node that is the model's GameObject (null when none is)
+        bool dropRoot = false;
+        const ufbx_node* collapsedNode = nullptr;
 
         tinygltf::Model model;
-        std::set<std::filesystem::path> dependencies;
+        std::map<std::filesystem::path, std::string> dependencies;
         std::set<std::filesystem::path> linkedFiles;
         std::map<uint32_t, TextureLookup> textureLookups;
 
@@ -111,6 +126,8 @@ namespace jasperengine::editor {
         std::map<uint32_t, std::shared_ptr<Pixels>> pixelCache;
 
         void warn(const std::string& message);
+        // Call it before reading the file
+        void addDependency(const std::filesystem::path& path);
 
         int addBufferView(const void* data, size_t size, int target);
         int addAccessor(int view, int componentType, size_t count, int type);
@@ -134,6 +151,11 @@ namespace jasperengine::editor {
         // The baked take's first key of every animated node, written over its node values
         void applyRestPose(const ufbx_baked_anim* baked);
         int meshFor(const ufbx_node* node);
+        // decides dropRoot and collapsedNode before the skins are built
+        void planRoot();
+        // the glTF index of a node (dropRoot: the FBX root has none, -1)
+        int nodeIndex(const ufbx_node* node) const;
+        int nodeIndex(uint32_t typedId) const;
         void buildNodes();
         void buildAnimations();
 

@@ -119,8 +119,11 @@ local r = layer.usedRect
 print(layer.cellCount, grid.cellSize, grid.layout)
 ```
 
-Edits in one frame rebuild each touched chunk once. A Tilemap Collider 2D collides with the new cells
-from the next physics step, also when the cells change between frames. Edits in Play are not saved.
+Edits in one frame redraw each touched chunk once. A Tilemap Collider 2D has the new cells as soon as
+`setCell` returns: the next 2D query (`Physics2D.raycast`, an overlap or a cast, a Character Controller
+2D's move), in the same callback or a later one, and the next physics step see them. The edits made
+before that query or step rebuild each touched chunk once, so set many cells first and query after.
+Edits in Play are not saved.
 
 ## Values
 
@@ -391,9 +394,11 @@ world:removeFocus(player)
 
 ## Checking
 
-**Check Level** on the Inspector of a Level, a Level World or a Grid looks for what usually breaks a
-level and lists each finding in the Console as PASS, WARN or FAIL with its fix; click a line to
-select the GameObject it names, or frame the cells it lists in the Scene view:
+**Check Level** on the Inspector of a Level, a Level World or a Grid opens the Scene Check window
+(Window > General > Scene Check, [editor/scene-check.md](editor/scene-check.md)) on that GameObject:
+it lists each finding as WARN or FAIL with its fix, fixes the ones it can (one undo step), and a
+double-click selects the GameObject a finding names, or frames the cells it lists in the Scene view.
+It looks for what usually breaks a level:
 
 - a script property marked `required` left unset, or a reference to a GameObject that is gone
   (FAIL), or into another scene (WARN);

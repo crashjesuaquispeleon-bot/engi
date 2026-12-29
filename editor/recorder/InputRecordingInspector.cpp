@@ -10,10 +10,13 @@
 #include "external/IconsFontAwesome6.h"
 #include "recorder/CaptureScreenshotsDialog.h"
 #include "util/FileUtils.h"
+#include "util/Responsive.h"
+#include "util/TextFit.h"
 #include "window/CodeEditor.h"
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -29,9 +32,11 @@ namespace {
     void inspectorRow(const char* label, const std::string& value) {
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(label);
+        textfit::text(label);
         ImGui::TableNextColumn();
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(value.c_str());
+        ImGui::PopTextWrapPos();
     }
 
     FileSummary readSummary(const fs::path& path) {
@@ -73,7 +78,7 @@ bool InputRecordingInspector::draw(const std::vector<fs::path>& selection) {
 
     ImGui::TextUnformatted(ICON_FA_CIRCLE_DOT " Input Recording");
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", FileUtils::pathToUtf8(file.filename()).c_str());
+    responsive::pathText(FileUtils::pathToUtf8(file.filename()).c_str(), 0.0f, true);
     ImGui::Separator();
     if (!summary) {
         ImGui::TextDisabled("Reading...");
@@ -85,7 +90,7 @@ bool InputRecordingInspector::draw(const std::vector<fs::path>& selection) {
         ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION " %s", s.error.c_str());
         ImGui::PopTextWrapPos();
     } else if (ImGui::BeginTable("##InputRecordingSummary", 2, ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, Theme::dpi(120.0f));
+        ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, std::min(Theme::dpi(120.0f), ImGui::GetContentRegionAvail().x * 0.45f));
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
         inspectorRow("Kind", s.kind == "recording" ? "Recording" : "Script");
         if (!s.start.empty()) inspectorRow("Start", s.start == "play" ? "Play's start" : "Mid-game (from InputRecording.start)");
@@ -97,6 +102,12 @@ bool InputRecordingInspector::draw(const std::vector<fs::path>& selection) {
         inspectorRow("Events", std::to_string(s.events));
         for (const auto& [type, count] : s.eventsByType) inspectorRow(("    " + type).c_str(), std::to_string(count));
         inspectorRow("Checkpoints", std::to_string(s.checkpoints) + (s.probes ? " (" + std::to_string(s.probes) + " probes)" : std::string()));
+        // the moments InputRecording.marker named while recording: Run To goes there
+        if (s.markerCount > 0) {
+            inspectorRow("Markers", std::to_string(s.markerCount));
+            for (const input::Marker& m : s.markers) inspectorRow(("    " + m.name).c_str(), "frame " + std::to_string(m.frame));
+            if (s.markerCount > s.markers.size()) inspectorRow("    ...", std::to_string(s.markerCount - s.markers.size()) + " more");
+        }
         if (!s.platform.empty()) inspectorRow("Platform", s.platform);
         if (s.hasSeed) inspectorRow("Seed", std::to_string(s.seed));
         inspectorRow("Truncated", s.truncated ? "Yes (the recording reached its size cap)" : "No");
@@ -104,16 +115,18 @@ bool InputRecordingInspector::draw(const std::vector<fs::path>& selection) {
     }
     ImGui::Spacing();
     const bool playing = project->getPlaySessionSceneId() != NULL_PROJECT_SCENE;
+    responsive::Flow row;
+    row.nextButton(ICON_FA_PLAY " Replay");
     ImGui::BeginDisabled(!s.ok || playing);
     if (ImGui::Button(ICON_FA_PLAY " Replay##InputRecordingReplay")) {
         std::string error;
         message = RecordInput::get().replayFile(relative, error) ? std::string() : error;
     }
     if (playing && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("A replay starts its own session: stop Play first");
-    ImGui::SameLine();
+    row.nextButton("Capture Screenshots...");
     if (ImGui::Button("Capture Screenshots...##InputRecordingCapture")) CaptureScreenshotsDialog::get().open(relative);
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    row.nextButton("Open As Text");
     if (ImGui::Button("Open As Text##InputRecordingText")) {
         if (CodeEditor* editor = Backend::getApp().getCodeEditor()) editor->openFile(FileUtils::pathToUtf8(file));
     }
@@ -122,7 +135,7 @@ bool InputRecordingInspector::draw(const std::vector<fs::path>& selection) {
         ImGui::TextColored(Theme::Colors::WarningText, "%s", message.c_str());
         ImGui::PopTextWrapPos();
     }
-    ImGui::TextDisabled("Read-only: edit the file as text.");
+    textfit::wrappedDisabled("Read-only: edit the file as text.");
     return true;
 }
 

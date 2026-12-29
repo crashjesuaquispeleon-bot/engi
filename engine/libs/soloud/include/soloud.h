@@ -307,6 +307,15 @@ namespace SoLoud
 		unsigned int getVoiceCount();
 		// Check if the handle is still valid, or if the sound has stopped.
 		bool isValidVoiceHandle(handle aVoiceHandle);
+		// JasperEngine local patch: effect tails. After a natural end the voice's filters go on for
+		// aSeconds on silence (its echo, its reverb) under a new handle, and the old one is no longer
+		// valid; 0, the default, ends it as upstream does. Set again during the tail, it lasts that
+		// long from where the tail started.
+		void setVoiceTail(handle aVoiceHandle, float aSeconds);
+		// The handle of the tail that aEndedHandle's voice plays now, 0 when none
+		handle getVoiceTail(handle aEndedHandle);
+		// The voices playing a tail
+		unsigned int getTailVoiceCount();
 		// Get current relative play speed.
 		float getRelativePlaySpeed(handle aVoiceHandle);
 		// Get current post-clip scaler value.
@@ -463,6 +472,10 @@ namespace SoLoud
 		void calcActiveVoices_internal();
 		// Map resample buffers to active voices
 		void mapResampleBuffers_internal();
+		// JasperEngine local patch: the voices this mix does not read keep their time
+		void advanceHeldVoices_internal(unsigned int aSamples);
+		// JasperEngine local patch: a voice with a tail that ended goes on under a new handle
+		void startTail_internal(unsigned int aVoice);
 		// Perform mixing for a specific bus
 		void mixBus_internal(float *aBuffer, unsigned int aSamplesToRead, unsigned int aBufferSize, float *aScratch, unsigned int aBus, float aSamplerate, unsigned int aChannels, unsigned int aResampler);
 		// Find a free voice, stopping the oldest if no free voice is found.
@@ -596,6 +609,30 @@ namespace SoLoud
 		// Active voices list needs to be recalculated
 		bool mActiveVoiceDirty;
 	};
+
+	// JasperEngine patch: one capture device beside the playback one, through the same miniaudio
+	// (src/backend/miniaudio/soloud_miniaudio.cpp; the engine's Microphone, engine/core/audio). Mono
+	// float frames reach the callback on miniaudio's capture thread. Without WITH_MINIAUDIO every
+	// call answers CAPTURE_NOT_IMPLEMENTED.
+	enum CAPTURE_RESULT
+	{
+		CAPTURE_OK = 0,
+		CAPTURE_DENIED = 1,          // the OS refused the device (a privacy setting, no permission)
+		CAPTURE_NO_DEVICE = 2,       // no capture device, or none of that name
+		CAPTURE_FAILED = 3,
+		CAPTURE_NOT_IMPLEMENTED = 4
+	};
+	typedef void (*captureCallback)(void *aUserData, const float *aFrames, unsigned int aFrameCount);
+	// each capture device's name, the default one first (aIsDefault 1)
+	int miniaudio_capture_devices(void (*aEach)(void *aUserData, const char *aName, int aIsDefault), void *aUserData);
+	// opens aDevice (NULL or "": the default) at aSamplerate (0: the device's) as one channel and
+	// starts it; the rate it runs at in aOpenedSamplerate. One device at a time: an open one is closed.
+	int miniaudio_capture_open(const char *aDevice, unsigned int aSamplerate, captureCallback aCallback, void *aUserData,
+	                           unsigned int *aOpenedSamplerate);
+	// 1 once the open device stopped by itself (unplugged, taken by the OS, an interruption)
+	int miniaudio_capture_lost();
+	// stops and closes it: no callback runs after this returns
+	void miniaudio_capture_close();
 };
 
 #endif

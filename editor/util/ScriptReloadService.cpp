@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ScriptReloadService.h"
+#include "profiler/LoadTiming.h"
 
 #include "AppSettings.h"
 #include "Generator.h"
@@ -19,6 +20,9 @@
 #include "util/Util.h"
 #include "util/EditorScripts.h"
 #include "util/SourceLocation.h"
+#include "lua.hpp"
+#include "project/ProjectSettings.h"
+#include "project/ProjectScripts.h"
 
 #include <algorithm>
 #include <cmath>
@@ -106,7 +110,7 @@ bool ScriptReloadService::isCppScriptFile(const fs::path& path) const {
     const std::string text = FileUtils::pathToUtf8(path);
     if (!Util::isSourceFile(text) && !Util::isHeaderFile(text)) return false;
     const fs::path normal = path.lexically_normal();
-    for (const fs::path& dir : project->getScriptDirs()) {
+    for (const fs::path& dir : project->settings().getScriptDirs()) {
         const fs::path root = (dir.is_absolute() ? dir : project->getProjectPath() / dir).lexically_normal();
         const fs::path rel = normal.lexically_relative(root);
         if (!rel.empty() && *rel.begin() != ".." && !rel.is_absolute()) return true;
@@ -183,7 +187,7 @@ void ScriptReloadService::requestReload(const std::vector<fs::path>& paths, bool
                 }
             }
         }
-        if (cpp && project->hasCppPlayLibrary()) pendingCpp[project->getProjectPath()] = {now, now};
+        if (cpp && project->scripts().hasCppPlayLibrary()) pendingCpp[project->getProjectPath()] = {now, now};
     }
     for (const fs::path& raw : targets) {
         const fs::path path = raw.lexically_normal();
@@ -339,12 +343,21 @@ void ScriptReloadService::applyLua(Checked& checked){
         }
     }
 
+    // Shared Script Modules: the module an unloaded scene's instances made is kept for the scenes
+    // loaded later in this Play, so it takes the new code too
+    const fs::path luaRelative = checked.path.lexically_relative(project->getLuaPath().lexically_normal());
+    const bool inLuaDir = !luaRelative.empty() && *luaRelative.begin() != "..";
+    if (instances.empty() && inLuaDir && LuaBinding::pushSharedScriptModule(L, FileUtils::pathToGenericUtf8(luaRelative))) {
+        lua_pop(L, 1);
+        chunkPath = FileUtils::pathToGenericUtf8(luaRelative);
+    }
+
     bool keptOld = false;
     std::vector<std::string> warnings;
     // the chunks whose old callbacks this reload stopped: one chunk is retired once, or the
     // second reload would stop what the first one's new code made
     std::set<std::string> retired;
-    if (!instances.empty()) {
+    if (!chunkPath.empty()) {
         lua_reload::Report report = lua_reload::reloadScript(L, chunkPath, checked.code, instances, checked.properties);
         if (report.keptOld) {
             keptOld = true;
@@ -363,12 +376,14 @@ void ScriptReloadService::applyLua(Checked& checked){
 
     // a require()d module of the same file: patched in place
     std::vector<std::string> modules;
-    const fs::path luaRelative = checked.path.lexically_relative(project->getLuaPath().lexically_normal());
-    if (!keptOld && !luaRelative.empty() && *luaRelative.begin() != "..") {
+    if (!keptOld && inLuaDir) {
         const std::string luaRel = FileUtils::pathToGenericUtf8(luaRelative);
         for (const std::string& name : moduleNames(luaRel)) {
             if (!lua_reload::isModuleLoaded(L, name)) continue;
             const bool retire = retired.insert(lua_reload::chunkName(luaRel)).second;
+            // Shared Script Modules: every name holds the one module, which the script's reload or
+            // the first name's already patched (running the file again would run its top level twice)
+            if (!retire && LuaBinding::sharedScriptModules()) continue;
             lua_reload::Report report = lua_reload::reloadModule(L, name, luaRel, checked.code, retire);
             if (report.keptOld) {
                 keptOld = true;
@@ -390,7 +405,7 @@ void ScriptReloadService::applyLua(Checked& checked){
     // instance that is gone would run the old code); the swap above kept its own
     if (!keptOld) {
         for (const std::string& kept : LuaBinding::scriptChunkPaths()) {
-            if (!instances.empty() && kept == chunkPath) continue;
+            if (!chunkPath.empty() && kept == chunkPath) continue;
             if (project->resolveLuaPath(FileUtils::pathFromUtf8(kept)).lexically_normal() == checked.path) LuaBinding::invalidateScriptChunk(kept);
         }
     }
@@ -452,7 +467,7 @@ bool ScriptReloadService::rebuildCpp(std::string& message){
             message = "a scene is playing: turn on Preferences > Scripting > Reload C++ Scripts During Play, or stop Play";
             return false;
         }
-        if (!project->hasCppPlayLibrary()) {
+        if (!project->scripts().hasCppPlayLibrary()) {
             message = "this Play loaded no C++ scripts";
             return false;
         }
@@ -483,7 +498,7 @@ bool ScriptReloadService::rebuildCpp(std::string& message){
 
 void ScriptReloadService::cancelCppBuild(){
     if (editBuild) editBuild->cancelBuild();
-    if (project && cppBuildRunning) project->cancelCppReload();
+    if (project && cppBuildRunning) project->scripts().cancelCppReload();
     pendingCpp.clear();
 }
 
@@ -493,6 +508,8 @@ bool ScriptReloadService::isCppBuilding() const {
 
 void ScriptReloadService::update(){
     if (!project) return;
+    // a script reloaded in Play reads its files again: a hot reload, never a late load
+    const loadtiming::ContextScope reload;
     if (editBuild && !editBuild->isBuildInProgress()) editBuild.reset();
     if (!project->isAnyScenePlaying()) {
         if (!pendingLua.empty() || !pendingCpp.empty() || luaCheck) playEnded();
@@ -543,7 +560,7 @@ void ScriptReloadService::update(){
             for (const auto& [path, pending] : pendingCpp) changed.push_back(path);
             pendingCpp.clear();
             std::string error;
-            if (project->startCppReload(changed, firstSeen, error)) {
+            if (project->scripts().startCppReload(changed, firstSeen, error)) {
                 cppBuildRunning = true;
             } else if (!error.empty()) {
                 Record record;
@@ -557,7 +574,7 @@ void ScriptReloadService::update(){
             }
         }
     }
-    if (cppBuildRunning) project->updateCppReload();
+    if (cppBuildRunning) project->scripts().updateCppReload();
 }
 
 }

@@ -7,6 +7,8 @@
 
 #include "Project.h"
 #include "command/CommandHandle.h"
+#include "project/ProjectSettingsTypes.h"
+#include "project/ProjectSettings.h"
 
 namespace VersionControlMetadataTest_cpp {
 
@@ -21,6 +23,13 @@ namespace {
         const std::string out = box.gitOk(repo, {"check-attr", attribute, "--", path});
         const size_t colon = out.rfind(": ");
         return colon == std::string::npos ? std::string() : out.substr(colon + 2, out.find('\n', colon) - colon - 2);
+    }
+
+    // git check-ignore: 0 ignored, 1 not; anything else fails the test
+    bool gitIgnores(const VcsSandbox& box, const fs::path& repo, const std::string& path) {
+        const ProcessResult result = box.run(box.git, repo, {"check-ignore", "-q", "--", path});
+        EXPECT_TRUE(result.exitCode == 0 || result.exitCode == 1) << "git check-ignore " << path << ": " << result.message();
+        return result.exitCode == 0;
     }
 
     void release(Project& project) {
@@ -38,7 +47,7 @@ TEST(VersionControlMetadata, NewProjectGetsLfsAndLockable) {
         project.setSkipProjectLock(true);
         std::string error;
         ASSERT_TRUE(project.createProjectAt(dir, "NewGame", &error)) << error;
-        EXPECT_TRUE(project.getVcsProjectSettings().lfs);
+        EXPECT_TRUE(project.settings().getVcsProjectSettings().lfs);
         ASSERT_TRUE(project.saveProject());
         release(project);
     }
@@ -58,39 +67,12 @@ TEST(VersionControlMetadata, NewProjectGetsLfsAndLockable) {
     EXPECT_EQ(attributeOf(box, dir, "art/hero.png.meta", "filter"), "unspecified");
     EXPECT_EQ(attributeOf(box, dir, "Main.scene", "merge"), "jasperengine-scene");
     EXPECT_EQ(attributeOf(box, dir, "Main.scene", "lockable"), "unspecified");
-}
 
-// T5 AC39: the tree data is a binary asset, tracked and lockable as a map is
-TEST(VersionControlMetadata, ListsTreeFiles) {
-    VcsSandbox box;
-    const fs::path dir = box.path("Trees");
-    {
-        Project project;
-        project.setSkipProjectLock(true);
-        std::string error;
-        ASSERT_TRUE(project.createProjectAt(dir, "Trees", &error)) << error;
-        ASSERT_TRUE(project.saveProject());
-        release(project);
-    }
-    EXPECT_NE(readFile(dir / ".gitattributes").find("*.jetrees"), std::string::npos);
-    box.gitOk(dir, {"init", "-q"});
+    // T5 AC39: the tree data is a binary asset, tracked and lockable as a map is
+    EXPECT_NE(attributes.find("*.jetrees"), std::string::npos);
     EXPECT_EQ(attributeOf(box, dir, "terrain/island.jetrees", "filter"), "lfs");
-}
-
-// T4 R50, AC32: a Terrain World's tiles are binaries, tracked and lockable; its manifest stays text
-TEST(VersionControlMetadata, ListsTerrainWorldTiles) {
-    VcsSandbox box;
-    const fs::path dir = box.path("Worlds");
-    {
-        Project project;
-        project.setSkipProjectLock(true);
-        std::string error;
-        ASSERT_TRUE(project.createProjectAt(dir, "Worlds", &error)) << error;
-        ASSERT_TRUE(project.saveProject());
-        release(project);
-    }
-    EXPECT_NE(readFile(dir / ".gitattributes").find("*.jtile"), std::string::npos);
-    box.gitOk(dir, {"init", "-q"});
+    // T4 R50, AC32: a Terrain World's tiles are binaries, tracked and lockable; its manifest stays text
+    EXPECT_NE(attributes.find("*.jtile"), std::string::npos);
     EXPECT_EQ(attributeOf(box, dir, "Island.terrainworld/tiles/0_0.jtile", "filter"), "lfs");
     EXPECT_NE(attributeOf(box, dir, "Island.terrainworld/manifest.yaml", "filter"), "lfs");
 }
@@ -105,7 +87,7 @@ TEST(VersionControlMetadata, ExistingProjectKeepsBinariesOutOfLfs) {
         Project project;
         project.setSkipProjectLock(true);
         ASSERT_TRUE(project.loadProject(dir, false));
-        EXPECT_FALSE(project.getVcsProjectSettings().lfs);
+        EXPECT_FALSE(project.settings().getVcsProjectSettings().lfs);
         ASSERT_TRUE(project.saveProject());
         release(project);
     }
@@ -124,9 +106,9 @@ TEST(VersionControlMetadata, ExistingProjectKeepsBinariesOutOfLfs) {
         Project project;
         project.setSkipProjectLock(true);
         ASSERT_TRUE(project.loadProject(dir, false));
-        VcsProjectSettings settings = project.getVcsProjectSettings();
+        VcsProjectSettings settings = project.settings().getVcsProjectSettings();
         settings.lockScenes = true;
-        project.setVcsProjectSettings(settings);
+        project.settings().setVcsProjectSettings(settings);
         release(project);
     }
     EXPECT_NE(readFile(dir / ".gitattributes").find("merge=jasperengine-scene lockable"), std::string::npos);
@@ -142,9 +124,9 @@ TEST(VersionControlMetadata, UserAuthoredFileIsUntouched) {
         Project project;
         project.setSkipProjectLock(true);
         ASSERT_TRUE(project.loadProject(dir, false));
-        VcsProjectSettings settings = project.getVcsProjectSettings();
+        VcsProjectSettings settings = project.settings().getVcsProjectSettings();
         settings.lfs = true;
-        project.setVcsProjectSettings(settings);
+        project.settings().setVcsProjectSettings(settings);
         ASSERT_TRUE(project.saveProject());
         release(project);
     }
@@ -179,9 +161,9 @@ TEST(VersionControlMetadata, UserLinesSurviveRefreshes) {
         project.setSkipProjectLock(true);
         ASSERT_TRUE(project.loadProject(dir, false));
         ASSERT_TRUE(project.saveProject());
-        VcsProjectSettings settings = project.getVcsProjectSettings();
+        VcsProjectSettings settings = project.settings().getVcsProjectSettings();
         settings.lfs = false;
-        project.setVcsProjectSettings(settings);
+        project.settings().setVcsProjectSettings(settings);
         ASSERT_TRUE(project.saveProject());
         release(project);
     }
@@ -200,6 +182,34 @@ TEST(VersionControlMetadata, UserLinesSurviveRefreshes) {
     EXPECT_EQ(attributeOf(box, dir, "docs/a.md", "linguist-documentation"), "set");
 }
 
+// #974: the root's game data and recordings are ignored; a game test's Data snapshot is committed
+// whole (what the game wrote, whatever its name), a deeper Recordings or UserSettings.xml is the user's
+TEST(VersionControlMetadata, IgnoresRootDataButNotTestSnapshots) {
+    VcsSandbox box;
+    const fs::path dir = box.path("Snapshots");
+    {
+        Project project;
+        project.setSkipProjectLock(true);
+        std::string error;
+        ASSERT_TRUE(project.createProjectAt(dir, "Snapshots", &error)) << error;
+        ASSERT_TRUE(project.saveProject());
+        release(project);
+    }
+    box.gitOk(dir, {"init", "-q"});
+    const char* const ignored[] = {"UserSettings.xml", "Recordings/take.mp4", "build/game.bin", "editor.log", "art/x.orig",
+                                   "Tests/Data/snap/.DS_Store", "Tests/Data/snap/save.je-tmp", "Tests/build/out.bin"};
+    const char* const tracked[] = {"Tests/Data/snap/UserSettings.xml", "Tests/Data/snap/x.log", "Tests/Data/snap/build/y.bin",
+                                   "Tests/Data/snap/sub/z.orig", "GameTests/Data/snap/UserSettings.xml", "art/Recordings/voice.wav",
+                                   "art/UserSettings.xml"};
+    for (const char* path : ignored) writeFile(dir / path, "x\n");
+    for (const char* path : tracked) writeFile(dir / path, "x\n");
+    for (const char* path : ignored) EXPECT_TRUE(gitIgnores(box, dir, path)) << path << "\n" << readFile(dir / ".gitignore");
+    for (const char* path : tracked) EXPECT_FALSE(gitIgnores(box, dir, path)) << path << "\n" << readFile(dir / ".gitignore");
+    // what git add takes agrees (a re-included file below an excluded folder would not be listed)
+    const std::string untracked = box.gitOk(dir, {"status", "--porcelain", "-uall"});
+    for (const char* path : tracked) EXPECT_NE(untracked.find(path), std::string::npos) << path << "\n" << untracked;
+}
+
 // A file an older editor wrote (the marker, no end marker): its own lines are kept once, the
 // lines any editor generated are not (another LFS variant's, an earlier template's)
 TEST(VersionControlMetadata, OlderEditorsFileKeepsOnlyTheUsersLines) {
@@ -214,7 +224,7 @@ TEST(VersionControlMetadata, OlderEditorsFileKeepsOnlyTheUsersLines) {
         Project project;
         project.setSkipProjectLock(true);
         ASSERT_TRUE(project.loadProject(dir, false));
-        EXPECT_FALSE(project.getVcsProjectSettings().lfs);
+        EXPECT_FALSE(project.settings().getVcsProjectSettings().lfs);
         ASSERT_TRUE(project.saveProject());
         release(project);
     }

@@ -9,9 +9,9 @@ The headless Project tests (editor/tests/project/SceneIntegrityTest.cpp) own the
 over another scene, scenes outside the project, project.yaml entries, id clashes at load.
 """
 
-import asyncio
 import re
 
+import ui_input
 from harness import REPO, Editor
 
 EDITOR = {"create": True}
@@ -22,12 +22,12 @@ async def dialog(ed: Editor):
     return (await ed.call("editor_status")).get("dialog")
 
 
-async def wait_dialog(ed: Editor, title: str, seconds: float = 20.0):
-    for _ in range(int(seconds / 0.25)):
+async def wait_dialog(ed: Editor, title: str):
+    for _ in range(80):
         d = await dialog(ed)
         if d and d.get("title") == title:
             return d
-        await asyncio.sleep(0.25)
+        await ui_input.frames(ed)
     return None
 
 
@@ -73,7 +73,7 @@ async def test_copied_scene_gets_its_own_id_and_name(ed: Editor):
 
 
 async def test_child_scenes_are_edited_on_open_scenes(ed: Editor):
-    parent = (await ed.call("create_scene", name="Closed", type="3D", path="scenes/Closed"))["scene"]["id"]
+    parent = (await ed.call("create_scene", name="Closed", type="3D", path="scenes/Closed", in_build=True))["scene"]["id"]
     child = (await ed.call("create_scene", name="Part", type="3D", path="scenes/Part"))["scene"]["id"]
     await ed.call("close_scene", scene=parent)
     before = (ed.project / "scenes" / "Closed.scene").read_text()
@@ -229,7 +229,7 @@ async def test_save_all_asks_for_untitled_scenes(ed: Editor):
     for _ in range(80):
         if (ed.project / "scenes" / "Untouched.scene").exists():
             break
-        await asyncio.sleep(0.25)
+        await ui_input.frames(ed)
     ed.check((ed.project / "scenes" / "Untouched.scene").exists(), "saved where the dialog said")
     # the other untitled scenes earlier tests left ask next, then a project in the temporary folder
     # asks where the project goes: Cancel ends the chain
@@ -243,7 +243,7 @@ async def test_save_all_asks_for_untitled_scenes(ed: Editor):
                 break
             continue
         await ed.call("respond_dialog", choice="cancel")
-        await asyncio.sleep(0.25)
+        await ui_input.frames(ed)
     ed.check_eq(await dialog(ed), None, "no dialog left open")
 
 
@@ -256,7 +256,8 @@ ENTITY_DROP_TARGETS = {
     "editor/window/CodeEditor.cpp": 1,
     "editor/window/HierarchyWindow.cpp": 2,
     "editor/window/InspectorParticles.cpp": 1,
-    "editor/window/InspectorWindow.cpp": 3,
+    "editor/window/InspectorWindow.cpp": 1,
+    "editor/window/InspectorWindowPropertyRow.cpp": 2,
     "editor/window/PoseAnimationWindow.cpp": 1,
     "editor/window/ProjectWindow.cpp": 1,
     # S95 REQ-20: a GameObject element of a script list or a Data Asset field (referenceDropProblem)

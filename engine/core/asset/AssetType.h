@@ -61,10 +61,15 @@ namespace jasperengine {
         LightBake = 42,             // a scene's baked .lightbake (docs/specs/S105-baked-dynamic-lighting.md R84; its GUID in its .meta)
         TileRules = 43,             // a .tilerules Tile Rules asset (docs/specs/S106-level-design.md R10; its GUID in its .meta)
         MapSource = 44,             // an .ldtk / .tmj / .tmx map an import reads (S106 R143; its GUID and import settings in its .meta)
-        VisualEffect = 45           // a .vfx Visual Effect (docs/specs/VFX-visual-effects.md R104; its GUID in its JSON)
+        VisualEffect = 45,          // a .vfx Visual Effect (docs/specs/VFX-visual-effects.md R104; its GUID in its JSON)
+        Preset = 46,                // a .preset of one component's values, editor-only (scene-check-presets-build-content R6; its GUID in its .meta)
+        PostProcessingProfile = 47, // a .postprofile Post-processing Profile (docs/specs/scene-rendering-controls.md R2; its GUID in its .meta)
+        Video = 48,                 // a video file (.mp4, .webm, ...; its GUID in its .meta)
+        PhysicsMaterial = 49,       // a .physicsmaterial (its GUID in its .meta)
+        ShakePreset = 50            // a .shake Shake Preset (its GUID in its .meta)
     };
     // the highest value present (a sibling's reserved value below it may still be missing)
-    inline constexpr uint8_t kLastAssetType = static_cast<uint8_t>(AssetType::VisualEffect);
+    inline constexpr uint8_t kLastAssetType = static_cast<uint8_t>(AssetType::ShakePreset);
 
     // The lowercase names used by Lua (AssetRef.type), MCP and the editor ("texture", "model", ...)
     inline const char* assetTypeName(AssetType type) {
@@ -114,6 +119,11 @@ namespace jasperengine {
             case AssetType::TileRules: return "tile_rules";
             case AssetType::MapSource: return "map_source";
             case AssetType::VisualEffect: return "visual_effect";
+            case AssetType::Preset: return "preset";
+            case AssetType::PostProcessingProfile: return "post_processing_profile";
+            case AssetType::Video: return "video";
+            case AssetType::PhysicsMaterial: return "physics_material";
+            case AssetType::ShakePreset: return "shake";
             case AssetType::Unknown: break;
         }
         return "unknown";

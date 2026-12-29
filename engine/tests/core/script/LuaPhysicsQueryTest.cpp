@@ -97,7 +97,12 @@ TEST(LuaPhysicsQuery, NonAllocFillsAndClears){
         Physics.overlapSphereNonAlloc(scene, center, 20, t, -1, nil, colliders)
         collectgarbage("collect")
         collectgarbage("stop")
-        local before = collectgarbage("count")
+        -- (warmed up where the measured calls run, after the collect: kGarbagePrelude's reason)
+        local before
+        for i = 1, 2 do
+            Physics.overlapSphereNonAlloc(scene, center, 20, t, -1, nil, colliders)
+        end
+        before = collectgarbage("count")
         for i = 1, 1000 do
             Physics.overlapSphereNonAlloc(scene, center, 20, t, -1, nil, colliders)
         end
@@ -143,13 +148,22 @@ TEST(LuaPhysicsQuery, RaycastXYZFillsAResultWithoutGarbage){
         assert(not ok and tostring(err):find("result"), tostring(err))
         ok, err = pcall(Physics.raycastXYZ, scene, -5, 0, Vector3(), 1, 0, 0, 10, hit)
         assert(not ok and tostring(err):find("originZ"), tostring(err))
+        -- refused after the ignore list holds an entity: the caller's vector goes before the raise,
+        -- which longjmps over its destructor (Lua is built as C; LeakSanitizer saw its buffer)
+        ok, err = pcall(Physics.raycastXYZ, scene, -5, 0, 0, 1, 0, 0, 10, hit, -1, {ignore = {BODY, "not an entity"}})
+        assert(not ok and tostring(err):find("ignore%[2%]"), tostring(err))
+        ok, err = pcall(Physics.raycastXYZ, scene, -5, 0, 0, 1, 0, 0, 10, hit, -1, {ignore = {BODY}, maxHits = 0})
+        assert(not ok and tostring(err):find("maxHits"), tostring(err))
 
         local function garbage(f)
             collectgarbage("collect")
             collectgarbage("stop")
-            -- after the collect: a full collection shrinks the call stack, which the first nested call regrows
-            f()
-            local before = collectgarbage("count")
+            -- after the collect: a full collection shrinks the Lua stack and the call infos, which the
+            -- first nested call regrows; the warm-up calls run where the measured ones do (inside the
+            -- loop, `before` already on the stack: LuaAllocationTest.cpp, kGarbagePrelude)
+            local before
+            for i = 1, 2 do f() end
+            before = collectgarbage("count")
             for i = 1, 1000 do f() end
             local after = collectgarbage("count")
             collectgarbage("restart")
@@ -257,9 +271,12 @@ TEST(LuaPhysicsQuery, NonAlloc2DFillsAndClears){
         local function garbage(f)
             collectgarbage("collect")
             collectgarbage("stop")
-            -- after the collect: a full collection shrinks the call stack, which the first nested call regrows
-            f()
-            local before = collectgarbage("count")
+            -- after the collect: a full collection shrinks the Lua stack and the call infos, which the
+            -- first nested call regrows; the warm-up calls run where the measured ones do (inside the
+            -- loop, `before` already on the stack: LuaAllocationTest.cpp, kGarbagePrelude)
+            local before
+            for i = 1, 2 do f() end
+            before = collectgarbage("count")
             for i = 1, 1000 do f() end
             local after = collectgarbage("count")
             collectgarbage("restart")

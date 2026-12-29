@@ -19,6 +19,8 @@
 #include "util/ScriptPropertyCache.h"
 #include "util/Util.h"
 #include "window/CodeEditor.h"
+#include "project/ProjectScripts.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <set>
@@ -54,7 +56,7 @@ void reload::reloadCodeEditorBuffers(Context& ctx, const std::vector<fs::path>& 
     for (const std::string& path : conflicts) {
         ctx.result.problems.push_back({{"path", path}, {"message",
             "Changed on disk while the code editor has unsaved edits of it: the editor shows a Files Changed prompt. "
-            "Resolve with code_editor (action reload = take the disk version, save = keep the buffer)."}});
+            "Resolve with code_editor (action reload = take the disk version, save = keep the buffer: refused once, then saved)."}});
     }
 }
 
@@ -100,13 +102,13 @@ void reload::reloadScripts(Context& ctx, const std::vector<fs::path>& filesIn, b
 
                 bool relevant = all;
                 for (const ScriptEntry& entry : component->scripts) {
-                    if (changed.count(project->scriptPropertyFile(entry)) || changed.count(project->scriptSourceFile(entry))) relevant = true;
+                    if (changed.count(project->scripts().scriptPropertyFile(entry)) || changed.count(project->scripts().scriptSourceFile(entry))) relevant = true;
                 }
                 if (!relevant) continue;
 
                 std::vector<ScriptEntry> scripts = component->scripts;
                 for (const ScriptEntry& entry : scripts) {
-                    const fs::path file = project->scriptPropertyFile(entry);
+                    const fs::path file = project->scripts().scriptPropertyFile(entry);
                     std::error_code ec;
                     if (file.empty()) continue;
                     if (!fs::exists(file, ec)) {
@@ -129,7 +131,7 @@ void reload::reloadScripts(Context& ctx, const std::vector<fs::path>& filesIn, b
 
                 std::vector<std::vector<std::string>> before;
                 for (const ScriptEntry& entry : scripts) before.push_back(propertyNames(entry));
-                if (project->updateScriptProperties(sceneProject, entity, scripts, "", "", &cache, false)) {
+                if (project->scripts().updateScriptProperties(sceneProject, entity, scripts, "", "", &cache, false)) {
                     // a script edited on disk is not an edit of the scene (as at its load): the
                     // lists are written with its next save, Play does not save it for them
                     const bool wasModified = sceneProject->isModified;
@@ -155,7 +157,7 @@ void reload::reloadScripts(Context& ctx, const std::vector<fs::path>& filesIn, b
             }
         }
         // the prefab assets too: an instance made from one after this has the current fields
-        project->updatePrefabAssetScriptProperties(&cache);
+        project->prefabs().updatePrefabAssetScriptProperties(&cache);
         for (const fs::path& path : changed) ctx.service.recordDone("script", path, 0.0);
     }
 

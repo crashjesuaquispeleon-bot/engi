@@ -153,6 +153,23 @@ void Image::setTexture(Framebuffer* framebuffer){
     markChanged<UIComponent>();
 }
 
+void Image::setTexture(const Texture& texture){
+    UIComponent& ui = getComponent<UIComponent>();
+
+    ui.texture = texture;
+    // as Mesh::setTexture: a written texture keeps its identity; the UI fixes the alpha border of
+    // any other file it shows (another pool entry)
+    if (ui.texture.getAlphaBorder() == TextureAlphaBorder::AUTO && texture.hasWritablePixels())
+        ui.texture.setAlphaBorder(texture.isAlphaBorderFixed() ? TextureAlphaBorder::FIX : TextureAlphaBorder::KEEP);
+
+    ui.needUpdateTexture = true;
+    markChanged<UIComponent>();
+}
+
+Texture Image::getTexture() const{
+    return getComponent<UIComponent>().texture;
+}
+
 void Image::setTextureScaleFactor(float textureScaleFactor){
     ImageComponent& img = getComponent<ImageComponent>();
     
@@ -167,6 +184,46 @@ float Image::getTextureScaleFactor() const{
     ImageComponent& img = getComponent<ImageComponent>();
     
     return img.textureScaleFactor;
+}
+
+void Image::setPixelsPerUnitMultiplier(float multiplier){
+    ImageComponent& img = getComponent<ImageComponent>();
+    // NaN and values below 0.01 take 0.01, as the Inspector's range does
+    const float value = multiplier >= 0.01f ? multiplier : 0.01f;
+
+    if (img.pixelsPerUnitMultiplier != value){
+        img.pixelsPerUnitMultiplier = value;
+        img.needUpdatePatches = true;
+        markChanged<ImageComponent>();
+    }
+}
+
+float Image::getPixelsPerUnitMultiplier() const{
+    return getComponent<ImageComponent>().pixelsPerUnitMultiplier;
+}
+
+void Image::setChildrenInsideMargins(bool inside){
+    ImageComponent& img = getComponent<ImageComponent>();
+    if (img.childrenInsideMargins != inside){
+        img.childrenInsideMargins = inside;
+        markChanged<ImageComponent>();
+    }
+}
+
+bool Image::isChildrenInsideMargins() const{
+    return getComponent<ImageComponent>().childrenInsideMargins;
+}
+
+void Image::setClipChildren(bool clip){
+    ImageComponent& img = getComponent<ImageComponent>();
+    if (img.clipChildren != clip){
+        img.clipChildren = clip;
+        markChanged<ImageComponent>();
+    }
+}
+
+bool Image::isClipChildren() const{
+    return getComponent<ImageComponent>().clipChildren;
 }
 
 void Image::setColor(Vector4 color){

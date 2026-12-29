@@ -69,8 +69,9 @@ Engine.targetFrameRate = vsyncOn and 60 or -1
 | Lua | Kind | Meaning |
 |---|---|---|
 | `Screen.orientation` | rw `ScreenOrientation` | get: how the interface is shown (never `AutoRotation`); set: a fixed orientation, or `ScreenOrientation.AutoRotation` |
-| `Screen.autorotateToPortrait`, `autorotateToPortraitUpsideDown`, `autorotateToLandscapeLeft`, `autorotateToLandscapeRight` | rw bool | where auto-rotation may turn; the last one cannot be turned off (warning) |
+| `Screen.autorotateToPortrait`, `autorotateToPortraitUpsideDown`, `autorotateToLandscapeLeft`, `autorotateToLandscapeRight` | rw bool | where auto-rotation may turn; with `Screen.orientation`, applied once at the frame's end, so the order of the assignments does not matter; all four off keeps the last set (a warning; the getters read it again after that frame) |
 | `Input.deviceOrientation` | ro `DeviceOrientation` | how the device is held (FaceUp/FaceDown on iOS; `Unknown` on desktops, flat Android devices) |
+| `Input.acceleration`, `Input.compensateSensors` | ro `Vector3`, rw bool | the accelerometer in g, turned with the orientation while `compensateSensors` (default true); the first read reads `(0, 0, 0)` (`jasper://docs/input`, "Accelerometer") |
 | `Engine.onOrientationChanged` | event `(orientation)` | after the canvas changed (`onCanvasChanged` first), once per real change |
 
 `LandscapeLeft` is the device turned counter-clockwise from portrait (its home button or
@@ -120,7 +121,9 @@ Screen.orientation = ScreenOrientation.AutoRotation
 | script method `onApplicationFocus(focused)` / `onApplicationPause(paused)` | Unity's messages, called on every script of active GameObjects that defines them (Lua, and C++ `ScriptBase` overrides) |
 
 Order, on every platform: leaving, `onFocus(false)` then `onPause`; coming back, `onResume` then
-`onFocus(true)`. Pause and resume are idempotent (no second event, no second audio pause). A game
+`onFocus(true)`; a focus gained while paused (Android: the notification shade going away after a tap
+on another app's notification) resumes nothing and comes after `onResume`. Pause and resume are
+idempotent (no second event, no second audio pause). A game
 covered by a dialog keeps rendering on Android (as Unity); desktops never pause (they keep running
 in the background) but report focus. Web: hiding the tab pauses, `focus`/`blur` of the window is
 focus; CrazyGames ads and a lost WebGL context pause too (resumed once none of them holds).
@@ -195,7 +198,7 @@ function Music:onVisibilityChanged(visible) self.sound.volume = visible and 1 or
 | `Screen.dpi`, `Screen.refreshRate` | `Screen.dpi`, `Screen.currentResolution.refreshRateRatio` | 0 = unknown dpi. iOS dpi is an approximation (163 / 132 points per inch); the web measures the refresh rate over its first frames |
 
 Device information is read once and cached; `getInternetReachability` is asked every time (cheap,
-but not for every frame). The pixel size stays `System.getScreenWidth()/getScreenHeight()`.
+but not for every frame). The pixel size is `Screen.width` / `Screen.height` (as `System.getScreenWidth()/getScreenHeight()`).
 
 ## Agents (MCP)
 

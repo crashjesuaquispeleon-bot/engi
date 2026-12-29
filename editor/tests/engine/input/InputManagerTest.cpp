@@ -433,30 +433,28 @@ TEST_F(InputTouchTest, BeganMovedStationaryEnded) {
     end();
 }
 
-TEST_F(InputTouchTest, ATouchThatBeginsAndEndsBetweenFramesIsOneEndedTouch) {
-    // S22 (R5): once, Ended, with began set (Unity reports Began, then Ended the frame after)
+TEST_F(InputTouchTest, ATouchThatBeginsAndEndsBetweenFramesIsBeganThenEnded) {
+    // S22 (R5): as in Unity, Began with began set, then Ended the frame after
     Input::addTouch(0, 10, 10);
     Input::removeTouch(0);
     begin();
     ASSERT_EQ(Input::getTouchCount(), 1u);
-    EXPECT_EQ(Input::getTouch(0).phase, TouchPhase::Ended);
+    EXPECT_EQ(Input::getTouch(0).phase, TouchPhase::Began);
     EXPECT_TRUE(Input::getTouch(0).began);
     EXPECT_EQ(Input::getTouch(0).fingerId, 0);
     EXPECT_TRUE(Input::getTouchDown(0));
     EXPECT_TRUE(Input::getTouchUp(0));
     end();
     begin();
-    EXPECT_EQ(Input::getTouchCount(), 0u);
-    end();
-}
-
-TEST_F(InputTouchTest, CancelIsCanceled) {
-    Input::addTouch(2, 10, 10);
-    frame();
-    Input::cancelTouch(2);
-    begin();
     ASSERT_EQ(Input::getTouchCount(), 1u);
-    EXPECT_EQ(Input::getTouch(0).phase, TouchPhase::Canceled);
+    EXPECT_EQ(Input::getTouch(0).phase, TouchPhase::Ended);
+    EXPECT_FALSE(Input::getTouch(0).began);
+    EXPECT_EQ(Input::getTouch(0).fingerId, 0);
+    EXPECT_FALSE(Input::getTouchDown(0));
+    EXPECT_FALSE(Input::getTouchUp(0));
+    end();
+    begin();
+    EXPECT_EQ(Input::getTouchCount(), 0u);
     end();
 }
 

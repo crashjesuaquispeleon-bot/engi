@@ -24,15 +24,18 @@
 
 #include "imgui.h"
 
+#include <cfloat>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace jasperengine::editor {
     class Project;
+    struct ChangedOnDiskTestAccess;
     class CommandCatalog;
 }
 
@@ -81,8 +84,11 @@ namespace jasperengine::editor::tilemap {
         void clearCoverage();
 
     private:
+        friend struct editor::ChangedOnDiskTestAccess;
         Project* project;
         bool windowOpen = false;
+        int sheetZoom = 2;                // of the tile picker's sheet, times the UI scale
+        bool showRulePane = false;        // a rule was double-clicked, or coverage asked for, when one pane shows at a time
         bool focusRequested = false;
         bool focused = false;
 
@@ -94,6 +100,7 @@ namespace jasperengine::editor::tilemap {
         uint64_t documentGeneration = 0;             // moves on with every change of `document`
         bool loaded = false;
         std::string loadError;
+        std::optional<std::string> unreadableText;  // the file's bytes when they do not parse: nothing is loaded then
         double lastDiskCheck = -1.0;
         uint64_t poolRevision = 0;
         std::string notice;
@@ -184,6 +191,7 @@ namespace jasperengine::editor::tilemap {
 
         void reload();
         void pollDisk();
+        void setUnreadable(std::string text, const std::vector<TilesetProblem>& parseProblems);
         void setDocument(TileRulesData data, std::string text);
         void applyPending();
         // the newest document: an edit's result not shown yet, else the one shown
@@ -232,7 +240,8 @@ namespace jasperengine::editor::tilemap {
         void drawTerrainModal();
         void drawRemapModal();
         // re-renders `image` from `data` when `key` changed; draws it scaled to `maxWidth`
-        void drawPreviewImage(PreviewImage& image, const TileRulesData& data, int layer, int value, int outer, const std::string& key, float maxWidth);
+        void drawPreviewImage(PreviewImage& image, const TileRulesData& data, int layer, int value, int outer, const std::string& key, float maxWidth,
+                              float maxHeight = FLT_MAX);
         void uploadPreview(PreviewImage& image, const PixelImage& pixels);
     };
 

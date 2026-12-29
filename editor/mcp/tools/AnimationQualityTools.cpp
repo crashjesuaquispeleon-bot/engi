@@ -15,6 +15,7 @@
 // (animation/ClipReport); record_seconds watches a playing Animator through makeSnapshot
 // (animation/AnimatorDebug) on the main thread, a frame at a time.
 #include "AnimationClipTools.h"
+#include "AnimatorTools.h"
 #include "McpTools.h"
 
 #include "W4Shared.h"
@@ -51,9 +52,11 @@
 #include "subsystem/AnimatorSystem.h"
 #include "util/FileUtils.h"
 #include "util/ProjectChecks.h"
+#include "asset/AssetTypes.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -813,6 +816,8 @@ constexpr double LAYER_TWIST_LIMIT_DEG = 5.0;
 constexpr size_t LAYER_BLEND_TIMES = 5;
 // the latest time layer_blend samples (what layer_blend.times accepts)
 constexpr float LAYER_BLEND_MAX_TIME = 600.0f;
+// how long layer_blend waits for the Animator to bind (its models and clips loading)
+constexpr int LAYER_BLEND_BIND_WAIT_MS = 60000;
 
 double degrees(double radians) {
     return radians * 180.0 / 3.14159265358979323846;
@@ -859,6 +864,12 @@ struct LayerBlendCall {
     Vector3 chestForward = Vector3(0, 0, 1);    // its local axis that is the rig's forward at rest
     double limitDeg = LAYER_TWIST_LIMIT_DEG;
     bool meshSpace = false;
+    bool loading = false;               // the evaluation failed only because the Animator is not bound yet
+    std::chrono::steady_clock::time_point loadingSince;     // a sample waiting for the Animator to bind again
+    uint64_t binds = 0;                 // the bind the bones and states were resolved on (prepare)
+    bool rebound = false;               // the Animator bound again since: its rig indices are another rig's
+    std::vector<std::string> askedNames;    // as the call gave them (a rebind resolves them again)
+    std::vector<float> askedTimes;
     std::string baseFull, stateFull;    // the states played, full paths
     size_t done = 0;
     Json samples = Json::array();
@@ -901,10 +912,23 @@ bool evaluateLayerBlend(LayerBlendCall& call, float time, bool prepare, LayerBle
         PreviewOwner::release(token);
         return ok;
     };
-    if (!system->preview(call.entity, 0.0f, &error)) return done(false);
-    anim::AnimatorInstance* instance = scene->getComponent<AnimatorComponent>(call.entity).runtime.get();
+    anim::AnimatorInstance* instance = nullptr;
+    if (!system->preview(call.entity, 0.0f, &error)) {
+        // (a bound Animator too, while its model reloads)
+        call.loading = animator_tools::bindPending(scene->getComponent<AnimatorComponent>(call.entity).runtime.get());
+        return done(false);
+    }
+    instance = scene->getComponent<AnimatorComponent>(call.entity).runtime.get();
     if (!instance || !instance->bound || !instance->controller) {
         error = "the Animator is not bound yet (models or clips loading)";
+        call.loading = true;
+        return done(false);
+    }
+    if (prepare) {
+        call.binds = instance->binds;
+    } else if (instance->binds != call.binds) {
+        error = "the Animator bound again (its model or clips reloaded)";
+        call.rebound = true;
         return done(false);
     }
     const anim::CompiledController& controller = *instance->controller;
@@ -1066,13 +1090,56 @@ void layerBlendTick(const LayerBlendCallPtr& state) {
         state->job->markCancelled("Cancelled; check_animation writes nothing.");
         return;
     }
-    const float time = state->times[state->done];
+    // the model or its clips reloaded under the check (changed on disk after it started): it waits for
+    // the Animator to bind again, as the start does, and samples again from the first time, so every
+    // sample of the result comes from one bind (the bones are resolved on its new rig)
+    auto again = [&state]() {
+        state->ctx->app().requestRedraw();
+        getEditorHost().enqueueMainThreadTask([state]() { layerBlendTick(state); });
+    };
     LayerBlendPose pose;
     std::string error;
-    if (!evaluateLayerBlend(*state, time, false, &pose, error)) {
+    bool sampled = false;
+    state->loading = false;
+    if (state->rebound) {
+        state->bones.clear();
+        state->boundary.clear();
+        state->names = state->askedNames;
+        state->times = state->askedTimes;
+        state->chest = -1;
+        state->samples = Json::array();
+        state->done = 0;
+        state->maxAngle = 0.0;
+        state->worstBone.clear();
+        state->worstTime = 0.0f;
+        state->facing.reset();
+        if (evaluateLayerBlend(*state, 0.0f, true, nullptr, error)) {
+            state->rebound = false;
+            state->loadingSince = {};
+            again();
+            return;
+        }
+    } else if (evaluateLayerBlend(*state, state->times[state->done], false, &pose, error)) {
+        sampled = true;
+        state->loadingSince = {};
+    } else if (state->rebound) {
+        again();
+        return;
+    }
+    if (!sampled) {
+        const auto now = std::chrono::steady_clock::now();
+        if (state->loading) {
+            state->rebound = true;
+            if (state->loadingSince == std::chrono::steady_clock::time_point{}) state->loadingSince = now;
+            if (now - state->loadingSince < std::chrono::milliseconds(LAYER_BLEND_BIND_WAIT_MS)) {
+                again();
+                return;
+            }
+        }
         state->job->fail("layer_blend: " + error + ".");
         return;
     }
+    const float time = state->times[state->done];
     Json bones = Json::object();
     double worst = -1.0;
     std::string worstBone;
@@ -1110,6 +1177,19 @@ void layerBlendTick(const LayerBlendCallPtr& state) {
     state->job->setProgress((double)state->done / (double)state->times.size(), "sampling");
     state->ctx->app().requestRedraw();
     getEditorHost().enqueueMainThreadTask([state]() { layerBlendTick(state); });
+}
+
+void startLayerBlend(const CallPtr& call, const LayerBlendCallPtr& state) {
+    state->cancel = std::make_shared<std::atomic<bool>>(false);
+    state->job = call->ctx().jobs().create("check_animation", "Check Animation");
+    auto cancel = state->cancel;
+    state->job->setCancelHandler([cancel]() { cancel->store(true); });
+    state->job->setProgress(0.0, "sampling");
+    const bool wait = !call->args().contains("wait") || call->args()["wait"].get<bool>();
+    const double timeout = call->args().contains("timeout_seconds") ? call->args()["timeout_seconds"].get<double>() : 120.0;
+    layerBlendTick(state);
+    call->detach();
+    replyWhenJobDone(call, state->job, wait, timeout, jobReply);
 }
 
 void checkLayerBlend(const CallPtr& call, SceneProject* sceneProject, Entity entity, const Json& given, double limitDeg) {
@@ -1158,21 +1238,32 @@ void checkLayerBlend(const CallPtr& call, SceneProject* sceneProject, Entity ent
     if (given.contains("bones")) {
         for (const Json& b : given["bones"]) state->names.push_back(b.get<std::string>());
     }
+    state->askedNames = state->names;
+    state->askedTimes = state->times;
     std::string error;
-    if (!evaluateLayerBlend(*state, 0.0f, true, nullptr, error)) {
+    if (evaluateLayerBlend(*state, 0.0f, true, nullptr, error)) {
+        startLayerBlend(call, state);
+        return;
+    }
+    if (!state->loading) {
         call->fail("layer_blend: " + error + ".");
         return;
     }
-    state->cancel = std::make_shared<std::atomic<bool>>(false);
-    state->job = call->ctx().jobs().create("check_animation", "Check Animation");
-    auto cancel = state->cancel;
-    state->job->setCancelHandler([cancel]() { cancel->store(true); });
-    state->job->setProgress(0.0, "sampling");
-    const bool wait = !call->args().contains("wait") || call->args()["wait"].get<bool>();
-    const double timeout = call->args().contains("timeout_seconds") ? call->args()["timeout_seconds"].get<double>() : 120.0;
-    layerBlendTick(state);
-    call->detach();
-    replyWhenJobDone(call, state->job, wait, timeout, jobReply);
+    // a model just placed, added or changed on disk: the Animator binds once its models and clips load
+    auto failed = std::make_shared<std::string>(error);
+    auto prepared = std::make_shared<bool>(false);
+    call->waitUntil([state, failed, prepared]() {
+        failed->clear();
+        state->loading = false;
+        *prepared = evaluateLayerBlend(*state, 0.0f, true, nullptr, *failed);
+        return *prepared || !state->loading;
+    }, LAYER_BLEND_BIND_WAIT_MS, [call, state, failed, prepared](bool) {
+        if (!*prepared) {
+            call->fail("layer_blend: " + *failed + ".");
+            return;
+        }
+        startLayerBlend(call, state);
+    });
 }
 
 ToolResult jobReply(const McpJob& finished) {

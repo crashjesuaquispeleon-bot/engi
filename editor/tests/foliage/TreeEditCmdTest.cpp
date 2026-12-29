@@ -6,30 +6,31 @@
 
 #include "Project.h"
 #include "Scene.h"
+#include "asset/EditedAssetFiles.h"
 #include "command/CommandHandle.h"
 #include "command/CommandHistory.h"
 #include "command/type/TreeEditCmd.h"
-#include "EditorHost.h"
+#include "support/QueuedEditorHost.h"
 #include "foliage/FoliageOpRunner.h"
+#include "foliage/TreeDataFile.h"
 #include "component/TerrainComponent.h"
 #include "object/Terrain.h"
 #include "subsystem/FoliageSystem.h"
 #include "AppSettings.h"
 #include "Engine.h"
 #include "support/EditorTestSupport.h"
+#include "jobs/JobSystem.h"
+#include "jobs/Primitives.h"
 #include "terrain/FoliageOps.h"
 #include "terrain/FoliageTypes.h"
 #include "terrain/TreeStore.h"
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <cstring>
-#include <functional>
-#include <mutex>
-#include <thread>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include "support/PosixCompat.h"
 #include <memory>
 #include <vector>
@@ -188,68 +189,218 @@ TEST(TreeEditCmdTests, ConvertHostIsOneUndoStep) {
     EXPECT_EQ(scene.store->size(), after);
 }
 
+namespace {
+
+    Op treeEditPlaceOneTree() {
+        Op op;
+        op.type = OpType::Registered;
+        op.registeredName = "place_trees";
+        op.params.kind = OpParam::Kind::Object;
+        OpParam prototype;
+        prototype.kind = OpParam::Kind::Number;
+        OpParam point;
+        point.kind = OpParam::Kind::List;
+        point.items.resize(2);
+        for (OpParam& coordinate : point.items) coordinate.kind = OpParam::Kind::Number;
+        OpParam points;
+        points.kind = OpParam::Kind::List;
+        points.items.push_back(point);
+        op.params.fields.emplace_back("prototype", prototype);
+        op.params.fields.emplace_back("points", points);
+        return op;
+    }
+
+    FoliageOpRunner::Request treeEditRequest(const TreeScene& scene, std::vector<Op> ops) {
+        FoliageOpRunner::Request request;
+        request.sceneId = scene.sceneId;
+        request.terrain = scene.entity;
+        request.ops = std::move(ops);
+        request.undoName = "Paint Trees";
+        return request;
+    }
+
+    // An op that holds the work until the test has cancelled, then ends without failing, as a
+    // detail-layer scatter that sees the stop does: the list goes on and its result stays ok
+    bool treeEditGateEntered = false;
+    jobs::Event treeEditGateReleased;
+
+    void treeEditGateApply(OpContext&, const Op&, OpEntry&) {
+        getEditorHost().enqueueMainThreadTask([]() { treeEditGateEntered = true; });
+        treeEditGateReleased.wait();
+    }
+
+}
+
 // An edit_terrain or Mass Place job lands through the editor's main-thread queue, which runs every loop
 // and wakes an idle editor; nothing here draws a frame or calls FoliageOpRunner::updateAll itself
 TEST(TreeEditCmdTests, OpRunnerLandsThroughTheMainThreadQueue) {
     TreeScene scene;
     registerFoliageOps();
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
 
-    struct QueueHost : EditorHost {
-        std::mutex mutex;
-        std::vector<std::function<void()>> tasks;
-        void enqueueMainThreadTask(std::function<void()> task) override {
-            std::lock_guard<std::mutex> lock(mutex);
-            tasks.push_back(std::move(task));
-        }
-        std::vector<std::function<void()>> take() {
-            std::lock_guard<std::mutex> lock(mutex);
-            return std::move(tasks);
-        }
-    } host;
-    setEditorHost(&host);
-
-    Op op;
-    op.type = OpType::Registered;
-    op.registeredName = "place_trees";
-    op.params.kind = OpParam::Kind::Object;
-    OpParam prototype;
-    prototype.kind = OpParam::Kind::Number;
-    OpParam point;
-    point.kind = OpParam::Kind::List;
-    point.items.resize(2);
-    for (OpParam& coordinate : point.items) coordinate.kind = OpParam::Kind::Number;
-    OpParam points;
-    points.kind = OpParam::Kind::List;
-    points.items.push_back(point);
-    op.params.fields.emplace_back("prototype", prototype);
-    op.params.fields.emplace_back("points", points);
-
-    FoliageOpRunner::Request request;
-    request.sceneId = scene.sceneId;
-    request.terrain = scene.entity;
-    request.ops.push_back(op);
-    request.undoName = "Paint Trees";
     bool landed = false;
     FoliageOpRunner::Outcome outcome;
-    std::shared_ptr<FoliageOpRunner> runner = FoliageOpRunner::start(&scene.project, std::move(request), [&](const FoliageOpRunner::Outcome& done) {
+    std::shared_ptr<FoliageOpRunner> runner = FoliageOpRunner::start(&scene.project, treeEditRequest(scene, {treeEditPlaceOneTree()}), [&](const FoliageOpRunner::Outcome& done) {
         landed = true;
         outcome = done;
     });
 
-    // the work's end posts the landing: wait for that post, then run it as the editor's loop would
-    std::vector<std::function<void()>> posted;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (posted.empty() && std::chrono::steady_clock::now() < deadline) {
-        posted = host.take();
-        if (posted.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    for (std::function<void()>& task : posted) task();
-    setEditorHost(nullptr);
-
-    ASSERT_FALSE(posted.empty()) << "the job posted nothing to the editor's main-thread queue";
+    ASSERT_TRUE(host.waitForTask()) << "the job posted nothing to the editor's main-thread queue";
+    host.processMainThreadTasks();
     EXPECT_TRUE(landed) << "the posted task did not land the result";
     EXPECT_TRUE(outcome.error.empty()) << outcome.error;
     EXPECT_EQ(outcome.treesAfter, 1);
+}
+
+// A Cancel after the work is done but before it lands wins: no tree, no undo step, and the outcome
+// says cancelled (Mass Place's "Cancelled.", edit_terrain's "nothing changed")
+TEST(TreeEditCmdTests, OpRunnerCancelBeforeLandingAppliesNothing) {
+    TreeScene scene;
+    registerFoliageOps();
+    CommandHistory* history = CommandHandle::get(scene.sceneId);
+    ASSERT_NE(history, nullptr);
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
+    const size_t treesBefore = scene.store->size();
+    const size_t stepsBefore = history->position();
+
+    bool landed = false;
+    FoliageOpRunner::Outcome outcome;
+    std::shared_ptr<FoliageOpRunner> runner = FoliageOpRunner::start(&scene.project, treeEditRequest(scene, {treeEditPlaceOneTree()}), [&](const FoliageOpRunner::Outcome& done) {
+        landed = true;
+        outcome = done;
+    });
+    ASSERT_TRUE(host.waitForTask()) << "the job posted nothing to the editor's main-thread queue";
+    runner->cancel();
+    host.processMainThreadTasks();
+    ASSERT_TRUE(landed);
+    EXPECT_TRUE(outcome.cancelled);
+    EXPECT_TRUE(outcome.error.empty()) << outcome.error;
+    EXPECT_EQ(scene.store->size(), treesBefore) << "a cancelled run placed its trees";
+    EXPECT_EQ(history->position(), stepsBefore) << "a cancelled run added an undo step";
+}
+
+// A Cancel after the run landed cannot take it back: it stays applied and is not reported cancelled
+TEST(TreeEditCmdTests, OpRunnerCancelAfterLandingKeepsTheRun) {
+    TreeScene scene;
+    registerFoliageOps();
+    CommandHistory* history = CommandHandle::get(scene.sceneId);
+    ASSERT_NE(history, nullptr);
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
+    const size_t treesBefore = scene.store->size();
+    const size_t stepsBefore = history->position();
+
+    int landings = 0;
+    FoliageOpRunner::Outcome outcome;
+    std::shared_ptr<FoliageOpRunner> runner = FoliageOpRunner::start(&scene.project, treeEditRequest(scene, {treeEditPlaceOneTree()}), [&](const FoliageOpRunner::Outcome& done) {
+        landings++;
+        outcome = done;
+    });
+    ASSERT_TRUE(host.waitForTask()) << "the job posted nothing to the editor's main-thread queue";
+    host.processMainThreadTasks();
+    runner->cancel();
+    FoliageOpRunner::updateAll();
+    EXPECT_EQ(landings, 1);
+    EXPECT_FALSE(outcome.cancelled);
+    EXPECT_TRUE(outcome.error.empty()) << outcome.error;
+    EXPECT_EQ(scene.store->size(), treesBefore + 1);
+    EXPECT_EQ(history->position(), stepsBefore + 1);
+}
+
+// A Cancel while the list runs, taken by an op that ends without failing, leaves an ok result of the
+// ops around it: none of it lands
+TEST(TreeEditCmdTests, OpRunnerCancelMidListAppliesNothing) {
+    TreeScene scene;
+    registerFoliageOps();
+    // the hold needs the work on a worker: inline, start() would wait on the gate itself
+    ASSERT_FALSE(jobs::system().isSingleThreaded()) << "needs job workers (JE_JOB_WORKERS is 0?)";
+    CommandHistory* history = CommandHandle::get(scene.sceneId);
+    ASSERT_NE(history, nullptr);
+    ASSERT_TRUE(registerOp("test_tree_edit_gate", nullptr, treeEditGateApply));
+    treeEditGateEntered = false;
+    treeEditGateReleased.reset();
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
+    const size_t treesBefore = scene.store->size();
+    const size_t stepsBefore = history->position();
+
+    Op gate;
+    gate.type = OpType::Registered;
+    gate.registeredName = "test_tree_edit_gate";
+    gate.params.kind = OpParam::Kind::Object;
+    bool landed = false;
+    FoliageOpRunner::Outcome outcome;
+    std::shared_ptr<FoliageOpRunner> runner = FoliageOpRunner::start(&scene.project, treeEditRequest(scene, {gate, treeEditPlaceOneTree()}), [&](const FoliageOpRunner::Outcome& done) {
+        landed = true;
+        outcome = done;
+    });
+    const bool entered = host.runUntil(treeEditGateEntered);
+    runner->cancel();
+    treeEditGateReleased.set();
+    const bool posted = host.waitForTask();
+    host.processMainThreadTasks();
+    unregisterOp("test_tree_edit_gate");
+
+    ASSERT_TRUE(entered) << "the list never reached the gate";
+    ASSERT_TRUE(posted) << "the job posted nothing to the editor's main-thread queue";
+    ASSERT_TRUE(landed);
+    EXPECT_TRUE(outcome.result.ok) << "the list ran on past the stop: " << outcome.result.error;
+    EXPECT_EQ(outcome.treesAfter, static_cast<int64_t>(treesBefore) + 1) << "place_trees ran after the stop";
+    EXPECT_TRUE(outcome.cancelled);
+    EXPECT_TRUE(outcome.error.empty()) << outcome.error;
+    EXPECT_EQ(scene.store->size(), treesBefore) << "a cancelled run placed its trees";
+    EXPECT_EQ(history->position(), stepsBefore) << "a cancelled run added an undo step";
+}
+
+// #1637: another program changed the Terrain's .jetrees file (a pull) since the editor wrote it
+TEST(TreeEditCmdTests, AFileAnotherProgramChangedIsNotWrittenOver) {
+    TreeScene scene;
+    CommandHistory* history = CommandHandle::get(scene.sceneId);
+    const auto plant = [&](float at) { history->addCommand(new TreeEditCmd(&scene.project, scene.sceneId, scene.entity, "Paint Trees", scene.stamp(3, at))); };
+    plant(0.1f);
+    ASSERT_TRUE(TreeDataFile::flushAll(&scene.project));
+    const fs::path file = scene.project.resolveAssetPath(scene.project.getScene(scene.sceneId)->scene->getComponent<TerrainComponent>(scene.entity).treeData.str());
+    ASSERT_TRUE(fs::is_regular_file(file));
+
+    TreeStore pulled = *scene.store;
+    TreeRecord theirs{};
+    theirs.u = 0.9f;
+    theirs.v = 0.9f;
+    theirs.scale = 1.0f;
+    theirs.prototypeId = 1;
+    pulled.add(theirs);
+    std::vector<uint8_t> bytes;
+    TreeDataFile::encode(pulled, bytes);
+    std::ofstream(file, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+
+    plant(0.3f);
+    const auto inFile = [&file]() {
+        std::ifstream in(file, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    TreeDataFile::flushAll(&scene.project);
+    ASSERT_TRUE(inFile() == bytes) << "their tree was written over";
+    EditedAssetFiles& files = EditedAssetFiles::get();
+    ASSERT_EQ(files.waiting().size(), 1u);
+    const fs::path asked = *files.waiting().begin();
+
+    files.keepMine(scene.project, asked);
+    EXPECT_TRUE(TreeDataFile::flushAll(&scene.project));
+    std::vector<uint8_t> mine;
+    TreeDataFile::encode(*scene.store, mine);
+    EXPECT_TRUE(inFile() == mine);
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    plant(0.5f);
+    EXPECT_FALSE(TreeDataFile::flushAll(&scene.project));
+    files.reload(scene.project, asked);
+    EXPECT_FALSE(history->canUndo()) << "the steps were cut from trees that went";
+    EXPECT_TRUE(TreeDataFile::flushAll(&scene.project));
+    EXPECT_TRUE(inFile() == bytes);
+    EXPECT_TRUE(files.waiting().empty());
+    files.clear();
 }
 
 }  // namespace TreeEditCmdTest_cpp

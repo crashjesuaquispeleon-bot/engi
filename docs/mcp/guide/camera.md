@@ -13,14 +13,15 @@ User guide: `docs/camera.md`. Lua reference: `jasper://docs/lua-api`, section 4.
 
 ## A scene without a Camera
 
-A 2D scene with no Camera GameObject draws through its default camera: an orthographic one over
-the canvas, (0, 0) at the bottom-left, +y up, one unit per canvas pixel (a UI scene's is the same
-with (0, 0) at the top-left, +y down; a 3D scene needs a Camera). What it shows follows the canvas size:
-the Game view's resolution, or with Free Aspect the panel's size, so a sprite at (640, 360) is
-centred only on a 1280 x 720 canvas. `record_game` renders at its recording size (the Game view
-takes it while recording), so a take's framing depends on that size alone. For a framing that does not move, add a Camera:
-`create_entity {type: "camera"}` in a 2D or UI scene makes an orthographic one, y up, its bounds
-0..canvas width and 0..canvas height (`autoResize`).
+A 2D or 3D scene with no Camera of its own (none, or its main camera deleted) draws no world, as
+Unity's: the game, the Game view in edit mode and in Play, `screenshot` and `record_game` show its
+Background Color and its UI only, and the Game view says "No cameras rendering" (the result's `next`
+says it too). A UI scene draws through its UI camera, as an overlay canvas needs none. A 2D scene
+saved before (format 11) without a camera got a "Main Camera" when it loaded, with the values of
+the default camera it drew through. `create_entity {type: "camera"}` adds one (the scene's first
+becomes its main camera): in a 2D or UI scene an orthographic one, y up, its bounds 0..canvas width
+and 0..canvas height (`autoResize`), so its framing follows the canvas size (the Game view's
+resolution, or the panel with Free Aspect; `record_game` its recording size).
 
 ## Orthographic bounds
 
@@ -32,9 +33,38 @@ size; a bound written later turns it off. A Pixel Perfect Camera sets the bounds
 
 ## Aiming at a point
 
-A camera made by `create_entity` looks down its -Z (`useTarget` false). `camera.target` (a world
-point) given by `create_entity` values or `set_properties` turns `useTarget` on in the same undo
-step, as Lua's `Camera:setTarget` does, unless the call also sets `useTarget`.
+A camera made by `create_entity` looks down its -Z (`useTarget` false). In Lua,
+`camera:getWorldForward()` is that view direction; `getWorldDirection()` is the camera's +Z, the
+opposite way. `camera.target` (a world point) given by `create_entity` values or `set_properties`
+turns `useTarget` on in the same undo step, as Lua's `Camera:setTarget` does, unless the call also
+sets `useTarget`.
+
+## Render-texture cameras: Update Mode
+
+A camera with `renderToTexture` draws into its texture before the display camera draws, so a mesh,
+sprite, Points or UI image showing that texture shows this frame's image. Its `camera.updateMode`
+says when it renders (`set_properties`, Inspector > Camera > Render Target > Update Mode):
+
+- `every_frame` (default; scenes saved before it): each frame.
+- `when_visible`: when something drawn last frame (by any camera, the Scene or Game view) showed its
+  texture, when a mesh showing it is inside a display camera's frustum this frame (so it never shows
+  a stale image as it comes into view), or when it never rendered. Frustum, not occlusion: a
+  monitor behind a wall still counts. A texture set as a shader global always counts.
+- `interval`: every `camera.updateInterval` seconds of unscaled time: it keeps going at edit time, in a
+  paused Play and at time scale 0 (a pause menu), as the views showing it do.
+- `via_scripting`: only on the frame after Lua's `camera:render()`, which also forces a render
+  of a camera in another mode.
+
+A skipped frame keeps the last image and costs no pass, shadow map, terrain cut or foliage list.
+`camera.renderShadows` false draws its image without shadows and makes no shadow map for it.
+`get_render_stats` lists each one under `render_texture_cameras` (`update_mode`, `rendered`,
+`skip_reason`: `no_consumer`, `interval`, `not_requested` or `disabled`, `frames_without_consumer`);
+its `next` names an `every_frame` camera nothing showed for 120 rendered frames. HTML UI and video
+players cannot show a camera's texture, and particles, Lines, Trails and the Skybox take their
+textures by path, so none of them is a consumer. The first-appearance test looks through the scene's
+camera and the editor's views only: a monitor first seen through another render-texture camera or a
+reflection shows one stale frame before it renders. A Via Scripting camera renders once before its
+first `render()`, so what shows it never samples an empty target.
 
 ## Frame order
 
@@ -68,7 +98,8 @@ self.gameObject:getCameraShaker():shake("assets/shakes/boom.shake", {seed = 7, u
   own instance.
   - The returned `ShakeInstance` groups those instances. Setters change all of them. Getters read
     the first one still alive.
-  - With no global shaker, the handle is invalid and one warning is logged.
+  - With no global shaker, the handle is invalid and every such call (`shake`, `shakeAt`, `kick`,
+    `addTrauma`) logs a warning naming it.
   - `CameraShaker:shake` reaches one shaker, whatever its `global` flag.
 - **Presets.** A preset is one of:
   - a built-in name (the table below);
@@ -236,6 +267,28 @@ The last three are in art pixels (`units: pixels`); `pixel_rumble` ticks at 30 H
   says so over MCP.
 - **Shake on top.** A Camera Shaker on the same camera shakes around the followed pose.
 
+### Obstacle Avoidance (3D)
+
+Cinemachine's Deoccluder, on the Camera Follow (Inspector foldout "Obstacle Avoidance"):
+
+| property | default | meaning |
+|---|---|---|
+| `avoidObstacles` | false | off: nothing runs, old scenes are unchanged |
+| `obstacleRadius` | 0.2 | the sphere cast from `target + lookAtOffset` to the damped position (0: a ray) |
+| `obstacleLayers` | the raycast layers | what blocks the camera (a layer mask) |
+| `obstacleMinDistance` | 0.5 | never closer to the target than this; below the pivot distance `|offset - lookAtOffset|` (else `set_properties` refuses it, and Lua raises) |
+| `obstacleRecoverTime` | 0.3 | seconds to go back out (99%) once the view is clear; in is always at once |
+
+The target's whole hierarchy (its root's branch) and the follower are never obstacles. When the
+offset raises the camera above the pivot, a second cast straight up lowers it under a low ceiling.
+The damping runs on the unobstructed position, so a wall does not disturb it; the cast runs in the
+follow step, before the Camera Shaker (the shake stays a view offset). An orthographic or UI camera
+(2D) ignores it with one warning. `get_runtime_entity` shows `camerafollow.runtime.obstructed`,
+`obstructed_by` {entity, name}, `distance` and `desired_distance`; Lua `follow.isObstructed`,
+`follow.obstructedBy`, `follow.currentDistance`, `follow.desiredDistance`. `Physics.debugDrawQueries`
+(or `configure_game_view {physics_debug_queries: true}`) draws the casts. One sphere cast per follower
+a frame (two with the step-down).
+
 ## MCP recipes
 
 ```text
@@ -271,7 +324,7 @@ never shaken. `offsetPosition` and `offsetRotation` on the CameraShaker give the
 frame.
 
 **What is shaken.** The drawn view is: picking (`screenToRay`), `worldToScreenPoint()`, `getViewMatrix()` and
-`getWorldDirection()` / `getWorldUp()` / `getWorldRight()` follow the shaken view, as they would
+`getWorldForward()` / `getWorldDirection()` / `getWorldUp()` / `getWorldRight()` follow the shaken view, as they would
 in Unity where the shaker moves the camera. The camera's `direction`, `right`, `target` and
 Transform stay steady, and so does the 3D audio listener (it hears from the unshaken pose).
 

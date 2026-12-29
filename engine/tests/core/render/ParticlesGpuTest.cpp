@@ -7,7 +7,7 @@
 // particles in a ground mist taking the meshes' height fog (docs/specs/S101-vapor.md AC8); the port's
 // render rows: a culled world-space system comes back when its emitter does (R138), a depth-writing
 // blend drops its clear corners (R176), a missing texture is read once (R410), the Pixel Art
-// module's per-corner placeholder (R458), the Renderer's Filter Mode (R231). Each
+// module's per-corner placeholder (R458) and Render Mode Pixel's refused record stream, the Renderer's Filter Mode (R231). Each
 // system is seeked to a fixed time with a fixed seed and paused, so every frame draws the same
 // particles. Goldens in engine/tests/core/golden/particles_*.png, made on glcore
 // (JASPER_TEST_UPDATE_GOLDEN=1) and matched on the other backends within the cross-backend bound.
@@ -25,8 +25,11 @@
 #include "object/environment/Fog.h"
 #include "particles/ParticleEffectCodec.h"
 #include "particles/ParticleEffectLibrary.h"
+#include "particles/ParticleRender.h"
 #include "render/ShaderRender.h"
+#include "render/SystemRender.h"
 #include "shader/ShaderBuildTypes.h"
+#include "sokol/SokolSystem.h"
 #include "subsystem/ParticleSubsystem.h"
 #include "subsystem/ParticleSystemState.h"
 #include "subsystem/RenderSystem.h"
@@ -271,34 +274,6 @@ TEST_F(ParticlesGpu, LongRibbonDrawsEveryParticle){
     EXPECT_GT(upper, height / 10) << "the ribbon's oldest part, far from the emitter (" << upper << " lit rows)";
 }
 
-TEST_F(ParticlesGpu, PlayOnAwakeSystemsShowWithoutASeek){
-    JASPER_REQUIRE_GPU();
-    // a looping system that plays on awake in a running scene (no seek, no editor): after some
-    // frames its particles are on screen (an exported game's case)
-    systems.push_back(std::make_unique<ParticleSystem>(&scene));
-    ParticleSystem& ps = *systems.back();
-    ps.setPosition(Vector3(0.0f, 1.0f, 0.0f));
-    ASSERT_TRUE(ps.setInlineEffect(R"({"version": 1, "duration": 2, "seed": 3, "maxParticles": 400, "modules": [
-        {"type": "main", "startLifetime": 3, "startSpeed": 0.3, "startSize": 0.6, "startColor": [1, 0.75, 0.4, 1]},
-        {"type": "emission", "rateOverTime": 400},
-        {"type": "renderer", "renderMode": "billboard", "blend": "additive"}]})"));
-    Scene* current = &scene;
-    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
-    // frames at the real clock (a test's are short): until it has a crowd, then more to draw it
-    ASSERT_TRUE(GpuEnvironment::runFrames([&ps](){ return ps.getParticleCount() >= 50; }, 20000)) << ps.getParticleCount();
-    int frames = 0;
-    ASSERT_TRUE(GpuEnvironment::runFrames([&frames](){ return ++frames >= 5; }));
-    Framebuffer& target = GpuEnvironment::target();
-    const int width = (int)target.getWidth(), height = (int)target.getHeight();
-    std::vector<uint8_t> rgba;
-    ASSERT_TRUE(readTexture(target.getRender().getColorTexture(), width, height, rgba));
-    int lit = 0;
-    for (size_t i = 0; i < rgba.size(); i += 4){
-        if (rgba[i] > 120) lit++;
-    }
-    EXPECT_GT(lit, 100) << "its particles are drawn";
-}
-
 TEST_F(ParticlesGpu, DeathSubEmitterChildrenDraw){
     JASPER_REQUIRE_GPU();
     // BF23 F1: the parents die at 0.5 s, so at 1.5 s all that is left on screen is the children
@@ -535,8 +510,9 @@ TEST_F(ParticlesGpu, EditingAChildsFileShowsOnScreen){
 
 TEST_F(ParticlesGpu, ASystemPlaysAgainAfterTheViewComesBack){
     JASPER_REQUIRE_GPU();
-    // Android's pause under low memory, or a lost context: the scenes destroy their systems and
-    // keep their components
+    // Play on awake, with no seek, before and after a lost context destroys the systems.
+    ParticleClockRestore clocks;
+    Engine::setFixedDeltatime(1.0 / 60.0);
     systems.push_back(std::make_unique<ParticleSystem>(&scene));
     ParticleSystem& ps = *systems.back();
     ps.setPosition(Vector3(0.0f, 1.0f, 0.0f));
@@ -545,25 +521,27 @@ TEST_F(ParticlesGpu, ASystemPlaysAgainAfterTheViewComesBack){
         {"type": "emission", "rateOverTime": 400},
         {"type": "renderer", "renderMode": "billboard", "blend": "additive"}]})"));
     Scene* current = &scene;
-    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
-    ASSERT_TRUE(GpuEnvironment::runFrames([&ps](){ return ps.getParticleCount() >= 50; }, 20000)) << ps.getParticleCount();
+    auto expectParticles = [&]() {
+        ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
+        ASSERT_TRUE(GpuEnvironment::runFrames([&ps](){ return ps.getParticleCount() >= 50; }, 20000)) << ps.getParticleCount();
+        int frames = 0;
+        ASSERT_TRUE(GpuEnvironment::runFrames([&frames](){ return ++frames >= 5; }));
+        Framebuffer& target = GpuEnvironment::target();
+        const int width = (int)target.getWidth(), height = (int)target.getHeight();
+        std::vector<uint8_t> rgba;
+        ASSERT_TRUE(readTexture(target.getRender().getColorTexture(), width, height, rgba));
+        int lit = 0;
+        for (size_t i = 0; i < rgba.size(); i += 4){
+            if (rgba[i] > 120) lit++;
+        }
+        EXPECT_GT(lit, 100) << "its particles are drawn";
+    };
+    ASSERT_NO_FATAL_FAILURE(expectParticles());
 
     Engine::systemViewDestroyed();
     Engine::systemViewLoaded();
     Engine::systemViewChanged();
-    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
-    ASSERT_TRUE(GpuEnvironment::runFrames([&ps](){ return ps.getParticleCount() >= 50; }, 20000)) << ps.getParticleCount();
-    int frames = 0;
-    ASSERT_TRUE(GpuEnvironment::runFrames([&frames](){ return ++frames >= 5; }));
-    Framebuffer& target = GpuEnvironment::target();
-    const int width = (int)target.getWidth(), height = (int)target.getHeight();
-    std::vector<uint8_t> rgba;
-    ASSERT_TRUE(readTexture(target.getRender().getColorTexture(), width, height, rgba));
-    int lit = 0;
-    for (size_t i = 0; i < rgba.size(); i += 4){
-        if (rgba[i] > 120) lit++;
-    }
-    EXPECT_GT(lit, 100) << "its particles are drawn again";
+    expectParticles();
 }
 
 // ---------------------------------------------------------------- S91 (docs/specs/S91-effect-authoring.md)
@@ -946,6 +924,43 @@ TEST_F(ParticlesGpu, AMovedWorldSpaceEmitterComesBackIntoView){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+// The editor commits its other views and its window apart, so a frame has more than one commit: a
+// looping system in view was taken as out of it and paused
+TEST_F(ParticlesGpu, ASystemInViewPlaysWhenTheFrameHasSeveralCommits){
+    JASPER_REQUIRE_GPU();
+    ParticleClockRestore restore;
+    Engine::setFixedDeltatime(1.0 / 60.0);
+    systems.push_back(std::make_unique<ParticleSystem>(&scene));
+    ParticleSystem& ps = *systems.back();
+    ps.setPosition(Vector3(0.0f, 1.0f, 0.0f));
+    ASSERT_TRUE(ps.setInlineEffect(R"({"version": 1, "duration": 1, "looping": true, "seed": 3, "maxParticles": 500,
+        "modules": [
+            {"type": "main", "startLifetime": 100, "startSpeed": 0, "startSize": 0.5, "gravityModifier": 0},
+            {"type": "emission", "rateOverTime": 60},
+            {"type": "shape", "enabled": false},
+            {"type": "renderer", "renderMode": "billboard", "untexturedShape": "square"}]})"));
+    Scene* current = &scene;
+    ASSERT_TRUE(GpuEnvironment::runFrames([&](){ return current->getSystem<RenderSystem>()->isAllLoaded() && ps.getParticleCount() > 5; }));
+    ParticleSubsystem* subsystem = scene.getSystem<ParticleSubsystem>().get();
+    const uint32_t before = ps.getParticleCount();
+    for (int i = 0; i < 20; i++){
+        GpuEnvironment::drawFrames(1);
+        SystemRender::commit();
+        SystemRender::commit();
+        EXPECT_FALSE(subsystem->getState(ps.getEntity())->culled) << "frame " << i;
+    }
+    EXPECT_GE(ps.getParticleCount(), before + 15);
+
+    // out of view it still pauses
+    ps.setPosition(Vector3(-200.0f, 1.0f, 0.0f));
+    for (int i = 0; i < 5; i++){
+        GpuEnvironment::drawFrames(1);
+        SystemRender::commit();
+    }
+    EXPECT_TRUE(subsystem->getState(ps.getEntity())->culled);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
 // the port's R176: a soft particle that writes depth cut a square out of what was drawn after it
 // (its clear corners went to the depth buffer); they are dropped now (PARTICLE_ALPHA_CLIP)
 TEST_F(ParticlesGpu, ADepthWritingBlendHidesNothingWithItsClearCorners){
@@ -1025,6 +1040,40 @@ TEST_F(ParticlesGpu, ThePixelRecordIsPerInstanceOnlyWithItsStream){
     EXPECT_EQ(moduleSystem.getParticleCount(), 40u);
     EXPECT_EQ(perInstance(moduleSystem), 0) << "the Pixel Art module's billboards read the placeholder per instance";
     EXPECT_EQ(perInstance(pixel), 1) << "Render Mode Pixel streams a record per particle";
+}
+
+// Render Mode Pixel reads its record per instance from a 64-byte placeholder its stream replaces:
+// a record stream the frame's stream budget refuses (Vulkan's staging buffer, a buffer not made)
+// leaves the placeholder bound, so that frame draws nothing rather than 40 records read past it
+TEST_F(ParticlesGpu, ARefusedPixelStreamDrawsNothingFromThePlaceholder){
+    JASPER_REQUIRE_GPU();
+    struct RestoreBudgets{
+        ~RestoreBudgets(){ SokolSystem::restoreBudgets(); }
+    } restoreBudgets;
+    ParticleSystem& pixel = system(Vector3(0.0f, 1.0f, 0.0f), burst(R"("renderMode": "pixel")", "", 40));
+    ASSERT_TRUE(render(0.5));
+    ASSERT_EQ(pixel.getParticleCount(), 40u);
+    const particles::ParticleSystemState* state = scene.getSystem<ParticleSubsystem>()->getState(pixel.getEntity());
+    ASSERT_NE(state, nullptr);
+    // what a frame streams: the instance records, then the pixel records, its last upload
+    GpuEnvironment::drawFrames(1);
+    const uint64_t frameBytes = SystemRender::getStreamBytesLastFrame();
+    ASSERT_GE(frameBytes, 40u * (sizeof(particles::ParticleInstance) + sizeof(particles::ParticlePixelInstance)));
+    // (drawnViews: the draws of the last frame)
+    const uint32_t drawnBefore = state->drawnViews;
+    ASSERT_GT(drawnBefore, 0u);
+    const uint64_t skippedBefore = SystemRender::getStreamSkippedUploads();
+
+    // room for every upload of the frame but the last
+    SokolSystem::overrideBudget(SokolSystem::STREAM_BUDGET, frameBytes - 1, true);
+    GpuEnvironment::drawFrames(2);
+    EXPECT_GE(SystemRender::getStreamSkippedUploads(), skippedBefore + 2) << "the budget refused nothing";
+    EXPECT_EQ(state->drawnViews, 0u) << "a frame without the pixel records drew the system from the placeholder";
+
+    // within the budget again it draws
+    SokolSystem::restoreBudgets();
+    GpuEnvironment::drawFrames(1);
+    EXPECT_EQ(state->drawnViews, drawnBefore);
 }
 
 // the port's R231: point-filtered textures drew bilinear unless the Pixel Art module was on; the

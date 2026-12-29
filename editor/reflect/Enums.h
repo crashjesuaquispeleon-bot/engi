@@ -19,6 +19,7 @@ namespace jasperengine::editor::reflect::enums {
     extern const EnumDesc kAudioSourceState;
     extern const EnumDesc kBodyType;
     extern const EnumDesc kCameraType;
+    extern const EnumDesc kCameraUpdateMode;
     extern const EnumDesc kCascadeSplitMode;
     extern const EnumDesc kCloudsPreset;
     extern const EnumDesc kCloudsRendering;
@@ -32,6 +33,8 @@ namespace jasperengine::editor::reflect::enums {
     extern const EnumDesc kFogVolumeFalloff;
     extern const EnumDesc kFogVolumeShape;
     extern const EnumDesc kFogZoneShape;
+    extern const EnumDesc kAmbienceZoneShape;
+    extern const EnumDesc kPostProcessingVolumeShape;
     extern const EnumDesc kJoint2DType;
     extern const EnumDesc kJoint3DType;
     extern const EnumDesc kLayoutGroupType;
@@ -43,6 +46,9 @@ namespace jasperengine::editor::reflect::enums {
     extern const EnumDesc kSimulationState;
     extern const EnumDesc kSimulationCullReason;
     extern const EnumDesc kBuoyancyColumns;
+    // docs/specs/physics-gameplay-volumes.md (PhysicsVolumesReflect.cpp)
+    extern const EnumDesc kLaunchMode;
+    extern const EnumDesc kEffectorForceTarget;
     // S96 vehicles (VehicleReflect.cpp)
     extern const EnumDesc kVehicleTransmissionMode;
     // upstream's components (UpstreamReflect.cpp: Trail Renderer, Canvas Group, on-screen controls)
@@ -94,6 +100,8 @@ namespace jasperengine::editor::reflect::enums {
     extern const EnumDesc kLightType;
     extern const EnumDesc kAreaLightShape;
     extern const EnumDesc kLightBakeMode;
+    extern const EnumDesc kMaterialEmissionGI;
+    extern const EnumDesc kLightProbeUsage;
     extern const EnumDesc kLightEffect;
     extern const EnumDesc kLightPattern;
     extern const EnumDesc kLodFadeMode;
@@ -128,12 +136,14 @@ namespace jasperengine::editor::reflect::enums {
     extern const EnumDesc kButtonTransition;
     extern const EnumDesc kNavigationMode;
     extern const EnumDesc kScrollbarType;
+    extern const EnumDesc kSliderDirection;
     extern const EnumDesc kShadowCaster2DShape;
     extern const EnumDesc kShadowUpdateMode;
     extern const EnumDesc kTransparencyMode;
     // the Capsule Shadow Caster's (S57, LightingReflect.cpp)
     extern const EnumDesc kCapsuleCastShadows;
     extern const EnumDesc kCapsuleDirection;
+    extern const EnumDesc kSpringColliderShape;
     extern const EnumDesc kTextureAlphaBorder;
     extern const EnumDesc kTextureFilter;
     extern const EnumDesc kTextureWrap;

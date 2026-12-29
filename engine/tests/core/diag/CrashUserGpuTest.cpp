@@ -4,20 +4,23 @@
 // A user report's capture through the engine's frames (docs/specs/shipped-game-diagnostics.md
 // R11-R13, AC11): Engine::systemDraw reads the frame Crash.beginReport asked for, but not while
 // shaders or pipelines are being made (a stand-in would be in the image): it reads the next one,
-// for up to 30 frames, then fails.
+// for up to 30 frames and 2 seconds, whichever ends later, then fails.
 
 #include "Engine.h"
 #include "Scene.h"
 #include "diag/UserReport.h"
 #include "object/Camera.h"
+#include "object/Primitive.h"
+#include "subsystem/RenderSystem.h"
 
 #include "GpuEnvironment.h"
+#include "support/AsyncReceipts.h"
 
 #include "stb_image.h"
 
 #include <gtest/gtest.h>
 
-#include <chrono>
+#include <optional>
 #include <string>
 
 namespace CrashUserGpuTest_cpp {
@@ -32,6 +35,23 @@ namespace {
 
     bool heldProbe() {
         return !creationHeld;
+    }
+
+    // the test's clock for the capture's limit
+    double captureSeconds = 0.0;
+
+    double heldClock() {
+        return captureSeconds;
+    }
+
+    // The capture ends by its own limit (the time here is for one that would not). Give the encode job
+    // time off the render thread, then draw the delivery frame (two updates for a single-threaded encode).
+    void drawCapture() {
+        ReportEncode encode;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (diag::userreport::wantsCapture() && std::chrono::steady_clock::now() < until) GpuEnvironment::drawFrames(1);
+        ASSERT_TRUE(encode.wait());
+        GpuEnvironment::drawFrames(encode.queued() ? 1 : 2);
     }
 
     class CrashUserGpu : public ::testing::Test {
@@ -49,6 +69,7 @@ namespace {
 
         void TearDown() override {
             diag::userreport::setCreationIdleProbeForTesting(nullptr);
+            diag::userreport::setCaptureClockForTesting(nullptr);
             diag::userreport::reset();
             Engine::removeScene(&scene);
         }
@@ -75,11 +96,9 @@ TEST_F(CrashUserGpu, CaptureRetriesWhilePipelinesArePending) {
     EXPECT_FALSE(called);
     EXPECT_TRUE(diag::userreport::wantsCapture()) << "still waiting for a frame without stand-ins";
 
-    // then the first frame without one is read, and encoded on a worker: frames until the callback
-    // comes, however long the encode job waits for a worker on a loaded machine
+    // then the first frame without one is read and encoded
     creationHeld = false;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!called && std::chrono::steady_clock::now() < until) GpuEnvironment::drawFrames(1);
+    drawCapture();
     ASSERT_TRUE(called) << "the callback never ran";
     EXPECT_TRUE(ok) << error;
     ASSERT_TRUE(diag::userreport::draftHasScreenshot());
@@ -105,17 +124,143 @@ TEST_F(CrashUserGpu, CaptureRetriesWhilePipelinesArePending) {
     stbi_image_free(pixels);
     diag::crash::markHandled(report->id);
 
-    // creation that never finishes: the capture fails after 30 frames
-    called = false;
+    // creation that never finishes: the capture fails after 30 frames and 2 seconds. Neither slow
+    // frames nor fast ones end it alone (a game without a frame limit draws 30 in a few ms)
+    diag::userreport::setCaptureClockForTesting(&heldClock);
     creationHeld = true;
-    diag::userreport::begin(callback);
-    GpuEnvironment::drawFrames(diag::userreport::kMaxCaptureFrames - 1);
-    EXPECT_FALSE(called) << "29 frames still wait";
-    GpuEnvironment::drawFrames(3);
-    ASSERT_TRUE(called);
+    for (const bool slowFrames : {true, false}) {
+        SCOPED_TRACE(slowFrames ? "slow frames" : "fast frames");
+        called = false;
+        captureSeconds = 100.0;
+        diag::userreport::begin(callback);
+        GpuEnvironment::drawFrames(1);
+        if (slowFrames) captureSeconds += diag::userreport::kMaxCaptureSeconds * 2;
+        GpuEnvironment::drawFrames(slowFrames ? diag::userreport::kMaxCaptureFrames - 2 : diag::userreport::kMaxCaptureFrames * 3);
+        EXPECT_FALSE(called) << error;
+        EXPECT_TRUE(diag::userreport::wantsCapture());
+        if (!slowFrames) captureSeconds += diag::userreport::kMaxCaptureSeconds;
+        GpuEnvironment::drawFrames(3);
+        ASSERT_TRUE(called);
+    }
     EXPECT_FALSE(ok);
     EXPECT_EQ(error, "screenshot_unavailable: shaders still building");
     EXPECT_FALSE(diag::userreport::draftHasScreenshot());
+}
+
+
+namespace {
+
+    // a layer over the fixture's scene with a green unlit plane, drawn as a player draws (no engine
+    // target: the window); the engine's own creation check, not the fixture's probe
+    struct WindowLayer {
+        Scene layer;
+        Camera camera{&layer};
+        Primitive plane{&layer};
+        Framebuffer* target = Engine::getFramebuffer();
+
+        WindowLayer() {
+            diag::userreport::setCreationIdleProbeForTesting(nullptr);
+            camera.setType(CameraType::CAMERA_PERSPECTIVE);
+            camera.setPosition(0.0f, 3.0f, 5.0f);
+            camera.setTarget(0.0f, 0.0f, 0.0f);
+            camera.activate();
+            plane.createPlane(2.0f, 2.0f);
+            plane.setColor(0.0f, 1.0f, 0.0f);
+            plane.setReceiveLights(false);
+            Engine::setFramebuffer(nullptr);
+            Engine::addSceneLayer(&layer);
+        }
+        ~WindowLayer() {
+            Engine::setSimulationHeld(false);
+            Engine::removeScene(&layer);
+            Engine::setFramebuffer(target);
+        }
+        bool load() {
+            Scene* current = &layer;
+            return GpuEnvironment::runFrames([current]() { return current->getSystem<RenderSystem>()->isAllLoaded(); });
+        }
+    };
+
+    // the green pixels of the report's screenshot (the draft made into a report)
+    size_t reportGreenPixels() {
+        diag::userreport::Options options;
+        options.note = "x";
+        std::string createError;
+        const auto report = diag::userreport::create(options, createError);
+        EXPECT_TRUE(report) << createError;
+        if (!report) return 0;
+        const std::optional<std::string> jpeg = diag::crash::readReportFile(report->id, "screenshot.jpg");
+        diag::crash::markHandled(report->id);
+        EXPECT_TRUE(jpeg);
+        if (!jpeg) return 0;
+        int width = 0, height = 0, channels = 0;
+        unsigned char* pixels = stbi_load_from_memory(reinterpret_cast<const unsigned char*>(jpeg->data()), static_cast<int>(jpeg->size()),
+                                                      &width, &height, &channels, 3);
+        EXPECT_NE(pixels, nullptr);
+        if (!pixels) return 0;
+        size_t green = 0;
+        for (int i = 0; i < width * height; i++) {
+            const unsigned char* p = pixels + static_cast<size_t>(i) * 3;
+            green += (p[1] > 170 && p[0] < 90 && p[2] < 90) ? 1 : 0;
+        }
+        stbi_image_free(pixels);
+        return green;
+    }
+
+}
+
+// #1091: a user report asked for while the game draws on the window (a player: no engine target)
+// has the objects that loaded for it, a scene layer's among them: its capture frame is not held, so
+// its update loads them again for the offscreen target before the draw
+TEST_F(CrashUserGpu, AReportFromTheWindowHasTheLayersObjects) {
+    JASPER_REQUIRE_GPU();
+    WindowLayer window;
+    ASSERT_TRUE(window.load());
+
+    bool called = false, ok = false;
+    std::string error;
+    diag::userreport::begin([&](bool shot, const std::string& why) {
+        called = true;
+        ok = shot;
+        error = why;
+    });
+    drawCapture();
+    ASSERT_TRUE(called) << "the callback never ran";
+    ASSERT_TRUE(ok) << error;
+    EXPECT_GT(reportGreenPixels(), 500u) << "the layer's plane is in the report";
+}
+
+// #1091: a report asked for while the game is held (or the app paused) has no update to load its
+// objects for the offscreen target: it waits for the first frame that updated into it, and then
+// has them; before, it read the held frame without them
+TEST_F(CrashUserGpu, AReportAskedWhileTheGameIsHeldWaitsForItsObjects) {
+    JASPER_REQUIRE_GPU();
+    WindowLayer window;
+    ASSERT_TRUE(window.load());
+
+    bool called = false, ok = false;
+    std::string error;
+    Engine::setSimulationHeld(true);
+    diag::userreport::begin([&](bool shot, const std::string& why) {
+        called = true;
+        ok = shot;
+        error = why;
+    });
+    if (Engine::getGraphicBackend() == GraphicBackend::VULKAN) {
+        // stacked scenes always draw offscreen there (Engine::beginCompositeFramebuffer): the layer
+        // loaded for that target before the hold, so the held frame has it and is read at once
+        drawCapture();
+        EXPECT_TRUE(called) << "the held frame was not read";
+        Engine::setSimulationHeld(false);
+    } else {
+        GpuEnvironment::drawFrames(5);
+        EXPECT_FALSE(called) << "read while held: " << error;
+        Engine::setSimulationHeld(false);
+        drawCapture();
+    }
+    ASSERT_TRUE(called) << "the callback never ran";
+    ASSERT_TRUE(ok) << error;
+    EXPECT_GT(reportGreenPixels(), 500u) << "the layer's plane is in the report";
 }
 
 }  // namespace CrashUserGpuTest_cpp

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_lattice_scene as ls  # noqa: E402  (helpers only: its tests are not collected here)
 from harness import Editor  # noqa: E402
+import ui_input  # noqa: E402
 
 TIMEOUT = 900
 EDITOR = {"create": True, "xvfb": "harness"}
@@ -23,14 +24,14 @@ async def test_2d_space_click_pans_without_picking(ed: Editor):
     made = await ed.call("create_scene", name="Review 2D", type="2D", path="scenes/Review2D")
     sid = made["scene"]["id"]
     await ed.call("select_scene", scene=sid)
-    await ed.call("focus_window", window="scene", scene=sid)
+    await ui_input.for_editor(ed).focus_window("scene", scene=sid)
     lattice = (await ed.call("create_entity", type="empty", scene=sid, name="Cage 2D", position=[50, 50, 0]))["entity_id"]
     await ed.call("add_component", scene=sid, entity=lattice, component="lattice")
     await ed.call("set_transform", scene=sid, entity=lattice, scale=[160, 160, 20])
     await ed.call("set_scene_camera", scene=sid, center=[50, 50], zoom=0.5)
     await ed.call("select_entities", scene=sid, entities=[lattice])
     ls.focus_editor(ed)
-    await ls.settle(ed, 10)
+    await ui_input.frames(ed, 10)
 
     await ls.key(ed, "ctrl+a")
     spots = [(round(x), round(y)) for x, y, _ in ls.blobs(ls.screen(ed))]
@@ -41,7 +42,7 @@ async def test_2d_space_click_pans_without_picking(ed: Editor):
     x, y = max(spots, key=lambda p: p[0] - p[1])
     # Space held: the click is the start of a pan, not a pick
     await ls.click(ed, x, y, modifier="space")
-    await ls.settle(ed, 6)
+    await ui_input.frames(ed, 6)
     ed.check_eq(ls.blobs(ls.screen(ed)), [], "Space + click picks no lattice point")
     # without Space the same click picks it
     await ls.click(ed, x, y)
@@ -80,7 +81,7 @@ async def test_follower_setup_and_no_spurious_state(ed: Editor):
 
     # a point of the instance's cage moved: the follower follows, nothing else is an override
     await ed.call("set_properties", scene=sid, entity=cage, values={"lattice": {"offsets[14]": [0.25, 0, 0]}})
-    await ed.call("wait", frames=10)
+    await ui_input.frames(ed, 10)
     moved = await world_x(ed, sid, follower)
     ed.check(moved > 0.45, f"the follower follows the cage: x {moved}")
     info = await ed.call("get_prefab_info", scene=sid, entity=follower, usage=False)
@@ -88,17 +89,17 @@ async def test_follower_setup_and_no_spurious_state(ed: Editor):
 
     # undo of the cage edit: the follower goes back to its rest, redo moves it again
     await ed.call("undo", scene=sid)
-    await ed.call("wait", frames=10)
+    await ui_input.frames(ed, 10)
     ed.check(abs(await world_x(ed, sid, follower) - 0.4) < 1e-4, "undo of the cage edit puts the follower back")
     await ed.call("redo", scene=sid)
-    await ed.call("wait", frames=10)
+    await ui_input.frames(ed, 10)
     ed.check(abs(await world_x(ed, sid, follower) - moved) < 1e-4, "redo moves it again")
     info = await ed.call("get_prefab_info", scene=sid, entity=follower, usage=False)
     ed.check_eq(transform_overrides(info, follower), [], "still no override on the follower")
 
     # saved, the scene stays saved while the follower is driven
     await ed.call("save_scene", scene=sid)
-    await ed.call("wait", frames=20)
+    await ui_input.frames(ed, 20)
     ed.check(not await unsaved(ed, sid), "the driven follower does not mark the scene modified")
     info = await ed.call("get_prefab_info", scene=sid, entity=follower, usage=False)
     ed.check_eq(transform_overrides(info, follower), [], "nor after the save")

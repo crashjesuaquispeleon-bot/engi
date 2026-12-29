@@ -23,7 +23,7 @@ namespace jasperengine {
     // heard now (wet is passed apart).
     namespace EffectFilters {
         using ParamValue = std::function<float(const AudioEffectParamInfo&)>;
-        // a filter of a type a source can hold (lowpass .. bassboost) set to the values; null for
+        // a filter of a type a source can hold set to the values; null for
         // the others (the mixer makes duck and limiter itself)
         std::unique_ptr<SoLoud::Filter> make(AudioEffectType type, const ParamValue& value, float sampleRate);
         // what each SoLoud attribute gets now: the values clamped, with the A5 rule (a low-pass at
@@ -31,6 +31,8 @@ namespace jasperengine {
         std::vector<float> attributes(AudioEffectType type, const ParamValue& value, float wet, float sampleRate);
         // whether the A5 rule leaves an effect off at these values (a filter at its off value)
         bool atOffValue(AudioEffectType type, const ParamValue& value, float sampleRate);
+        // longest modulated delay, in seconds, for the voice tail
+        double chorusDelay(float delayMs, float depth);
         // every filter made, by the mixer or a source (AudioMixer::getDebugCounters)
         void countBuild();
         unsigned int builds();
@@ -60,6 +62,32 @@ namespace jasperengine {
         float getGainReductionDb() const;
         // frames of delay at a rate: 72 for 1.5 ms at 48 kHz
         static unsigned int lookaheadFrames(float lookaheadMs, float sampleRate);
+
+        int getParamCount() override;
+        const char* getParamName(unsigned int index) override;
+        unsigned int getParamType(unsigned int index) override;
+        float getParamMax(unsigned int index) override;
+        float getParamMin(unsigned int index) override;
+        SoLoud::FilterInstance* createInstance() override;
+    };
+
+    // A pitch shifter that keeps the duration (docs/specs/S97-audio-gaps.md REQ-48 to REQ-54): two
+    // taps read a delay line at the pitch's speed and take turns through short crossfades, each
+    // splice lined up with the waveform by a cross-correlation search, so voiced sound does not comb.
+    // At pitch 1 or wet 0 it passes the signal untouched; a silent input costs only a scan.
+    class PitchShiftFilter : public SoLoud::Filter {
+    public:
+        enum Attribute { WET = 0, PITCH, ATTRIBUTE_COUNT };
+        float pitch = 1.0f;
+        // the rate its instances size their delay line for, before any mix: up to twice the larger
+        // of it and 48 kHz runs at full length, a higher one shortens the windows (never allocates)
+        float sampleRate = 48000.0f;
+
+        // frames that went through the taps, and splices made, by all its instances (tests)
+        std::atomic<unsigned long long> shiftedFrames{0};
+        std::atomic<unsigned int> splices{0};
+
+        // its off values and delays: AudioEffects::pitchShiftOff, pitchShiftLatency, pitchShiftTail
 
         int getParamCount() override;
         const char* getParamName(unsigned int index) override;

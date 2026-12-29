@@ -30,6 +30,7 @@
 
 #include "component/CameraComponent.h"
 #include "component/PixelPerfectCameraComponent.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -348,6 +349,12 @@ bool finishCheck(McpContext& ctx, CheckState& state) {
     } else if (result.verdict == epx::Verdict::NeedsPerson) {
         next = "The findings need a person: report them (needs_person) instead of changing scale or art.";
     }
+    // a fresh clone does not list another checkout's out-of-build scenes: a verdict without them is
+    // not the project's
+    if (state.input && !state.input->unlistedScenes.empty()) {
+        data["unlisted_scenes"] = epx::unlistedScenesJson(state.input->unlistedScenes);
+        next += std::string(next.empty() ? "" : " ") + epx::unlistedScenesNote(state.input->unlistedScenes.size());
+    }
     if (!next.empty()) {
         data["next"] = next;
         text += " " + next;
@@ -400,7 +407,7 @@ void replyWithImage(const CallPtr& call, std::shared_ptr<CheckState> state) {
     w3::captureView(call, request, [call, state, sceneId, scenePath, previous, gw](w3::CaptureResult captured) {
         Project* project = call->ctx().project();
         jasperengine::pixelart::PixelPerfectLayout layout;
-        int baseWidth = (int)project->getCanvasWidth(), baseHeight = (int)project->getCanvasHeight();
+        int baseWidth = (int)project->settings().getCanvasWidth(), baseHeight = (int)project->settings().getCanvasHeight();
         const int frameWidth = captured.info.value("width", 0), frameHeight = captured.info.value("height", 0);
         SceneProject* sp = project->getScene(sceneId);
         if (sp && sp->scene && sp->mainCamera != NULL_ENTITY) {
@@ -410,7 +417,7 @@ void replyWithImage(const CallPtr& call, std::shared_ptr<CheckState> state) {
             }
         }
         layout = jasperengine::pixelart::computePixelPerfectLayout(frameWidth, frameHeight, baseWidth, baseHeight,
-                                                                  PixelUpscaleMode::INTEGER, 1, false, project->getPixelsPerUnit());
+                                                                  PixelUpscaleMode::INTEGER, 1, false, project->settings().getPixelsPerUnit());
         const std::vector<ImageBox> boxes = findingBoxes(project, sceneId, state->result, scenePath, baseWidth, baseHeight, *state->input);
         gw->applySettings(previous);
         ToolResult reply = ToolResult::success(state->text, state->data);

@@ -16,6 +16,7 @@
 #include "mcp/McpRefs.h"
 #include "mcp/McpRegistry.h"
 #include "mcp/McpSchema.h"
+#include "mcp/McpValues.h"
 
 #include "EditorHost.h"
 #include "Project.h"
@@ -26,9 +27,12 @@
 #include "model/ModelAudit.h"
 #include "model/ModelSettingsEdit.h"
 #include "pose/PoseRigProvider.h"
+#include "reload/HotReloadService.h"
 #include "util/FileUtils.h"
 #include "util/FbxImporter.h"
 #include "window/ProjectWindow.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectModels.h"
 
 #include <algorithm>
 #include <cctype>
@@ -38,6 +42,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 using namespace jasperengine;
 using namespace jasperengine::editor;
@@ -75,8 +80,9 @@ bool platformArg(const CallPtr& call, const char* key, ModelFamily& out) {
     return true;
 }
 
-// a model source named by its project-relative path; its asset-relative form
-bool modelArg(const CallPtr& call, const std::string& given, std::string& assetPath) {
+// a model source named by its project-relative path; its asset-relative form. `obj`: an .obj too
+// (inspect_models reads it; it has nothing to cook or set)
+bool modelArg(const CallPtr& call, const std::string& given, std::string& assetPath, bool obj = false) {
     Project* project = call->ctx().project();
     fs::path file;
     std::string error;
@@ -89,6 +95,7 @@ bool modelArg(const CallPtr& call, const std::string& given, std::string& assetP
     std::string extension = file.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (project->isInsideAssetsPath(file) && extension == ".obj") {
+        if (obj) return true;
         // an .obj loads as it is (no cook, no import settings): saving the file reloads it
         call->fail(w4::projectRelative(project, file) + " is an OBJ model: OBJ files are not cooked and have no import settings; "
                    "a change to the file on disk reloads it by itself.");
@@ -101,7 +108,7 @@ bool modelArg(const CallPtr& call, const std::string& given, std::string& assetP
     return true;
 }
 
-bool modelPathsArg(const CallPtr& call, std::vector<std::string>& assetPaths) {
+bool modelPathsArg(const CallPtr& call, std::vector<std::string>& assetPaths, bool obj = false) {
     const Json& args = call->args();
     if (!args.contains("paths") || !args["paths"].is_array()) return true;
     for (const Json& item : args["paths"]) {
@@ -110,7 +117,7 @@ bool modelPathsArg(const CallPtr& call, std::vector<std::string>& assetPaths) {
             call->fail("paths holds project-relative model paths.");
             return false;
         }
-        if (!modelArg(call, item.get<std::string>(), assetPath)) return false;
+        if (!modelArg(call, item.get<std::string>(), assetPath, obj)) return false;
         if (std::find(assetPaths.begin(), assetPaths.end(), assetPath) == assetPaths.end()) assetPaths.push_back(assetPath);
     }
     return true;
@@ -128,7 +135,7 @@ std::vector<std::string> sceneModels(Project* project, SceneProject* sceneProjec
             const fs::path absolute = project->resolveAssetPath(model.filename).lexically_normal();
             if (!project->isInsideAssetsPath(absolute)) continue;
             const std::string assetPath = project->normalizeToAssetsRelative(absolute).generic_string();
-            if (isModelSource(assetPath)) paths.insert(assetPath);
+            if (isModelSource(assetPath) || isObjModel(assetPath)) paths.insert(assetPath);
         }
     }
     return {paths.begin(), paths.end()};
@@ -178,11 +185,56 @@ bool settingsEditArg(const CallPtr& call, const Json& settings, const Json& rese
     return true;
 }
 
-// Polls the cook queue off the main thread until these cooks are terminal, then builds the
-// result on the main thread: the job ends there
+// A cook can finish before its FBX reload reaches the scene. The reload can itself ask for an
+// import. Check the same state as get_model_info on the live copies, since a scene or a copy
+// can go away while the job runs. Main thread, only the files of this job.
+bool fbxReloadsPending(Project* project, const std::vector<fs::path>& files) {
+    if (!HotReloadService::get().idleFor(files)) return true;
+    for (const fs::path& file : files)
+        if (project->models().isModelImportPending(file)) return true;
+    for (SceneProject* sp : project->getScenesAndPrefabStages()) {
+        if (!sp->scene || !sp->scene->isComponentRegistered<ModelComponent>()) continue;
+        auto models = sp->scene->getComponentArray<ModelComponent>();
+        for (size_t i = 0; i < models->size(); i++) {
+            const ModelComponent& model = models->getComponentFromIndex(i);
+            if (model.filename.empty()) continue;
+            const fs::path file = project->resolveAssetPath(FileUtils::pathFromUtf8(model.filename.str()));
+            if (!std::binary_search(files.begin(), files.end(), file)) continue;
+            if (McpValues::isModelLoading(project, sp->id, models->getEntity(i))) return true;
+        }
+    }
+    return false;
+}
+
+void finishModelCookJob(const JobPtr& job, std::vector<fs::path> files, std::function<void(const JobPtr&)> finish) {
+    if (job->cancelRequested()) {
+        job->markCancelled("Cancelled: the cooks go on in the background.");
+        return;
+    }
+    // Only the editor runs scene reloads. A command-line host can run posted tasks inline.
+    if (!files.empty() && getEditorHost().drawsScenes()) {
+        Project* project = ModelCookQueue::get().getProject();
+        if (!project || !project->isInsideAssetsPath(files.front())) {
+            job->markCancelled();
+            return;
+        }
+        if (fbxReloadsPending(project, files)) {
+            // Let the frame apply the reload before checking again. wait=false returns the job
+            // immediately and get_job observes the same completion as a waiting call.
+            getEditorHost().enqueueMainThreadTask([job, files = std::move(files), finish = std::move(finish)]() mutable {
+                finishModelCookJob(job, std::move(files), std::move(finish));
+            });
+            return;
+        }
+    }
+    finish(job);
+}
+
+// Poll the cook queue off the main thread. The reloads and the result belong to the main thread.
 void finishWhenCooked(const JobPtr& job, const std::vector<std::string>& paths, const std::vector<ModelFamily>& families,
-                      std::function<void(const JobPtr&)> finish) {
-    std::thread([job, paths, families, finish]() {
+                      std::function<void(const JobPtr&)> finish, std::vector<fs::path> fbxPaths = {}) {
+    std::sort(fbxPaths.begin(), fbxPaths.end());
+    std::thread([job, paths, families, finish = std::move(finish), fbxPaths = std::move(fbxPaths)]() mutable {
         ModelCookQueue& queue = ModelCookQueue::get();
         while (!job->cancelRequested()) {
             bool pending = false;
@@ -196,12 +248,8 @@ void finishWhenCooked(const JobPtr& job, const std::vector<std::string>& paths, 
             if (!pending) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        editor::getEditorHost().enqueueMainThreadTask([job, finish]() {
-            if (job->cancelRequested()) {
-                job->markCancelled("Cancelled: the cooks go on in the background.");
-                return;
-            }
-            finish(job);
+        getEditorHost().enqueueMainThreadTask([job, finish = std::move(finish), fbxPaths = std::move(fbxPaths)]() mutable {
+            finishModelCookJob(job, std::move(fbxPaths), std::move(finish));
         });
     }).detach();
 }
@@ -228,7 +276,7 @@ void inspectModelsTool(const CallPtr& call) {
         ModelFamily family;
         if (!platformArg(call, "platform", family)) return;
         std::vector<std::string> paths;
-        if (!modelPathsArg(call, paths)) return;
+        if (!modelPathsArg(call, paths, true)) return;
         std::string scope = "all models";
         if (paths.empty() && args.contains("scene") && !args["scene"].is_null()) {
             std::string error;
@@ -240,7 +288,7 @@ void inspectModelsTool(const CallPtr& call) {
             paths = sceneModels(project, scene);
             scope = "models of " + scene->name;
         } else if (paths.empty()) {
-            paths = projectModelSources(*project);
+            paths = projectModelSources(*project, true);
         } else {
             scope = "the given models";
         }
@@ -250,6 +298,12 @@ void inspectModelsTool(const CallPtr& call) {
                 call->fail("A dry run (settings) needs paths: at most 16 models.");
                 return;
             }
+            for (const std::string& path : paths)
+                if (isObjModel(path)) {
+                    call->fail(project->normalizeToProjectRelative(project->getAssetsPath() / FileUtils::pathFromUtf8(path)).generic_string() +
+                               " is an OBJ model: OBJ files are not cooked and have no import settings to dry run.");
+                    return;
+                }
             ModelSettingsEdit edit;
             if (!settingsEditArg(call, args["settings"], Json(), std::nullopt, edit)) return;
             ModelUsageIndex::get().refresh(*project);
@@ -406,6 +460,25 @@ void setModelImportSettingsTool(const CallPtr& call) {
                 }
             }
         }
+        // Collapse Single Root is the FBX conversion's (spec S94 F51): a glTF's top nodes are its scene's own
+        if (settings.contains("collapse_single_root")) {
+            for (const std::string& path : paths) {
+                if (!FbxImporter::isFbxFile(FileUtils::pathFromUtf8(path))) {
+                    call->fail("settings.collapse_single_root applies to FBX models; " + path + " is not one (its file's own top nodes "
+                               "are its GameObjects). Drop it from paths.");
+                    return;
+                }
+            }
+        }
+        // what this call's reimports move is reported, not an older one's
+        std::vector<fs::path> fbxPaths;
+        for (const std::string& path : paths) {
+            const fs::path absolute = (project->getAssetsPath() / FileUtils::pathFromUtf8(path)).lexically_normal();
+            if (!FbxImporter::isFbxFile(absolute)) continue;
+            FbxImporter::Result::Relayout stale;
+            FbxImporter::takeRelayout(absolute, stale);
+            fbxPaths.push_back(absolute);
+        }
         // every model's new section, checked whole before anything is written
         std::vector<YAML::Node> sections;
         for (const std::string& path : paths) {
@@ -436,15 +509,34 @@ void setModelImportSettingsTool(const CallPtr& call) {
             updated.push_back(project->normalizeToProjectRelative(project->getAssetsPath() / FileUtils::pathFromUtf8(path)).generic_string());
         JobPtr job = call->ctx().jobs().create("model-cook", "Cook " + std::to_string(paths.size()) + " model(s)");
         const ModelFamily shown = platform.value_or(ModelFamily::Desktop);
-        finishWhenCooked(job, paths, families, [project, paths, shown, updated](const JobPtr& job) {
+        finishWhenCooked(job, paths, families, [project, paths, shown, updated, fbxPaths](const JobPtr& job) {
             int failed = 0;
             const Json models = modelRecords(project, paths, shown, failed);
-            const Json result = {{"updated", updated}, {"unchanged", paths.size() - updated.size()}, {"models", models}};
-            const std::string text = "Updated " + std::to_string(updated.size()) + " model(s) (" + std::to_string(paths.size() - updated.size()) +
-                                     " unchanged); cooked, " + std::to_string(failed) + " failed. Undo with scope project.";
+            Json result = {{"updated", updated}, {"unchanged", paths.size() - updated.size()}, {"models", models}};
+            std::string text = "Updated " + std::to_string(updated.size()) + " model(s) (" + std::to_string(paths.size() - updated.size()) +
+                               " unchanged); cooked, " + std::to_string(failed) + " failed. Undo with scope project.";
+            // a reimport that moved nodes (Collapse Single Root): what stands elsewhere, what no longer resolves
+            Json relayouts = Json::array();
+            bool unresolved = false;
+            for (const fs::path& fbx : fbxPaths) {
+                FbxImporter::Result::Relayout relayout;
+                // read, not taken: the Console tells it once the scene's models reload
+                if (!FbxImporter::getRelayout(fbx, relayout)) continue;
+                std::string line;
+                Json entry = ModelAudit::relayoutJson(*project, project->normalizeToAssetsRelative(fbx).generic_string(), relayout, line);
+                unresolved = unresolved || entry.value("unresolved_count", 0) > 0;
+                relayouts.push_back(entry);
+                text += "\n" + line;
+            }
+            if (!relayouts.empty()) {
+                result["relayout"] = relayouts;
+                result["next"] = {{"note", unresolved ? "rewrite each relayout.unresolved path to its new one (the clip or mask file); "
+                                                        "GameObjects keep their Transform, so place them again where they moved"
+                                                      : "GameObjects keep their Transform: place again any relayout.documents lists"}};
+            }
             if (failed) job->fail(text, result);
             else job->succeed(text, result);
-        });
+        }, fbxPaths);
         replyWhenJobDone(call, job, args.value("wait", true), 300.0, [](const McpJob& finished) {
             Json data = finished.result();
             data["job_id"] = finished.id();
@@ -480,9 +572,12 @@ void reimportModelsTool(const CallPtr& call) {
             }
         }
         if (families.empty()) families = {ModelFamily::Desktop};
+        std::vector<fs::path> fbxPaths;
         for (const std::string& path : paths) {
             // an explicit reimport: the model takes the current humanoid naming rules
-            PoseRigProvider::adoptNameRules(project, project->getAssetsPath() / FileUtils::pathFromUtf8(path));
+            const fs::path absolute = project->resolveAssetPath(FileUtils::pathFromUtf8(path));
+            PoseRigProvider::adoptNameRules(project, absolute);
+            if (FbxImporter::isFbxFile(absolute)) fbxPaths.push_back(absolute);
             queue.invalidate(path);
             for (ModelFamily family : families) queue.request(path, family, ModelCookQueue::Selected);
         }
@@ -495,7 +590,7 @@ void reimportModelsTool(const CallPtr& call) {
                                      (failed ? ", " + std::to_string(failed) + " failed (each record names its error)." : ".");
             if (failed) job->fail(text, {{"models", models}});
             else job->succeed(text, {{"models", models}});
-        });
+        }, std::move(fbxPaths));
         replyWhenJobDone(call, job, args.value("wait", true), 300.0, [](const McpJob& finished) {
             Json data = finished.result();
             data["job_id"] = finished.id();
@@ -616,7 +711,7 @@ void checkRenderBudgetsTool(const CallPtr& call) {
             call->fail(error);
             return;
         }
-        RenderBudget budget = project->getModelSettings().renderBudgets[(size_t)family];
+        RenderBudget budget = project->models().getModelSettings().renderBudgets[(size_t)family];
         const std::string platformName = modelFamilyName(family);
         // phones (and the web, which phones open too) get a starting budget when the project sets
         // none: a mid-range phone's draws and triangles a frame

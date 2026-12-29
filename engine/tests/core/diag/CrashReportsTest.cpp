@@ -6,7 +6,10 @@
 // (engine/tests/crash/CrashTestMain.cpp), started per test.
 
 #include "diag/CrashHandler.h"
+#include "diag/HangWatchdog.h"
+#include "diag/detail/CrashState.h"
 #include "diag/UserReport.h"
+#include "support/AsyncReceipts.h"
 #include "jobs/JobSystem.h"
 #include "AllocationCounter.h"
 #include "TempDir.h"
@@ -15,10 +18,12 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -27,7 +32,9 @@
     #endif
     #include <windows.h>
 #else
+    #include <cerrno>
     #include <csignal>
+    #include <future>
     #include <spawn.h>
     #include <sys/wait.h>
     #include <unistd.h>
@@ -67,15 +74,28 @@ namespace {
         argv.push_back(nullptr);
         pid_t pid = 0;
         if (posix_spawn(&pid, binary.c_str(), nullptr, nullptr, argv.data(), environ) != 0) return -1;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        // Keep the child waitable until the watchdog no longer needs its PID.
+        std::promise<bool> exited;
+        auto event = exited.get_future();
+        std::thread waiter([pid, &exited]() {
+            siginfo_t info{};
+            int result;
+            do {
+                result = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT);
+            } while (result < 0 && errno == EINTR);
+            exited.set_value(result == 0);
+        });
+        const bool ended = event.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        if (!ended) ::kill(pid, SIGKILL);
+        waiter.join();
+        if (!event.get()) return -1;
         int status = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (waitpid(pid, &status, WNOHANG) == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        return -1;
+        pid_t reaped;
+        do {
+            reaped = ::waitpid(pid, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        if (!ended || reaped != pid) return -1;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #endif
     }
 
@@ -241,9 +261,27 @@ TEST(CrashHang, WatchdogWritesAHangReportIntoTheSession) {
     EXPECT_NE(text.find("crashTestStall"), std::string::npos) << text;
 }
 
+// The worker never ran a guard, so the handler reads the guard's per-thread state there for the
+// first time, inside the signal: it must not run thread-local initialization (#1327)
 TEST(CrashGuard, WorkerCrashReachesHandler) {
     TempDir dir;
+#if (defined(JASPERENGINE_SANITIZE_THREAD) || defined(__SANITIZE_THREAD__)) && !defined(_WIN32)
+    // ThreadSanitizer in the child writes its reports into the test's directory
+    const char* inherited = std::getenv("TSAN_OPTIONS");
+    const std::string previous = inherited ? inherited : "";
+    const std::string options = (previous.empty() ? "" : previous + ":") + "log_path=" + dir.str() + "/tsan";
+    setenv("TSAN_OPTIONS", options.c_str(), 1);
+#endif
     const int result = runCrashTest({"--mode", "guard_worker", "--out", dir.str()});
+#if (defined(JASPERENGINE_SANITIZE_THREAD) || defined(__SANITIZE_THREAD__)) && !defined(_WIN32)
+    if (inherited) setenv("TSAN_OPTIONS", previous.c_str(), 1);
+    else unsetenv("TSAN_OPTIONS");
+    for (const auto& entry : fs::directory_iterator(dir.path())) {
+        if (entry.path().filename().string().rfind("tsan", 0) != 0) continue;
+        const std::string tsan = dir.read(entry.path().filename().string());
+        EXPECT_EQ(tsan.find("signal-unsafe call inside of a signal"), std::string::npos) << tsan;
+    }
+#endif
     EXPECT_NE(result, -1) << "crashing worker hung";
     EXPECT_NE(result, 0);
     bool reported = false;
@@ -313,14 +351,24 @@ namespace {
         return true;
     }
 
-    // frames of the engine as far as a user report's capture goes: the main queue, then update
-    bool pumpUntil(const bool& done) {
-        for (int i = 0; i < 2000 && !done; i++) {
-            jobs::drainMainQueue();
-            diag::userreport::update();
-            if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        return done;
+    // A capture waits for no shader, pipeline or texture being made (spec S32), which is the whole
+    // process's state: an earlier test's pending GPU creation, which only a drawn frame finishes, held
+    // the one frame these tests draw. They read a stand-in frame, so the wait is not theirs to test
+    // (CrashUserGpuTest holds it on purpose)
+    bool creationIdleForTheStandIn() { return true; }
+
+    struct StandInFrameIsIdle {
+        StandInFrameIsIdle() { diag::userreport::setCreationIdleProbeForTesting(&creationIdleForTheStandIn); }
+        ~StandInFrameIsIdle() { diag::userreport::setCreationIdleProbeForTesting(nullptr); }
+    };
+
+    // A worker posts the result before the next update. Without a worker the first
+    // update encodes the frame and the second delivers the callback.
+    void finishCapture(ReportEncode& encode) {
+        ASSERT_TRUE(encode.wait());
+        jobs::drainMainQueue();
+        diag::userreport::update();
+        if (!encode.queued()) diag::userreport::update();
     }
 
 }
@@ -350,6 +398,7 @@ TEST(CrashUser, EncodeLadderFitsTheCap) {
     EXPECT_TRUE(ladder || half) << fitted.width << "x" << fitted.height << " q" << fitted.quality;
 
     // through the draft: nothing fits 1 KiB, so no screenshot and the reason
+    const StandInFrameIsIdle idle;
     captured = noise;
     capturedWidth = 1920;
     capturedHeight = 1080;
@@ -361,9 +410,11 @@ TEST(CrashUser, EncodeLadderFitsTheCap) {
         error = why;
     }, 1280, 1024);
     ASSERT_TRUE(diag::userreport::wantsCapture());
+    ReportEncode encode;
     diag::userreport::beforeCaptureFrame();
     diag::userreport::frameDrawn(&readCaptured);
-    ASSERT_TRUE(pumpUntil(called)) << "the callback never ran";
+    finishCapture(encode);
+    ASSERT_TRUE(called) << "the callback never ran";
     EXPECT_FALSE(ok);
     EXPECT_EQ(error, "screenshot_too_large");
     EXPECT_TRUE(diag::userreport::hasDraft());
@@ -444,15 +495,18 @@ TEST(CrashUserBench, CreateReportWrites) {
     for (size_t i = 0; i < captured.size(); i++) captured[i] = static_cast<uint8_t>((i / 4 % 1920) * 255 / 1919);
     capturedWidth = 1920;
     capturedHeight = 1080;
+    const StandInFrameIsIdle idle;
     bool called = false;
     diag::userreport::begin([&](bool, const std::string&) { called = true; });
+    ReportEncode encode;
     diag::userreport::beforeCaptureFrame();
     const auto captureStart = std::chrono::steady_clock::now();
     diag::userreport::frameDrawn(&readCaptured);
     // R31: the main thread's share beyond the readback's wait (here a copy of the frame), which
     // the capture's log line reports on its own
     const double captureMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - captureStart).count() - readbackMs;
-    ASSERT_TRUE(pumpUntil(called));
+    finishCapture(encode);
+    ASSERT_TRUE(called);
     diag::userreport::reset();
     const auto encodeStart = std::chrono::steady_clock::now();
     const diag::userreport::Encoded encoded = diag::userreport::encode(captured, 1920, 1080, 1280, 600u << 10);
@@ -466,6 +520,61 @@ TEST(CrashUserBench, CreateReportWrites) {
         EXPECT_LE(createMs, 10.0 * slack) << "R14";
         EXPECT_LE(captureMs, 2.0 * slack) << "R31";
         EXPECT_LE(encodeMs, 60.0 * slack) << "R31";
+    }
+}
+
+// A report's place on a run's timeline (crash.txt's and the hang reports' time_utc, frame): the
+// fatal path formats the UTC time by hand, with no gmtime or strftime
+TEST(CrashReportTime, UtcIsFormattedByHand) {
+    const std::pair<int64_t, const char*> cases[] = {
+        {0, "1970-01-01T00:00:00.000Z"}, {951782400123, "2000-02-29T00:00:00.123Z"},
+        {1709164800000, "2024-02-29T00:00:00.000Z"}, {1765099265123, "2025-12-07T09:21:05.123Z"},
+        {4102444799999, "2099-12-31T23:59:59.999Z"}};
+    for (const auto& [ms, expected] : cases) {
+        char text[64];
+        const size_t n = crash::detail::appendUtcMillis(text, sizeof(text), 0, ms);
+        EXPECT_EQ(std::string(text, n), expected) << ms;
+    }
+}
+
+TEST(CrashReportTime, TheNormalContextLinesCarryTheFrame) {
+    diag::watchdog::setFrameInfo(4321, 16.0f);
+    const std::string lines = crash::reportTimeLines(true);
+    EXPECT_NE(lines.find("time_utc: 20"), std::string::npos) << lines;
+    EXPECT_NE(lines.find("\ntime_since_start_ms: "), std::string::npos) << lines;
+    EXPECT_NE(lines.find("\nframe: 4321\n"), std::string::npos) << lines;
+    EXPECT_EQ(crash::reportTimeLines(false).find("frame:"), std::string::npos);
+}
+
+// A crash's report says when it was written (within the run) and at which drawn frame
+// (jasperengine-crash-test sets frame 1234 as Engine::systemDraw would), and so does a hang's
+TEST(CrashReportTime, ACrashAndAHangSayWhenAndAtWhichFrame) {
+    for (const char* mode : {"segv", "hang"}) {
+        TempDir dir;
+        const auto before = std::chrono::system_clock::now();
+        const int result = runCrashTest({"--mode", mode, "--out", dir.str()});
+        const auto after = std::chrono::system_clock::now();
+        ASSERT_NE(result, -1) << mode;
+        const std::string name = std::string(mode) == "hang" ? "hang-001.txt" : "crash.txt";
+        std::string text;
+        for (const auto& entry : fs::recursive_directory_iterator(dir.path() / "reports")) {
+            if (entry.path().filename() == name) text = dir.read(fs::relative(entry.path(), dir.path()).string());
+        }
+        ASSERT_FALSE(text.empty()) << mode << ": no " << name;
+        EXPECT_NE(text.find("\nframe: 1234\n"), std::string::npos) << text;
+        EXPECT_NE(text.find("\ntime_since_start_ms: "), std::string::npos) << text;
+        const size_t at = text.find("\ntime_utc: ");
+        ASSERT_NE(at, std::string::npos) << text;
+        // the same text for the window's ends: the report's time sorts between them
+        auto utc = [](std::chrono::system_clock::time_point t, int64_t slackMs) {
+            const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count() + slackMs;
+            char out[64];
+            return std::string(out, crash::detail::appendUtcMillis(out, sizeof(out), 0, ms));
+        };
+        const std::string written = text.substr(at + 11, 24);
+        EXPECT_EQ(written.size(), 24u) << text;
+        EXPECT_LE(utc(before, -2000), written) << mode;
+        EXPECT_GE(utc(after, 2000), written) << mode;
     }
 }
 

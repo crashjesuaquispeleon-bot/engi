@@ -73,7 +73,7 @@ Also relevant:
   `invalidateRender` + `TextureDataPool::remove` + `destroy` (`ScriptTools.cpp:321-325`). The
   texture shows the fallback until the async decode lands (visible flicker). Copies held
   elsewhere (undo history, prefab caches) keep stale `data` (`engine/core/texture/Texture.cpp:336-352`).
-- **Shader reload** (`Project::invalidateCustomShaders`, `editor/Project.cpp:3319`) destroys
+- **Shader reload** (`ProjectShaders::invalidateCustomShaders`, `editor/Project.cpp:3319`) destroys
   *all* custom shaders and their GPU handles (`ShaderPool::destroyCustomShaders`). Every fork
   disappears until it recompiles, and there is no keep-old-on-error.
 - **Models**: `MeshSystem::createOrUpdateModel` (`engine/core/subsystem/MeshSystem.cpp:6058`)
@@ -509,6 +509,14 @@ Each backend test is parameterised over `{Native, Polling}`.
 
 ## Deviations (implementation, feat/s05-file-watcher)
 
+- **R2's names, for every walk** (owner decision 2026-12-06). `build` and `node_modules` are
+  compared as written, not in any case, and every editor walk of the project uses the same rule
+  (`watch::isExcludedName`): a `Build/` folder, which the asset scan and the exports always entered,
+  is watched too, and `node_modules/` is left out by every walk, not only by the watcher.
+- **R2's `trash`** (owner decision 2026-12-05). A folder named `Trash` in any case is watched like
+  any other: the name was a bare word, and the trashes it could mean all have hidden names already
+  left out (the editor's `.trash` and `.jasperengine/trash`, the desktop's `.Trash-<uid>`, `.Trash`,
+  `.Trashes`). To leave one out, list it in Excluded Folders.
 - **Dependencies not landed.** S02, S04, S06 and S09 were not on `oe-port` while this stream ran
   (S01 and S03 were, and are used: C++20 `std::span` batches, `io::writeFileAtomic`'s publish
   listener feeding the ledger, `io::isTemporarySiblingName` in the temp-name rule). Without S04:
@@ -581,6 +589,9 @@ Each backend test is parameterised over `{Native, Polling}`.
   control's. Measured: control 465 frames median 15.1 / max 46.3 ms, reload 365 frames median
   14.5 / max 50.1 ms, reload latency ≤ 270 ms. `frame_ms` is each drawn frame's work time
   (start to present), not the interval between frames (an idle editor draws on demand).
+  The 20 reloads and the control loop are the benchmark run's (`JASPER_MCP_PERF_SLACK`), the only
+  one that enforces these times. A functional run reloads 5 times without a control: enough to see
+  a missed save or a view that stops redrawing.
 - **What the watcher reloaded before a call** keeps the `external_changes` contract: its
   problems (a Lua syntax error, an HTML UI finding) come with the next call, and the HTML UI
   documents it reloaded are that call's `ui_reloaded` when the call's `flush` delivered them,

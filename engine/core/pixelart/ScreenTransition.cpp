@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <string>
 
 namespace jasperengine::pixelart {
 
@@ -60,7 +61,15 @@ namespace jasperengine::pixelart {
             LoadStage stage = LoadStage::NONE;
             bool holding = false;
             int framesAfterLoad = 0;
+            // the held time (past the cover) at which the next "cover held" line is logged
+            float nextHeldLog = 0.0f;
         };
+
+        // a loadScene's cover held this long past its cover says what it waits for, and again
+        // at the interval while it is still held: a slow GPU creating shaders can hold it for
+        // minutes, which looks like a black screen
+        constexpr float HELD_FIRST_LOG_S = 5.0f;
+        constexpr float HELD_LOG_INTERVAL_S = 30.0f;
 
         // the last point the iris's GameObject had: the scene it lives in is replaced (and
         // deleted) by Transition.loadScene while the iris still closes or opens on it
@@ -137,6 +146,17 @@ namespace jasperengine::pixelart {
             run.phaseLength = seconds;
             run.phaseTime = 0.0f;
             run.coverage = 1.0f;
+            run.nextHeldLog = HELD_FIRST_LOG_S;
+        }
+
+        void logHeldCover(){
+            std::string waiting = run.stage == LoadStage::WAIT
+                ? "to load (" + std::to_string((int)std::lround(SceneManager::getLoadingProgress() * 100.0f)) + " %)"
+                : std::string("to draw its first frame");
+            if (ShaderPool::isShaderCreationRunning())
+                waiting += "; shaders " + std::to_string(ShaderPool::getCreatedShaderCount()) + " of " + std::to_string(ShaderPool::getShaderCreationTotal());
+            Log::print("[transition] cover held %.1f s past its %.2f s: waiting for scene '%s' %s", run.phaseTime, run.coverSeconds,
+                       run.scene.c_str(), waiting.c_str());
         }
 
         uint32_t beginRun(RunMode mode, TransitionKind kind, const TransitionOptions& options, std::function<void()> onCovered){
@@ -488,7 +508,14 @@ namespace jasperengine::pixelart {
 
         bool ensureProgram(){
             if (!gpu) gpu = new Gpu();
-            if (gpu->loaded) return true;
+            if (gpu->loaded){
+                if (gpu->shader->isCreated()) return true;
+                // the pool destroyed the shader under it (ShaderPool::clear, Engine::clearPools), and
+                // its pipelines with it: made again as on the first use
+                gpu->render.destroy();
+                gpu->shader.reset();
+                gpu->loaded = false;
+            }
             // asked again until it is created: a background build finishes in a later get()
             gpu->shader = ShaderPool::get(ShaderType::TRANSITION, 0);
             if (!gpu->shader || !gpu->shader->isCreated())
@@ -679,6 +706,10 @@ namespace jasperengine::pixelart {
         return isActive() && run.coverage >= 1.0f;
     }
 
+    bool ScreenTransition::isHolding(){
+        return isCovered() && run.phase == TransitionPhase::HOLD;
+    }
+
     float ScreenTransition::getCoverage(){
         return preview.active ? preview.coverage : (isActive() ? run.coverage : 0.0f);
     }
@@ -801,6 +832,10 @@ namespace jasperengine::pixelart {
                 break;
             default:
                 break;
+        }
+        if (run.phase == TransitionPhase::HOLD && run.phaseTime >= run.nextHeldLog){
+            logHeldCover();
+            run.nextHeldLog += HELD_LOG_INTERVAL_S;
         }
     }
 
@@ -1137,7 +1172,7 @@ namespace jasperengine::pixelart {
     }
 
     bool ScreenTransition::isProgramCreated(){
-        return gpu && gpu->loaded;
+        return gpu && gpu->loaded && gpu->shader->isCreated();
     }
 
 }

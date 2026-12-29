@@ -25,7 +25,7 @@
 
 namespace jasperengine {
 
-    using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
+    struct HttpStreamQueue;
 
     struct HttpRedirect {
         enum class Action {
@@ -55,6 +55,10 @@ namespace jasperengine {
         int maxRedirects = 10;
         bool allowInsecure = false;
         bool head = false;             // HEAD: no body is read
+        std::string credentials, cache;
+        bool strictHeaders = false;
+        bool http1 = false;
+        bool hasSensitiveHeaders = false;
 
         // seconds left of the whole request's timeout (a large number when there is none);
         // <= 0: the time is up (finish with "timeout")
@@ -67,9 +71,10 @@ namespace jasperengine {
         // ---- backend calls
         // `status` is 301/302/303/307/308 with a Location (absolute or relative)
         static bool isRedirectStatus(int status);
-        HttpRedirect::Action redirect(int status, const std::string& location);
+        HttpRedirect::Action redirect(int status, const std::string& location, const HttpHeaders& responseHeaders = {});
         // the final response's head (names in any case, in order; `finalUrl` "" = url)
-        bool begin(int status, HttpHeaders responseHeaders, const std::string& finalUrl = std::string());
+        bool begin(int status, HttpHeaders responseHeaders, const std::string& finalUrl = std::string(),
+                   bool filteredHeaders = false);
         // the transfer fails with this (begin/write/redirect refused for a reason of the
         // backend's, e.g. an unusable redirect target); then abort and call finish()
         void fail(const std::string& code, const std::string& detail);
@@ -87,7 +92,8 @@ namespace jasperengine {
 
         // ---- the client (Http.cpp)
         HttpTransfer(uint64_t id, HttpRequestDesc desc, const std::string& userAgent, bool allowInsecure,
-                     std::string partPath, std::string finalPath);
+                     std::string partPath, std::string finalPath,
+                     std::shared_ptr<HttpStreamQueue> stream = {}, uint64_t requestId = 0);
         ~HttpTransfer();
         HttpTransfer(const HttpTransfer&) = delete;
         HttpTransfer& operator=(const HttpTransfer&) = delete;
@@ -97,15 +103,26 @@ namespace jasperengine {
         bool takeProgress(uint64_t& received, int64_t& total);   // true when it changed since the last take
         uint64_t received() const { return m_received.load(std::memory_order_acquire); }
         int64_t total() const { return m_total.load(std::memory_order_acquire); }
+        // After finish, count only the bytes read from this response in the traffic totals.
+        uint64_t receivedThisAttempt() const { return received() - (m_toFile && m_status == 206 ? m_resumeOffset : 0); }
         bool isFinished() const { return m_finished.load(std::memory_order_acquire); }
         bool isLocalHost() const { return m_localHost.load(std::memory_order_acquire); }
 
     private:
         HttpResponseType m_type;
+        uint64_t m_requestId;
+        bool m_retainBody = true;
+        std::shared_ptr<HttpStreamQueue> m_stream;
+        std::shared_ptr<HttpCookieJar> m_cookieJar;
+        std::vector<std::string> m_sensitiveHeaders;
+        bool m_autoCookie = false;
+        void applyCookies();
+        void storeCookies(const HttpHeaders& responseHeaders);
         double m_timeout = 30.0;
         size_t m_maxBody = 0;
         bool m_keepPartial = false;
         bool m_resume = false;
+        std::string m_expectedSha256;
         std::string m_partPath;        // File: <system path>.part
         std::string m_finalPath;       // File: the system path
         std::string m_givenPath;       // File: as given
@@ -156,6 +173,9 @@ namespace jasperengine {
 
     // One definition per platform (the file the build picks)
     HttpBackend* createPlatformHttpBackend();
+#ifndef __EMSCRIPTEN__
+    HttpBackend* withHttp1(HttpBackend* platform);
+#endif
 
     // Shared helpers (HttpUtil.cpp), also used by the backends and the tests
     namespace HttpUtil {
@@ -191,20 +211,9 @@ namespace jasperengine {
         JASPERENGINE_API std::string seconds(double value);
         // parses "Name: value" header lines of a raw block (CRLF or LF; continuation lines joined)
         JASPERENGINE_API HttpHeaders parseHeaderBlock(const std::string& raw, int* status = nullptr);
+        // NSURLSession combines repeated Set-Cookie fields in allHeaderFields.
+        JASPERENGINE_API void appendSetCookieFields(HttpHeaders& headers, const std::string& value);
     }
-
-    // Test seams (editor unit tests): the client keeps its backend for the process
-    struct JASPERENGINE_API HttpTesting {
-        // Linux: the libraries the curl backend tries ({} = the default list); recreates the
-        // backend (joining its worker). Not while requests run.
-        static void setCurlLibraryNames(const std::vector<std::string>& names);
-        // the curl backend's library list (the default one when not set)
-        static std::vector<std::string> curlLibraryNames();
-        // Delivers what is due now (MainThreadQueue::drain does the same in a frame)
-        static void deliver();
-        // Transfers started and not finished by the backend
-        static int runningTransfers();
-    };
 
 }
 

@@ -155,3 +155,104 @@ whose scene was deleted or whose GameObject was destroyed (`engine/core/object/E
 
 - Test: `LuaBridgePatches.RefusedObjectRaisesBeforeTheCall`; the engine's use:
   `EntityHandle.*` (`engine/tests/core/object/EntityHandleTest.cpp`).
+
+## 10. The exact class is confirmed from the object's metatable (#104)
+
+`Userdata::getClass` checked every object argument (and `self` of every member call) by reading the
+object's const marker, then the class table from the registry (a hash lookup in the registry table,
+which holds every Lua reference of the game and grows with it), then walking the parents. Each class
+and const table now holds its own registry key under `getIdentityKey()`, set where `Class` registers
+the tables. `getClass` first reads that key from the object's metatable. When it is the class asked
+for (or its const table where a const object is allowed), the object is returned at once. Anything
+else takes the unchanged walk: a derived object, a const object where none is allowed, a class table
+(not a full userdata), an unrelated object, with the same results and messages.
+
+- `detail::identityCheckEnabled()` (on by default) turns the check off: the engine reads
+  `JASPER_LUA_CLASS_IDENTITY=0` (a benchmark's comparison).
+- Test: `LuaBridgePatches.ClassIdentityConfirmsOnlyTheExactClass`; the cost:
+  `LuaBindingBench.SceneScriptUpdateCosts`, `LuaBindingBench.CallsAndProperties`.
+
+## 11. A class may refuse an object as an argument (#417, a game project on nightly-20261208)
+
+The application declares `const char* luabridgeRefuseArgument(const C*)` beside a class `C` (found by
+argument-dependent lookup; `has_argument_check_v`): it returns the message of an object that may not
+be an argument, else null. LuaBridge's own decodes check it once the argument decoded:
+`unwrap_argument_or_error` and the in-place branch of `decode_property_value` raise at once with
+`luaL_argerror` (nothing is alive there, as for a bad class); `decode_argument` records it
+(`ArgumentDecodeFailure::refused`) and `raise_argument_decode_failure` raises it after the decoded
+arguments are destroyed. `Userdata::decodedObject` reads the object without a second class walk.
+An application's explicit `luabridge::get` is not checked: an engine read of a field may run outside a
+protected call. Every other class keeps the default overload in `detail`: nothing is checked.
+The engine refuses a GameObject handle a script kept past its scene's unload or deletion
+(`engine/core/object/EntityHandle.h`), so such a handle never enters C++ by value to be copied
+(a copy is stamped with the scene's current unload count).
+
+- Test: `LuaBridgePatches.RefusedArgumentRaisesAtTheDecode`; the engine's use:
+  `EntityHandle.AStaleHandleIsRefusedAsAnArgumentAndCannotBeLaundered`.
+- Carry it over on every update of the header.
+
+## 12. A pointer Lua keeps may carry a token that refuses a stale or deleted object (follow-up of #891, #417)
+
+A Scene kept by a script (`self.scene` in a module, a closure's or coroutine's local) is a pointer
+userdata: after its scene was unloaded it answered for the unloaded scene (the editor's Play keeps a
+replaced Scene alive), and after a load deleted it (an exported game) every call read freed memory.
+A class opts in by declaring `void luabridgePointerToken(const C*, luabridge::detail::PointerToken&)`
+beside it, found by argument-dependent lookup (`detail::has_pointer_token_v`); every other class
+keeps the default overload in `detail`, which compiles every check below away.
+
+- `UserdataPtr::push` of a `C*` (and `const C*`) asks the hook for a token: its object's lifetime
+  (`std::weak_ptr<const void>`), a stamp, and a static `PointerTokenKind` (how to read the current
+  stamp, the messages). With a kind, the pointer is pushed as a `UserdataPtrToken` (the same single
+  userdata, larger; `Userdata::pointerToken()` is a virtual returning it, null for every other
+  userdata); without one (a base class opted in for the check alone), as before.
+- `detail::pointer_token_state` reads the lifetime first (expired: Deleted, the object is never
+  read), then compares the stamp (changed: Stale).
+- `Userdata::getSelf` (`checkSelfToken`, before change 9's hook) and `check_proxy_self`
+  (`checkSelfTokenAt1`) raise the kind's message for a stale or deleted object of a member call.
+- `Userdata::get` (an argument): inside an argument decode the object is recorded as a bad argument
+  ("<class> expected, got <the kind's text>", raised after the decode as change 4 does); outside one
+  (an engine read of a field) it reads as no object, without raising.
+- `check_decoded_argument` (change 11's in-place check: arguments that decode without a scope, a
+  property's in-place value) raises the same "<class> expected, got <the kind's text>" at once through
+  `Userdata::refuseStaleArgument`; without it a stale pointer reached such a call as null.
+- `Userdata::pointerState(L, index)` answers without raising (the engine's `Scene.exists`, a raw
+  C-function property getter, which takes no self check).
+- Storing, comparing (two pushes stay two objects), a table key and `tostring` never decode the
+  object, so they never raise.
+- `assert_complete_class<T>()` in `UserdataPtr::push`, `Userdata::get` and `Userdata::getSelf`: a
+  class must be complete where its pointer is pushed or read (no code): the hook is declared beside
+  the class, and a source seeing the class incomplete would otherwise instantiate these templates
+  without the check (two definitions of one template). A source that names a class only by a
+  forward declaration in a binding includes its header.
+- The engine opts in `Scene` (its lifetime and unload count) and `EntityRegistry` (the check alone,
+  for the members a Scene inherits): `engine/core/registry/EntityRegistry.h`,
+  `engine/core/script/binding/CoreClassesLua.cpp`.
+- Tests: `LuaBridgePatches.PointerTokenRefusesAStaleOrDeletedObject`,
+  `LuaBridgePatches.PointerTokenPushIsOneAllocation` (a class with a token and one without: one
+  allocation per push each); the engine's use: `EntityHandle.ASceneKeptByAScriptIsStaleOnceUnloaded`,
+  `EntityHandle.ASceneKeptByAScriptAfterItsDeletionIsRefusedWithoutReadingIt`,
+  `ScriptLifecycleTest.SceneObjectsKeptAcrossASceneLoadGoStale`; the cost:
+  `LuaBindingBench.CallsAndProperties`.
+- Carry it over on every update of the header.
+
+## 13. A class may bring its object up to date before it is read (#1082)
+
+A GameObject handle Lua kept (a table, a closure, another script) names its GameObject by scene and
+id; after `SceneManager.moveGameObjectToScene` or `DontDestroyOnLoad` the GameObject is in another
+scene, often with another id. The member call's object is brought up to date in change 9's hook,
+but a by-value argument is copied inside `Stack<T>::get`, before change 11's check sees it, and an
+application's explicit `luabridge::get` takes no check at all.
+
+The application declares `void luabridgeFollowObject(C*)` beside a class `C`, found by
+argument-dependent lookup for `C` and every class derived from it (`has_object_follow_v`); every
+other class keeps the default overload in `detail`: nothing is called. `Userdata::get` (an argument
+of any kind, a property's value, `check_proxy_self`'s object, an application's explicit get) calls
+it with the object once its class is confirmed (and after change 12's token), before the pointer is
+returned, so before any copy. The engine's hook is inline and is one branch on a flag while no
+GameObject has moved (`engine/core/object/EntityHandle.h`).
+
+- Test: `LuaBridgePatches.FollowedObjectIsUpToDateBeforeTheRead`; the engine's use:
+  `PersistenceTest.WrappersMadeBeforeAMoveFollowTheObjects`,
+  `PersistenceTest.WrappersFollowAPersistentObjectAfterTheLevelIsGone`; the cost:
+  `LuaBindingBench.CallsAndProperties`.
+- Carry it over on every update of the header.

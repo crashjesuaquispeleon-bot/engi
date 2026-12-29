@@ -32,10 +32,8 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <cmath>
 #include <random>
-#include <thread>
 #include <vector>
 
 #include <algorithm>
@@ -196,12 +194,11 @@ TEST(MeshRaycast, Kinds){
     points.addPoint(Vector3(1, 1, 0));
     points.setPosition(0, 0, 40);
 
+    // The tiles need their image dimensions to build the triangles the rays pick.
+    const bool asyncLoading = Engine::isAsyncLoading();
+    Engine::setAsyncLoading(false);
     settleScene(scene);
-    // the tilemap builds once its texture's size is known (an asynchronous load)
-    for (int frame = 0; frame < 500 && scene.getComponent<MeshComponent>(tilemap.getEntity()).buffer.getCount() == 0; frame++){
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        settleScene(scene);
-    }
+    Engine::setAsyncLoading(asyncLoading);
     {
         InstancedMeshComponent& instmesh = scene.getComponent<InstancedMeshComponent>(instanced.getEntity());
         for (int i = 0; i < 10; i++){
@@ -655,7 +652,9 @@ TEST(MeshRaycast, OverlapSnapshotRefitsOncePerFrame){
                 settleScene(scene);
             }
             EngineTestAccess::nextFrame();
-            testsupport::AllocationCountScope scope;
+            // this thread's only: the walk and its refit run on it (a scene this small never refits
+            // wide), and the logger's drain thread and the workers may allocate meanwhile
+            testsupport::ThreadAllocationCount scope;
             found += MeshRaycast::overlapSphere(&scene, Vector3(20, 0, 0), 8.0f, hits);
             allocations += scope.count();
         }
@@ -734,7 +733,8 @@ TEST(MeshRaycast, OverlapFindsTreesByTheirBounds){
         size_t found = 0;
         for (int i = 0; i < 100; i++){
             EngineTestAccess::nextFrame();
-            testsupport::AllocationCountScope scope;
+            // this thread's only, as in OverlapSnapshotRefitsOncePerFrame
+            testsupport::ThreadAllocationCount scope;
             found += MeshRaycast::overlapSphere(scene, poses[0].position, 6.0f, hits, LAYER_MASK_DEFAULT_RAYCAST, withDetails);
             found += MeshRaycast::overlapBox(scene, middle, Vector3(3.0f, 3.0f, 3.0f), Quaternion(0.0f, 30.0f, 0.0f), hits);
             allocations += scope.count();

@@ -28,6 +28,7 @@
 
 #include "App.h"
 #include "Backend.h"
+#include "Out.h"
 #include "Project.h"
 #include "command/UndoOrigin.h"
 #include "command/type/RevertToBaselineCmd.h"
@@ -37,8 +38,11 @@
 #include "window/CodeEditor.h"
 #include "vcs/VcsEditorOps.h"
 #include "vcs/scene/SceneDiffJson.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
 
 namespace jasperengine::editor::mcp {
@@ -382,7 +386,7 @@ bool resolveSceneTarget(const CallPtr& call, Project* project, bool mustBeOpen, 
             }
             for (SceneProject* sceneProject : project->getScenesAndPrefabStages()) {
                 fs::path file = sceneProject->filepath;
-                if (const PrefabStage* stage = project->getPrefabStage(sceneProject->id)) file = stage->assetPath;
+                if (const PrefabStage* stage = project->prefabs().getPrefabStage(sceneProject->id)) file = stage->assetPath;
                 if (!file.empty() && (file.is_relative() ? project->getProjectPath() / file : file).lexically_normal() == absolute.lexically_normal() &&
                     sceneProject->scene) {
                     out.sceneId = sceneProject->id;
@@ -604,6 +608,14 @@ void unlockFilesTool(const CallPtr& call) {
 void commitFilesTool(const CallPtr& call) {
     VcsService* service = activeVcs(call);
     if (!service) return;
+    // a meta deleted alone is written back first: the commit does not record its deletion
+    if (Project* project = call->ctx().project()) {
+        project->getAssetDatabase().writeMissingMetas();
+        // and a file that arrived a moment ago is committed with its GUID
+        for (const std::string& file : project->settleAssetIdentities(std::chrono::seconds(3))) {
+            Out::warning("%s is still being written by another program: the commit may record it without its GUIDs", file.c_str());
+        }
+    }
     const Json& args = call->args();
     std::vector<fs::path> absolute;
     std::vector<RepoPath> keys;

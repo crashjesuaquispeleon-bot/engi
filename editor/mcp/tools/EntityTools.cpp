@@ -6,6 +6,10 @@
 #include "McpTools.h"
 #include "component/PrefabComponent.h"
 #include "component/Transform.h"
+#include "component/CameraComponent.h"
+#include "component/RectTransformComponent.h"
+#include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "object/sound/AudioSourceSlots.h"
 #include "LatticeShared.h"
 
@@ -16,6 +20,7 @@
 #include "mcp/McpSchema.h"
 #include "mcp/McpValues.h"
 
+#include "Engine.h"
 #include "Out.h"
 #include "Project.h"
 #include "command/PlayChangeReview.h"
@@ -39,6 +44,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -172,6 +179,7 @@ struct EntityKind {
     const char* name;
     EntityCreationType type;
     const char* label;   // Unity's menu name, the default GameObject name
+    const char* defaultName = nullptr;   // the GameObject's name when the menu names it otherwise
 };
 
 const std::vector<EntityKind>& entityKinds() {
@@ -199,6 +207,7 @@ const std::vector<EntityKind>& entityKinds() {
         {"fog", EntityCreationType::FOG, "Fog"},
         {"local_volumetric_fog", EntityCreationType::LOCAL_VOLUMETRIC_FOG, "Local Volumetric Fog"},
         {"fog_zone", EntityCreationType::FOG_ZONE, "Fog Zone"},
+        {"post_processing_volume", EntityCreationType::POST_PROCESSING_VOLUME, "Post-processing Volume"},
         {"volumetric_clouds", EntityCreationType::VOLUMETRIC_CLOUDS, "Volumetric Clouds"},
         {"decal_projector", EntityCreationType::DECAL_PROJECTOR, "Decal Projector"},
         {"reflection_probe", EntityCreationType::REFLECTION_PROBE, "Reflection Probe"},
@@ -225,9 +234,12 @@ const std::vector<EntityKind>& entityKinds() {
         {"audio_source_3d", EntityCreationType::AUDIO_SOURCE_3D, "Audio Source 3D"},
         {"image", EntityCreationType::IMAGE, "Image"},
         {"text", EntityCreationType::TEXT, "Text"},
+        // S107: Unity's TextMesh / TextMesh Pro 3D, text in the world (text stays the canvas's UI Text)
+        {"text_3d", EntityCreationType::TEXT_3D, "Text Mesh", "Text"},
         {"button", EntityCreationType::BUTTON, "Button"},
         {"scrollbar", EntityCreationType::SCROLLBAR, "Scrollbar"},
         {"progressbar", EntityCreationType::PROGRESSBAR, "Progress Bar"},
+        {"slider", EntityCreationType::SLIDER, "Slider"},
         {"input_field", EntityCreationType::INPUT_FIELD, "Input Field"},
         {"onscreen_stick", EntityCreationType::ONSCREEN_STICK_FIXED, "On-Screen Stick"},
         {"onscreen_button", EntityCreationType::ONSCREEN_BUTTON, "On-Screen Button"},
@@ -255,6 +267,51 @@ const std::vector<EntityKind>& entityKinds() {
     return kinds;
 }
 
+// the kinds that draw a 3D mesh (a flat quad is a 2D scene's own)
+bool isSolidMesh(EntityCreationType type) {
+    switch (type) {
+        case EntityCreationType::BOX: case EntityCreationType::PLANE: case EntityCreationType::WALL:
+        case EntityCreationType::SPHERE: case EntityCreationType::CYLINDER: case EntityCreationType::CONE:
+        case EntityCreationType::CAPSULE: case EntityCreationType::TORUS: case EntityCreationType::MODEL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// S107 R23: a Text Mesh the main camera cannot read, said in its result: letters under 2 pixels
+// tall at the camera's distance, or a text 50 m or more tall ("" when readable or no camera)
+std::string textMeshReadabilityNext(SceneProject* sp, Entity entity) {
+    Scene* scene = sp->scene;
+    const TextMeshComponent* textMesh = scene->findComponent<TextMeshComponent>(entity);
+    const TextComponent* text = scene->findComponent<TextComponent>(entity);
+    const Transform* transform = scene->findComponent<Transform>(entity);
+    if (!textMesh || !text || !transform || scene->findComponent<RectTransformComponent>(entity)) return "";
+    const float metresPerUnit = std::abs(transform->worldScale.y) / textMeshPixelsPerUnit(*textMesh);
+    const float tall = textMesh->layoutHeight * metresPerUnit;
+    char line[320];
+    if (tall >= 50.0f) {
+        snprintf(line, sizeof(line), "This Text Mesh is %.0f m tall (text units are metres / textmesh.pixelsPerUnit): lower "
+                 "text.fontSize or raise textmesh.pixelsPerUnit.", tall);
+        return line;
+    }
+    Entity camera = sp->mainCamera != NULL_ENTITY ? sp->mainCamera : scene->getCamera();
+    const CameraComponent* view = camera != NULL_ENTITY && !scene->isDefaultCamera(camera) ? scene->findComponent<CameraComponent>(camera) : nullptr;
+    const Transform* eye = view ? scene->findComponent<Transform>(camera) : nullptr;
+    if (!eye || view->type == CameraType::CAMERA_UI) return "";
+    // a capital letter is about 0.7 of the font size (ascender to descender)
+    const float capital = 0.7f * effectiveFontSize(*text) * metresPerUnit;
+    const float distance = (eye->worldPosition - transform->worldPosition).length();
+    const float viewHeight = view->type == CameraType::CAMERA_PERSPECTIVE ? 2.0f * distance * std::tan(view->yfov * 0.5f)
+                                                                           : std::abs(view->topClip - view->bottomClip);
+    if (viewHeight <= 0.0f) return "";
+    const float pixels = capital / viewHeight * static_cast<float>(Engine::getCanvasHeight());
+    if (pixels >= 2.0f) return "";
+    snprintf(line, sizeof(line), "From the main camera \"%s\", %.0f m away, its letters are %.1f px tall: raise text.fontSize, "
+             "lower textmesh.pixelsPerUnit or place it nearer.", scene->getEntityName(camera).c_str(), distance, pixels);
+    return line;
+}
+
 const EntityKind* findKind(const std::string& given) {
     std::string key;
     for (char c : given) key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
@@ -265,7 +322,8 @@ const EntityKind* findKind(const std::string& given) {
         {"light2d", "light_2d"}, {"point_light_2d", "light_2d"}, {"rigidbody_2d", "rigidbody2d"},
         {"rigidbody3d", "rigidbody"}, {"joint", "joint3d"}, {"joint_2d", "joint2d"}, {"progress_bar", "progressbar"},
         {"sun", "directional_light"}, {"audio", "audio_source"}, {"ui_image", "image"}, {"ui_text", "text"},
-        {"label", "text"}, {"uidocument", "ui_document"}, {"html", "ui_document"},
+        {"label", "text"}, {"world_text", "text_3d"}, {"text_mesh", "text_3d"}, {"textmesh", "text_3d"}, {"3d_text", "text_3d"},
+        {"uidocument", "ui_document"}, {"html", "ui_document"},
         {"fluid", "fluid_simulation"}, {"line", "line_renderer"}, {"trail", "trail_renderer"}, {"video", "video_player"},
         {"videoplayer", "video_player"}, {"video_camera_background", "video_background"}
     };
@@ -657,7 +715,7 @@ void createEntityRun(const CallPtr& call, bool waited) {
         }
     }
 
-    const std::string name = args.value("name", std::string(kind->label));
+    const std::string name = args.value("name", std::string(kind->defaultName ? kind->defaultName : kind->label));
     auto created = std::make_shared<Entity>(NULL_ENTITY);
     auto* steps = new McpStepsCmd();
     const bool select = args.value("select", true);
@@ -702,6 +760,8 @@ void createEntityRun(const CallPtr& call, bool waited) {
             auto* cmd = parent != NULL_ENTITY ? new CreateEntityCmd(project, sceneId, name, kind->type, parent)
                                               : new CreateEntityCmd(project, sceneId, name, kind->type);
             cmd->setQuiet(!select);
+            // the Preset Manager's defaults (scene-check-presets-build-content R11)
+            cmd->setApplyDefaultPresets(true);
             if (fixedId != NULL_ENTITY) cmd->setEntity(fixedId);
             // the id is known once it ran: the next steps read it through `created`
             struct Capture : public Command {
@@ -739,7 +799,9 @@ void createEntityRun(const CallPtr& call, bool waited) {
             SceneProject* current = project->getScene(sceneId);
             if (McpRefs::hasComponent(current, *created, type)) return new MultiPropertyCmd();  // the type made it
             why = "Could not add " + McpRefs::componentName(type) + ".";
-            return new AddComponentCmd(project, sceneId, *created, type);
+            auto* add = new AddComponentCmd(project, sceneId, *created, type);
+            add->setApplyDefaultPresets(true);
+            return add;
         });
     }
     if (!modelStored.empty()) {
@@ -748,6 +810,21 @@ void createEntityRun(const CallPtr& call, bool waited) {
         std::vector<McpValues::Change> loadOptions;
         for (auto it = changes.begin(); it != changes.end();) {
             if (it->component == ComponentType::ModelComponent && ModelLoadCmd::isLoadOption(it->property)) {
+                loadOptions.push_back(*it);
+                it = changes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // the Transform given goes before the load too and stays over the file's scene root (a
+        // collapsed root's own values, spec S94 F51): an async load ends after these steps
+        bool keepPosition = false, keepRotation = false, keepScale = false;
+        for (auto it = changes.begin(); it != changes.end();) {
+            if (it->component == ComponentType::Transform &&
+                    (it->property == "position" || it->property == "rotation" || it->property == "scale")) {
+                keepPosition = keepPosition || it->property == "position";
+                keepRotation = keepRotation || it->property == "rotation";
+                keepScale = keepScale || it->property == "scale";
                 loadOptions.push_back(*it);
                 it = changes.erase(it);
             } else {
@@ -766,8 +843,10 @@ void createEntityRun(const CallPtr& call, bool waited) {
             });
         }
         stepCount++;
-        steps->addStep([project, sceneId, created, modelStored](std::string&) -> Command* {
-            return new ModelLoadCmd(project, sceneId, *created, modelStored);
+        steps->addStep([project, sceneId, created, modelStored, keepPosition, keepRotation, keepScale](std::string&) -> Command* {
+            auto* load = new ModelLoadCmd(project, sceneId, *created, modelStored);
+            load->keepTransform(keepPosition, keepRotation, keepScale);
+            return load;
         });
     }
     if (!changes.empty()) {
@@ -835,6 +914,33 @@ void createEntityRun(const CallPtr& call, bool waited) {
             extra = " Bound to " + std::to_string(bound.size()) + " target(s); edit it with edit_lattice.";
             for (const Json& note : notes) extra += " " + note.get<std::string>();
         }
+        // #1065, S107 D7: a Text is a UI element wherever it is made; world text is a Text Mesh, and
+        // clickable or rich-layout world UI a World Space UI Document
+        if (kind->type == EntityCreationType::TEXT && current->sceneType == SceneType::SCENE_3D) {
+            data["next"] = "This Text is a UI element (a RectTransform in canvas pixels), not world text. For text placed and "
+                           "sized in the 3D world (Unity TextMesh): create_entity {type: \"text_3d\"}. For clickable or "
+                           "rich-layout world UI: create_ui_document {html, properties: {render_mode: \"world\", billboard: "
+                           "true}} (jasper://docs/html-ui, World Space documents).";
+        }
+        // S107 D3, R23: a Text Mesh's box in text units and metres, and why the camera cannot read it
+        if (Json size = McpValues::textMeshSizeJson(current->scene, entity); !size.is_null()) {
+            McpValues::refreshTransforms(current);
+            char sizes[160];
+            snprintf(sizes, sizeof(sizes), " Its box is %d x %d text units, %g x %g m before the Transform's scale.",
+                     size["text_size"][0].get<int>(), size["text_size"][1].get<int>(),
+                     size["world_size"][0].get<double>(), size["world_size"][1].get<double>());
+            extra += sizes;
+            data.update(size);
+            const std::string next = textMeshReadabilityNext(current, entity);
+            if (!next.empty()) data["next"] = next;
+        }
+        if (isSolidMesh(kind->type)) {
+            Entity camera = current->mainCamera != NULL_ENTITY ? current->mainCamera : current->scene->getCamera();
+            if (current->scene->isDefaultCamera(camera)) camera = NULL_ENTITY;
+            // an orthographic 2D camera ordering meshes by Sorting Layer is what a 2D scene is for
+            const std::string next = depthTest2DNext(current, camera);
+            if (!next.empty()) data["next"] = next;
+        }
         call->ok("Created " + std::string(kind->label) + " \"" + current->scene->getEntityName(entity) + "\" [" +
                  std::to_string(entity) + "] at " + data["entity"]["path"].get<std::string>() + " (one undo step)." + extra, data);
     };
@@ -858,16 +964,38 @@ void deleteEntitiesTool(const CallPtr& call) {
         call->fail(error);
         return;
     }
-    Json deleted = Json::array();
-    for (Entity entity : entities) deleted.push_back(McpRefs::entityJson(scene, entity));
+    std::map<Entity, Json> refs;
+    for (Entity entity : entities) refs[entity] = McpRefs::entityJson(scene, entity);
     const uint32_t sceneId = scene->id;
-    if (!runSceneCommand(sceneId, new DeleteEntityCmd(project, sceneId, entities), error,
-                         "The GameObjects could not be deleted (a locked or generated GameObject?).")) {
+    auto* cmd = new DeleteEntityCmd(project, sceneId, entities);
+    // the command is deleted by the history on failure: read it only after success
+    if (!runSceneCommand(sceneId, cmd, error, "The GameObjects could not be deleted (a locked or generated GameObject?).")) {
         call->fail(error);
         return;
     }
-    call->ok("Deleted " + std::to_string(entities.size()) + " GameObject(s) with their children (one undo step).",
-             Json{{"scene_id", sceneId}, {"deleted", deleted}});
+    // #1061: a part of a model leaves its model (its Removed Parts) instead of being deleted
+    SceneProject* current = project->getScene(sceneId);
+    Json removed = Json::array();
+    std::set<Entity> parts;
+    for (const RemovedModelPart& part : cmd->getRemovedModelParts()) {
+        parts.insert(part.part);
+        removed.push_back({{"part", refs[part.part]}, {"model", McpRefs::entityJson(current, part.model)}, {"path", part.path}});
+    }
+    Json deleted = Json::array();
+    for (Entity entity : entities) {
+        if (!parts.count(entity)) deleted.push_back(refs[entity]);
+    }
+    std::string text = "Deleted " + std::to_string(deleted.size()) + " GameObject(s) with their children";
+    Json data = {{"scene_id", sceneId}, {"deleted", deleted}};
+    if (!removed.empty()) {
+        text += "; left " + std::to_string(removed.size()) + " part(s) out of their models (model.removedParts; the files stay as they are)";
+        data["removed_parts"] = removed;
+        data["next"] = "A removed part has no GameObject and builds no mesh until it is restored: get_model_info lists removed_parts; "
+                       "set_properties {model: {removedParts: [...]}} on the model without a path brings that part back, [] all of them.";
+    }
+    text += " (one undo step).";
+    if (data.contains("next")) text += " " + data["next"].get<std::string>();
+    call->ok(text, data);
 }
 
 void duplicateEntitiesTool(const CallPtr& call) {
@@ -1321,9 +1449,8 @@ void registerEntityTools(McpRegistry& registry) {
         tool.name = "create_entity";
         tool.title = "Create Entity";
         tool.description =
-            "GameObject > Create: parent, name (default: Unity's), transform, components, values ({component: "
-            "{property: value}} or set_properties changes). empty: Transform only; bare: no components; model: a "
-            "file; lattice: binds targets. id: kept on rebuilds (1001+, free).";
+            "GameObject > Create. values: {component: {property: value}} or set_properties changes. empty: Transform; "
+            "bare: nothing; model: a file; lattice: binds targets. id: kept on rebuilds (1001+, free).";
         tool.inputSchema = object({
             {"scene", sceneRef()},
             {"type", withDefault(stringEnum("", types), "empty")},

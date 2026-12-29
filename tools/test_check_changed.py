@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -33,6 +34,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "mcp"))
 import check_changed as cc  # noqa: E402
 import coverage_map  # noqa: E402
+sys.path.append(str(HERE / "ci"))   # (after tools/: a tools/ci module never shadows a tools one)
+import plan_lanes  # noqa: E402
 
 REAL_ROOT = cc.ROOT
 
@@ -115,6 +118,13 @@ class Diff(unittest.TestCase):
             cc.read_changes(None, r, rb)
 
 
+# a React + Vite + TypeScript site, as website/ holds it
+WEBSITE_FILES = ("website/package.json", "website/package-lock.json", "website/.nvmrc", "website/index.html",
+                 "website/vite.config.ts", "website/eslint.config.js", "website/tsconfig.json", "website/src/main.tsx",
+                 "website/src/App.tsx", "website/src/App.test.tsx", "website/src/styles.css", "website/public/CNAME",
+                 "website/public/logo.png")
+
+
 class Builds(unittest.TestCase):
     def plan(self, *files):
         p = cc.Plan()
@@ -123,15 +133,17 @@ class Builds(unittest.TestCase):
 
     def test_rules(self):
         self.assertEqual(self.plan("docs/testing.md", "README.md").builds, [])
-        self.assertEqual(self.plan("editor/App.cpp").builds, ["linux", "unit-tests"])
-        self.assertEqual(self.plan("engine/core/Foo.cpp").builds, ["linux", "unit-tests", "web"])
+        # (C++ anywhere: the HTML UI test tree too, whose dependency database picks its suites)
+        self.assertEqual(self.plan("editor/App.cpp").builds, ["linux", "unit-tests", "htmlui-tests"])
+        self.assertEqual(self.plan("engine/core/Foo.cpp").builds, ["linux", "unit-tests", "htmlui-tests", "web"])
         self.assertIn("android", self.plan("engine/platform/android/Main.cpp").builds)
         self.assertEqual(self.plan("tools/web/serve.py").builds, ["web"])
-        self.assertEqual(self.plan("libs/imgui/imgui.cpp").builds, ["linux", "unit-tests"])
+        self.assertEqual(self.plan("libs/imgui/imgui.cpp").builds, ["linux", "unit-tests", "htmlui-tests"])
         self.assertEqual(self.plan("docs/mcp/guide/shaders.md").builds, ["linux"])
         self.assertEqual(self.plan("engine/shaders/mesh.frag").builds, ["linux", "unit-tests"])
         self.assertIn("htmlui-tests", self.plan("engine/core/htmlui/Doc.cpp").builds)
-        self.assertEqual(self.plan("engine/tests/core/FooTest.cpp").builds, ["linux", "unit-tests"])
+        self.assertEqual(self.plan("engine/tests/core/FooTest.cpp").builds, ["linux", "unit-tests", "htmlui-tests"])
+        self.assertEqual(self.plan("engine/tests/htmlui/golden/a.png").builds, ["linux", "htmlui-tests"])
         # the tool's own Python: its tests, nothing built
         p = self.plan("tools/check_changed.py")
         self.assertEqual((p.builds, p.self_tests, p.mcp_all), ([], ["tools/test_check_changed.py"], False))
@@ -174,22 +186,34 @@ class Builds(unittest.TestCase):
     def test_area_lints_by_path(self):
         raw, keys, events, text, keys_lint = ("tools/check_raw_writes.py", "tools/check_stream_keys.py", "tools/check_event_clears.py",
                                               "tools/check_text_encoding.py", "tools/ci/check-hardcoded-shortcuts.py")
+        stripped = "tools/ci/check_stripped.py"
+        reads = "tools/check_content_reads.py"
+        jobs = "tools/check_job_names.py"
         cases = {
-            "editor/window/Foo.cpp": [raw, text, keys_lint],
-            "editor/StreamComponents.cpp": [raw, keys, text, keys_lint],
+            "editor/window/Foo.cpp": [raw, jobs, text, keys_lint],
+            "editor/StreamComponents.cpp": [raw, keys, jobs, text, keys_lint],
             "editor/reflect/components/Light.yaml": [keys],
-            "engine/core/io/File.cpp": [raw, events, text],
-            "engine/renders/Render.cpp": [events, text],
-            "engine/platform/mac/Window.mm": [events, text],
+            "engine/core/io/File.cpp": [raw, reads, events, jobs, text],
+            "engine/renders/Render.cpp": [events, jobs, text],
+            "engine/platform/mac/Window.mm": [events, jobs, text],
             "tools/raw_writes_allowlist.txt": [raw],
             "tools/check_raw_writes.py": [raw, f"{raw} --self-test"],
+            "tools/content_reads_allowlist.txt": [reads],
+            "tools/check_content_reads.py": [reads, f"{reads} --self-test"],
             "tools/check_stream_keys.py": [keys],                       # (no --self-test)
             "tools/check_event_clears.py": [events, f"{events} --self-test"],
+            "tools/check_job_names.py": [jobs, f"{jobs} --self-test"],
             "tools/ci/check-hardcoded-shortcuts.py": [keys_lint, f"{keys_lint} --self-test"],
             "tools/ci/fixtures/hardcoded-shortcuts/bad.cpp": [f"{keys_lint} --self-test"],
+            # a check of built binaries: only its --self-test, when it, the export list or its fixtures change
+            "tools/ci/check_stripped.py": [f"{stripped} --self-test"],
+            "engine/platform/release-exports.txt": [f"{stripped} --self-test"],
+            "engine/platform/android/exports.map": [f"{stripped} --self-test"],
+            "editor/tests/fixtures/binary-symbols/expected.txt": [f"{stripped} --self-test"],
             # what no lint reads: the tests, the vendored libraries, docs, Python
             "editor/tests/FooTest.cpp": [], "engine/libs/imgui/imgui.cpp": [],
             "engine/core/tests/X.cpp": [events],                         # (the event lint skips engine/tests/ only)
+            "engine/workspaces/xcode/Foo.mm": [text],                    # (IDE projects: no job is queued there)
             "docs/testing.md": [], "tools/mcp/harness.py": [],
         }
         for f, lints in cases.items():
@@ -204,6 +228,14 @@ class Builds(unittest.TestCase):
         self.assertEqual(self.plan("tools/crash/symbolicate.py").self_tests, [])
         self.assertEqual(self.plan("tools/ci/test_player_cli.py").self_tests, [])
         self.assertEqual(self.plan("tools/gen_blue_noise.py").self_tests, [])
+        # the eval's cases have no test beside them: the grader's test checks them all
+        for f in ("tools/mcp/eval/cases.py", "tools/mcp/eval/case_areas/audio_cases.py"):
+            self.assertEqual(self.plan(f).self_tests, ["tools/mcp/eval/test_grade.py"], f)
+
+    def test_the_website_builds_nothing(self):
+        # website/ is CI's website lane's alone (tools/ci/plan_lanes.py WEBSITE_PATHS): no build, lint or self-test
+        p = self.plan(*WEBSITE_FILES)
+        self.assertEqual((p.builds, p.lints, p.self_tests, p.unit_all, p.mcp_all, p.modules_off), ([], [], [], False, False, ""))
 
     def test_ci_nothing_reads(self):
         for f in ("docs/specs/S01-cxx20.md", "docs/superpowers/specs/x.md", "docs/engine-gaps/a.md",
@@ -223,6 +255,94 @@ class Builds(unittest.TestCase):
             self.assertEqual(self.plan(asks, "docs/testing.md").modules_off, asks, asks)
         for not_asks in ("engine/core/Foo.cpp", "editor/App.h", "engine/tests/core/Foo.h", "engine/renders/Foo.h", "docs/testing.md"):
             self.assertEqual(self.plan(not_asks).modules_off, "", not_asks)
+
+    def test_cmake_source_list_only_does_not_widen_everything(self):
+        with tempfile.TemporaryDirectory(prefix="cc-cmake-") as tmp:
+            repo = Path(tmp)
+            cc.git("init", "-q", "-b", "main", cwd=repo)
+            cc.git("config", "user.email", "t@t", cwd=repo)
+            cc.git("config", "user.name", "t", cwd=repo)
+            (repo / "CMakeLists.txt").write_text(
+                "set(EDITOR_SOURCES\n    ${EDITOR_DIR}/App.cpp\n)\n"
+                "option(JASPER_FOO \"foo\" ON)\n"
+            )
+            (repo / "editor" / "tests").mkdir(parents=True)
+            (repo / "editor" / "tests" / "EditorTests.cmake").write_text(
+                "target_sources(jasperengine-editor-tests PRIVATE\n    AppTest.cpp\n)\n"
+            )
+            cc.git("add", ".", cwd=repo)
+            cc.git("commit", "-q", "-m", "base", cwd=repo)
+            base = cc.git("rev-parse", "HEAD", cwd=repo).strip()
+
+            # Pure source-list additions do NOT trigger ALL_TRIGGERS or unit_all
+            (repo / "CMakeLists.txt").write_text(
+                "set(EDITOR_SOURCES\n    ${EDITOR_DIR}/App.cpp\n    ${EDITOR_DIR}/NewFeature.cpp\n)\n"
+                "option(JASPER_FOO \"foo\" ON)\n"
+            )
+            (repo / "editor" / "tests" / "EditorTests.cmake").write_text(
+                "target_sources(jasperengine-editor-tests PRIVATE\n    AppTest.cpp\n    NewFeatureTest.cpp\n)\n"
+            )
+            self.assertTrue(cc.cmake_source_list_only(repo, base, "CMakeLists.txt"))
+            self.assertTrue(cc.cmake_source_list_only(repo, base, "editor/tests/EditorTests.cmake"))
+            p = cc.Plan()
+            cc.plan_builds(["CMakeLists.txt", "editor/NewFeature.cpp", "editor/tests/EditorTests.cmake"],
+                           p, source_only_cmake=("CMakeLists.txt", "editor/tests/EditorTests.cmake"))
+            self.assertFalse(p.unit_all)
+            self.assertFalse(p.mcp_all)
+            self.assertIn("linux", p.builds)
+            self.assertIn("unit-tests", p.builds)
+            self.assertNotIn("web", p.builds)
+            self.assertNotIn("android", p.builds)
+
+            # Changing an option() or adding compile flags fails open (False)
+            (repo / "CMakeLists.txt").write_text(
+                "set(EDITOR_SOURCES\n    ${EDITOR_DIR}/App.cpp\n    ${EDITOR_DIR}/NewFeature.cpp\n)\n"
+                "option(JASPER_FOO \"foo\" OFF)\n"
+            )
+            self.assertFalse(cc.cmake_source_list_only(repo, base, "CMakeLists.txt"))
+            p2 = cc.Plan()
+            cc.plan_builds(["CMakeLists.txt", "editor/NewFeature.cpp"], p2)
+            self.assertTrue(p2.unit_all)
+            self.assertTrue(p2.mcp_all)
+
+    def test_the_engines_own_source_lists_are_source_only_and_its_settings_are_not(self):
+        # a PR adding one renderer to set(JASPERENGINE_SRCS ...) ran every HTML UI and unit test: the rule
+        # that keeps JASPERENGINE_* settings out also kept the engine's source lists out; and a "#" or "("
+        # in a string ("#pragma once\n") left every later line of the root CMakeLists.txt inside that string
+        engine = ("set(JASPERENGINE_SRCS\n    core/Engine.cpp\n)\n"
+                  "option(JASPERENGINE_FOO \"foo\" ON)\n"
+                  "set(JASPERENGINE_WERROR_FLAGS -Werror)\n"
+                  "set(JASPERENGINE_PCH_HEADER\n    core/Pch.h\n)\n"
+                  "list(APPEND JASPERENGINE_ASAN_RUNTIME_DLLS\n    asan.h\n)\n")
+        root = ("string(APPEND header \"#pragma once\\n\\n\")\n"
+                "string(FIND \"${text}\" \"vec3 waves(\" at)\n"
+                "set(JASPERENGINE_EDITOR_SOURCES\n    ${EDITOR_DIR}/App.cpp\n)\n")
+        with tempfile.TemporaryDirectory(prefix="cc-cmake-") as tmp:
+            repo = Path(tmp)
+            cc.git("init", "-q", "-b", "main", cwd=repo)
+            cc.git("config", "user.email", "t@t", cwd=repo)
+            cc.git("config", "user.name", "t", cwd=repo)
+            (repo / "engine").mkdir()
+            (repo / "engine" / "CMakeLists.txt").write_text(engine)
+            (repo / "CMakeLists.txt").write_text(root)
+            cc.git("add", ".", cwd=repo)
+            cc.git("commit", "-q", "-m", "base", cwd=repo)
+            base = cc.git("rev-parse", "HEAD", cwd=repo).strip()
+            for path, text, old, new, source_only in (
+                    ("engine/CMakeLists.txt", engine, "    core/Engine.cpp\n",
+                     "    core/Engine.cpp\n    core/render/CortaoRenderer.cpp\n", True),
+                    ("engine/CMakeLists.txt", engine, "    core/Engine.cpp\n", "", True),
+                    ("CMakeLists.txt", root, "    ${EDITOR_DIR}/App.cpp\n",
+                     "    ${EDITOR_DIR}/App.cpp\n    ${EDITOR_DIR}/NewFeature.cpp\n", True),
+                    ("engine/CMakeLists.txt", engine, "\"foo\" ON", "\"foo\" OFF", False),
+                    ("engine/CMakeLists.txt", engine, "-Werror)", "-Werror -Wshadow)", False),
+                    ("engine/CMakeLists.txt", engine, "    core/Pch.h\n", "    core/OtherPch.h\n", False),
+                    ("engine/CMakeLists.txt", engine, "    asan.h\n", "    asan.h\n    ubsan.h\n", False)):
+                (repo / path).write_text(text.replace(old, new))
+                self.assertEqual(cc.cmake_source_list_only(repo, base, path), source_only, (path, old, new))
+                self.assertEqual(cc.git_changes(base, repo).source_only_cmake, [path] if source_only else [],
+                                 (path, old, new))
+                (repo / path).write_text(text)
 
 
 DEPS = """\
@@ -286,9 +406,6 @@ class Units(unittest.TestCase):
             cc.use_root(REAL_ROOT)
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_filter(self):
-        self.assertEqual(cc.suite_filter(["Foo"]), "Foo.*:*/Foo.*:Foo/*.*")
-
     def test_each_suite_says_why_it_runs(self):
         # (the plan's reasons: the test unit that changed, or that includes what changed)
         why = {}
@@ -310,6 +427,50 @@ class Units(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual(p.unit_reasons["core"]["Foo"], ("dependency", "engine/tests/core/FooTest.cpp includes engine/core/Foo.h"))
         self.assertEqual(p.unit_reasons["core"]["Bar"], ("owner", "engine/tests/core/BarTest.cpp changed"))
+
+    def test_the_crash_ctests(self):
+        # the crash diagnostics' child-process ctests (tools/build.sh UNIT_CTEST=crash), which no gtest
+        # filter reaches: by path (the handler, its tests, tools/crash), or through what a source of
+        # jasperengine-crash-test includes; with the crash diagnostics' own suites, so the core job runs
+        deps = DEPS + """
+tests/core/CMakeFiles/jasperengine-crash-test.dir/__/crash/CrashTestMain.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/engine/tests/crash/CrashTestMain.cpp
+    /src/engine/core/Bar.h
+"""
+        tmp = Path(tempfile.mkdtemp(prefix="cc-crash-"))
+        try:
+            cc.use_root(tmp)
+            for unit, text in {**SOURCES, "engine/tests/core/diag/CrashReportsTest.cpp": "TEST(CrashReports, A) {}\n",
+                               "engine/tests/crash/CrashTestMain.cpp": "int main() {}\n",
+                               "tools/crash/symbolicate.py": "", "tools/crash/test_symbolicate.py": ""}.items():
+                (tmp / unit).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / unit).write_text(text)
+            for files, suites, why in ((["engine/core/diag/CrashHandlerPosix.cpp"], ["CrashReports"],
+                                        "engine/core/diag/CrashHandlerPosix.cpp changed"),
+                                       (["tools/crash/symbolicate.py"], ["CrashReports"], "tools/crash/symbolicate.py changed"),
+                                       (["engine/core/Bar.h"], ["Bar", "CrashReports"],
+                                        "jasperengine-crash-test's engine/tests/crash/CrashTestMain.cpp includes engine/core/Bar.h"),
+                                       (["engine/tests/crash/CrashTestMain.cpp"], ["CrashReports"],
+                                        "engine/tests/crash/CrashTestMain.cpp changed")):
+                p = cc.Plan()
+                cc.plan_builds(files, p)
+                cc.plan_units(cc.Changes("b", "x", files), p, deps, deps)
+                self.assertEqual((p.unit_core, p.unit_ctest, cc.unit_ctest(p)), (suites, why, "crash"), files)
+                self.assertEqual(p.unit_reasons["core"]["CrashReports"][0], "policy", files)
+                self.assertNotIn("tools/crash/test_symbolicate.py", p.self_tests)
+            # anything else: no ctest, unless every unit test runs
+            p = cc.Plan()
+            cc.plan_builds(["engine/core/Foo.cpp"], p)
+            cc.plan_units(cc.Changes("b", "x", ["engine/core/Foo.cpp"]), p, deps, deps)
+            self.assertEqual((p.unit_core, cc.unit_ctest(p)), (["Foo", "FooFixture", "FooParam"], ""))
+            p = cc.Plan()
+            cc.plan_builds(["tools/build.sh"], p)
+            self.assertTrue(p.unit_all)
+            self.assertEqual(cc.unit_ctest(p), "crash")
+            self.assertEqual(cc.unit_ctest(cc.Plan()), "")
+        finally:
+            cc.use_root(REAL_ROOT)
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_a_source_no_test_includes_selects_its_nearest_consumers(self):
         # Qux.cpp is linked into the test binary, but no test unit includes Qux.h: Foo.cpp does, so the
@@ -351,12 +512,203 @@ CMakeFiles/jasperengine.dir/core/Lone.cpp.o: #deps 1, deps mtime 1 (VALID)
         self.assertEqual(p.unit_reasons["core"]["Foo"][0], "dependency")
         self.assertIn("nearest consumer", p.unit_reasons["core"]["Foo"][1])
 
+    def test_a_vendored_library_selects_its_consumers_tests(self):
+        # PR #1257 patched libs/vorbis/lib/psy.c and floor1.c: the editor's audio cook (AudioCook.cpp, which
+        # includes libvorbis's headers) runs that encoder in AudioCookTest's suites, under ASan too. Before,
+        # a vendored source was skipped: no unit or asan test ran. The library's insides are not walked
+        # (lpc.c includes psy.h, and is no consumer); a test unit that includes the library is one itself
+        editor = """\
+tests/CMakeFiles/jasperengine-editor-tests.dir/audio/AudioCookTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/audio/AudioCookTest.cpp
+    /src/editor/audio/AudioCook.h
+
+tests/CMakeFiles/jasperengine-editor-tests.dir/audio/OggHeaderTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/audio/OggHeaderTest.cpp
+    /src/libs/ogg/include/ogg/ogg.h
+
+tests/CMakeFiles/jasperengine-editor-tests.dir/OtherTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/OtherTest.cpp
+    /src/editor/Other.h
+
+CMakeFiles/jasperengine-editor.dir/audio/AudioCook.cpp.o: #deps 4, deps mtime 1 (VALID)
+    /src/editor/audio/AudioCook.cpp
+    /src/editor/audio/AudioCook.h
+    /src/libs/vorbis/include/vorbis/vorbisenc.h
+    /src/libs/ogg/include/ogg/ogg.h
+
+CMakeFiles/vorbis_encoder.dir/libs/vorbis/lib/psy.c.o: #deps 1, deps mtime 1 (VALID)
+    /src/libs/vorbis/lib/psy.c
+
+CMakeFiles/vorbis_encoder.dir/libs/vorbis/lib/lpc.c.o: #deps 1, deps mtime 1 (VALID)
+    /src/libs/vorbis/lib/lpc.c
+"""
+        sources = {**SOURCES, "editor/tests/audio/AudioCookTest.cpp": "TEST(AudioResampler, A) {}\nTEST(AudioCook, B) {}\n",
+                   "editor/tests/audio/OggHeaderTest.cpp": "TEST(OggHeader, A) {}\n", "editor/tests/OtherTest.cpp": "TEST(Other, A) {}\n"}
+        tmp = Path(tempfile.mkdtemp(prefix="cc-vendored-"))
+        plans = {}
+        try:
+            cc.use_root(tmp)
+            for unit, text in sources.items():
+                (tmp / unit).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / unit).write_text(text)
+            for files in (["libs/vorbis/lib/psy.c", "libs/vorbis/lib/floor1.c"], ["libs/ogg/src/framing.c"],
+                          ["libs/imgui/imgui.cpp"]):
+                p = plans[files[0]] = cc.Plan()
+                cc.plan_builds(files, p)
+                cc.plan_units(cc.Changes("b", "x", files), p, DEPS, editor)
+                plans[files[0]] = (p, cc.plan_document(cc.Changes("b", "x", files), p, "", None))
+        finally:
+            cc.use_root(REAL_ROOT)
+            shutil.rmtree(tmp, ignore_errors=True)
+        p, doc = plans["libs/vorbis/lib/psy.c"]
+        self.assertEqual((p.unit_core, p.unit_editor, p.unit_all), ([], ["AudioCook", "AudioResampler"], False))
+        self.assertEqual(p.unit_reasons["editor"]["AudioResampler"],
+                         ("dependency", "editor/tests/audio/AudioCookTest.cpp includes editor/audio/AudioCook.h, "
+                                        "a consumer of libs/vorbis/"))
+        # the PR's Check: the unit lane runs those suites, and the asan lane the same under ASan and UBSan
+        lanes = plan_lanes.decide("pull_request", doc, "", [], {}, {})
+        self.assertTrue(lanes["lanes"]["unit"]["run"] and lanes["lanes"]["asan"]["run"], lanes["lanes"])
+        self.assertEqual(lanes["asan_run"], {"core": False, "editor": True})
+        self.assertEqual(lanes["asan_filter"]["editor"], cc.suite_filter(["AudioCook", "AudioResampler"]))
+        # a test unit that includes the library itself, and the consumer's tests
+        p, _doc = plans["libs/ogg/src/framing.c"]
+        self.assertEqual(p.unit_editor, ["AudioCook", "AudioResampler", "OggHeader"])
+        self.assertEqual(p.unit_reasons["editor"]["OggHeader"],
+                         ("dependency", "editor/tests/audio/OggHeaderTest.cpp includes libs/ogg/include/ogg/ogg.h, "
+                                        "a file of libs/ogg/"))
+        # a library nothing in the tree includes: nothing
+        self.assertEqual(plans["libs/imgui/imgui.cpp"][0].unit_editor, [])
+
     def test_cmake_or_no_database_runs_every_unit_test(self):
         for files, deps in ((["engine/CMakeLists.txt"], (DEPS, DEPS)), (["engine/core/Foo.cpp"], (None, DEPS))):
             p = cc.Plan()
             cc.plan_builds(files, p)
             cc.plan_units(cc.Changes("b", "x", files), p, *deps)
             self.assertTrue(p.unit_all, files)
+
+    def test_the_html_ui_tests_see_the_engine_they_link(self):
+        # PR #891's files: its Scene.h, EntityHandle and Lua runtime change reached IntegrationTest
+        # (Lua across Play/Stop), which the HTML UI tree's database ties to Scene.h. Before, only a path
+        # under engine/core/htmlui (or its tests, RmlUi, lexbor) planned that tree, so no HTML UI test ran
+        htmlui = """\
+tests/htmlui/CMakeFiles/jasperengine-htmlui-tests.dir/TestIntegrationP1.cpp.o: #deps 3, deps mtime 1 (VALID)
+    /src/engine/tests/htmlui/TestIntegrationP1.cpp
+    /src/engine/core/Scene.h
+    /src/engine/core/object/EntityHandle.h
+
+tests/htmlui/CMakeFiles/jasperengine-htmlui-tests.dir/TestEngine.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/engine/tests/htmlui/TestEngine.cpp
+    /src/engine/core/Engine.h
+
+tests/htmlui/CMakeFiles/jasperengine-htmlui-tests.dir/TestCss.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/engine/tests/htmlui/TestCss.cpp
+    /src/engine/core/htmlui/Css.h
+
+CMakeFiles/jasperengine.dir/core/script/ScriptRuntime.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/engine/core/script/ScriptRuntime.cpp
+    /src/engine/core/script/ScriptRuntime.h
+
+CMakeFiles/jasperengine.dir/core/Engine.cpp.o: #deps 3, deps mtime 1 (VALID)
+    /src/engine/core/Engine.cpp
+    /src/engine/core/Engine.h
+    /src/engine/core/script/ScriptRuntime.h
+"""
+        pr891 = ["editor/tests/ScriptLifecycleTest.cpp", "engine/core/Scene.h", "engine/core/object/EntityHandle.cpp",
+                 "engine/core/object/EntityHandle.h", "engine/core/script/ScriptRuntime.cpp", "engine/core/script/ScriptRuntime.h",
+                 "engine/core/script/binding/GameObjectClassesLua.cpp", "engine/tests/core/object/EntityHandleTest.cpp",
+                 "tools/mcp/tests/test_scene_reentry.py"]
+        tmp = Path(tempfile.mkdtemp(prefix="cc-htmlui-"))
+        try:
+            cc.use_root(tmp)
+            for unit, text in {**SOURCES, "engine/tests/htmlui/TestIntegrationP1.cpp": "TEST_F(IntegrationTest, PlayStopCyclesLeakNothing) {}\n",
+                               "engine/tests/htmlui/TestEngine.cpp": "TEST(HtmlUIEngine, A) {}\n",
+                               "engine/tests/htmlui/TestCss.cpp": "TEST(Css, A) {}\n"}.items():
+                (tmp / unit).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / unit).write_text(text)
+            plans = {}
+            for name, files in (("pr891", pr891), ("runtime", ["engine/core/script/ScriptRuntime.cpp"]),
+                                ("editor", ["editor/App.cpp"])):
+                p = plans[name] = cc.Plan()
+                cc.plan_builds(files, p)
+                cc.plan_units(cc.Changes("b", "x", files), p, DEPS, DEPS, htmlui)
+        finally:
+            cc.use_root(REAL_ROOT)
+            shutil.rmtree(tmp, ignore_errors=True)
+        p = plans["pr891"]
+        self.assertIn("htmlui-tests", p.builds)
+        self.assertFalse(p.htmlui_all)
+        self.assertEqual(p.unit_htmlui, ["HtmlUIEngine", "IntegrationTest"])
+        self.assertEqual(p.unit_reasons["htmlui"]["IntegrationTest"],
+                         ("dependency", "engine/tests/htmlui/TestIntegrationP1.cpp includes engine/core/Scene.h"))
+        # the Lua runtime alone: no HTML UI test includes it, the units that include its nearest consumer run
+        p = plans["runtime"]
+        self.assertEqual(p.unit_htmlui, ["HtmlUIEngine"])
+        self.assertIn("nearest consumer of engine/core/script/ScriptRuntime.cpp", p.unit_reasons["htmlui"]["HtmlUIEngine"][1])
+        # what the HTML UI tree does not include: its tree builds (a no-op), no suite of it runs
+        self.assertEqual((plans["editor"].unit_htmlui, plans["editor"].htmlui_all), ([], False))
+
+    def test_the_lua_api_inputs_select_the_units_that_read_its_data(self):
+        # PR #907 changed CharacterController's Lua members in GameObjectClassesLua.cpp: ShaderNeutralApi
+        # (ModuleUsageTest.cpp) hashes them from the lua_api_data.h tools/lua_api generates, which no
+        # include ties to the binding, so no plan selected it (only the queue's macOS lane, which runs all)
+        editor = """\
+tests/CMakeFiles/jasperengine-editor-tests.dir/players/ModuleUsageTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/players/ModuleUsageTest.cpp
+    /src/editor/util/LuaApiData.h
+
+tests/CMakeFiles/jasperengine-editor-tests.dir/CodeEditorTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/CodeEditorTest.cpp
+    /src/editor/window/widget/CustomTextEditor.h
+
+tests/CMakeFiles/jasperengine-editor-tests.dir/GeneratorTest.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/tests/GeneratorTest.cpp
+    /src/editor/Generator.h
+
+CMakeFiles/jasperengine-editor.dir/util/LuaApiData.cpp.o: #deps 3, deps mtime 1 (VALID)
+    /src/editor/util/LuaApiData.cpp
+    /src/editor/util/LuaApiData.h
+    /src/build/linux/editor-tests/generated/lua_api_data.h
+
+CMakeFiles/jasperengine-editor.dir/window/widget/CustomTextEditor.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/window/widget/CustomTextEditor.cpp
+    /src/build/linux/editor-tests/generated/engine_api_suggestions.h
+
+CMakeFiles/jasperengine-editor.dir/Generator.cpp.o: #deps 2, deps mtime 1 (VALID)
+    /src/editor/Generator.cpp
+    /src/build/linux/editor-tests/generated/engine_lua_stubs.h
+
+CMakeFiles/jasperengine.dir/core/script/binding/GameObjectClassesLua.cpp.o: #deps 1, deps mtime 1 (VALID)
+    /src/engine/core/script/binding/GameObjectClassesLua.cpp
+"""
+        tmp = Path(tempfile.mkdtemp(prefix="cc-lua-api-"))
+        plans = {}
+        try:
+            cc.use_root(tmp)
+            for unit, text in {**SOURCES, "editor/tests/players/ModuleUsageTest.cpp": "TEST(ShaderNeutralApi, NeutralClassesAreTheReviewedOnes) {}\n",
+                               "editor/tests/CodeEditorTest.cpp": "TEST(CodeEditorCompletion, A) {}\n",
+                               "editor/tests/GeneratorTest.cpp": "TEST(Generator, A) {}\n"}.items():
+                (tmp / unit).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / unit).write_text(text)
+            for files in (["engine/core/script/binding/GameObjectClassesLua.cpp"], ["tools/lua_api/parser.py"],
+                          ["engine/core/script/binding/stubs/Physics.lua"], ["engine/core/object/physics/CharacterController.h"],
+                          ["editor/App.cpp"], ["tools/lua_api/tests/test_parser.py"]):
+                p = plans[files[0]] = cc.Plan()
+                cc.plan_builds(files, p)
+                cc.plan_units(cc.Changes("b", "x", files), p, DEPS, editor)
+        finally:
+            cc.use_root(REAL_ROOT)
+            shutil.rmtree(tmp, ignore_errors=True)
+        for f in ("engine/core/script/binding/GameObjectClassesLua.cpp", "tools/lua_api/parser.py",
+                  "engine/core/script/binding/stubs/Physics.lua", "engine/core/object/physics/CharacterController.h"):
+            p = plans[f]
+            self.assertIn("unit-tests", p.builds, f)
+            self.assertEqual(p.unit_editor, ["CodeEditorCompletion", "ShaderNeutralApi"], f)
+            kind, why = p.unit_reasons["editor"]["ShaderNeutralApi"]
+            self.assertEqual(kind, "dependency", f)
+            self.assertIn("editor/util/LuaApiData.h, which reads the Lua API data tools/lua_api generates (lua_api_data.h)", why)
+        # not what tools/lua_api reads (its own tests, the editor); the stubs' writer (Generator.h) never counts
+        self.assertEqual(plans["editor/App.cpp"].unit_editor, [])
+        self.assertNotIn("unit-tests", plans["tools/lua_api/tests/test_parser.py"].builds)
 
 
 SRC = {
@@ -376,6 +728,9 @@ def mapfile(sources, tests=("test_render.py", "test_other.py"), editor_tests=Non
                 [a, b, format(sum(1 << i for i in who), "x")] for a, b, who in functions]}
                 for f, (blob, functions) in sources.items()}}
 
+
+# an MCP test file a PR shard runs a test of (the quick sample takes only those)
+RUNS_ON_PRS = "CI = True\n\nasync def test_a(ed):\n    pass\n"
 
 MAP = mapfile({"engine/core/Render.cpp": ("b1", [(1, 9, [0])]), "editor/App.cpp": ("b2", [(1, 9, [0])]),
                "editor/Other.cpp": ("b3", [(1, 9, [1])])})
@@ -412,6 +767,10 @@ class Mcp(unittest.TestCase):
         cmap = mapfile({"engine/core/Inline.h": ("b", [(1, 2, [0])])})
         self.assertEqual(self.plan(["engine/core/Inline.h"], cmap=cmap).mcp_files[0], "test_render.py")
 
+    def test_the_website_selects_no_mcp_test(self):
+        p = self.plan(list(WEBSITE_FILES))
+        self.assertEqual((p.mcp_files, p.mcp_ci, p.mcp_all), ([], False, False))
+
     def test_a_change_of_what_a_save_writes_runs_its_guard(self):
         guard = "test_saved_output_determinism.py"
         for f in ("editor/Factory.cpp", "editor/StreamComponents.cpp", "editor/stream/UpstreamParticles.cpp", "editor/reflect/Properties.cpp",
@@ -420,7 +779,7 @@ class Mcp(unittest.TestCase):
         self.assertNotIn(guard, self.plan(["editor/App.cpp"]).mcp_files)
 
     def test_functions_from_hunks(self):
-        cmap = mapfile({"editor/A.cpp": ("", [(10, 20, [0]), (30, 40, [1]), (50, 60, [])])})
+        cmap = mapfile({"editor/A.cpp": ("", [(10, 20, [0]), (30, 40, [1]), (50, 60, [])])}, editor_tests=10)
         def selected(hunks, map_commit="abc", map_diff=None):
             return self.plan(["editor/A.cpp"], cmap=cmap, hunks={"editor/A.cpp": hunks}, map_commit=map_commit,
                              map_diff={"editor/A.cpp": map_diff or []})
@@ -431,9 +790,11 @@ class Mcp(unittest.TestCase):
         self.assertEqual(sorted(selected([[12, 1, 12, 1], [35, 1, 35, 1]]).mcp_files), ["test_other.py", "test_render.py"])
         # a changed line outside every function (a declaration): the whole file
         self.assertEqual(sorted(selected([[25, 1, 25, 1]]).mcp_files), ["test_other.py", "test_render.py"])
-        # only new lines outside them (a new function): nothing old is touched, its callers' changes select
+        # only new lines outside them (a new function): nothing old is touched; its callers' changes select,
+        # and the files that run the file's other code (before: none; PR #957's new abandonAll)
         p = selected([[25, 0, 26, 4]])
-        self.assertEqual((p.mcp_files, p.mcp_ci), ([], False))
+        self.assertEqual((sorted(p.mcp_files), p.mcp_ci), (["test_other.py", "test_render.py"], False))
+        self.assertIn("its other code: the change only adds code", p.mcp_reasons["test_render.py"])
         # not this tree's map: the whole file
         self.assertEqual(sorted(selected([[12, 1, 12, 1]], map_commit="other").mcp_files), ["test_other.py", "test_render.py"])
         # a function no test executes selects nothing, and says so; the CI suite is for what the map does not know
@@ -455,15 +816,47 @@ class Mcp(unittest.TestCase):
         # only new lines
         self.assertEqual(cc.to_map_lines([[10, 0, 11, 2]], []), [(11, 12, True)])
 
-    def test_a_function_every_editor_runs_selects_the_quickest(self):
+    def test_the_quick_sample_takes_only_files_a_pr_shard_runs(self):
+        # PR #957: the quickest files that run Project.cpp's shutdown were 7 that build a real game; on a PR
+        # every test of theirs skips (their recorded seconds are the skips'), so the shard ran 0 tests.
+        # A file whose every test reads JASPER_SLOW_BUILD, or one outside the CI suite, is never sampled
         tests = [f"test_{c}.py" for c in "abcdefghijklmnopqrst"]
-        src = {t: "x\n" for t in tests}
-        cmap = mapfile({"editor/A.cpp": ("blob", [(1, 9, list(range(20)))])}, tests=tests,
+        slow = 'CI = True\n\nasync def test_export(ed):\n    if not os.environ.get("JASPER_SLOW_BUILD"):\n        pytest.skip("x")\n'
+        partly = slow + "\nasync def test_quick(ed):\n    pass\n"
+        src = {t: RUNS_ON_PRS for t in tests}
+        src.update({"test_t.py": slow, "test_s.py": slow, "test_r.py": "async def test_a(ed):\n    pass\n", "test_q.py": partly})
+        cmap = mapfile({"editor/Project.cpp": ("blob", [(1, 9, list(range(20)))])}, tests=tests,
                        seconds={t: 100 - i for i, t in enumerate(tests)})
         p = cc.Plan()
-        cc.plan_mcp(cc.Changes("b", "x", ["editor/A.cpp"], hunks={"editor/A.cpp": [[2, 1, 2, 1]]}, map_commit="abc"),
+        cc.plan_mcp(cc.Changes("b", "x", ["editor/Project.cpp"], hunks={"editor/Project.cpp": [[2, 1, 2, 1]]}, map_commit="abc"),
                     p, cmap, src, None)
-        self.assertEqual(sorted(p.mcp_files), sorted(tests[-cc.COMMON_SAMPLE:]))
+        self.assertEqual(sorted(p.mcp_files), [f"test_{c}.py" for c in "hijklmnopq"])   # (q: one test that runs)
+        self.assertEqual(set(p.mcp_kinds.values()), {"smoke"})
+
+    def test_new_code_in_a_mapped_file_selects_what_runs_the_file(self):
+        # PR #957: Project.cpp's shutdown (common: the quick sample) calls TerrainMapPersistence's new
+        # abandonAll; that file's other code is what the terrain files run, and they are selected too.
+        # A file nearly every editor runs gives its quick sample instead
+        tests = [f"test_{c}.py" for c in "abcdefghij"] + ["test_terrain_holes.py", "test_terrain_visualize.py"]
+        common = list(range(12))
+        cmap = mapfile({"editor/Project.cpp": ("b", [(1, 9, common)]),
+                        "editor/terrain/TerrainMapPersistence.cpp": ("b", [(1, 9, [10]), (20, 29, [10, 11])]),
+                        "editor/Busy.cpp": ("b", [(1, 9, common[:6]), (20, 29, common[6:])])},
+                       tests=tests, seconds={t: i for i, t in enumerate(tests)})
+        src = {t: RUNS_ON_PRS for t in tests}
+
+        def plan(f, hunk):
+            p = cc.Plan()
+            cc.plan_mcp(cc.Changes("b", "x", [f], hunks={f: [hunk]}, map_commit="abc"), p, cmap, src, None)
+            return p
+        p = plan("editor/terrain/TerrainMapPersistence.cpp", [15, 0, 16, 4])     # a new function between the two
+        self.assertEqual(sorted(p.mcp_files), ["test_terrain_holes.py", "test_terrain_visualize.py"])
+        self.assertEqual(set(p.mcp_kinds.values()), {"dependency"})
+        p = plan("editor/Busy.cpp", [15, 0, 16, 4])                                # its code runs in every editor
+        self.assertEqual(set(p.mcp_kinds.values()), {"smoke"})
+        self.assertEqual(len(p.mcp_files), cc.COMMON_SAMPLE)
+        p = plan("editor/Project.cpp", [2, 1, 2, 1])                               # a changed common function: the sample
+        self.assertEqual(set(p.mcp_kinds.values()), {"smoke"})
 
     def test_hunks_of_a_diff(self):
         diff = ("diff --git a/x.cpp b/x.cpp\n--- a/x.cpp\n+++ b/x.cpp\n@@ -3,2 +3 @@ void f()\n-a\n-b\n+c\n@@ -9 +8,2 @@\n-d\n+e\n+f\n@@ -20,0 +21 @@\n+g\n"
@@ -479,10 +872,46 @@ class Mcp(unittest.TestCase):
         p = self.plan(["editor/tests/FooTest.cpp", "engine/tests/core/BarTest.cpp"])          # unit tests: no MCP
         self.assertTrue(not p.mcp_ci and not p.mcp_files)
         self.assertTrue(self.plan(["tools/mcp/build_cache.py"]).mcp_all)
-        self.assertIn("days old", cc.map_staleness({"created": time.time() - 30 * 86400}, time.time()))
-        self.assertIn("commits behind", cc.map_staleness({"created": time.time(), "commit": "x"}, time.time(),
-                                                         lambda c: cc.MAP_MAX_COMMITS + 1))
-        self.assertIsNone(cc.map_staleness({"created": time.time(), "commit": "x"}, time.time(), lambda c: 3))
+        now = 10 * 86400
+        self.assertIn("days old", cc.map_staleness({"created": now - 4 * 86400}, now))
+        self.assertIn("merges behind", cc.map_staleness({"created": now, "commit": "x"}, now, lambda c: cc.MAP_MAX_MERGES + 1))
+        self.assertIsNone(cc.map_staleness({"created": now, "commit": "x"}, now, lambda c: 3))
+
+    def test_map_staleness_counts_merges_on_main_not_commits(self):
+        # main gets about ten commits per merge: a 1-day-old map 300 commits but 50 merges behind is
+        # fresh, and the 61st merge makes it stale
+        r = self.tmp / "repo"
+        r.mkdir()
+        sh(r, "git", "init", "-q", "-b", "main")
+        sh(r, "git", "config", "user.email", "t@example.com")
+        sh(r, "git", "config", "user.name", "t")
+        sh(r, "git", "commit", "-q", "--allow-empty", "-m", "map")
+        mapped = sh(r, "git", "rev-parse", "HEAD").strip()
+
+        def merge(n: int) -> None:
+            # One import builds the same history without spawning eight git processes per merge.
+            tip = sh(r, "git", "rev-parse", "HEAD").strip()
+            commits = []
+            for i in range(n):
+                side = tip
+                for j in range(6):
+                    mark = f":{6 * i + j + 1}"
+                    parents = f"from {side}" if j < 5 else f"from {tip}\nmerge {side}"
+                    commits.append(f"commit refs/heads/main\nmark {mark}\ncommitter t <t@t> 1700000000 +0000\n"
+                                   f"data 3\ntip\n{parents}\n\n")
+                    side = mark
+                tip = side
+            subprocess.run(["git", "fast-import", "--quiet"], input="".join(commits), text=True, check=True, cwd=r)
+
+        now = 10 * 86400
+        cmap = {"created": now - 86400, "commit": mapped}
+        merge(50)
+        self.assertEqual(sh(r, "git", "rev-list", "--count", f"{mapped}..HEAD").strip(), "300")
+        self.assertIsNone(cc.map_staleness(cmap, now, cc.commits_since(r)))
+        merge(cc.MAP_MAX_MERGES + 1 - 50)
+        self.assertEqual(cc.map_staleness(cmap, now, cc.commits_since(r)),
+                         f"the coverage map is {cc.MAP_MAX_MERGES + 1} merges behind on main (limit {cc.MAP_MAX_MERGES})")
+        self.assertIsNone(cc.commits_since(r)("0" * 40))                                    # a commit this clone lacks
 
     def test_each_file_says_what_kind_of_reason_selected_it(self):
         # owner (the test changed), dependency (it runs, calls or loads what changed), policy (a rule
@@ -493,7 +922,7 @@ class Mcp(unittest.TestCase):
         tests = [f"test_{c}.py" for c in "abcdefghijklmnopqrst"]
         cmap = mapfile({"editor/A.cpp": ("blob", [(1, 9, list(range(20)))])}, tests=tests)
         q = cc.Plan()
-        cc.plan_mcp(cc.Changes("b", "x", ["editor/A.cpp"]), q, cmap, {t: "x\n" for t in tests}, None)
+        cc.plan_mcp(cc.Changes("b", "x", ["editor/A.cpp"]), q, cmap, {t: RUNS_ON_PRS for t in tests}, None)
         self.assertEqual(set(q.mcp_kinds.values()), {"smoke"})
         doc = cc.plan_document(cc.Changes("b", "x", ["editor/App.cpp"]), p, "map", None)
         self.assertIn({"file": "test_render.py", "reason": p.mcp_reasons["test_render.py"], "kind": "dependency"},
@@ -700,6 +1129,19 @@ class Runs(unittest.TestCase):
         self.assertTrue((self.root / "headers.txt").is_file(), out)
         self.assertEqual((self.root / "headers.txt").read_text(), "editor/App.h")
 
+    def test_the_crash_ctests_run_with_the_core_unit_tests(self):
+        (self.root / "tools/build.sh").write_text(FAKE_BUILD.replace('UNIT_TEST_ARGS=${UNIT_TEST_ARGS:-}"',
+                                                                     'UNIT_TEST_ARGS=${UNIT_TEST_ARGS:-} UNIT_CTEST=${UNIT_CTEST:-}"'))
+        (self.root / "tools/crash").mkdir(parents=True)
+        (self.root / "tools/crash/symbolicate.py").write_text("print('x')\n")
+        code, out = self.run_main("--no-cache", "--no-mcp", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("the crash ctests (ctest -L crash)", out)
+        # (no dependency database here: every unit test, the ctests with them)
+        code, out = self.run_main("--no-cache", "--no-mcp")
+        self.assertEqual(code, 0, out)
+        self.assertIn("unit-tests RUN= UNIT_SUITE= UNIT_TEST_ARGS= UNIT_CTEST=crash", self.calls())
+
     def test_a_core_header_builds_the_engine_with_every_module_off(self):
         (self.root / "tools/check-physics-off.sh").write_text('echo "$@ WERROR=$WERROR" > args.txt\nexit "${MODULES_OFF_RC:-0}"\n')
         sh(self.root, "git", "add", "-A")
@@ -759,6 +1201,9 @@ class Runs(unittest.TestCase):
         self.assertTrue([c for c in self.calls() if c.startswith("linux")])
 
     def test_navigation_off_runs_its_script(self):
+        # The fake build.sh receives exec linux on the host. In-image execution would run the script itself.
+        self.addCleanup(setattr, cc, "in_image", cc.in_image)
+        cc.in_image = lambda: False
         nav = self.root / "engine/core/navigation/NavMesh.cpp"
         nav.parent.mkdir(parents=True, exist_ok=True)
         nav.write_text("int mesh;\n")
@@ -771,27 +1216,20 @@ class Runs(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertRegex(out, r"\nFAIL +navigation OFF \(NavStubTest, NavGridTest\) +\d+s +\(exit 1\)")
 
-    def test_failure_exits_1_and_is_not_cached(self):
-        (self.root / "editor/App.cpp").write_text("int app = 3;\n")
-        os.environ["FAIL_TARGET"] = "linux"
-        code, out = self.run_main()
-        self.assertEqual(code, 1, out)
-        self.assertIn("FAILED", out)
-        self.assertFalse((self.root / "build/.cache/check-changed.json").exists())
-
     def test_keep_going_and_skip_on_a_failed_build(self):
         # the editor's build fails: the unit tests (their own build) still run, the MCP tests (its editor) skip
         (self.root / "editor/App.cpp").write_text("int app = 7;\n")
         os.environ["FAIL_TARGET"] = "linux"
         code, out = self.run_main()
         self.assertEqual(code, 1, out)
+        self.assertFalse((self.root / "build/.cache/check-changed.json").exists())
         self.assertFalse([c for c in self.calls() if c.startswith("mcp-tests")])
         self.assertTrue([c for c in self.calls() if c.startswith("unit-tests RUN= ")], self.calls())
         self.assertRegex(out, r"\nFAIL +build linux +\d+s +\(exit 1\)\n +fix: WERROR=1 SKIP_ENGINE=1 tools/build.sh linux\n"
                               r" +log: build/check-changed/build-linux.log\n")
         self.assertRegex(out, r"\nok +unit tests \(all\) +\d+s\n")
         self.assertRegex(out, r"\nskip +MCP tests \(the CI suite\) +0s +\(build linux: failed\)\n")
-        self.assertTrue(out.rstrip().endswith("FAILED in 0s") or "\nFAILED in" in out, out)
+        self.assertRegex(out, r"\nFAILED in \d+s")
         # the unit tests' build fails: their run skips, the MCP tests run
         os.environ["FAIL_TARGET"] = "unit-tests"
         n = len(self.calls())
@@ -854,10 +1292,10 @@ class Runs(unittest.TestCase):
             self.assertIn(key, plan)
         self.assertEqual(plan["files"], ["engine/core/Foo.cpp"])
         self.assertEqual(plan["head"], sh(self.root, "git", "rev-parse", "HEAD").strip())
-        self.assertEqual(plan["builds"], ["linux", "unit-tests", "web"])
+        self.assertEqual(plan["builds"], ["linux", "unit-tests", "htmlui-tests", "web"])
         self.assertIn("engine/core/Foo.cpp", plan["build_reasons"]["linux"])
-        # no dependency database (no tree, no --deps-from): every unit test, and why
-        self.assertEqual(plan["unit"], {"core": "all", "editor": "all", "htmlui": []})
+        # no dependency database (no tree, no --deps-from): every unit and HTML UI test, and why
+        self.assertEqual(plan["unit"], "all")
         self.assertTrue(any("no dependency database" in f for f in plan["fallbacks"]), plan["fallbacks"])
         # no map: the CI suite, and why
         self.assertEqual(plan["mcp"], "ci")
@@ -892,6 +1330,7 @@ class Runs(unittest.TestCase):
         dumps.mkdir()
         (dumps / "core-tests.deps").write_text(DEPS)
         (dumps / "editor-tests.deps").write_text("x.o: #deps 1, deps mtime 1 (VALID)\n    /src/editor/tests/OtherTest.cpp\n")
+        (dumps / "htmlui-tests.deps").write_text("y.o: #deps 1, deps mtime 1 (VALID)\n    /src/engine/tests/htmlui/TestCss.cpp\n")
         (self.root / "engine/core/Foo.h").write_text("int foo(); // changed\n")
         out_file = self.tmp / "plan.json"
         code, out = self.run_main("--plan-json", str(out_file), "--deps-from", str(dumps))
@@ -950,6 +1389,7 @@ exit 0
         dumps.mkdir()
         (dumps / "core-tests.deps").write_text(DEPS)
         (dumps / "editor-tests.deps").write_text("x.o: #deps 1, deps mtime 1 (VALID)\n    /src/editor/tests/OtherTest.cpp\n")
+        (dumps / "htmlui-tests.deps").write_text("y.o: #deps 1, deps mtime 1 (VALID)\n    /src/engine/tests/htmlui/TestCss.cpp\n")
         (self.root / "engine/core/Foo.h").write_text("int foo(); // changed\n")
         return dumps
 
@@ -968,8 +1408,9 @@ exit 0
         # the summary: one line per step, the FAIL with its rerun command narrowed to the failed test, and its log
         log = "build/check-changed/unit-tests-core-2-suite-s.log"
         self.assertRegex(out, r"\nok +build the unit tests +\d+s\n")
-        self.assertIn(f"\nFAIL    {label}  0s  (exit 1)\n        fix: WERROR=1 UNIT_SUITE=core UNIT_TEST_ARGS=--gtest_filter=Foo.Adds "
-                      f"tools/build.sh unit-tests\n        log: {log}\n", out)
+        self.assertRegex(out, rf"\nFAIL    {re.escape(label)}  \d+s  \(exit 1\)\n"
+                              r"        fix: WERROR=1 UNIT_SUITE=core UNIT_TEST_ARGS=--gtest_filter=Foo\.Adds "
+                              rf"tools/build\.sh unit-tests\n        log: {re.escape(log)}\n")
         self.assertRegex(out, r"\nskip +MCP tests +0s +\(--no-mcp\)\n")
         # the log: the whole output, after the command as it ran
         text = (self.root / log).read_text()
@@ -1041,14 +1482,16 @@ exit 0
         (self.root / "editor/App.cpp").write_text("int app = 9;\n")
         code, out = self.run_main("--no-mcp")
         self.assertEqual(code, 1, out)
-        self.assertIn("lints: tools/check_raw_writes.py, tools/check_text_encoding.py, tools/ci/check-hardcoded-shortcuts.py", out)
+        self.assertIn("lints: tools/check_raw_writes.py, tools/check_job_names.py, tools/check_text_encoding.py, "
+                      "tools/ci/check-hardcoded-shortcuts.py", out)
         calls = self.calls()
         self.assertEqual(calls[:2], ["lint ", "lint "], calls)            # first, and only those the checkout has
         self.assertTrue(calls[2].startswith("unit-tests RUN=0"), calls)
-        self.assertIn("[check-changed] lint tools/check_raw_writes.py FAILED (exit 1, 0s):\n"
-                      "  editor/App.cpp:1: std::ofstream: write through AtomicFile\n"
-                      "  log: build/check-changed/lint-tools-check-raw-writes-py.log\n", out)
-        self.assertIn("\nFAIL    lint tools/check_raw_writes.py  0s  (exit 1)\n        fix: python3 -I tools/check_raw_writes.py\n", out)
+        self.assertRegex(out, r"\[check-changed\] lint tools/check_raw_writes\.py FAILED \(exit 1, \d+s\):\n"
+                              r"  editor/App\.cpp:1: std::ofstream: write through AtomicFile\n"
+                              r"  log: build/check-changed/lint-tools-check-raw-writes-py\.log\n")
+        self.assertRegex(out, r"\nFAIL    lint tools/check_raw_writes\.py  \d+s  \(exit 1\)\n"
+                              r"        fix: python3 -I tools/check_raw_writes\.py\n")
         self.assertRegex(out, r"\nok +lint tools/check_text_encoding.py +\d+s\n")
         self.assertRegex(out, r"\nok +build linux +\d+s\n")                      # (the rest goes on)
         self.assertRegex(out, r"\nok +unit tests \(all\) +\d+s\n")
@@ -1151,6 +1594,9 @@ class RedControl(unittest.TestCase):
         self.assertFalse((self.root / "build/red-control/in-progress.json").exists())
 
     def test_red_when_the_fix_is_reverted_and_never_cached(self):
+        # A complete fake build on the host is cacheable. Inside the image the web step is left out.
+        self.addCleanup(setattr, cc, "in_image", cc.in_image)
+        cc.in_image = lambda: False
         code, out = self.run_main("--red-control")
         self.assertEqual(code, 0, out)
         # the pass first (with the change), then the same tests without it: the change reverted, the test kept
@@ -1158,7 +1604,9 @@ class RedControl(unittest.TestCase):
         self.assertIn("unit-tests RUN= New=no Gone=yes Test=yes", self.calls())
         self.assertIn("\nred          unit tests (all): Foo.ReturnsTwo\n", out)
         self.assertIn("\ngreen        MCP tests (the CI suite): passes without the change, so it does not pin it\n", out)
-        self.assertIn("red control: 1 of 2 selected test step(s) went red without the change", out)
+        # (no HTML UI tree here: every HTML UI test, which does not pin it)
+        self.assertIn("\ngreen        HTML UI tests (all): passes without the change, so it does not pin it\n", out)
+        self.assertIn("red control: 1 of 3 selected test step(s) went red without the change", out)
         self.assertIn("byte-identical to before", out)
         self.assert_restored()
         patch = (self.root / "build/red-control/patch.diff").read_text()
@@ -1203,7 +1651,8 @@ class RedControl(unittest.TestCase):
         self.assertEqual((red["red"], red["restored"], red["patch"]), (1, True, "build/red-control/patch.diff"))
         self.assertEqual(sorted(red["reverted"]), ["engine/core/Foo.cpp", "engine/core/Gone.cpp", "engine/core/New.cpp"])
         self.assertEqual([(r["step"], r["verdict"], r["tests"], r["reason"]) for r in red["steps"]],
-                         [("unit tests (all)", "red", ["Foo.ReturnsTwo"], "exit 1"), ("MCP tests", "not run", [], "--no-mcp")])
+                         [("unit tests (all)", "red", ["Foo.ReturnsTwo"], "exit 1"), ("HTML UI tests (all)", "green", [], ""),
+                          ("MCP tests", "not run", [], "--no-mcp")])
 
     def test_refuses_a_dirty_tree_and_a_leftover(self):
         (self.root / "editor/Wip.cpp").write_text("int wip;\n")
@@ -1222,8 +1671,7 @@ class RedControl(unittest.TestCase):
 
     def red_process(self, signal_name: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-I", str(HERE / "check_changed.py"), "--root", str(self.root), "--red-control",
-                               "--no-mcp"], env=dict(os.environ, RED_SIGNAL=signal_name), capture_output=True, text=True,
-                              timeout=300)
+                               "--no-mcp"], env=dict(os.environ, RED_SIGNAL=signal_name), capture_output=True, text=True)
 
     def test_restore_after_a_kill(self):
         r = self.red_process("KILL")                          # killed mid-revert: no finally

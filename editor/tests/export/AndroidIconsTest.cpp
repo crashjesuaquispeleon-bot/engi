@@ -18,9 +18,11 @@
 #include "util/PngWriter.h"
 
 #include "stb_image.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -112,7 +114,7 @@ TEST(AndroidIcons, WritesEveryDensityAndRound) {
     TestTempDir dir("android-icons");
     auto project = androidIconsProjectIn(dir / "game");
     writeSquare(dir / "game" / "icon.png", 1024, 200, 40, 40);
-    project->getAndroidProjectSettings().launcherIcon = "icon.png";
+    project->settings().getAndroidProjectSettings().launcherIcon = "icon.png";
 
     // the source export: the template's mipmap-*dpi/ic_launcher.png replaced, roundIcon declared
     const fs::path target = dir / "export";
@@ -139,12 +141,12 @@ TEST(AndroidIcons, WritesEveryDensityAndRound) {
     // round icon an attribute of the runtime template's {{ICON}}
     const fs::path staging = dir / "staging" / "res";
     platform::AndroidIcons icons;
-    ASSERT_TRUE(platform::writeAndroidLauncherIcons(project->getAndroidProjectSettings(), project->getProjectPath(), staging, "ic_launcher_game",
+    ASSERT_TRUE(platform::writeAndroidLauncherIcons(project->settings().getAndroidProjectSettings(), project->getProjectPath(), staging, "ic_launcher_game",
                                                     icons, error)) << error;
     expectDensities(staging, "ic_launcher_game");
     EXPECT_EQ(icons.files.size(), 10u);
     platform::AndroidPackage package;
-    package.settings = project->getAndroidProjectSettings();
+    package.settings = project->settings().getAndroidProjectSettings();
     std::string packaged;
     ASSERT_TRUE(platform::writeAndroidManifest(package, TestTempDir::read(androidIconsRepo / "engine" / "platform" / "android" / "player" / "AndroidManifest.template.xml"),
                                                packaged, error)) << error;
@@ -256,6 +258,50 @@ TEST(AndroidIcons, LauncherIconInsideAnExcludedFolder) {
     ExcludedFolders::clear();
     ASSERT_TRUE(written) << error;
     expectDensities(dir / "res", "ic_launcher");
+}
+
+// review finding 4: the compiled (Android Studio) route declares INTERNET for a Development Build, whose
+// remote console listens on 127.0.0.1 (console-variables-and-remote-console R22), as the prebuilt
+// packager does; a release build of a game without networking keeps none
+TEST(AndroidProject, DevelopmentManifestDeclaresInternet) {
+    for (const bool development : {false, true}) {
+        TestTempDir dir(development ? "android-internet-dev" : "android-internet-release");
+        auto project = androidIconsProjectIn(dir / "game");
+        const fs::path target = dir / "export";
+        std::string error;
+        androidIconsTemplateIn(target);
+        Exporter exporter;
+        ASSERT_TRUE(ExporterTestAccess::writeAndroidProjectSettings(exporter, project.get(), target, error, development)) << error;
+        const std::string manifest = TestTempDir::read(target / "workspaces" / "androidstudio" / "app" / "src" / "main" / "AndroidManifest.xml");
+        EXPECT_EQ(manifest.find("android.permission.INTERNET") != std::string::npos, development) << manifest;
+    }
+}
+
+// RECORD_AUDIO only for a game that declares microphone use (Player > Microphone Usage Description), once
+// even when the Android permission list has it too: the list every route declares (the prebuilt package,
+// the Gradle template, the source export, Exporter::androidManifestPermissions), and the source export's
+// manifest (docs/specs/microphone-capture.md R18, AC10)
+TEST(AndroidProject, AsksForTheMicrophoneOnlyWhenTheGameDeclaresIt) {
+    const std::string recordAudio = "android.permission.RECORD_AUDIO";
+    for (const bool declared : {false, true}) {
+        TestTempDir dir(declared ? "android-microphone" : "android-no-microphone");
+        auto project = androidIconsProjectIn(dir / "game");
+        if (declared) project->settings().getApplicationSettings().microphoneUsageDescription = "The pet repeats what you say.";
+        AndroidProjectSettings android = project->settings().getAndroidProjectSettings();
+        const std::vector<std::string> names = Exporter::androidManifestPermissions(*project, android, false, dir / "game", {}, false);
+        EXPECT_EQ(std::count(names.begin(), names.end(), recordAudio), declared ? 1 : 0) << (declared ? "declared" : "undeclared");
+        android.permissions.insert("record_audio");
+        const std::vector<std::string> listed = Exporter::androidManifestPermissions(*project, android, false, dir / "game", {}, false);
+        EXPECT_EQ(std::count(listed.begin(), listed.end(), recordAudio), 1) << "the list's own, once";
+
+        const fs::path target = dir / "export";
+        std::string error;
+        androidIconsTemplateIn(target);
+        Exporter exporter;
+        ASSERT_TRUE(ExporterTestAccess::writeAndroidProjectSettings(exporter, project.get(), target, error, false)) << error;
+        const std::string manifest = TestTempDir::read(target / "workspaces" / "androidstudio" / "app" / "src" / "main" / "AndroidManifest.xml");
+        EXPECT_EQ(manifest.find(recordAudio) != std::string::npos, declared) << manifest;
+    }
 }
 
 }  // namespace android_icons_test

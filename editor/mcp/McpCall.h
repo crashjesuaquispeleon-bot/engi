@@ -115,6 +115,7 @@ namespace jasperengine::editor::mcp {
         // A call run inside another (batch): cancelling the parent cancels it too, and its
         // session and client notifications are the parent's
         void setParent(const std::shared_ptr<McpCall>& parent) { parentCall = parent; }
+        bool nested() const { return !parentCall.expired(); }
         // From a client the MCP window's "Allow changes" switch applies to (HTTP): with
         // changes off, only read-only tools run. Nested calls inherit it.
         void setChangesGated(bool gated) { gatedChanges = gated; }
@@ -132,6 +133,10 @@ namespace jasperengine::editor::mcp {
         // The client's name (MCP initialize clientInfo.name) and the request id
         void setClient(std::string name, std::string requestId) { clientName = std::move(name); callRequestId = std::move(requestId); }
         const std::string& client() const { return clientName; }
+        // The name a client gave itself for this call (tools/call _meta "jasper/client": `call
+        // --client`), that Play start's saves tell clients by; a call inside a batch: the batch's
+        void setDeclaredClient(std::string name) { declaredName = std::move(name); }
+        std::string declaredClient() const;
         const std::string& requestId() const { return callRequestId; }
         // How long the call waited for a scene save the editor started (McpServer::execute)
         void addSaveWait(double ms) { saveWaitMs += ms; }
@@ -162,6 +167,7 @@ namespace jasperengine::editor::mcp {
         uint64_t callSerial = 0;
         UndoOrigin undoOrigin;
         std::string clientName;
+        std::string declaredName;
         std::string callRequestId;
         double saveWaitMs = 0.0;
         std::vector<std::string> refNotes;

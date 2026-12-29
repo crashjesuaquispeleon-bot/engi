@@ -21,16 +21,15 @@ and CrateCheck.lua log it).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import time
 from pathlib import Path
 
 import build_cache
 import pngdiff
 from harness import Editor, skip
 from htmlui_pixels import count_near
+from job_result import wait_job
 
 PREBUILT_PLAYERS = ["glcore-release"]
 EDITOR = {"create": True, "name": "TilemapExport", "env": build_cache.player_env("glcore", "release")}
@@ -62,32 +61,25 @@ def cooked_at(assets: Path, rel: str) -> bool:
     return any(rel in index.read_text(errors="replace") for index in (assets / "je-cooked").rglob("index.json"))
 
 
-async def wait_job(ed: Editor, result: dict, timeout: float) -> dict:
-    deadline = time.monotonic() + timeout
-    job = result
-    while job["status"] == "running":
-        if time.monotonic() > deadline:
-            ed.fail(f"job {result['job_id']} still running after {timeout}s: {job}")
-        await asyncio.sleep(5)
-        job = await ed.call("get_job", job_id=result["job_id"], log_lines=10)
-    return job
-
-
 async def test_setup_and_move_the_image(ed: Editor):
     await ed.call("tool_groups", enable=["tilemaps", "assets_pipeline"])
     write_tiles(ed)
-    # the image is imported before any .tileset names it (dropped in, then made a tileset): its first
-    # cook writes S14's inference down, the default type with mips
+    # the image is imported before any .tileset names it (dropped in, then made a tileset): nothing uses
+    # it, so its first cook keeps S14's inference in memory (Deviations 30), the default type with mips
     await ed.call("sync_files", paths=[TEXTURE])
     await ed.call("reimport_textures", paths=[TEXTURE])
     first = await ed.call("get_texture_import_settings", path=TEXTURE)
-    ed.check_eq((first["stored"] or {}).get("type"), "default", f"imported before the tileset: {first['stored']}")
+    ed.check_eq(first["stored"], None, "imported before the tileset: nothing written")
+    ed.check_eq(first["inferred"]["type"], "default", f"inferred before the tileset: {first['inferred']}")
     ed.check(first["resolved"]["desktop"]["mipmaps"], f"with mips until a tileset names it: {first['resolved']['desktop']}")
     made = await ed.call("edit_tileset", path=TILESET, output=True, sources=[{"texture": TEXTURE, "tile_size": [16, 16], "skip_empty": False}])
     ed.check_in("now imports as a pixel-art Sprite", made.get("next", ""))
-    made = await ed.call("create_scene", name="Map", type="2d", path="scenes/Map")
+    made = await ed.call("create_scene", name="Map", type="2d", path="scenes/Map", in_build=True)
     sid = made["scene"]["id"]
     await ed.call("select_scene", scene=sid)
+    # the exported game draws its world through a camera of its own (no-camera spec, #798): without
+    # one the player shows nothing
+    await ed.call("create_entity", scene=sid, type="camera", name="Main Camera", select=False)
     painted = await ed.call("edit_tilemap", scene=sid, create={"name": "World"}, tileset=TILESET,
                             ops=[{"op": "fill", "tile": 0, "from": [-80, -50], "to": [80, 50]}], return_grid=False)
     layer = painted["tilemap"]["id"]
@@ -113,7 +105,8 @@ async def test_setup_and_move_the_image(ed: Editor):
 async def test_source_export_ships_the_image_and_a_resolved_tileset(ed: Editor):
     out = ed.scratch.root / "export-tilemap"
     r = await ed.call("build_project", mode="source", output_dir=str(out), platform="linux", backends=["opengl"],
-                      overwrite=True, timeout_seconds=900)
+                      overwrite=True)
+    r = await wait_job(ed, r)
     ed.check_eq(r["status"], "succeeded", f"{str(r)[:2000]}")
     project = out / "project"
     assets = project / "assets"
@@ -141,8 +134,8 @@ async def test_desktop_player_draws_the_layer(ed: Editor):
         skip("set JASPER_SLOW_BUILD=1 to build and run a real Desktop game (the run builds its prebuilt runtime once)")
     runtime = await build_cache.player_runtime(ed, "glcore", "release")
     out = ed.scratch.root / "export-tilemap-desktop"
-    r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-    job = await wait_job(ed, r, TIMEOUT)
+    r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(ed, r)
     ed.check_eq(job["status"], "succeeded", f"{str(job)[:2000]}")
     ed.check_eq((job["result"]["method_used"], job["result"]["player_id"]), ("prebuilt", runtime.name), f"{job}")
     raw = await ed.call_raw("run_build", {"after_ready": True, "fixed_fps": 60, "quit_after": 60})
@@ -173,7 +166,8 @@ async def test_level_design_source_export_ships_tile_rules_only_for_runtime_rule
         await level.call("open_scene", scene="scenes/Level.scene")
         off = level.scratch.root / "export-level-off"
         r = await level.call("build_project", mode="source", output_dir=str(off), platform="linux", backends=["opengl"],
-                             overwrite=True, timeout_seconds=900)
+                             overwrite=True)
+        r = await wait_job(level, r)
         level.check_eq(r["status"], "succeeded", f"{str(r)[:2000]}")
         assets = off / "project" / "assets"
         level.check((assets / LEVEL_TILESET).is_file(), "the Rule layers' tileset ships")
@@ -182,7 +176,8 @@ async def test_level_design_source_export_ships_tile_rules_only_for_runtime_rule
         await level_design_runtime_rules(level, True)
         on = level.scratch.root / "export-level-on"
         r = await level.call("build_project", mode="source", output_dir=str(on), platform="linux", backends=["opengl"],
-                             overwrite=True, timeout_seconds=900)
+                             overwrite=True)
+        r = await wait_job(level, r)
         level.check_eq(r["status"], "succeeded", f"{str(r)[:2000]}")
         assets = on / "project" / "assets"
         level.check_eq(shipped_rules(on / "project"), [f"assets/{LEVEL_RULES}"], "R138: Runtime Rules on: the asset the layers read ships")
@@ -193,8 +188,8 @@ async def test_level_design_source_export_ships_tile_rules_only_for_runtime_rule
 
 async def run_level_design(level: Editor, out: Path, runtime) -> list:
     """the prebuilt Desktop game of the fixture, run 120 frames at 60 fps; its log"""
-    r = await level.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-    job = await wait_job(level, r, TIMEOUT)
+    r = await level.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(level, r)
     level.check_eq(job["status"], "succeeded", f"{str(job)[:2000]}")
     level.check_eq((job["result"]["method_used"], job["result"]["player_id"]), ("prebuilt", runtime.name), f"{job}")
     raw = await level.call_raw("run_build", {"after_ready": True, "fixed_fps": 60, "quit_after": 120, "log_lines": 400})

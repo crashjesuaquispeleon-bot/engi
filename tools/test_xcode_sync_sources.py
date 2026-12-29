@@ -3,13 +3,16 @@ evaluation (platform branches, includes, globs, filters, flags after add_library
 and commands), the project.pbxproj parser and its structure check, the comparison, and a sync of a
 small project that a second run leaves alone. The last case evaluates the repository's own CMake."""
 
+import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import xcode_sync_engine as engine  # noqa: E402
 import xcode_sync_sources as xs  # noqa: E402
 
 CMAKE = """\
@@ -310,6 +313,109 @@ class CompareAndSync(Fixture):
         # the edits keep Xcode's layout: one object per line in the flat sections
         self.assertRegex(text, r"\n\t\t4A534E53[0-9A-F]{16} /\* M1.cpp \*/ = \{isa = PBXFileReference; [^\n]*\};\n")
 
+    def long_base(self):
+        """PBXPROJ synced with 40 more sources: lists long enough to pick from (the engine's hold a thousand
+        entries). Two new entries fall at one place when no existing key lies between theirs: about 2 in a list's
+        length, so likely in lists this short; the names the tests add do not (the replays of real merges on the
+        engine's project are the PRs' evidence)"""
+        existing = "".join("    core/E%d.cpp\n" % i for i in range(40))
+        for i in range(40):
+            (self.engine / ("core/E%d.cpp" % i)).write_text("")
+        self.base_cmake = CMAKE.replace("    core/A.cpp\n", "    core/A.cpp\n" + existing, 1)
+        (self.engine / "CMakeLists.txt").write_text(self.base_cmake)
+        _, results = self.analyse(PBXPROJ)
+        return xs.sync(PBXPROJ, self.project_dir, str(self.engine), results)
+
+    def merge3(self, ours, base, theirs):
+        files = []
+        for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
+            files.append(Path(self.tmp.name) / name)
+            files[-1].write_text(text)
+        merge = subprocess.run(["git", "merge-file", "-p", *map(str, files)], capture_output=True, text=True)
+        self.assertEqual(merge.returncode, 0, "the merge conflicts:\n" + merge.stdout)
+        return merge.stdout
+
+    def test_two_branches_adding_different_sources_merge_without_a_conflict(self):
+        # each sync puts its entries where their keys pick: two branches that each add a source change different
+        # lines, so git's three-way merge of their projects is clean (appended at the ends, they conflicted)
+        base = self.long_base()
+        merged_cmake = self.base_cmake.replace("    core/A.cpp\n", "    core/A.cpp\n    core/C.cpp\n    core/X.cpp\n", 1)
+        branches = []
+        for added in ("core/C.cpp", "core/X.cpp"):
+            (self.engine / added).write_text("")
+            other = "core/X.cpp" if added == "core/C.cpp" else "core/C.cpp"
+            (self.engine / "CMakeLists.txt").write_text(merged_cmake.replace("    %s\n" % other, "", 1))
+            _, results = self.analyse(base)
+            branches.append(xs.sync(base, self.project_dir, str(self.engine), results))
+        merged = self.merge3(branches[0], base, branches[1])
+        (self.engine / "CMakeLists.txt").write_text(merged_cmake)
+        root, results = self.analyse(merged)
+        self.assertEqual(xs.structure_errors(root), [])
+        self.assertEqual(xs.report(results), [])
+
+    def test_two_headers_added_by_the_engine_sync_merge_without_a_conflict(self):
+        # xcode_sync_engine.py's insert_object and add_child (a reference, in core's group) by the same rule
+        base = self.long_base()
+        branches = []
+        for oid, name in (("CAFE00000000000000000001", "Shape.h"), ("CAFE00000000000000000002", "Path.h")):
+            lines = base.split("\n")
+            objects = engine.parse_project(lines)
+            engine.insert_object(lines, objects, "PBXFileReference", "\t\t%s /* %s */ = {isa = PBXFileReference; "
+                                 "fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = %s; sourceTree = \"<group>\"; };"
+                                 % (oid, name, name))
+            engine.add_child(lines, objects, "A00000000000000000000003", oid, name)
+            branches.append("\n".join(lines))
+        merged = self.merge3(branches[0], base, branches[1])
+        root = xs.parse_pbxproj(merged)
+        self.assertEqual(xs.structure_errors(root), [])
+        core = root["objects"]["A00000000000000000000003"]["children"]
+        self.assertIn("CAFE00000000000000000001", core)
+        self.assertIn("CAFE00000000000000000002", core)
+        self.assertIn("\n\t\tCAFE00000000000000000001 /* Shape.h */ = {isa = PBXFileReference;", merged)
+        self.assertIn("\n\t\t\t\tCAFE00000000000000000002 /* Path.h */,\n", merged)
+
+    def test_two_library_sources_added_beside_one_anchor_merge_without_a_conflict(self):
+        # the module syncs (tools/htmlui/xcode_sync_compat.py and the scripts built on it) add a file beside an
+        # anchor entry: into the anchor's section or list, by the same rule, not right after the anchor
+        base = self.long_base()
+        branches = []
+        for n, name in ((1, "Lib.cpp"), (2, "Zip.cpp")):
+            lines = base.split("\n")
+            ref, build = "BEEF0000000000000000000%d" % n, "BEEF0000000000000000001%d" % n
+            xs.insert_beside(lines, "F00000000000000000000001 /* A.cpp */ = {isa = PBXFileReference;", [
+                "\t\t%s /* %s */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; "
+                "path = %s; sourceTree = \"<group>\"; };" % (ref, name, name)])
+            xs.insert_beside(lines, "F00000000000000000000001 /* A.cpp */,", ["\t\t\t\t%s /* %s */," % (ref, name)])
+            xs.insert_beside(lines, "B00000000000000000000001 /* A.cpp in Sources */ = {", [
+                "\t\t%s /* %s in Sources */ = {isa = PBXBuildFile; fileRef = %s /* %s */; };" % (build, name, ref, name)])
+            xs.insert_beside(lines, "B00000000000000000000001 /* A.cpp in Sources */,", ["\t\t\t\t%s /* %s in Sources */," % (build, name)])
+            branches.append("\n".join(lines))
+        merged = self.merge3(branches[0], base, branches[1])
+        root = xs.parse_pbxproj(merged)
+        self.assertEqual(xs.structure_errors(root), [])
+        objects = root["objects"]
+        for n in (1, 2):
+            self.assertIn("BEEF0000000000000000000%d" % n, objects["A00000000000000000000003"]["children"])
+            self.assertIn("BEEF0000000000000000001%d" % n, objects["D00000000000000000000001"]["files"])
+
+    def test_an_entry_goes_after_the_greatest_key_below_its_own_even_among_unsorted_ones(self):
+        # SHA-1 without the comma begins with 32 for C, 50 for D, 6d for A and ae for B.
+        # In d497, B follows 9 even though 4 and 7 are the first and last smaller keys.
+        lines = ["A,", "D,", "B,", "C,"]
+        for keys, expected in (
+                ("d497", [(100, 100, "\n\tC,"), (200, 200, "\n\tD,\n\tA,"), (300, 300, "\n\tB,")]),
+                ("479d", [(5, 5, "\n\tC,"), (100, 100, "\n\tD,\n\tA,"), (300, 300, "\n\tB,")])):
+            entries = [(key * 40, i * 100) for i, key in enumerate(keys, 1)]
+            self.assertCountEqual(xs.sorted_inserts(entries, 5, "\t", lines), expected)
+
+        # A few insertion points for a whole list still give frequent merge conflicts.
+        labels = ["B%d /* F%d.cpp in Sources */" % (i, i) for i in range(40)]
+        entries = [(hashlib.sha1(label.encode()).hexdigest(), i * 100) for i, label in enumerate(labels, 1)]
+        lines = ["N%d /* G%d.cpp in Sources */," % (i, i) for i in range(30)]
+        edits = xs.sorted_inserts(entries, 5, "\t", lines)
+        self.assertCountEqual(xs.sorted_inserts(entries, 5, "\t", lines[::-1]), edits)
+        self.assertGreater(len({start for start, _, _ in edits}), 15, "new entries spread over the list")
+
     def test_header_paths_join_each_configuration_lacking_them_once(self):
         text = PBXPROJ.replace('\t\t\tname = "jasperengine-macos";',
                                '\t\t\tbuildConfigurationList = 700000000000000000000001;\n\t\t\tname = "jasperengine-macos";')
@@ -368,12 +474,14 @@ class PrebuiltMode(unittest.TestCase):
     def setUpClass(cls):
         with open(xs.PROJECT, encoding="utf-8") as f:
             cls.text = f.read()
+        cls.template = xs.parse_pbxproj(cls.text)
         cls.project_dir = os.path.dirname(os.path.dirname(xs.PROJECT))
         ios = dict(xs.TARGETS)["jasperengine-ios"]
         cls.ios_sources, _ = xs.apple_sources(xs.ENGINE, dict(xs.APPLE, **xs.MODULES, **ios), xs.ENGINE_LIBRARIES)
 
     def errors(self, text=None, ios_sources=None):
-        return xs.prebuilt_mode_errors(xs.parse_pbxproj(text or self.text), self.project_dir, xs.ENGINE,
+        root = self.template if text is None else xs.parse_pbxproj(text)
+        return xs.prebuilt_mode_errors(root, self.project_dir, xs.ENGINE,
                                        self.ios_sources if ios_sources is None else ios_sources)
 
     def test_the_repository_template_holds(self):

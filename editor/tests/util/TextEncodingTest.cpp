@@ -15,6 +15,8 @@
 #include "util/Util.h"
 
 #include "support/TestTempDir.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
@@ -124,11 +126,11 @@ TEST(TextEncoding, ProjectWalksTakeNamesInAnyLanguage) {
 
     Material material;
     material.baseColorTexture = Texture("\xE5\x85\xB3\xE5\x8D\xA1/" + imageName);
-    ASSERT_EQ(project.writeMaterialFile(FileUtils::pathFromUtf8("\xE7\x9F\xB3.material"), material), SaveResult::Saved);
+    ASSERT_EQ(project.models().writeMaterialFile(FileUtils::pathFromUtf8("\xE7\x9F\xB3.material"), material), SaveResult::Saved);
 
     // the change walks the whole project (the material files among others) before it moves anything
-    ASSERT_NO_THROW(project.changeAssetRoots("art", project.getLuaDir()));
-    EXPECT_EQ(project.getAssetsDir(), fs::path("art"));
+    ASSERT_NO_THROW(project.changeAssetRoots("art", project.settings().getLuaDir()));
+    EXPECT_EQ(project.settings().getAssetsDir(), fs::path("art"));
 
     for (SceneProject& scene : project.getScenes()) CommandHandle::remove(scene.id);
     project.releaseScenes();

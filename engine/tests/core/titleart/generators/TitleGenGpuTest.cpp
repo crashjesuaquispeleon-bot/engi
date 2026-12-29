@@ -9,27 +9,37 @@
 //   golden/titleart/gen/<type>_<preset>.png (written on glcore, Vulkan matches), with S80's
 //   golden limits.
 // - TitleGenParityGpu.PachislopPresets (AC4): the ported presets against Pachislop's references
-//   (golden/titleart/pachislop/generator/), trimmed and centred, with S80 AC12's metric.
+//   (golden/titleart/pachislop/generator/), trimmed and centred, with S80 AC12's metric. Our side is
+//   PresetGoldens' golden, which that test holds the render to far tighter than this metric.
 // - TitleGenGpuSlow.Deterministic (AC5): a preset rendered twice from fresh renderers is identical;
 //   another seed changes it.
 // - TitleGenGpu.FallbackWithinClass (AC6): the RGBA8 path (TITLE_ART_TEST_NO_FLOAT_TARGETS, and
 //   TITLE_ART_TEST_NO_FLOAT_BLEND) agrees with the float path within each definition's class.
+// - TitleGenGpu.ARealtimeTitleReadsItsAnalysisGridInTheFrame: Ink Splatter's analysis grid, read back in
+//   the middle of the frame, through TitleArtLive and the scheduler as a player runs a Realtime title,
+//   against the same golden.
 // - QuadBatchGpu (AC13): a 0.3 px quad keeps its area x colour, quads at and above min_px match
 //   their analytic coverage, 65,536 instances draw in one call.
 
 #include <gtest/gtest.h>
 
 #include "pool/ShaderPool.h"
+#include "titleart/analysis/ReadGrid.h"
 #include "texture/TexturePrepare.h"
 #include "titleart/gpu/QuadBatch.h"
 #include "titleart/render/TitleArtCaps.h"
 #include "titleart/render/TitleEffectContext.h"
 #include "titleart/render/TitlePassKit.h"
+#include "titleart/runtime/TitleArtLive.h"
+#include "titleart/runtime/TitleArtScheduler.h"
 
+#include "../render/TitleRenderTestSupport.h"
 #include "../support/TitleGenTestSupport.h"
 
 #include "GpuEnvironment.h"
 #include "HeadlessContext.h"
+#include "JobsTestUtil.h"
+#include "render/SystemRender.h"
 
 #include <map>
 #include <set>
@@ -81,7 +91,10 @@ namespace {
         ASSERT_TRUE(readPng(path.string(), golden.rgba, golden.width, golden.height)) << "no golden " << path.string()
                                                                                          << " (JASPER_TEST_UPDATE_GOLDEN=1 writes it)";
         const GenPixelStats stats = compareGenImages(golden, image);
-        const bool ok = stats.max <= 48 && stats.mean <= 0.25 && stats.fractionOver8 <= 0.001;
+        // OpenGL renders with its rows the other way up, so at a mesh's edge a 2 x 2 block's derivatives
+        // come from its other row: on another backend a few lone pixels (6 of 480 x 270) may be off by more
+        const bool lonePixels = SystemRender::getFeatures().originTopLeft && stats.fractionOver8 <= 0.00005;
+        const bool ok = (stats.max <= 48 || lonePixels) && stats.mean <= 0.25 && stats.fractionOver8 <= 0.001;
         if (!ok) {
             const std::filesystem::path actual = std::filesystem::path(getOutputDirectory()) / ("titleart-gen-" + name + ".actual.png");
             std::filesystem::create_directories(actual.parent_path());
@@ -147,9 +160,11 @@ TEST_F(TitleGenParityGpu, PachislopPresets) {
         GenImage ref;
         const std::filesystem::path refPath = goldenFile("titleart/pachislop/generator/" + refName + ".png");
         ASSERT_TRUE(readPng(refPath.string(), ref.rgba, ref.width, ref.height)) << refPath.string();
+        // our render as its golden (PresetGoldens fails when a render leaves it): after a golden update,
+        // the next normal run is the one that reads the new image here
         GenImage out;
-        std::string error;
-        ASSERT_TRUE(presetRender(c, out, error)) << error;
+        const std::filesystem::path ourPath = goldenFile("titleart/gen/" + c.type + "_" + c.id + ".png");
+        ASSERT_TRUE(readPng(ourPath.string(), out.rgba, out.width, out.height)) << ourPath.string();
         // Pachislop's goldens are trimmed (alpha >= 8): ours the same, centred on theirs
         const GenImage ours = alignedGen(ref, trimGen(out, 8));
         const GenBlockStats stats = compareGenBlocks(ref, ours);
@@ -218,16 +233,54 @@ TEST_F(TitleGenGpuSlow, Deterministic) {
     }
 }
 
+TEST_F(TitleGenGpu, ARealtimeTitleReadsItsAnalysisGridInTheFrame) {
+    // Ink Splatter draws its blots from the followed title's analysis grid (analysis/ReadGrid), a pass
+    // read back in the middle of the job's frame. As a game runs a Realtime title (TitleArtLive, the
+    // scheduler, the frame committed after it), the image is the preset's golden. Before: on Metal,
+    // with the reader every macOS/iOS player installs, the read waited forever behind the frame's
+    // enqueued command buffer (the game froze); on Vulkan it read the grid before the frame drew it
+    Json preset;
+    for (const Json& p : loadGeneratorPresets("ink_splatter")) {
+        if (p.value("id", std::string()) == "ink_behind") preset = p;
+    }
+    ASSERT_TRUE(preset.is_object()) << "no ink_splatter preset ink_behind";
+    auto doc = std::make_shared<const TitleArtDoc>(generatorPresetDocument("ink_splatter", preset));
+    static TestAssetResolver assets;
+    TitleArtRenderer renderer;
+    // A prior render of this preset can otherwise satisfy the read from the cache.
+    analysis::clearGridCache();
+    TitleArtLive live("assets/ink.titleart", TitleArtRenderMode::REALTIME, doc, 1);
+    TitleArtLiveState state;
+    state.label = "TitleArt/Ink";
+    state.resolution = GEN_SCALE;
+    live.setState(state, 1, {});
+    const TitleJobFactory factory = makeRendererJobFactory(renderer, &assets);
+    testsupport::runWithWatchdog(240.0, "TitleGenGpu.ARealtimeTitleReadsItsAnalysisGridInTheFrame: a Realtime title's frames", [&] {
+        runLiveFrames(live, factory);
+    });
+    ASSERT_TRUE(live.front().valid()) << live.status().error;
+    const TitleDisplayImage& front = live.front();
+    TextureRender* texture = front.target.get() ? front.target.get()->colorTexture() : nullptr;
+    ASSERT_NE(texture, nullptr);
+    GenImage image;
+    image.width = front.width;
+    image.height = front.height;
+    ASSERT_TRUE(jasperengine::test::readTexture(*texture, front.width, front.height, image.rgba));
+    expectGenGolden("ink_splatter_ink_behind", image);
+}
+
 TEST_F(TitleGenGpu, FallbackWithinClass) {
-    for (uint32_t flags : {TITLE_ART_TEST_NO_FLOAT_TARGETS | TITLE_ART_TEST_NO_R16F | TITLE_ART_TEST_NO_RGBA32F, TITLE_ART_TEST_NO_FLOAT_BLEND}) {
-        std::set<std::string> done;
-        for (const PresetCase& c : genPresetCases()) {
-            // each definition at its first preset (its default look)
-            if (!done.insert(c.type).second) continue;
-            SCOPED_TRACE(c.type + "/" + c.id + " flags " + std::to_string(flags));
-            GenImage f, e;
-            std::string error;
-            ASSERT_TRUE(presetRender(c, f, error)) << error;
+    std::set<std::string> done;
+    for (const PresetCase& c : genPresetCases()) {
+        // each definition at its first preset (its default look)
+        if (!done.insert(c.type).second) continue;
+        SCOPED_TRACE(c.type + "/" + c.id);
+        GenImage f;
+        std::string error;
+        ASSERT_TRUE(presetRender(c, f, error)) << error;
+        for (uint32_t flags : {TITLE_ART_TEST_NO_FLOAT_TARGETS | TITLE_ART_TEST_NO_R16F | TITLE_ART_TEST_NO_RGBA32F, TITLE_ART_TEST_NO_FLOAT_BLEND}) {
+            SCOPED_TRACE(flags);
+            GenImage e;
             ASSERT_TRUE(presetRender(c, e, error, flags)) << error;
             const GenPixelStats stats = compareGenImages(f, e);
             const FallbackClass cls = findGenerator(c.type)->fallback;
@@ -286,6 +339,27 @@ TEST_F(TitleGenGpu, LightGlowOverLightningWithinClass) {
         writePng((dir / "titleart-glow-over-lightning-float.png").string(), f.rgba, f.width, f.height);
         writePng((dir / "titleart-glow-over-lightning-rgba8.png").string(), e.rgba, e.width, e.height);
     }
+}
+
+// A layer a generator follows is read with its ancestors' transforms and effects: the same title in a
+// Light Glow group is not the bare title of another document, and a render after the group's draws the
+// bare one (it took the group's cached readback: FallbackWithinClass after LightGlowOverLightning)
+TEST_F(TitleGenGpu, AFollowedLayerInAGroupIsNotTheSameLayerOutsideIt) {
+    Json title = standardTitleLayer();
+    title["effects"] = Json::array();
+    const Json bolts{{"id", "00000501"}, {"type", "generator"}, {"name", "Lightning"}, {"blend", "add"}, {"follow", "00000001"},
+                     {"generator", {{"type", "lightning"}, {"params", {{"count", 12}, {"glow", 100}, {"intensity", 100}, {"seed", 1}}}}}};
+    const Json group{{"id", "00000500"}, {"type", "group"}, {"name", "Title FX"}, {"children", Json::array({title, bolts})},
+                     {"effects", Json::array({standardEffect("00000503", "light_glow", {{"intensity", 2}, {"radius", 280}})})}};
+    const TitleArtDoc bare = standardDocument({title, bolts});
+    GenImage inGroup, after, fresh;
+    std::string error;
+    ASSERT_TRUE(renderGenDocument(standardDocument({group}), GEN_SCALE, inGroup, error)) << error;
+    ASSERT_TRUE(renderGenDocument(bare, GEN_SCALE, after, error)) << error;
+    analysis::clearGridCache();
+    ASSERT_TRUE(renderGenDocument(bare, GEN_SCALE, fresh, error)) << error;
+    const GenPixelStats stats = compareGenImages(after, fresh);
+    EXPECT_EQ(stats.max, 0) << "the bare document drew other pixels after the group's: " << stats.text();
 }
 
 // ---- QuadBatch (AC13) ----

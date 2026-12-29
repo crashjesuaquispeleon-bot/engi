@@ -185,6 +185,8 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.menu("assets.createShakePreset", "Create Shake Preset", AppMenuCommand::AssetsCreateShakePreset);
     b.menu("assets.createFogProfile", "Create Fog Profile", AppMenuCommand::AssetsCreateFogProfile).description =
         "A new .fogprofile that sets no field yet: a fog look shared by the Fogs and Fog Zones that link it";
+    b.menu("assets.createPostProcessingProfile", "Create Post-processing Profile", AppMenuCommand::AssetsCreatePostProcessingProfile).description =
+        "A new .postprofile that sets no field yet: a post-processing look Post-processing Volumes blend over the scene's";
     b.menu("assets.createPalette", "Create Palette", AppMenuCommand::AssetsCreatePalette).description =
         "A new palette (black and white): edit it in Window > 2D > Palette";
     b.menu("assets.createProceduralMaterial", "Create Procedural Material", AppMenuCommand::AssetsCreateProceduralMaterial).description =
@@ -223,6 +225,9 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.menu("assets.emptyTrash", "Empty Trash...", AppMenuCommand::ClearTrash).agentSafe = false;
     b.add("assets.clearShaderWarmup", "Clear Shader Warm-up List", C::Editor).description =
         "Empty the project's shader warm-up list (ShaderWarmup.json): Record During Play builds it again";
+    b.add("assets.clearCompiledShaderCache", "Clear Compiled Shader Cache", C::Editor).description =
+        "Delete the editor's compiled-shader cache (Cache Compiled Shaders): its next launch compiles every shader again. "
+        "A built game clears its own with ShaderPool.clearShaderCache()";
     // S29: the Project window's selected files; Commit... opens the Commit window either way
     b.menu("assets.vcs.commit", "Commit...", AppMenuCommand::VcsCommit).description = "Version control: commit changed files (the Commit window)";
     b.menu("assets.vcs.revert", "Revert...", AppMenuCommand::VcsRevert).description = "Version control: discard the selected files' changes (undoable)";
@@ -270,6 +275,8 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.menu("window.profiler", "Profiler", AppMenuCommand::ToggleProfiler, C::Editor, "Ctrl+7");
     b.menu("window.console", "Console", AppMenuCommand::ToggleConsole, C::Editor, "Ctrl+Shift+C");
     b.menu("window.bookmarks", "Bookmarks", AppMenuCommand::ToggleBookmarks);
+    b.menu("window.sceneCheck", "Scene Check", AppMenuCommand::ToggleSceneCheck).description =
+        "Check the scene for dead references, missing assets, stacked duplicates and zero scale, and fix them";
     b.menu("window.localizationTables", "Localization Tables", AppMenuCommand::ToggleLocalizationTables).description =
         "String Tables: keys, translations, coverage and this Play's misses";
     b.menu("window.savedData", "Saved Data", AppMenuCommand::ToggleSavedData);
@@ -286,6 +293,8 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.menu("recorder.toggle", "Start Recording", AppMenuCommand::ToggleRecording, C::Global, "F10").description =
         "Start or stop the Recorder (enters Play when needed)";
     b.menu("window.terrain", "Terrain", AppMenuCommand::ToggleTerrain);
+    b.menu("window.terrainWorld", "Terrain World", AppMenuCommand::ToggleTerrainWorld).description =
+        "The tiles of a Terrain World: load, unload, stream and edit them as one landscape";
     b.menu("window.vertexPaint", "Vertex Paint", AppMenuCommand::ToggleVertexPaint).description =
         "Paint, select and generate the vertex colors of Models and Meshes";
     b.menu("window.soundBrowser", "Sound Browser", AppMenuCommand::ToggleSoundBrowser);
@@ -311,10 +320,16 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
         "The pixel-art rules on the project: findings, measured values and one-click fixes";
     b.menu("window.pixelArtCleanup", "Pixel Art Cleanup", AppMenuCommand::TogglePixelArtCleanup).description =
         "Recover AI or loose art as real pixels: a grid, a palette, verdicts and a split compare";
+    b.menu("edit.searchWindows", "Search Windows...", AppMenuCommand::SearchWindows).description =
+        "Find a window by name (the Search palette, its windows only)";
+    b.menu("window.contactSheet", "Contact Sheet", AppMenuCommand::ToggleContactSheet).description =
+        "An effect, clip or GameObject captured at fixed times into one labelled picture, with its checks";
     b.menu("window.inputActions", "Input Actions", AppMenuCommand::ToggleInputActions);
     b.menu("window.navigation", "Navigation", AppMenuCommand::ToggleNavigation);
     b.menu("window.lighting", "Lighting", AppMenuCommand::ToggleLighting).description =
         "The scene's baked lighting: Generate Lighting, its settings, status and findings, Preview Effects";
+    b.add("lighting.bakedAO", "Baked Ambient Occlusion...", C::Editor).description =
+        "Open Lighting to preview a baked AO texture or bake AO into vertex colors on selected meshes";
     b.menu("lighting.generate", "Generate Lighting", AppMenuCommand::GenerateLighting).description =
         "Bake the selected scene's stale and new Mixed lights (the Lighting window's Generate Lighting)";
     b.menu("window.textureSynthesis", "Texture Synthesis", AppMenuCommand::ToggleTextureSynthesis);
@@ -467,8 +482,8 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
               "Step through what lies under the pointer; the next click confirms");
     b.gesture("sceneView.measureVertexSnap", "Measure: Snap to Vertices", C::SceneView, "Hold V",
               "While measuring: the ends snap to the nearest vertex");
-    b.gesture("sceneView.flyThrough", "Fly Through (3D)", C::SceneView, "Right Mouse + W/A/S/D/Q/E",
-              "Hold Shift to move faster");
+    b.gesture("sceneView.flyThrough", "Fly Through (3D)", C::SceneView, "Right Mouse + W/A/S/D/Q/E (physical positions)",
+              "QWERTY key positions (Z/Q/S/D/A/E on AZERTY); hold Shift to move faster");
     b.gesture("sceneView.orbit", "Orbit (3D)", C::SceneView, "Alt+Left Drag / Alt+Two-Finger Drag", "Orbit around the view's pivot");
     b.gesture("sceneView.pan", "Pan", C::SceneView, "Middle Drag / Two-Finger Drag (2D: also Space+Left Drag)",
               "Move the view (Preferences > Scene View > Two-Finger Drag: Zoom makes a two-finger drag zoom)");
@@ -640,6 +655,11 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
         "Apply the selected finding's fix (one undo step)";
     b.add("pixelArtCheck.fixAll", "Fix All Pixel Art Findings", C::PixelArtCheck).description =
         "Preview every fix of the check, then apply them as one undo step";
+    // The Scene Check window (scene-check-presets-build-content R23): while it has focus
+    b.group = "Scene Check";
+    b.add("sceneCheck.run", "Run Scene Check", C::SceneCheck, "F5").description = "Check the scene again with the window's scope and rules";
+    b.add("sceneCheck.fixAll", "Fix All Scene Check Findings", C::SceneCheck).description =
+        "Apply every fix the Scene Check can make, as one undo step";
     // The Pixel Art Cleanup window (S46)
     b.group = "Pixel Art Cleanup";
     b.add("pixelArtCleanup.write", "Write Pixel Art Cleanup", C::PixelArtCleanup, "Ctrl+Enter").description =
@@ -679,6 +699,9 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.add("project.delete", "Delete Assets", C::Project, "Delete", "Backspace");
     b.add("project.rename", "Rename Asset", C::Project, "F2");
     b.add("project.focusSearch", "Search Assets", C::Project, "Ctrl+F");
+    // the folders shown before (Unity's history keys as the second binding)
+    b.add("project.back", "Previous Folder", C::Project, "Alt+Left", "Ctrl+Shift+[");
+    b.add("project.forward", "Next Folder", C::Project, "Alt+Right", "Ctrl+Shift+]");
     b.gesture("project.resizeItems", "Resize Items", C::Project, "Ctrl+Mouse Wheel / Pinch", "Change the icon size in 16 px steps");
 
     // the Title Designer, focused (docs/specs/S82-title-designer.md §6.5): Unity's keys
@@ -785,6 +808,18 @@ std::vector<CommandDef> jasperengine::editor::defaultCommands() {
     b.group = "Audio Clip";
     b.add("audioClip.detectTempo", "Detect Tempo", C::Editor).description =
         "The selected audio file's tempo, beats per bar and first beat, drawn in its Inspector; Use writes them";
+
+    b.group = "Inspector";
+    b.add("inspector.focusSearch", "Search Inspector", C::Inspector, "Ctrl+F").description = "Components and rows by name";
+    b.add("inspector.toggleLock", "Lock or Unlock Inspector", C::Editor).description = "Keeps showing what it shows now while the selection changes";
+    b.add("inspector.collapseAll", "Collapse All Components", C::Editor);
+    b.add("inspector.expandAll", "Expand All Components", C::Editor);
+
+    b.group = "Profiler";
+    b.add("profiler.previousFrame", "Previous Frame", C::Profiler, "Left").repeat = true;
+    b.add("profiler.nextFrame", "Next Frame", C::Profiler, "Right").repeat = true;
+    b.add("profiler.fitScope", "Fit Scope", C::Profiler, "F").description =
+        "The CPU timeline zoomed to the selected scope, or the whole frame without one";
 
     b.group = "Console";
     b.add("console.copy", "Copy Message", C::Console, "Ctrl+C");

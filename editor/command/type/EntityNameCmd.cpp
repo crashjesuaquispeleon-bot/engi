@@ -3,6 +3,7 @@
 
 #include "EntityNameCmd.h"
 #include "command/PlayChangeReview.h"
+#include "project/ProjectPrefabs.h"
 
 using namespace jasperengine;
 
@@ -28,7 +29,7 @@ bool editor::EntityNameCmd::execute(){
     // Unity: a prefab instance's GameObject renamed is a name override (an instance root's
     // name is its own anyway)
     if (oldName != newName){
-        project->recordPrefabStateEdit(sceneId, entity, PrefabObjectOverrides::StateName);
+        project->prefabs().recordPrefabStateEdit(sceneId, entity, PrefabObjectOverrides::StateName);
         sceneProject->isModified = true;
     }
 

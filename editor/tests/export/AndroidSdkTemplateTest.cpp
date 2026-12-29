@@ -8,12 +8,19 @@
 
 #include "support/TestTempDir.h"
 
+#include "HostServices.h"
+#include "Project.h"
 #include "platform/AndroidPackager.h"
 #include "platform/AndroidSdkTemplate.h"
+#include "util/CommandRunner.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace android_sdk_template_test {
 
@@ -88,11 +95,12 @@ TEST(AndroidDepsFingerprint, EverySdkInputChangesIt) {
         {"the application XML", [](Inputs& i) { i.settings.manifestApplicationXml.clear(); }},
         {"the plugin folders' merged result", [](Inputs& i) { i.pluginInputs = {{"plugin/AdsKit/plugin.yaml", std::string(64, 'b')}}; }},
         {"the application id", [](Inputs& i) { i.applicationId = "com.example.other"; }},
-        {"minSdk", [](Inputs& i) { i.settings.minSdk = 24; }},
+        {"minSdk", [](Inputs& i) { i.settings.minSdk = 26; }},
         {"targetSdk", [](Inputs& i) { i.settings.targetSdk = 35; }},
         {"a permission", [](Inputs& i) { i.permissions.push_back("android.permission.CAMERA"); }},
         {"the ASTC feature", [](Inputs& i) { i.astc = false; }},
         {"allowBackup", [](Inputs& i) { i.settings.allowBackup = false; }},
+        {"End Process On Quit", [](Inputs& i) { i.settings.endProcessOnQuit = false; }},
         {"the build type", [](Inputs& i) { i.development = true; }},
         {"the JDK", [](Inputs& i) { i.tools.jdk = "21.0.9"; }},
         {"Gradle", [](Inputs& i) { i.tools.gradle = "9.7.0"; }},
@@ -139,6 +147,32 @@ TEST(AndroidDepsFingerprint, PerBuildValuesLeaveItAlone) {
     EXPECT_EQ(fingerprint(base), before);
 }
 
+// Debug Symbols acts inside Gradle (the SDKs' libraries' metadata in a release template): another level is another
+// template; at its default the document is the one a project had before the setting, so no template is rebuilt; a
+// Development Build's template has no release metadata (red before: no level in the document)
+TEST(AndroidDepsFingerprint, DebugSymbolsLevelEntersOnlyAwayFromFull) {
+    TestTempDir dir("android-deps-symbols");
+    const Inputs base = sdkInputs(dir.path());
+    ASSERT_EQ(base.settings.debugSymbols, "full");
+    nlohmann::json document;
+    std::string error;
+    ASSERT_TRUE(depsDocument(base, document, error)) << error;
+    EXPECT_FALSE(document["build"].contains("debug_symbol_level")) << document.dump();
+    const std::string before = fingerprintOf(document);
+    Inputs symbolTable = base;
+    symbolTable.settings.debugSymbols = "symbol_table";
+    Inputs none = base;
+    none.settings.debugSymbols = "none";
+    EXPECT_NE(fingerprint(symbolTable), before);
+    EXPECT_NE(fingerprint(none), before);
+    EXPECT_NE(fingerprint(none), fingerprint(symbolTable));
+    Inputs development = base;
+    development.development = true;
+    Inputs developmentNone = development;
+    developmentNone.settings.debugSymbols = "none";
+    EXPECT_EQ(fingerprint(developmentNone), fingerprint(development));
+}
+
 TEST(AndroidDepsFingerprint, ChangedInputsNameWhatDiffers) {
     TestTempDir dir("android-deps");
     Inputs a = sdkInputs(dir.path());
@@ -151,6 +185,36 @@ TEST(AndroidDepsFingerprint, ChangedInputsNameWhatDiffers) {
     ASSERT_TRUE(depsDocument(b, db, error));
     EXPECT_EQ(changedInputs(da, db), (std::vector<std::string>{"android.gradle_dependencies", "build.min_sdk"}));
     EXPECT_TRUE(changedInputs(da, da).empty());
+}
+
+// #1133, #1032: the template's manifest declares what a Gradle project of the game does, so a change of what the code
+// or the settings need rebuilds it (red before: only the ticked permissions, so no INTERNET for Http, Internet Access
+// require or a Development Build, no VIBRATE for System.vibrate)
+TEST(AndroidTemplateInputs, PermissionsAreWhatTheCodeAndSettingsNeed) {
+    TestTempDir dir("android-template-permissions");
+    TestTempDir::write(dir / "project.yaml", "name: NetGame\nassetsDir: assets\nluaDir: lua\n");
+    TestTempDir::write(dir / "assets" / "readme.txt", "assets");
+    TestTempDir::write(dir / "lua" / "Shake.lua", "local Shake = {}\nfunction Shake.hit() System.vibrate(40) end\nreturn Shake\n");
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir.path(), false));
+    auto permissions = [&project](bool development) {
+        Inputs inputs;
+        std::string error;
+        // its result also needs the editor's Android player sources beside the binary, which a test has not: the
+        // permissions are read before them
+        (void)projectInputs(project, project, development, ToolVersions(), inputs, error);
+        return inputs.permissions;
+    };
+    const std::vector<std::string> vibrate = {"android.permission.VIBRATE"};
+    const std::vector<std::string> online = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.VIBRATE"};
+    EXPECT_EQ(permissions(false), vibrate);
+    EXPECT_EQ(permissions(true), online) << "a Development Build's remote console";
+    project.settings().getAndroidProjectSettings().internetAccess = AndroidInternetAccess::Require;
+    EXPECT_EQ(permissions(false), online) << "Internet Access require";
+    project.settings().getAndroidProjectSettings().internetAccess = AndroidInternetAccess::Auto;
+    TestTempDir::write(dir / "lua" / "Scores.lua", "local H = Http\nreturn { send = function(s) H.post(\"https://scores.example.com\", {score = s}) end }\n");
+    EXPECT_EQ(permissions(false), online) << "Http in a script";
 }
 
 TEST(AndroidTemplateCache, VerifyAcceptsAnIntactTemplateAndRefusesAChangedOne) {
@@ -281,6 +345,165 @@ TEST(AndroidTemplateGradle, DiagnosticsNameTheFileAndLine) {
     EXPECT_EQ(gradleDiagnostic("w: file:///p/A.kt:1:1 deprecated"), "");
 }
 
+// A game port's Android build: the Gradle daemon ran out of the template's 1536 MiB heap after lint, and the export's
+// error did not say so. The lines that say a JVM of the build ran out of memory (the port's, and Gradle's own)
+TEST(AndroidTemplateGradle, MemoryLinesNameTheirCause) {
+    for (const char* heap : {"java.lang.OutOfMemoryError: Java heap space",
+                             "Exception in thread \"Daemon worker\" java.lang.OutOfMemoryError: GC overhead limit exceeded",
+                             "Expiring Daemon because JVM heap space is exhausted",
+                             "Gradle build daemon has been stopped: since the JVM garbage collector is thrashing",
+                             "The Daemon will expire immediately since the JVM garbage collector is thrashing.",
+                             "The Daemon will expire after the build after running out of JVM memory."}) {
+        EXPECT_EQ(gradleMemoryFailure(heap), "heap") << heap;
+    }
+    EXPECT_EQ(gradleMemoryFailure("java.lang.OutOfMemoryError: Metaspace"), "metaspace");
+    EXPECT_EQ(gradleMemoryFailure("e: Not enough memory to run compilation. Try to increase it via 'gradle.properties':"), "kotlin");
+    EXPECT_EQ(gradleMemoryFailure("Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)"), "killed");
+    for (const char* other : {"Error verifying bytecode", "> Task :app:lintVitalAnalyzeRelease", "BUILD FAILED in 4m 2s", ""}) {
+        EXPECT_EQ(gradleMemoryFailure(other), "") << other;
+    }
+}
+
+// The advice names the setting (with an example line), the heap the build had and this machine's memory, which bounds
+// the next one; with no room left it names the workers instead
+TEST(AndroidTemplateGradle, MemoryAdviceNamesTheSettingAndTheMachine) {
+    const std::string setting = "Project Settings > Native Plugins > Android > Gradle Properties (android.gradle_properties)";
+    const std::string heap = gradleMemoryAdvice("heap", "-Xmx1536m", 16384);
+    EXPECT_NE(heap.find(setting), std::string::npos) << heap;
+    EXPECT_NE(heap.find("with org.gradle.jvmargs=-Xmx1536m"), std::string::npos) << heap;
+    EXPECT_NE(heap.find("e.g. org.gradle.jvmargs=-Xmx4096m"), std::string::npos) << heap;
+    EXPECT_NE(heap.find("16384 MiB"), std::string::npos) << heap;
+    EXPECT_NE(gradleMemoryAdvice("heap", "-Xmx4g -Dfile.encoding=UTF-8", 65536).find("org.gradle.jvmargs=-Xmx8192m"), std::string::npos);
+    const std::string full = gradleMemoryAdvice("heap", "-Xmx6144m", 12288);
+    EXPECT_NE(full.find("org.gradle.workers.max=2"), std::string::npos) << "half of 12 GiB is no larger heap than 6 GiB: " << full;
+    EXPECT_EQ(full.find("e.g. org.gradle.jvmargs"), std::string::npos) << full;
+    EXPECT_NE(gradleMemoryAdvice("heap", "", 0).find("org.gradle.jvmargs=-Xmx4096m"), std::string::npos);
+    EXPECT_NE(gradleMemoryAdvice("metaspace", "-Xmx2048m", 8192).find("org.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=1g"), std::string::npos);
+    EXPECT_NE(gradleMemoryAdvice("kotlin", "", 8192).find("kotlin.daemon.jvmargs=-Xmx2048m"), std::string::npos);
+    const std::string killed = gradleMemoryAdvice("killed", "-Xmx6144m", 8192);
+    EXPECT_NE(killed.find("8192 MiB"), std::string::npos) << killed;
+    EXPECT_NE(killed.find("org.gradle.workers.max=2"), std::string::npos) << killed;
+    EXPECT_NE(killed.find(setting), std::string::npos) << killed;
+}
+
+#ifndef _WIN32
+// A Gradle build that ran out of heap leads its error with the advice, naming the heap really in effect: the one this
+// machine's memory gave the build (gradleMemoryFor, written into gradle.properties before Gradle starts), or the
+// project's own line, which wins (red before: the error was Gradle's last lines, the heap and its setting unnamed;
+// and the template's 1536 MiB, whatever the machine)
+TEST(AndroidTemplateGradle, AHeapFailureSaysWhatToChange) {
+    const int memoryMiB = HostServices::systemMemoryMiB();
+    for (const bool projectLine : {false, true}) {
+        TestTempDir dir("android-gradle-heap");
+        GradleBuild build;
+        build.workDir = dir / "work";
+        build.tools.jdk = dir / "jdk";
+        build.tools.gradleUserHome = dir / "gradle-home";
+        if (projectLine) build.inputs.settings.gradleProperties = {"org.gradle.jvmargs=-Xmx1536m"};
+        const fs::path properties = build.workDir / "gradle" / "workspaces" / "androidstudio" / "gradle.properties";
+        TestTempDir::write(properties, "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx1536m\n");
+        // a stand-in for the wrapper's JVM: the port's lines, then a failure (JASPER_GRADLE_PROPERTIES_COPY: where it
+        // copies the first gradle.properties it was given, this machine's, for a real Gradle run to use)
+        TestTempDir::write(build.tools.jdk / "bin" / "java",
+                           "#!/bin/sh\nC=\"$JASPER_GRADLE_PROPERTIES_COPY\"; [ -n \"$C\" ] && [ ! -e \"$C\" ] && cp gradle.properties \"$C\"\n"
+                           "echo '> Task :app:lintVitalAnalyzeRelease'\necho 'Error verifying bytecode'\n"
+                           "echo 'java.lang.OutOfMemoryError: Java heap space'\necho 'BUILD FAILED in 6m 31s'\nexit 1\n");
+        fs::permissions(build.tools.jdk / "bin" / "java", fs::perms::owner_all);
+        CommandRunner runner;
+        std::string error;
+        ASSERT_FALSE(runGradle(build, runner, {}, error));
+        const std::string written = TestTempDir::read(properties);
+        const size_t at = written.find("org.gradle.jvmargs=");
+        ASSERT_NE(at, std::string::npos) << written;
+        const std::string inEffect = written.substr(at, written.find('\n', at) - at);
+        if (projectLine) {
+            EXPECT_EQ(inEffect, "org.gradle.jvmargs=-Xmx1536m") << "the project's line wins: " << written;
+            EXPECT_EQ(written.find("kotlin.daemon.jvmargs"), std::string::npos) << "nothing derived from a heap not ours: " << written;
+            EXPECT_EQ(written.find("org.gradle.workers.max"), std::string::npos) << written;
+        } else {
+            EXPECT_NE(inEffect.find(" -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"), std::string::npos) << written;
+            EXPECT_EQ(written.find("-Xmx1536m"), std::string::npos) << "this machine's heap, not the template's: " << written;
+            EXPECT_NE(written.find("kotlin.daemon.jvmargs=-Xmx"), std::string::npos) << written;
+            EXPECT_EQ(written.find("org.gradle.workers.max=") != std::string::npos, memoryMiB > 0) << written;
+            EXPECT_NE(written.find("android.useAndroidX=true"), std::string::npos) << "the other lines stay: " << written;
+        }
+        EXPECT_NE(error.find("ran out of heap memory with " + inEffect + ":"), std::string::npos) << error;
+        // The next whole GiB above the project's 1536 MiB (or our minimum 2 GiB) must fit in half of RAM.
+        const bool noRoom = memoryMiB > 0 && memoryMiB < (projectLine ? 4096 : 6144);
+        const std::string example = noRoom ? "org.gradle.workers.max=2" : "org.gradle.jvmargs=-Xmx";
+        EXPECT_NE(error.find("(android.gradle_properties), e.g. " + example), std::string::npos) << error;
+        EXPECT_LT(error.find("android.gradle_properties"), error.find('\n')) << "the first line: " << error;
+    }
+}
+#endif
+
+// The editor's own Gradle runs size the heap and workers to the machine: a quarter of the memory within 2 and 8 GiB,
+// the Kotlin daemon at most 2 GiB, about a worker per GiB of heap (one measurement: a port's 6 workers peaked at
+// 5,349 MiB) within 2 and the cores; unreadable memory gets the exported project's constant line and no cap
+TEST(AndroidTemplateGradle, MemoryFollowsTheMachine) {
+    struct Row { int gib; int heap; int kotlin; unsigned workers[4]; };
+    const Row rows[] = {{4, 2048, 1024, {2, 2, 2, 2}}, {8, 2048, 1024, {2, 2, 2, 2}}, {16, 4096, 2048, {2, 4, 4, 4}},
+                        {32, 8192, 2048, {2, 4, 8, 8}}, {64, 8192, 2048, {2, 4, 8, 8}}};
+    const unsigned cores[] = {2, 4, 8, 16};
+    for (const Row& row : rows) {
+        for (size_t i = 0; i < 4; i++) {
+            const GradleMemory memory = gradleMemoryFor(row.gib * 1024, cores[i]);
+            const std::string where = std::to_string(row.gib) + " GiB, " + std::to_string(cores[i]) + " cores";
+            EXPECT_EQ(memory.jvmArgs, "-Xmx" + std::to_string(row.heap) + "m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8") << where;
+            EXPECT_EQ(memory.kotlinJvmArgs, "-Xmx" + std::to_string(row.kotlin) + "m") << where;
+            EXPECT_EQ(memory.workersMax, row.workers[i]) << where;
+        }
+    }
+    const GradleMemory unknown = gradleMemoryFor(0, 8);
+    EXPECT_EQ(unknown.jvmArgs, "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8");
+    EXPECT_EQ(unknown.workersMax, 0u) << "no workers cap";
+    EXPECT_EQ(gradleMemoryLines(unknown, {}), (std::vector<std::string>{"org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
+                                                                         "kotlin.daemon.jvmargs=-Xmx2048m"}));
+}
+
+// A project's own line wins, key by key; with its own heap, nothing is derived from ours
+TEST(AndroidTemplateGradle, MemoryLinesLeaveTheProjectsKeys) {
+    const GradleMemory memory = gradleMemoryFor(16 * 1024, 8);
+    const std::string heap = "org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8";
+    EXPECT_EQ(gradleMemoryLines(memory, {}), (std::vector<std::string>{heap, "kotlin.daemon.jvmargs=-Xmx2048m", "org.gradle.workers.max=4"}));
+    EXPECT_EQ(gradleMemoryLines(memory, {"org.gradle.jvmargs=-Xmx6144m"}), std::vector<std::string>{});
+    EXPECT_EQ(gradleMemoryLines(memory, {" org.gradle.workers.max = 6"}), (std::vector<std::string>{heap, "kotlin.daemon.jvmargs=-Xmx2048m"}));
+    EXPECT_EQ(gradleMemoryLines(memory, {"kotlin.daemon.jvmargs=-Xmx3g", "android.enableJetifier=true"}),
+              (std::vector<std::string>{heap, "org.gradle.workers.max=4"}));
+}
+
+// The memory is written after the fingerprint: two machines' lines in the written project leave a template's
+// fingerprint as it was (a template does not depend on the machine that built it)
+TEST(AndroidTemplateGradle, MemoryIsNoFingerprintInput) {
+    TestTempDir dir("android-gradle-memory-fingerprint");
+    GradleBuild build;
+    build.inputs = sdkInputs(dir / "project");
+    build.engineDir = fs::path(JASPER_TEST_REPO_DIR) / "engine";
+    build.workDir = dir / "work";
+    build.tools.sdk = dir / "sdk";
+    std::string error;
+    ASSERT_TRUE(writeGradleProject(build, error)) << error;
+    // A host default in the dependency document would contaminate both hashes on the same machine.
+    nlohmann::json deps;
+    ASSERT_TRUE(depsDocument(build.inputs, deps, error)) << error;
+    EXPECT_EQ(deps.at("android").at("gradle_properties"), nlohmann::json::array({"android.enableJetifier=true"}));
+    const std::string before = fingerprintOf(deps);
+    const fs::path properties = build.workDir / "gradle" / "workspaces" / "androidstudio" / "gradle.properties";
+    const std::string written = TestTempDir::read(properties);
+    EXPECT_NE(written.find("org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"), std::string::npos) << "the exported project's constant: " << written;
+    std::vector<std::string> machines;
+    for (const int gib : {8, 64}) {
+        const std::vector<std::string> lines = gradleMemoryLines(gradleMemoryFor(gib * 1024, 8), build.inputs.settings.gradleProperties);
+        std::string text = written;
+        for (const std::string& line : lines) text += line + "\n";
+        TestTempDir::write(properties, text);
+        machines.push_back(text);
+        EXPECT_EQ(fingerprint(build.inputs), before) << gib << " GiB";
+    }
+    EXPECT_NE(machines[0], machines[1]) << "the two machines' builds do get different memory";
+}
+
+
 TEST(AndroidTemplateGradle, WritesTheExportTemplateWithTheFourDifferences) {
     TestTempDir dir("android-gradle");
     const fs::path project = dir / "project";
@@ -318,8 +541,10 @@ TEST(AndroidTemplateGradle, WritesTheExportTemplateWithTheFourDifferences) {
     EXPECT_NE(manifest.find("<uses-permission android:name=\"android.permission.VIBRATE\" />"), std::string::npos);
     EXPECT_NE(manifest.find("tools:replace=\"android:value\""), std::string::npos);
     EXPECT_NE(manifest.find("xmlns:tools="), std::string::npos);
+    EXPECT_NE(manifest.find("<meta-data android:name=\"jasperengine.endProcessOnQuit\" android:value=\"true\" />"), std::string::npos)
+        << "End Process On Quit written in (a template input)";
     for (const char* marker : {"{{PERMISSIONS}}", "{{LABEL}}", "{{THEME}}", "{{ICON}}", "{{ORIENTATION}}", "{{FULLSCREEN}}", "{{KEEP_SCREEN_ON}}",
-                               "{{NATIVE_APPLICATION_XML}}", "{{DEBUGGABLE}}"})
+                               "{{END_PROCESS_ON_QUIT}}", "{{NATIVE_APPLICATION_XML}}", "{{DEBUGGABLE}}"})
         EXPECT_EQ(manifest.find(marker), std::string::npos) << marker;
     EXPECT_EQ(manifest.find("package="), std::string::npos);
     EXPECT_EQ(manifest.find("<uses-sdk"), std::string::npos);
@@ -329,6 +554,43 @@ TEST(AndroidTemplateGradle, WritesTheExportTemplateWithTheFourDifferences) {
         EXPECT_TRUE(fs::is_regular_file(workspace / "app" / "jasper-template-res" / "mipmap-xxhdpi" / (name + ".png"))) << name;
     EXPECT_TRUE(fs::is_regular_file(workspace / "game_content" / "src" / "main" / "assets" / "jasper-template-placeholder.txt"));
     EXPECT_NE(TestTempDir::read(workspace / "local.properties").find("sdk.dir="), std::string::npos);
+}
+
+// player.allow_insecure_http reaches the template as the source export's Gradle project declares it: the manifest names a
+// network security config allowing plain http:// to localhost always, to other hosts only when the setting is on (red
+// before: none, so a target API 28+ game could send no plain http://, localhost included)
+TEST(AndroidTemplateGradle, DeclaresTheExportsCleartextPolicy) {
+    TestTempDir dir("android-gradle-cleartext");
+    TestTempDir::write(dir / "project" / "project.yaml", "name: NetGame\nassetsDir: assets\nluaDir: lua\n");
+    TestTempDir::write(dir / "project" / "assets" / "readme.txt", "assets");
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir / "project", false));
+    for (const bool insecure : {false, true}) {
+        project.settings().getApplicationSettings().allowInsecureHttp = insecure;
+        GradleBuild build;
+        std::string error;
+        // its result also needs the editor's Android player sources beside the binary, which a test has not: the
+        // inputs writeGradleProject reads are filled before them
+        (void)projectInputs(project, project, false, ToolVersions(), build.inputs, error);
+        build.engineDir = fs::path(JASPER_TEST_REPO_DIR) / "engine";
+        build.workDir = dir / (insecure ? "work-insecure" : "work");
+        build.tools.sdk = dir / "sdk";
+        ASSERT_TRUE(writeGradleProject(build, error)) << error;
+        const fs::path app = build.workDir / "gradle" / "workspaces" / "androidstudio" / "app";
+        const std::string manifest = TestTempDir::read(app / "src" / "main" / "AndroidManifest.xml");
+        const size_t application = manifest.find("<application");
+        const size_t at = manifest.find("android:networkSecurityConfig=\"@xml/game_network_security_config\"");
+        ASSERT_NE(at, std::string::npos) << manifest;
+        EXPECT_GT(at, application);
+        EXPECT_LT(at, manifest.find('>', application)) << "an attribute of <application>: " << manifest;
+        const fs::path config = app / "jasper-template-res" / "xml" / "game_network_security_config.xml";
+        ASSERT_TRUE(fs::is_regular_file(config)) << config;
+        const std::string xml = TestTempDir::read(config);
+        EXPECT_NE(xml.find(std::string("<base-config cleartextTrafficPermitted=\"") + (insecure ? "true" : "false") + "\"/>"),
+                  std::string::npos) << xml;
+        EXPECT_NE(xml.find("<domain includeSubdomains=\"false\">localhost</domain>"), std::string::npos) << xml;
+    }
 }
 
 TEST(AndroidTemplateGradle, AFullBuildWritesTheBuildsValues) {
@@ -353,6 +615,36 @@ TEST(AndroidTemplateGradle, AFullBuildWritesTheBuildsValues) {
     EXPECT_NE(manifest.find("android:label=\"My Game\""), std::string::npos);
     EXPECT_NE(TestTempDir::read(workspace / "app" / "build.gradle").find("versionCode 7\n"), std::string::npos);
     EXPECT_TRUE(fs::is_regular_file(workspace / "game_content" / "src" / "main" / "assets" / "game.json"));
+}
+
+// the level reaches Gradle in the template and the full build alike: ndk.debugSymbolLevel of the release build type
+TEST(AndroidTemplateGradle, WritesTheDebugSymbolsLevel) {
+    for (const auto& [level, line] : std::vector<std::pair<std::string, std::string>>{
+             {"full", "debugSymbolLevel = 'FULL'"}, {"symbol_table", "debugSymbolLevel = 'SYMBOL_TABLE'"}, {"none", "debugSymbolLevel = 'NONE'"}}) {
+        for (const bool full : {false, true}) {
+            SCOPED_TRACE(level + (full ? " (full build)" : " (template)"));
+            TestTempDir dir("android-gradle-symbols");
+            GradleBuild build;
+            build.inputs = sdkInputs(dir / "project");
+            build.inputs.settings.debugSymbols = level;
+            build.engineDir = fs::path(JASPER_TEST_REPO_DIR) / "engine";
+            build.workDir = dir / "work";
+            build.tools.sdk = dir / "sdk";
+            build.full = full;
+            if (full) {
+                build.format = "aab";
+                build.contentDir = dir / "content";
+                TestTempDir::write(build.contentDir / "game.json", "{}");
+            }
+            std::string error;
+            ASSERT_TRUE(writeGradleProject(build, error)) << error;
+            const std::string app = TestTempDir::read(build.workDir / "gradle" / "workspaces" / "androidstudio" / "app" / "build.gradle");
+            EXPECT_NE(app.find("                " + line + "\n"), std::string::npos) << app;
+            if (level != "full") {
+                EXPECT_EQ(app.find("debugSymbolLevel = 'FULL'"), std::string::npos);
+            }
+        }
+    }
 }
 
 TEST(AndroidTemplateGradle, ABadGradlePluginEntryIsRefused) {

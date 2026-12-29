@@ -1,7 +1,6 @@
 """S91 agent side (docs/specs/S91-effect-authoring.md R12, R26-R31, R33; AC10-AC13): preview_particle_effect and
 bake_particle_sheet, the small extensions (dry_run, module_fields, with_children) and check --particles.
 
-- the group: both tools hidden until the particles group is enabled;
 - determinism (AC11): the same request twice gives the same filmstrip bytes and state_hash; capacity_hit fails on a
   burst over Max Particles (and passes under it), invisible fails on an empty effect, fail_on makes an error result;
 - overdraw (AC12): the analytic layers agree with the GPU heat row (overdraw_map) at the cells within 10%;
@@ -19,18 +18,21 @@ Runs in one new empty project; tests run in order and share the editor.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+from pathlib import Path
 
 import harness
 import particle_sheet_ref as ref
 import pngdiff
 from harness import Editor
+from job_result import wait_job
 
 CI = True
 EDITOR = {"create": True, "name": "Particle Preview CI"}
 TIMEOUT = 1500
 
-TOOLS = ("preview_particle_effect", "bake_particle_sheet")
+HERO = harness.REPO / "tools" / "fixtures" / "pose-animation" / "assets" / "models" / "hero_animated.gltf"
 CHECK_KEYS = {"id", "kind", "status", "round", "measured", "threshold", "threshold_source", "limited_by", "at", "fix_hint", "method"}
 
 
@@ -55,17 +57,6 @@ def check_of(result: dict, check_id: str) -> dict:
         if check["id"] == check_id:
             return check
     raise harness.TestFailure(f"no check {check_id} in {[c['id'] for c in result['checks']]}")
-
-
-async def test_group(ed: Editor):
-    """Hidden by default, listed once the particles group is enabled."""
-    ed.require_tools("tool_groups", *TOOLS)
-    await ed.call("tool_groups", disable=["particles"])
-    default = {t.name for t in await ed.tools(groups=None)}
-    ed.check(not default & set(TOOLS), f"hidden by default: {sorted(default & set(TOOLS))}")
-    await ed.call("tool_groups", enable=["particles"])
-    listed = {t.name for t in await ed.tools(groups=None)}
-    ed.check(set(TOOLS) <= listed, f"listed once enabled: {sorted(set(TOOLS) - listed)}")
 
 
 async def test_same_request_same_bytes_and_capacity(ed: Editor):
@@ -95,6 +86,49 @@ async def test_same_request_same_bytes_and_capacity(ed: Editor):
 
     reseeded = await ed.call("preview_particle_effect", path="assets/fx/over.particles", frames=0, seed=9)
     ed.check(reseeded["state_hash"] != first.value["state_hash"], "another seed is another run")
+
+
+async def test_path_and_skinned(ed: Editor):
+    """docs/specs/particle-limits-paths-skinned-shape.md AC15: path_endpoints binds a Path-shape effect (births between
+    the two points; without it the unit segment, said in scene_context); skinned_model emits from an animated model's
+    surface, the same request twice giving the same state_hash."""
+    beam = {"duration": 1, "looping": True, "seed": 3, "maxParticles": 200,
+            "modules": {"main": {"startLifetime": 5, "startSpeed": 0, "startSize": 0.1, "gravityModifier": 0},
+                        "emission": {"rateOverTime": 60}, "shape": {"shape": "path", "radius": 0}}}
+    await make_effect(ed, "assets/fx/beam.particles", beam)
+    alone = await ed.call("preview_particle_effect", path="assets/fx/beam.particles", frames=0, seconds=1)
+    ed.check_eq(alone["metrics"]["scene_context"]["path"], "unit_segment: pass path_endpoints")
+    ed.check(alone["metrics"]["bounds"]["max"][0] > 0.8, f"the unit segment along +X: {alone['metrics']['bounds']}")
+    bound = await ed.call("preview_particle_effect", path="assets/fx/beam.particles", frames=0, seconds=1, path_endpoints=[[0, 0, 0], [0, 4, 0]])
+    ed.check_eq(bound["metrics"]["scene_context"]["path"], "bound")
+    box = bound["metrics"]["bounds"]
+    ed.check(box["max"][1] > 3.5 and box["max"][0] < 0.2 and box["min"][0] > -0.2, f"births between the endpoints: {box}")
+    err = await ed.call("preview_particle_effect", path="assets/fx/beam.particles", frames=0, path_endpoints=[[0, 0, 0]], expect_error=True)
+    ed.check_in("path_endpoints", err)
+
+    (ed.project / "assets" / "models").mkdir(parents=True, exist_ok=True)
+    shutil.copy(HERO, ed.project / "assets" / "models" / "hero_animated.gltf")
+    await ed.call("sync_files")
+    aura = {"duration": 1, "looping": True, "seed": 4, "maxParticles": 400,
+            "modules": {"main": {"startLifetime": 2, "startSpeed": 0, "startSize": 0.05, "gravityModifier": 0},
+                        "emission": {"rateOverTime": 120},
+                        "shape": {"shape": "skinnedMeshRenderer", "emitFrom": "triangle", "followBone": True}}}
+    await make_effect(ed, "assets/fx/aura.particles", aura)
+    unbound = await ed.call("preview_particle_effect", path="assets/fx/aura.particles", frames=0, seconds=1)
+    ed.check_eq(unbound["metrics"]["scene_context"]["skinned_mesh"], "none: pass skinned_model")
+    args = {"path": "assets/fx/aura.particles", "frames": 2, "seconds": 1, "skinned_model": "assets/models/hero_animated.gltf"}
+    first = await ed.call_raw("preview_particle_effect", args)
+    second = await ed.call_raw("preview_particle_effect", args)
+    ed.check(not first.is_error and first.images, f"preview: {first.text[:400]}")
+    ed.check_eq(first.value["metrics"]["scene_context"]["skinned_mesh"], "skinned_model")
+    ed.check(first.value["metrics"]["count"]["emitted"] > 50, f"emitted: {first.value['metrics']['count']}")
+    box = first.value["metrics"]["bounds"]
+    ed.check(box["max"][1] - box["min"][1] > 0.5, f"births over the model's height, not at a point: {box}")
+    ed.check_eq(first.value["state_hash"], second.value["state_hash"], "the same request, the same run")
+    ed.check(first.images[0][0] == second.images[0][0], "the same filmstrip bytes")
+    err = await ed.call("preview_particle_effect", path="assets/fx/aura.particles", frames=0, skinned_model="assets/models/none.gltf",
+                        expect_error=True)
+    ed.check_in("skinned_model", err)
 
 
 async def test_invisible_and_fail_on(ed: Editor):
@@ -386,24 +420,23 @@ async def test_focus_window_refuses_path_before_opening_anything(ed: Editor):
 
 async def test_a_bake_finishing_in_another_project_writes_nothing(ed: Editor):
     """F1: open another project while a sheet bakes: nothing lands in it (runs last, it switches the project)"""
-    import shutil
-    # long enough to outlive the switch: a dense looping effect over 20 s, 24 cells
-    dense = {"duration": 2, "looping": True, "seed": 4, "maxParticles": 4000,
-             "modules": {"main": {"startLifetime": 2, "startSpeed": 1, "startSize": 0.1},
-                         "emission": {"rateOverTime": 2000}, "shape": {"shape": "sphere", "radius": 1}}}
-    await make_effect(ed, "assets/fx/dense.particles", dense)
-    # (in the harness's scratch, which outlives the editor that will hold it open)
+    await make_effect(ed, "assets/fx/dense.particles", burst_effect(20, 100))
     other = ed.scratch.root / "other"
-    shutil.copytree(ed.project, other, ignore=shutil.ignore_patterns(".jasperengine"))
-    started = await ed.call("bake_particle_sheet", path="assets/fx/dense.particles", columns=4, rows=6, cell_size=128, seconds=20,
-                            output="assets/fx/dense_sheet", wait=False)
-    ed.check_eq((await ed.call("get_job", job_id=started["job_id"]))["status"], "running", "the bake outlives the call")
-    await ed.call("open_project", path=str(other), unsaved="discard")
-    for _ in range(600):
-        job = await ed.call("get_job", job_id=started["job_id"])
-        if job["status"] != "running":
-            break
-        await ed.call("wait", frames=10)
+    shutil.copytree(ed.project, other, ignore=shutil.ignore_patterns(".jasperengine", "*.je-tmp"))
+    # Queue the switch before the sheet can finish its black and white draws on separate frames.
+    result = await ed.batch([
+        ("bake_particle_sheet", {"path": "assets/fx/dense.particles", "columns": 2, "rows": 1, "cell_size": 32,
+                                 "seconds": 1, "output": "assets/fx/dense_sheet", "wait": False}),
+        ("editor_status", {}),
+        ("open_project", {"path": str(other), "unsaved": "discard"}),
+    ])
+    ed.check_eq(result["failed"], 0, f"starting the bake and switching projects: {result}")
+    started, status, opened = (step["structured"] for step in result["results"])
+    ed.check_eq([j["status"] for j in status["jobs"] if j["job_id"] == started["job_id"]], ["running"], "the bake outlives the call")
+    ed.check_eq(Path(opened["path"]).resolve(), other.resolve(), "the second project opened")
+    job = await wait_job(ed, started)
     ed.check(job["status"] in ("failed", "cancelled"), f"the bake did not finish into the other project: {job}")
+    if job["status"] == "failed":
+        ed.check_in("Another project was opened", job["message"])
     leaked = sorted(p.name for p in (other / "assets" / "fx").iterdir() if p.name.startswith("dense_sheet"))
     ed.check_eq(leaked, [], f"nothing written into {other / 'assets/fx'}")

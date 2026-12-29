@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import re
-import time
 
 import harness
 from harness import Editor, Scratch
@@ -95,12 +94,10 @@ LINE = re.compile(r"Frame stats \(frame (\d+)(?:, view (\d+))?\): .*?images (\d+
                   r"pass list: (.*)$")
 
 
-def stats_lines(ed: Editor, start: int) -> list[dict]:
-    log = ed.scratch.root / "editor.log"
-    lines = log.read_text(errors="replace").splitlines()[start:] if log.exists() else []
+def stats_lines(entries: list[dict]) -> list[dict]:
     out = []
-    for line in lines:
-        m = LINE.search(line)
+    for entry in entries:
+        m = LINE.search(entry["message"])
         if m:
             uber = re.search(r"uber (\d+x\d+)", m.group(6))
             bloom = re.search(r"bloom prefilter (\d+x\d+)", m.group(6))
@@ -110,28 +107,21 @@ def stats_lines(ed: Editor, start: int) -> list[dict]:
     return out
 
 
-def log_length(ed: Editor) -> int:
-    log = ed.scratch.root / "editor.log"
-    return len(log.read_text(errors="replace").splitlines()) if log.exists() else 0
-
-
 async def measure(ed: Editor, what: str, ball: int, moves: int = 30) -> None:
     """Both views draw the uber pass and the bloom chain at their own sizes, and nothing is made."""
     # an idle editor draws nothing: moving the ball redraws both views (the playing game every frame)
     for i in range(6):
         await ed.call("set_transform", entity=ball, position=[0.1 * (i % 2), 0, 0])
-        await ed.call("wait", frames=5)  # settle: targets made once per view
-    start = log_length(ed)
+        warm = stats_lines((await ed.call("wait", frames=5))["console"])
+        views = {line["view"] for line in warm}
+        if (len(warm) >= 4 and 0 in views and len(views) >= 2 and len({line["made"] for line in warm}) == 1
+                and all(line["uber"] and line["bloom"] and not line["made_last"] for line in warm)):
+            break
+    await ed.console_since(None, limit=1)
     for i in range(moves):
         await ed.call("set_transform", entity=ball, position=[0.2 * (i % 3), 0, 0])
         await ed.call("wait", frames=2)
-    lines: list[dict] = []
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        lines = stats_lines(ed, start)
-        if len([x for x in lines if x["view"] == 0]) >= 20 and len([x for x in lines if x["view"] != 0]) >= 20:
-            break
-        await ed.call("wait", frames=1)
+    lines = stats_lines(await ed.console_since(contains="Frame stats (frame", limit=1000))
     frame_lines = [x for x in lines if x["view"] == 0 and x["uber"]]
     view_lines = [x for x in lines if x["view"] != 0 and x["uber"]]
     ed.check(len(frame_lines) >= 20 and len(view_lines) >= 20,
@@ -152,6 +142,9 @@ async def measure(ed: Editor, what: str, ball: int, moves: int = 30) -> None:
 async def test_two_views_keep_their_targets(ed: Editor):
     ed.require_tools("create_scene", "create_entity", "set_scene_settings", "set_scene_camera", "focus_window", "wait", "play", "set_transform")
     await ed.call("create_scene", name="TwoViews", type="3d")
+    # a camera of its own, at the Scene view's start pose (no-camera spec)
+    await ed.call("create_entity", type="camera", name="Main Camera", position=[10, 4, 10], select=False,
+                  values={"camera": {"target": [0, 0, 0], "near": 0.3, "far": 4000}})
     ball = (await ed.call("create_entity", name="Ball", type="sphere"))["entity_id"]
     await ed.call("set_scene_settings", settings={"post_processing.bloom_enabled": True, "post_processing.fxaa_enabled": True,
                                                    "post_processing.render_scale": 0.75})
@@ -170,3 +163,67 @@ async def test_two_views_keep_their_targets(ed: Editor):
         await measure(ed, "play mode", ball)
     finally:
         await ed.call("play", action="stop")
+
+
+async def test_ssao_mixed_views_keep_classic_targets(ed: Editor):
+    """A Scene view using CORTAO must leave the Game view's Classic fallback alive across redraws."""
+    scene = (await ed.call("create_scene", name="MixedAO", type="3d"))["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="camera", name="Main Camera", position=[0, 1, 5], select=False,
+                  values={"camera": {"target": [0, 0, 0], "near": 0.3, "far": 50}})
+    await ed.call("set_scene_camera", scene=scene, position=[0, 1, 5], target=[0, 0, 0])
+    await ed.call("create_entity", scene=scene, type="box", name="Receiver", select=False)
+    caster = (await ed.call("create_entity", scene=scene, type="box", name="Caster", position=[1, 0, 0], select=False))["entity_id"]
+    await ed.call("set_entity_state", scene=scene, entity=caster, layer=8)
+    await ed.call("set_scene_view_filter", scene=scene, visible_layers=0xFFFFFFFF & ~(1 << 8))
+    await ed.call("focus_window", window="game")
+    await ed.call("focus_window", window="scene")
+
+    # Game sees the parameterized depth fork. Scene can still reuse SSR's geometry.
+    # Reject the optional normals variant of that fork while leaving ordinary depth usable.
+    fork = await ed.call("fork_shader", scene=scene, entity=caster, target="depth", name="MixedDepth")
+    path = fork["frag_path"]
+    original = (ed.project / path).read_text()
+    broken = original.replace("void main() {", """#ifdef DEPTH_NORMALS
+#error MixedViewNormalsUnavailable
+#endif
+uniform u_fs_customParams { vec4 resolution; } params;
+void main() {
+    if (params.resolution.x < 0.0) discard;""")
+    ed.check(broken != original, "the depth fork needs an entry point for the injected rejection")
+
+    async def redraw(x, method, source, after=0):
+        # A stopped editor idles. Moving the receiver requests a fresh frame from both views.
+        await ed.call("set_transform", scene=scene, entity="Receiver", position=[x, 0, 0])
+        for _ in range(60):
+            editor = (await ed.call("get_render_stats", view="scene"))["ssao"]
+            game = (await ed.call("get_render_stats", view="game"))["ssao"]
+            if (editor["active"] and game["active"] and min(editor["frame"], game["frame"]) > after
+                    and editor["effective"] == "cortao" and editor["normal_source"] == "gbuffer"
+                    and game["effective"] == method and game["normal_source"] == source):
+                return game
+            await ed.call("wait", frames=2)
+        ed.fail(f"waiting for Scene CORTAO and Game {method}, got {editor} and {game}")
+
+    async def targets():
+        report = await ed.call("get_vram_report", filter="SSAO")
+        return {a["id"] for a in report["allocations"] if a["owner"] == "SSAO" and a["kind"] == "RenderTarget"}
+
+    cursor = (await ed.call("read_console", limit=1))["next_cursor"]
+    await ed.call("write_file", path=path, content=broken)
+    try:
+        await ed.call("set_scene_settings", scene=scene,
+                      settings={"ssr_enabled": True, "ssao_enabled": True, "ssao_method": "cortao"})
+        rejected = await ed.call("wait_for_log", since=cursor, levels=["error"], contains="MixedViewNormalsUnavailable", timeout_ms=30000)
+        ed.check(not rejected["timed_out"], "expected the depth normals rejection")
+        first = await redraw(-0.2, "classic", "reconstructed")
+        ed.check_eq((first["reason"], first["final_pass"]), ("fallback", "ssao blur"))
+        images = await targets()
+        ed.check_eq(len(images), 3, "Game keeps packed depth and both Classic pass outputs")
+        await redraw(-0.4, "classic", "reconstructed", first["frame"])
+        ed.check_eq(await targets(), images, "the Scene view replaced another view's Classic targets")
+    finally:
+        await ed.call("write_file", path=path, content=original)
+
+    recovered = await redraw(-0.6, "cortao", "gbuffer")
+    await redraw(-0.8, "cortao", "gbuffer", recovered["frame"])
+    ed.check_eq(await targets(), set(), "both views recovered but Classic targets survived")

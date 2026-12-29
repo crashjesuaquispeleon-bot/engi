@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "LinkMaterialCmd.h"
+#include "DocumentFile.h"
+
+#include "subsystem/MeshSystem.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
 
 using namespace jasperengine;
 
@@ -25,7 +30,9 @@ editor::LinkMaterialCmd::LinkMaterialCmd(Project* project, uint32_t sceneId, Ent
     }
 
     // Save current linked file path (if any)
-    oldLinkedFilePath = project->getMaterialFilePath(sceneId, entity, submeshIndex);
+    oldLinkedFilePath = project->models().getMaterialFilePath(sceneId, entity, submeshIndex);
+    if (!oldLinkedFilePath.empty()) oldVersion = project->models().getMaterialFileVersion(sceneId, entity, submeshIndex, oldLinkedFilePath);
+    if (!this->newMaterial.name.empty()) newVersion = DocumentFiles::fileSha1(project->getProjectPath() / this->newMaterial.name.path);
 }
 
 bool editor::LinkMaterialCmd::execute(){
@@ -38,7 +45,12 @@ bool editor::LinkMaterialCmd::execute(){
     if (prop.ref) {
         prefabUndo.capture(project, sceneId, entity);
         Material* matRef = static_cast<Material*>(prop.ref);
-        *matRef = newMaterial;
+        // a Sprite or Tilemap keeps its own texture under a shared material (#978)
+        Material applied = newMaterial;
+        if (componentType == ComponentType::MeshComponent) {
+            MeshSystem::keepRendererTexture(sceneProject->scene, entity, *matRef, applied);
+        }
+        *matRef = applied;
         Catalog::updateEntity(sceneProject->scene, entity, prop.updateFlags);
 
         // The linked material is the user's now, not the model file's.
@@ -49,12 +61,12 @@ bool editor::LinkMaterialCmd::execute(){
         }
 
         // Unity: a prefab instance's material changed is an override of it
-        project->recordPrefabEdit(sceneId, entity, componentType, {propertyName});
+        project->prefabs().recordPrefabEdit(sceneId, entity, componentType, {propertyName});
     }
 
     // Link the new material file
     if (!newMaterial.name.empty()) {
-        project->linkMaterialFile(sceneId, entity, submeshIndex, newMaterial.name);
+        project->models().linkMaterialFile(sceneId, entity, submeshIndex, newMaterial.name, newVersion);
     }
 
     sceneProject->isModified = true;
@@ -73,7 +85,7 @@ void editor::LinkMaterialCmd::undo(){
     }
 
     // Unlink the current material file
-    project->unlinkMaterialFile(sceneId, entity, submeshIndex);
+    project->models().unlinkMaterialFile(sceneId, entity, submeshIndex);
 
     // Restore old material value
     PropertyData prop = Catalog::getProperty(sceneProject->scene, entity, componentType, propertyName);
@@ -91,7 +103,7 @@ void editor::LinkMaterialCmd::undo(){
 
     // Re-link old file if there was one
     if (!oldLinkedFilePath.empty()) {
-        project->linkMaterialFile(sceneId, entity, submeshIndex, oldLinkedFilePath);
+        project->models().linkMaterialFile(sceneId, entity, submeshIndex, oldLinkedFilePath, oldVersion);
     }
 
     sceneProject->isModified = wasModified;

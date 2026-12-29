@@ -29,6 +29,9 @@
 
 #include <sys/stat.h>
 #include "support/PosixCompat.h"
+#if defined(__linux__)
+    #include <sys/prctl.h>
+#endif
 #ifdef _WIN32
     #ifndef NOMINMAX
         #define NOMINMAX
@@ -139,6 +142,25 @@ TEST(SafeWrite, WritesNewAndReplacesKeepingPermissions) {
     EXPECT_FALSE(fs::exists(d.root / "m"));
 }
 
+TEST(SafeWrite, TheLastQuestionStopsAWriteThatThenLeavesNothing) {
+    Dirs dirs("last-question");
+    safeWriteText(dirs.root / "a.txt", "old");
+    std::string error;
+    bool newIsThere = false;
+    const sw::BeforeReplace changed = [&]() {
+        // the new file is complete beside it by then
+        newIsThere = std::distance(fs::directory_iterator(dirs.root), fs::directory_iterator()) == 2;
+        return std::string("another program changed it");
+    };
+    EXPECT_FALSE(sw::writeFileResolvedBeneath(dirs.root, dirs.root / "a.txt", "new", error, nullptr, changed));
+    EXPECT_NE(error.find("another program changed it"), std::string::npos) << error;
+    EXPECT_TRUE(newIsThere);
+    EXPECT_EQ(safeWriteReadAll(dirs.root / "a.txt"), "old");
+    EXPECT_EQ(std::distance(fs::directory_iterator(dirs.root), fs::directory_iterator()), 1) << "no temporary file left";
+    EXPECT_TRUE(sw::writeFileResolvedBeneath(dirs.root, dirs.root / "a.txt", "new", error, nullptr, []() { return std::string(); })) << error;
+    EXPECT_EQ(safeWriteReadAll(dirs.root / "a.txt"), "new");
+}
+
 TEST(SafeWrite, ReadOnlyFilesAreRefused) {
     Dirs d("readonly");
     safeWriteText(d.root / "ro.txt", "keep");
@@ -164,6 +186,10 @@ TEST(SafeWrite, ReadOnlyFilesAreRefused) {
         EXPECT_FALSE(sw::writeFileBeneath(d.root, d.root / "ro.txt", "new", error));
         if (dropped) {
             ASSERT_EQ(::setresuid(0, 0, 0), 0) << std::strerror(errno);
+            // a changed user leaves the process not dumpable, which keeps root without
+            // CAP_SYS_PTRACE (a container) from tracing it: LeakSanitizer's check at exit could
+            // not suspend the threads ("LeakSanitizer has encountered a fatal error")
+            ASSERT_EQ(::prctl(PR_SET_DUMPABLE, 1, 0, 0, 0), 0) << std::strerror(errno);
         }
     }
 #else
@@ -442,7 +468,7 @@ TEST(SafeWrite, ARefusedUndoOrRedoOfAFileCommandKeepsTheHistory) {
     EXPECT_EQ(tries, 0) << "a loop to a mark ends";
     // the link gone, a real folder again: the undo goes through
     fs::remove(d.root / "parent");
-    safeWriteText(d.root / "parent" / "made" / "again.txt", "again");
+    fs::create_directories(d.root / "parent" / "made");
     ASSERT_TRUE(history.undo()) << history.lastRefusal();
     EXPECT_FALSE(fs::exists(d.root / "parent" / "made"));
     // a step the GUI made (no write root): an MCP undo checks it against the project (escapeFor)

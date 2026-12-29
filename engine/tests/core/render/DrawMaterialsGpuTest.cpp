@@ -23,6 +23,9 @@
 //     @texture draws the material's base colour texture (#47); ToonAlphaClipAndNormalMap:
 //     library:toon's ALPHA_CLIP and NORMAL_MAP (#98); LitTilingAndOffset: the built-in Lit's
 //     Tiling and Offset (#592).
+//   DrawOrderGpu: exactly coplanar surfaces show the same one whatever the order their GPU
+//     objects were made in (#1001: the opaque sort keyed them by address), equal materials the
+//     later one, and the order follows a material changed at run time.
 // Pixels are read where a world point lands (glcore and Vulkan alike).
 
 #include "Engine.h"
@@ -34,23 +37,35 @@
 #include "object/Mesh.h"
 #include "object/Model.h"
 #include "object/Primitive.h"
+#include "pool/TextureDataPool.h"
+#include "pool/TexturePool.h"
+#include "render/SystemRender.h"
 #include "shader/ShaderGlobals.h"
 #include "shader/ShaderManifest.h"
 #include "shader/ShaderVariantCompiler.h"
 #include "subsystem/RenderSystem.h"
+#include "texture/CookedTextures.h"
+#include "texture/Ktx2.h"
 #include "texture/Texture.h"
 
 #include "GpuEnvironment.h"
 #include "LogCapture.h"
 #include "Readback.h"
 #include "TempDir.h"
+#include "TextureLoadTestAccess.h"
+#include "support/AsyncReceipts.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <future>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace DrawMaterialsGpuTest_cpp {
@@ -801,6 +816,192 @@ TEST_F(ShaderVariantGpu, LibraryShaderMainTextureTakesTheBaseColourTexture){
 
 namespace {
 
+    // A mobile cook on a GPU with no ASTC. Hold the worker after the file read, so the first
+    // frame must return with the texture still pending, even on a very fast machine.
+    struct HeldAstcDecode {
+        TempDir dir;
+        const bool async = Engine::isAsyncLoading();
+        const bool hadOverride = SystemRender::hasTextureFormatSupportOverride();
+        const TextureFormatSupport original = SystemRender::getTextureFormatSupport();
+        const std::string source;
+        std::promise<void> release;
+        std::shared_ptr<std::atomic<int>> decodes = std::make_shared<std::atomic<int>>(0);
+
+        explicit HeldAstcDecode(const std::string& path): source(path){
+            // The pool outlives each test. Stop earlier requests before counting our own.
+            TextureDataPool::markSceneSwitch();
+            TextureDataPool::cancelUnaskedLoads();
+
+            // One LDR void-extent block, opaque red (TextureFallback).
+            const std::vector<uint8_t> block = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                                0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff};
+            Ktx2::WriteDesc desc;
+            desc.format = GpuTextureFormat::ASTC_6x6;
+            // Keep a 36px tail in front of the 72px image. A synchronous load needs both.
+            desc.width = desc.height = 72;
+            std::vector<uint8_t> pixels;
+            for (int i = 0; i < 12 * 12; i++)
+                pixels.insert(pixels.end(), block.begin(), block.end());
+            desc.levels.push_back(pixels);
+            desc.levels.emplace_back(pixels.data(), pixels.size() / 4);
+            std::vector<uint8_t> file;
+            std::string error;
+            EXPECT_TRUE(Ktx2::write(desc, file, error)) << error;
+            CookedTextureEntry entry;
+            entry.file = dir.write("red.ktx2", std::string(file.begin(), file.end())).generic_string();
+            entry.format = "ASTC_6x6";
+            entry.width = entry.height = 72;
+            entry.levels = 2;
+            entry.bytes = file.size();
+            entry.tailBytes = file.size() - pixels.size();
+            CookedTextures::setProvider([entry, path](const std::string& name, CookedTextureEntry& out){
+                if (name != path)
+                    return false;
+                out = entry;
+                return true;
+            }, "mobile");
+            TextureFormatSupport support = original;
+            support.set(desc.format, false);
+            SystemRender::setTextureFormatSupportOverride(&support);
+            Engine::setAsyncLoading(false);
+            const auto frame = std::this_thread::get_id();
+            jasperengine::test::setTextureDecodeHook([path, frame, count = decodes, gate = release.get_future().share()](const std::string& image){
+                if (image != path)
+                    return;
+                if (std::this_thread::get_id() == frame){
+                    *count = -1;
+                    return;
+                }
+                ++*count;
+                gate.wait();
+            });
+        }
+
+        ~HeldAstcDecode(){
+            // A broken promise opens the gate too, including on an assertion failure.
+            release = std::promise<void>();
+            jasperengine::test::setTextureDecodeHook(nullptr);
+            Engine::setAsyncLoading(async);
+            SystemRender::setTextureFormatSupportOverride(hadOverride ? &original : nullptr);
+            CookedTextures::setProvider(nullptr, "");
+        }
+
+        void start(Primitive& plane){
+            plane.createPlane(6.0f, 6.0f);
+            plane.setReceiveLights(false);
+            Material material = plane.getMaterial();
+            material.shader = "library:unlit";
+            material.shaderTextures.emplace_back("u_baseTexture", Texture(source));
+            plane.setMaterial(material);
+            const Texture& texture = material.shaderTextures.front().second;
+            const uint32_t before = Texture::getLoadingAnswerCount();
+            ASSERT_TRUE(GpuEnvironment::runFrames([&](){
+                return texture.isReady() || (decodes->load() != 0 && Texture::getLoadingAnswerCount() != before);
+            }));
+            ASSERT_EQ(decodes->load(), 1) << "the draw decoded the image itself";
+            EXPECT_FALSE(texture.isReady());
+            EXPECT_TRUE(TextureDataPool::isLoading(texture.getId()));
+            EXPECT_FALSE(Engine::isAsyncLoading());
+        }
+    };
+}
+
+// #1274: HOME can arrive while a cold shader texture is being decoded. Even with synchronous
+// resource loads, the mesh can wait for another frame and a scene switch can drop the work.
+TEST_F(ShaderVariantGpu, AShaderAstcFallbackLetsTheFrameAndPauseFinish){
+    JASPER_REQUIRE_GPU();
+    Primitive plane(&scene);
+    HeldAstcDecode held("shader/pause.png");
+    ASSERT_NO_FATAL_FAILURE(held.start(plane));
+    Engine::systemPause();
+    TextureDataPool::markSceneSwitch();
+    EXPECT_EQ(TextureDataPool::cancelUnaskedLoads(), 1u);
+    EXPECT_FALSE(TextureDataPool::isLoading(held.source));
+    EXPECT_GT(TextureLoadTestAccess::stoppingCount(), 0u);
+    // A view loss can follow a pause. The pool must cancel the pending join without
+    // waiting for this worker to finish decoding or for a frame to take the result.
+    TextureDataPool::requestShutdown();
+    EXPECT_EQ(TextureLoadTestAccess::stoppingCount(), 0u);
+    TextureDataPool::cancelShutdown();
+    Engine::systemResume();
+    Engine::systemFocusChanged(true);
+    Engine::systemFocus(true);
+    held.release.set_value();
+    // The mesh asks again. The stopped job must not publish over the new one.
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(held.decodes->load(), 2);
+    const DrawPixel pixel = at(Vector3(0.0f, 0.0f, 0.0f));
+    EXPECT_GT(pixel.r, 200);
+    EXPECT_LT(pixel.g, 40);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(ShaderVariantGpu, ASynchronousReaderTakesTheShaderAstcDecode){
+    JASPER_REQUIRE_GPU();
+    Primitive plane(&scene);
+    HeldAstcDecode held("shader/shared.png");
+    ASSERT_NO_FATAL_FAILURE(held.start(plane));
+    // The worker has the bytes. A second read of the same id would now fail.
+    ASSERT_TRUE(std::filesystem::remove(held.dir.file("red.ktx2")));
+    held.release.set_value();
+    Texture reader(held.source);
+    const TextureLoadResult result = reader.load();
+    ASSERT_EQ(result.state, ResourceLoadState::Finished) << result.errorMessage;
+    ASSERT_TRUE(result.data);
+    EXPECT_EQ(result.data->at(0).getGpuFormat(), GpuTextureFormat::RGBA8);
+    EXPECT_EQ(result.data->at(0).getWidth(), 72);
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(held.decodes->load(), 1);
+    EXPECT_TRUE(reader.isReady());
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// An async read started with the 36px tail. Turning async off before taking it must
+// finish this image, leaving neither a short result nor a second copy in the queue.
+TEST_F(ShaderVariantGpu, ASynchronousReaderFinishesTheAsyncAstcMips){
+    JASPER_REQUIRE_GPU();
+    HeldAstcDecode held("shader/mips.png");
+    Texture streamed(held.source);
+    Engine::setAsyncLoading(true);
+    ASSERT_EQ(streamed.load().state, ResourceLoadState::Loading);
+    ASSERT_TRUE(GpuEnvironment::runFrames([&](){ return held.decodes->load() == 1; }));
+    Engine::setAsyncLoading(false);
+    held.release.set_value();
+    Texture reader(held.source);
+    const TextureLoadResult result = reader.load();
+    ASSERT_EQ(result.state, ResourceLoadState::Finished) << result.errorMessage;
+    ASSERT_TRUE(result.data);
+    EXPECT_EQ(result.data->at(0).getWidth(), 72);
+    EXPECT_EQ(result.data->at(0).getLevels().size(), 2u);
+    TextureDataPool::markSceneSwitch();
+    EXPECT_EQ(TextureDataPool::cancelUnaskedLoads(), 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// The other order: a loading thread is already reading this file when the draw asks.
+TEST_F(ShaderVariantGpu, AShaderCanWaitAFrameForASynchronousAstcReader){
+    JASPER_REQUIRE_GPU();
+    HeldAstcDecode held("shader/first.png");
+    TextureLoadResult result;
+    std::atomic<bool> done{false};
+    std::thread reader([&](){
+        result = TextureDataPool::loadFromFile(held.source, {held.source}, 1);
+        done = true;
+    });
+    EXPECT_TRUE(GpuEnvironment::runFrames([&](){ return held.decodes->load() != 0 || done.load(); }));
+    Primitive plane(&scene);
+    held.start(plane);
+    EXPECT_FALSE(done.load());
+    held.release.set_value();
+    reader.join();
+    ASSERT_EQ(result.state, ResourceLoadState::Finished) << result.errorMessage;
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(held.decodes->load(), 1);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+namespace {
+
     // a 2 x 2 texture of one RGBA colour (kept alive for the GPU upload)
     Texture rgbaTexture(const std::string& id, uint8_t r, uint8_t g, uint8_t b, uint8_t a){
         static std::map<std::string, std::vector<uint8_t>> kept;
@@ -1007,6 +1208,141 @@ TEST_F(ShaderVariantGpu, LitTilingLeavesTheSecondUvSet){
     ASSERT_TRUE(settle());
     left = at(Vector3(-1.5f, 0.0f, 0.0f));
     EXPECT_GT(left.g, 200) << "the first UV set was not moved";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+namespace {
+
+    // #1001: exactly coplanar surfaces of different materials draw in an order of their content
+    // (shader, textures, colour), the same in every run: the opaque sort keyed them by the heap
+    // addresses of their GPU objects, so which one showed changed from one Play session to the next
+    class DrawOrderGpu : public DrawMaterialsScene {
+    protected:
+        std::vector<std::unique_ptr<Primitive>> made;
+
+        Primitive& plane(float x, float z, unsigned int tiles){
+            made.push_back(std::make_unique<Primitive>(&scene));
+            Primitive& surface = *made.back();
+            surface.createPlane(2.0f, 2.0f, tiles);
+            surface.setPosition(x, 0.0f, z);
+            surface.setReceiveLights(false);
+            return surface;
+        }
+
+        static void paint(Primitive& surface, const Texture& texture){
+            Material material = surface.getMaterial();
+            material.baseColorTexture = texture;
+            surface.setMaterial(material);
+        }
+
+        static Vector3 pairAt(int set){ return Vector3(-6.0f + (float)(set % 4) * 4.0f, 0.0f, -6.0f + (float)(set / 4) * 4.0f); }
+        static Vector3 tripleAt(int set){ return Vector3(-6.0f + (float)set * 4.0f, 0.0f, 10.0f); }
+
+        // Draws 16 coplanar pairs and 4 coplanar triples, each surface with a texture of its own,
+        // and answers which surface of each set shows (its index in the set). `swapped` makes
+        // every surface in the reverse order, after unrelated allocations: other addresses, and
+        // another submission order, for the same content
+        std::vector<int> drawCoplanarSets(bool swapped){
+            std::vector<std::unique_ptr<std::vector<uint8_t>>> unrelated;
+            for (int i = 0; swapped && i < 97; i++)
+                unrelated.push_back(std::make_unique<std::vector<uint8_t>>(32 + (size_t)i * 24));
+            struct Surface { Vector3 at; std::string id; uint8_t r, g, b; };
+            std::vector<Surface> surfaces;
+            for (int set = 0; set < 16; set++){
+                const uint8_t shade = (uint8_t)(set * 8);
+                surfaces.push_back({pairAt(set), "p1001-pair" + std::to_string(set) + "a", 220, shade, 0});
+                surfaces.push_back({pairAt(set), "p1001-pair" + std::to_string(set) + "b", 0, shade, 220});
+            }
+            for (int set = 0; set < 4; set++){
+                surfaces.push_back({tripleAt(set), "p1001-triple" + std::to_string(set) + "a", 220, 0, 0});
+                surfaces.push_back({tripleAt(set), "p1001-triple" + std::to_string(set) + "b", 0, 220, 0});
+                surfaces.push_back({tripleAt(set), "p1001-triple" + std::to_string(set) + "c", 0, 0, 220});
+            }
+            for (size_t n = 0; n < surfaces.size(); n++){
+                const Surface& next = surfaces[swapped ? surfaces.size() - 1 - n : n];
+                paint(plane(next.at.x, next.at.z, 1), solidTexture(next.id, next.r, next.g, next.b));
+            }
+            EXPECT_TRUE(settle());
+            std::vector<int> shown;
+            for (int set = 0; set < 16; set++){
+                const DrawPixel pixel = at(pairAt(set));
+                shown.push_back(pixel.r > pixel.b ? 0 : 1);
+            }
+            for (int set = 0; set < 4; set++){
+                const DrawPixel pixel = at(tripleAt(set));
+                shown.push_back(pixel.r >= pixel.g && pixel.r >= pixel.b ? 0 : (pixel.g >= pixel.b ? 1 : 2));
+            }
+            // the next run makes its GPU textures again (at other addresses)
+            made.clear();
+            EXPECT_TRUE(settle());
+            TexturePool::clearUnused();
+            return shown;
+        }
+    };
+
+}
+
+TEST_F(DrawOrderGpu, CoplanarSurfacesShowTheSameWhateverTheAllocationOrder){
+    JASPER_REQUIRE_GPU();
+    camera.setPosition(0.0f, 40.0f, 0.01f);
+    const std::vector<int> first = drawCoplanarSets(false);
+    const std::vector<int> second = drawCoplanarSets(true);
+    ASSERT_EQ(first.size(), 20u);
+    EXPECT_EQ(first, second) << "a coplanar set showed another surface when its GPU objects were made in another order";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// Equal materials: no content tells the surfaces apart, the submission order decides, and the
+// later one shows (the depth test passes on equal depth). The two planes take the same halves
+// texture with another tiling: u 0.375 is red on one, green on the other
+TEST_F(DrawOrderGpu, EqualMaterialsShowTheLaterSurface){
+    JASPER_REQUIRE_GPU();
+    camera.setPosition(0.0f, 12.0f, 0.01f);
+    for (int run = 0; run < 2; run++){
+        std::vector<std::unique_ptr<std::vector<uint8_t>>> unrelated;
+        for (int i = 0; run == 1 && i < 97; i++)
+            unrelated.push_back(std::make_unique<std::vector<uint8_t>>(32 + (size_t)i * 24));
+        paint(plane(0.0f, 0.0f, 1), halvesTexture());
+        paint(plane(0.0f, 0.0f, 2), halvesTexture());
+        ASSERT_TRUE(settle());
+        const DrawPixel pixel = at(Vector3(-0.25f, 0.0f, 0.0f));
+        EXPECT_GT(pixel.g, 200) << "run " << run << ": the plane made first shows";
+        EXPECT_LT(pixel.r, 40) << "run " << run;
+        made.clear();
+        ASSERT_TRUE(settle());
+        TexturePool::clearUnused();
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// The order follows the material as it is now: two coplanar surfaces that trade textures at run
+// time (a material swap, as Lua's setMaterial) trade places too, so the same texture shows
+TEST_F(DrawOrderGpu, TradedTexturesKeepWhichTextureShows){
+    JASPER_REQUIRE_GPU();
+    camera.setPosition(0.0f, 40.0f, 0.01f);
+    std::vector<Primitive*> red, blue;
+    for (int set = 0; set < 16; set++){
+        const Vector3 where = pairAt(set);
+        red.push_back(&plane(where.x, where.z, 1));
+        paint(*red.back(), solidTexture("p1001-trade" + std::to_string(set) + "a", 220, 0, 0));
+        blue.push_back(&plane(where.x, where.z, 1));
+        paint(*blue.back(), solidTexture("p1001-trade" + std::to_string(set) + "b", 0, 0, 220));
+    }
+    ASSERT_TRUE(settle());
+    std::vector<bool> redShows;
+    for (int set = 0; set < 16; set++){
+        const DrawPixel pixel = at(pairAt(set));
+        redShows.push_back(pixel.r > pixel.b);
+    }
+    for (int set = 0; set < 16; set++){
+        paint(*red[set], solidTexture("p1001-trade" + std::to_string(set) + "b", 0, 0, 220));
+        paint(*blue[set], solidTexture("p1001-trade" + std::to_string(set) + "a", 220, 0, 0));
+    }
+    ASSERT_TRUE(settle());
+    for (int set = 0; set < 16; set++){
+        const DrawPixel pixel = at(pairAt(set));
+        EXPECT_EQ(pixel.r > pixel.b, redShows[set]) << "set " << set << ": the order kept the textures' old places";
+    }
     EXPECT_NO_ENGINE_ERRORS();
 }
 

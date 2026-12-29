@@ -5,9 +5,11 @@
 #include "PlatformConfig.h"
 #include "HostServices.h"
 #include "JasperEngineMac.h"
+#include "KeyCodesMac.h"
 #include "WindowMac.h"
 #include "MacTextInputClient.h"
 #include "io/FileUtils.h"
+#include "Log.h"
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
@@ -199,6 +201,19 @@ std::string SystemMac::getUserDataPath() {
 #endif
 }
 
+void SystemMac::excludeFromBackup(const std::string& folder) {
+    // the data folder, which Time Machine backs up
+    @autoreleasepool {
+        NSString* path = [NSString stringWithUTF8String:folder.c_str()];
+        if (!path) return;
+        NSURL* url = [NSURL fileURLWithPath:path isDirectory:YES];
+        NSError* error = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error])
+            jasperengine::Log::warn("%s stays in the backups: %s", folder.c_str(), error ? [[error localizedDescription] UTF8String] : "");
+    }
+}
+
 std::string SystemMac::getCachePath() {
     // An app bundle gets its folder in ~/Library/Caches; a bare executable has no
     // identity to name one after and keeps its caches with its data.
@@ -304,4 +319,8 @@ void SystemMac::setKeepScreenOn(bool keepOn) {
 
 void SystemMac::applyFramePacing(const FramePacing& pacing) {
     JasperEngineMac::applySwapInterval(pacing.swapInterval);
+}
+
+std::string SystemMac::getKeyLabel(int key) {
+    return macKeyLabel(key);
 }

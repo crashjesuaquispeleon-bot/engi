@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include "util/FileUtils.h"
+#include "project/ProjectModels.h"
 
 namespace fs = std::filesystem;
 
@@ -56,11 +57,11 @@ namespace jasperengine::editor::spritenormals {
             bool added = false;
         };
 
-        std::string normalized(const std::string& path) { return jasperengine::editor::FileUtils::pathToGenericUtf8(fs::u8path(path).lexically_normal()); }
+        std::string normalized(const std::string& path) { return jasperengine::editor::FileUtils::pathToGenericUtf8(jasperengine::editor::FileUtils::pathFromUtf8(path).lexically_normal()); }
 
         // A project-relative image's pixel size from its header
         bool imageSize(Project* project, const std::string& rel, int& width, int& height) {
-            return !rel.empty() && texsynth::probeImage(project->getProjectPath() / fs::u8path(rel), width, height) && width > 0 && height > 0;
+            return !rel.empty() && texsynth::probeImage(project->getProjectPath() / jasperengine::editor::FileUtils::pathFromUtf8(rel), width, height) && width > 0 && height > 0;
         }
 
         std::string sizeText(int w, int h) { return std::to_string(w) + "x" + std::to_string(h); }
@@ -221,7 +222,7 @@ namespace jasperengine::editor::spritenormals {
             // a normal map shows only under lights: an unlit Sprite (a new one is, #364) takes them
             if (!mesh->receiveLights) multi->addPropertyCmd<bool>(project, sceneProject->id, entity, meshType, "receiveLights", true);
             for (int i : given) {
-                const std::string linked = project->getMaterialFilePath(sceneProject->id, entity, static_cast<unsigned int>(i));
+                const std::string linked = project->models().getMaterialFilePath(sceneProject->id, entity, static_cast<unsigned int>(i));
                 if (linked.empty()) continue;
                 result.warnings.push_back({"material_linked", "", "The sprite's material comes from " + linked + "; the scene's copy changed, the file did not.",
                                            "Save the material from the Inspector to keep the map in " + linked + "."});

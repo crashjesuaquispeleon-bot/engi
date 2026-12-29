@@ -13,7 +13,10 @@ AC10), on a new project:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+
+import yaml
 
 import harness
 import pngdiff
@@ -56,7 +59,7 @@ async def legacy(ed: Editor, scene, name: str) -> dict:
     return (await ed.call("set_sprite_frames", scene=scene, create={"name": name}, texture=WALK, frames=FRAMES, frame=0, inline=True))
 
 
-async def test_setup(ed: Editor):
+async def test_check_lists_legacy_sprites(ed: Editor):
     for path, width in ((WALK, 48), (OTHER, 32)):
         (ed.project / path).parent.mkdir(parents=True, exist_ok=True)
         (ed.project / path).write_bytes(png(width, 16))
@@ -87,8 +90,6 @@ async def test_setup(ed: Editor):
                   values={"animationplayer": {"clips": [{"clip": clip}], "playAutomatically": True}})
     await ed.call("save_scene", scene=S["main"], path="scenes/Main.scene")
 
-
-async def test_check_lists_legacy_sprites(ed: Editor):
     code, findings = check_sprites(ed)
     legacy_found = [f for f in findings if f.get("code") == "sprite-inline-frames"]
     check(code == 0, f"legacy sprites are not errors: exit {code}")
@@ -167,8 +168,8 @@ async def test_undo_keeps_saves_made_since(ed: Editor):
     file = ed.project / "scenes" / "Kept.scene"
     # a Windows checkout (CRLF) of a file from before sheet sprites (scene format 7: no sheet sprite in it)
     text = file.read_bytes().replace(b"\r\n", b"\n")
-    check(b"formatVersion: 11" in text, f"saved at format 11: {text[:80]}")
-    file.write_bytes(text.replace(b"formatVersion: 11", b"formatVersion: 7").replace(b"\n", b"\r\n"))
+    check(b"formatVersion: 13" in text, f"saved at format 13: {text[:80]}")
+    file.write_bytes(text.replace(b"formatVersion: 13", b"formatVersion: 7").replace(b"\n", b"\r\n"))
     await ed.call("sync_files", paths=["scenes/Kept.scene"])
     await ed.call("set_sprite_frames", scene=S["main"], create={"name": "K0"}, texture=KEPT, frames=KEPT_FRAMES, frame=1, inline=True)
 
@@ -178,7 +179,7 @@ async def test_undo_keeps_saves_made_since(ed: Editor):
     check("k_0 2" in meta, f"the second k_0 is unique in the Sprite Mode: {meta}")
     converted = file.read_bytes()
     check(b"\r\n" in converted and b"\n" not in converted.replace(b"\r\n", b""), "the converted file keeps CRLF")
-    check(b"formatVersion: 11" in converted, f"the file holding sheet sprites now says format 11: {converted[:80]}")
+    check(b"formatVersion: 13" in converted, f"the file holding sheet sprites now says format 13: {converted[:80]}")
     k2 = next(c for c in r["converted"] if c["game_object"] == "K2")
     check(k2["frame"] == 2, f"K2's rect is kept as a third frame: {r['converted']}")
     k0 = (await ed.call("get_entity", scene=S["main"], entity="K0", components=["sprite"]))["components"]["sprite"]
@@ -226,6 +227,51 @@ async def test_convert_onto_a_matching_grid_names_the_frame(ed: Editor):
     await ed.call("delete_entities", scene=S["main"], entities=["OnGrid"])
 
 
+async def test_convert_names_rotation_tracks_of_an_older_file(ed: Editor):
+    """E1211 (#1165): the conversion writes a closed scene it migrated without decoding it. One of
+    format 12 holding a Rotate Tracks comes out at 13 with the track keys by name, each component as
+    written, a non-unit value and zero and non-unit tangents too (red before: [w, x, y, z] stamped 13,
+    which the decoder drops to identities)"""
+    tracked = "assets/legacy/tracked.png"
+    (ed.project / tracked).write_bytes(png(32, 16))
+    await ed.call("sync_files", paths=[tracked])
+    frames = [{"name": "t_0", "rect": [0, 0, 16, 16]}, {"name": "t_1", "rect": [16, 0, 16, 16]}]
+    sid = (await ed.call("create_scene", name="Tracked", type="2d", path="scenes/Tracked.scene"))["scene"]["id"]
+    await ed.call("set_sprite_frames", scene=sid, create={"name": "T1"}, texture=tracked, frames=frames, frame=0, inline=True)
+    await ed.call("save_scene", scene=sid)
+    await ed.call("close_scene", scene=sid)
+    file = ed.project / "scenes" / "Tracked.scene"
+    text = file.read_text()
+    check(text.startswith("formatVersion: 13\n") and "\nentities:\n" in text and text.endswith("\n"), f"entities last: {text[:80]}")
+    # the file as an editor of format 12 wrote it: its GameObjects last, a track's keys [w, x, y, z]
+    track_id = max(int(n) for n in re.findall(r"entity: (\d+)", text)) + 1
+    file.write_text(text.replace("formatVersion: 13\n", "formatVersion: 12\n", 1) +
+                    f"  - type: Entity\n    entity: {track_id}\n    name: Track\n    components:\n"
+                    "      transform:\n        position: [0, 0, 0]\n        rotation: [1, 0, 0, 0]\n        scale: [1, 1, 1]\n"
+                    "      keyframetracks:\n        times: [0, 1]\n"
+                    "      rotatetracks:\n"
+                    "        values: [[0.4823573, 0.1215465, -0.8648481, -0.0677909], [1.847759, 0, 0.7653668, 0]]\n"
+                    "        inTangents: [[0, 0, 0, 0], [2.5, -1.25, 0.5, 3]]\n")
+    await ed.call("sync_files", paths=["scenes/Tracked.scene"])
+    await ed.call("set_sprite_frames", scene=S["main"], create={"name": "T0"}, texture=tracked, frames=frames, frame=1, inline=True)
+
+    r = await ed.call("set_sprite_frames", scene=S["main"], entity="T0", convert=True, all_users=True)
+    check(len(r["converted"]) == 2, f"T0 and the closed scene's T1 converted: {r}")
+    written = file.read_text()
+    check(written.startswith("formatVersion: 13\n"), f"the converted file says format 13: {written[:80]}")
+    entity = next(e for e in yaml.safe_load(written)["entities"] if e["name"] == "Track")
+    tracks = entity["components"]["rotatetracks"]
+
+    def near(got, want):
+        return isinstance(got, dict) and got.keys() == want.keys() and all(abs(got[k] - want[k]) < 1e-7 for k in want)
+
+    want_values = [{"x": 0.1215465, "y": -0.8648481, "z": -0.0677909, "w": 0.4823573}, {"x": 0, "y": 0.7653668, "z": 0, "w": 1.847759}]
+    want_tangents = [{"x": 0, "y": 0, "z": 0, "w": 0}, {"x": -1.25, "y": 0.5, "z": 3, "w": 2.5}]
+    check(len(tracks["values"]) == 2 and all(near(g, w) for g, w in zip(tracks["values"], want_values)), f"values by name: {tracks}")
+    check(len(tracks["inTangents"]) == 2 and all(near(g, w) for g, w in zip(tracks["inTangents"], want_tangents)), f"tangents by name: {tracks}")
+    await ed.call("delete_entities", scene=S["main"], entities=["T0"])
+
+
 async def test_three_hundred_inline_frames_play(ed: Editor):
     """AC8: a legacy sprite with 300 inline frames saves, loads again, draws and plays them all"""
     strip = "assets/legacy/strip.png"
@@ -233,6 +279,8 @@ async def test_three_hundred_inline_frames_play(ed: Editor):
     await ed.call("sync_files", paths=[strip])
     frames = [{"name": f"f{i}", "rect": [(i % 20) * 8, (i // 20) * 8, 8, 8]} for i in range(300)]
     sid = (await ed.call("create_scene", name="Many", type="2d", path="scenes/Many.scene"))["scene"]["id"]
+    # a 2D scene draws its sprites through a camera of its own (no-camera spec)
+    await ed.call("create_entity", scene=sid, type="camera", name="Main Camera")
     await ed.call("set_sprite_frames", scene=sid, create={"name": "Many", "position": [100, 100, 0]}, texture=strip, frames=frames, frame=0,
                   size=[64, 64], inline=True)
     await ed.call("set_sprite_animation", scene=sid, sprite="Many", fps=60, loop=True)
@@ -244,7 +292,8 @@ async def test_three_hundred_inline_frames_play(ed: Editor):
     check(got.get("numFramesRect") == 300, f"300 frames saved and loaded: {got.get('numFramesRect')}")
     shot = await ed.call_raw("screenshot", {"view": "game", "scene": "Many", "max_width": 0})
     check(not shot.is_error and shot.images and not pngdiff.flat(pngdiff.decode(shot.images[0][0])), "it draws")
-    await ed.call("play", action="start", fixed_fps=60, auto_pause=True)
+    # named: play without a scene runs the project's start scene when it is open (the scenes here are out of the build)
+    await ed.call("play", action="start", scene="Many", fixed_fps=60, auto_pause=True)
     try:
         seen = set()
         for _ in range(4):

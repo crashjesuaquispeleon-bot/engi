@@ -34,6 +34,7 @@ namespace jasperengine::editor {
         void resetForProjectSwitch();
 
     private:
+        friend struct ChangedOnDiskTestAccess;
         Project* project;
         bool windowOpen = false;
         bool focusRequested = false;
@@ -52,6 +53,9 @@ namespace jasperengine::editor {
         bool dragging = false;
 
         std::string selectedGroup;
+        std::string scrollToGroup;       // its strip comes into view
+        float sidebarShare = 0.24f;      // the lists' part of the window, and the pane shown when only one fits
+        int shownPane = 1;
         std::string renaming;            // "group:<id>", "snapshot:<name>", "exposed:<name>"
         char renameBuffer[64] = {0};
         bool renameFocus = false;

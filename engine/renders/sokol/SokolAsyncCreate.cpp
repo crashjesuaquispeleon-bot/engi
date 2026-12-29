@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 #include "SokolAsyncCreate.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
 
 #include "device/GpuQuirks.h"
 
 #include "sokol_async.h"
 #include "SokolPipelineCache.h"
+#include "sokol_gpu_timer.h"
 
 #include "Engine.h"
 #include "SokolSystem.h"
@@ -16,7 +20,11 @@
 #include "jobs/detail/TimedWait.h"
 #include "profiler/Profile.h"
 #include "render/GpuWorkerContext.h"
+#include "render/ShaderBinaryCache.h"
+#include "thread/ThreadUtil.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -24,10 +32,12 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -115,7 +125,16 @@ namespace {
     // Waiting: a pipeline whose shader is pending. Running: on the worker, in the GL driver
     // (issued) or in Metal's handlers. Completed: its result is known, publishing waits for the budget
     enum class Stage : uint8_t { Waiting, Running, Completed };
-    enum class Path : uint8_t { Worker, GlIssued, Metal };
+    // GlQueued: a GL program whose compile and link wait for a frame's budget (issueQueue)
+    enum class Path : uint8_t { Worker, GlQueued, GlIssued, GlCached, Metal };
+
+    // A cached program's bytes, read on the cache's IO thread for the render thread's GL modes
+    struct ProgramRead {
+        std::atomic<bool> done{false};
+        bool ok = false;
+        uint32_t format = 0;
+        std::vector<uint8_t> data;
+    };
 
     struct ShaderJob {
         sg_shader handle = {};
@@ -131,6 +150,12 @@ namespace {
         bool destroyRequested = false;
         Clock::time_point start;
         double createMs = 0.0;
+        // the compiled-shader cache is on for this program (a GL vertex and fragment pair)
+        bool cacheOn = false;
+        ShaderCacheKey cacheKey;
+        bool fromCache = false;
+        bool cacheRejected = false;
+        std::shared_ptr<ProgramRead> read;
     };
 
     struct PipelineJob {
@@ -169,6 +194,71 @@ namespace {
         uint32_t id = 0;
     };
 
+    // The compiled-shader cache's file work (the scan, the render thread's reads, the writes, a
+    // clear), in order, on a thread of its own: the job system's lanes belong to the scenes' loads
+    // (a Background lane full of decodes, or a single-thread pool, would leave a cached program's
+    // read unrun, and its scene loading, for as long as they last). Its tasks never touch GL
+    class CacheIoThread {
+    public:
+        void start(){
+            stopping = false;
+            worker = thread::spawnNamed("Shader Cache IO", [this](){ run(); }, thread::Priority::BelowNormal);
+        }
+        // the tasks asked for still run, then the thread ends
+        void stop(){
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stopping = true;
+            }
+            wake.notify_all();
+            if (worker.joinable())
+                worker.join();
+        }
+        bool running() const { return worker.joinable(); }
+        void push(std::function<void()> task){
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                tasks.push_back(std::move(task));
+            }
+            wake.notify_one();
+        }
+        void waitIdle(){
+            std::unique_lock<std::mutex> lock(mutex);
+            idle.wait(lock, [this](){ return tasks.empty() && !busy; });
+        }
+
+    private:
+        void run(){
+            for (;;){
+                std::function<void()> task;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    wake.wait(lock, [this](){ return stopping || !tasks.empty(); });
+                    if (tasks.empty())
+                        break;
+                    task = std::move(tasks.front());
+                    tasks.pop_front();
+                    busy = true;
+                }
+                task();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    busy = false;
+                }
+                idle.notify_all();
+            }
+            idle.notify_all();
+        }
+
+        std::thread worker;
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::condition_variable idle;
+        std::deque<std::function<void()>> tasks;
+        bool stopping = false;
+        bool busy = false;
+    };
+
     struct State {
         bool setUp = false;
         ShaderCreationSettings settings;
@@ -188,6 +278,9 @@ namespace {
         std::vector<Task> finished;
         bool stopping = false;
         int delayMs = 0;
+        // JASPER_ASYNC_SHADERS_PUBLISH_MS (the covered frames' benchmark): every publish of a
+        // deferred program takes this long, as on a driver that compiles when its status is read
+        int publishMs = 0;
 
         std::unordered_map<uint32_t, std::unique_ptr<ShaderJob>> shaders;
         // the ids of `shaders`, for isPending from another thread (the async loading thread's
@@ -199,6 +292,11 @@ namespace {
         std::unordered_map<uint32_t, int> shaderUsers;     // pipelines being created on a shader
         std::vector<sg_shader> deferredShaderDestroys;
         std::deque<Completion> completed;
+        // GL parallel and deferred: the programs whose compile and link wait to be issued, in the
+        // order asked; and what this frame issued (a scene's first frame asks for many at once)
+        std::deque<uint32_t> issueQueue;
+        uint32_t frameIssued = 0;
+        double frameIssueMs = 0.0;
 
         // A GL driver makes its variant of a program for a draw state at the draw, into the
         // program's list shared by the contexts (Mesa: unlocked): the worker's warm draw of a
@@ -216,16 +314,33 @@ namespace {
         uint64_t frame = 0;
         double frameMainMs = 0.0;
         double frameSpentMs = 0.0;          // update()'s publishing in this frame, against the budget
+        // the budget of a frame nothing visible needs smooth (setCoveredBudgetMs); 0 while visible
+        double coveredBudgetMs = 0.0;
         GpuCreationStats stats;
 
         std::string vkCachePath;
         bool vkCacheDirty = false;
         Clock::time_point vkCacheSaved;
+        // a clear this run: the pipeline cache in memory is not saved again
+        bool vkCacheCleared = false;
+
+        // the compiled-shader cache of GL program binaries (Cache Compiled Shaders, spec S32
+        // deviation 10): on for GL in the worker, parallel and deferred modes when the driver keeps
+        // binaries. Its file work runs on cacheIo (the scan, the render thread's reads, the
+        // writes and a clear, in that order); the GL worker reads its own entries
+        ShaderBinaryCache programCache;
+        bool programCacheOn = false;
+        std::string programCacheReason;
+        CacheIoThread cacheIo;
     };
 
+    // never destroyed: a process that exits through exit() without the engine's shutdown (a test host, a
+    // game calling exit()) would destroy `wake` under the worker waiting on it (glibc's condition variable
+    // waits for its waiters: the exit hung), and a joinable `worker` (std::terminate). SokolAsyncCreate::
+    // shutdown still stops and joins the worker; at such an exit it stays parked until the process ends
     State& state(){
-        static State s;
-        return s;
+        static State* s = new State();
+        return *s;
     }
 
     // the render thread's creation work, counted into the frame's total
@@ -259,10 +374,39 @@ namespace {
         s.wake.notify_one();
     }
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    bool warmDrawsHeld = false;
+    // the render thread's GL creation steps (an issued compile and link, a completion poll), and a
+    // hold on each, as a slow driver's round trips (the per-frame budget's tests, #1365)
+    int glStepDelayMs = 0;
+    test::GlCreationSteps glSteps;
+#endif
+
+    // (no cost outside the test builds)
+    void noteGlIssue(){
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        glSteps.issues++;
+        if (glStepDelayMs > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(glStepDelayMs));
+#endif
+    }
+
+    void noteGlPoll(){
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        glSteps.polls++;
+        if (glStepDelayMs > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(glStepDelayMs));
+#endif
+    }
+
     // GL warm draws (spec S32 R4): asked for, in worker mode (which gl_no_worker_context keeps
     // off a software GL), unless gl_no_warm_draws holds them back (GLES until an Adreno/Mali run
     // verifies them: docs/device-tiers.md "GPU quirks")
     bool warmOn(const State& s){
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        if (warmDrawsHeld)
+            return true;
+#endif
         return s.mode == GpuCreationMode::GlWorker && s.settings.glWarmDraws && !GpuQuirks::active(GpuQuirk::GlNoWarmDraws);
     }
 
@@ -280,6 +424,107 @@ namespace {
             std::this_thread::sleep_for(std::chrono::microseconds((int64_t)((s.compileStartDelayMs - waited) * 1000.0)));
     }
 
+    // ---------------------------------------------------------------- the compiled-shader cache
+
+    // the key of a program's entry: what the driver compiles (its stages' sources)
+    ShaderCacheKey programCacheKey(const sg_shader_desc& desc){
+        return ShaderBinaryCache::makeKey({desc.vertex_func.source, desc.fragment_func.source});
+    }
+
+    bool programCacheFor(const State& s, const sg_shader_desc& desc){
+        return s.programCacheOn && desc.vertex_func.source && desc.fragment_func.source && !desc.compute_func.source;
+    }
+
+    // Before the directory scan publishes its index, the file may already be there.
+    bool programMayBeCached(const State& s, const ShaderCacheKey& key){
+        return !s.programCache.isScanned() || s.programCache.contains(key);
+    }
+
+    bool issueGlShader(ShaderJob& job, uint64_t frame){
+        noteGlIssue();
+        const bool issued = job.cacheOn ? sgj_gl_issue_retrievable(&job.desc.desc, &job.issued)
+                                        : sgj_gl_issue(&job.desc.desc, &job.issued);
+        if (issued){
+            job.path = Path::GlIssued;
+            job.issuedFrame = frame;
+        }
+        return issued;
+    }
+
+    // a frame's creation budget: the Main Thread Budget, or a covered frame's larger one
+    double frameBudgetMs(const State& s){
+        return std::max((double)s.settings.mainThreadBudgetMs, s.coveredBudgetMs);
+    }
+
+    // A GL program is issued (its compile and link, several driver round trips) while the frame's
+    // budget lasts, one at least a frame: a slow driver (the 1-CPU emulator) made one frame of a
+    // scene's every program (#1365)
+    bool mayIssue(const State& s){
+        return s.frameIssued == 0 || s.frameIssueMs < frameBudgetMs(s);
+    }
+
+    bool issueGlShaderTimed(State& s, ShaderJob& job){
+        const Clock::time_point start = Clock::now();
+        const bool issued = issueGlShader(job, s.frame);
+        const double ms = msSince(start);
+        job.createMs += ms;
+        s.frameIssueMs += ms;
+        s.frameIssued++;
+        return issued;
+    }
+
+    // after a program compiled from source on this thread's context: its binary, to the cache
+    void saveProgramBinary(State& s, void* slot, const ShaderCacheKey& key){
+        const uint32_t program = sgj_gl_slot_program(slot);
+        const size_t size = sgj_gl_get_binary(program, nullptr, 0, nullptr);
+        if (size == 0 || !s.cacheIo.running())
+            return;
+        auto data = std::make_shared<std::vector<uint8_t>>(size);
+        uint32_t format = 0;
+        const size_t written = sgj_gl_get_binary(program, data->data(), data->size(), &format);
+        if (written == 0)
+            return;
+        data->resize(written);
+        ShaderBinaryCache* cache = &s.programCache;
+        s.cacheIo.push([cache, key, format, data](){ cache->write(key, format, data->data(), data->size()); });
+    }
+
+    // A program of a job with the cache on, on the context that compiles (the worker's, or the
+    // render thread's): from its cached binary when there is one the driver takes (readOwn: read
+    // the entry here, on the worker; else the job's read has it), else compiled from source and
+    // its binary saved. A binary the driver refuses is removed and logged once
+    sg_resource_state createCachedProgram(State& s, ShaderJob& job, bool readOwn){
+        sgj_gl_program prog = {};
+        uint32_t format = 0;
+        std::vector<uint8_t> own;
+        const std::vector<uint8_t>* data = nullptr;
+        if (readOwn){
+            if (programMayBeCached(s, job.cacheKey) && s.programCache.read(job.cacheKey, format, own))
+                data = &own;
+        }else if (job.read && job.read->ok){
+            format = job.read->format;
+            data = &job.read->data;
+        }
+        if (data){
+            if (sgj_gl_load_binary(format, data->data(), data->size(), &prog)){
+                job.fromCache = true;
+                return sgj_gl_adopt(job.slot, &job.desc.desc, &prog);
+            }
+            job.cacheRejected = true;
+            if (s.cacheIo.running()){
+                ShaderBinaryCache* cache = &s.programCache;
+                const ShaderCacheKey key = job.cacheKey;
+                s.cacheIo.push([cache, key](){ cache->remove(key); });
+            }
+        }
+        if (!sgj_gl_issue_retrievable(&job.desc.desc, &prog))
+            return sgj_shader_create(job.slot, &job.desc.desc);
+        const sg_resource_state result = sgj_gl_adopt(job.slot, &job.desc.desc, &prog);
+        if (result == SG_RESOURCESTATE_VALID)
+            saveProgramBinary(s, job.slot, job.cacheKey);
+        return result;
+    }
+
     void runTask(State& s, const Task& task){
         JE_PROFILE_SCOPE("GPU create worker");
         if (s.delayMs > 0)
@@ -289,7 +534,7 @@ namespace {
             ShaderJob* job = static_cast<ShaderJob*>(task.job);
             waitCompileStart(s, job->start);
             const Clock::time_point start = Clock::now();
-            job->result = sgj_shader_create(job->slot, &job->desc.desc);
+            job->result = job->cacheOn ? createCachedProgram(s, *job, true) : sgj_shader_create(job->slot, &job->desc.desc);
             if (s.caps.gl)
                 sgj_gl_finish();
             job->createMs = msSince(start);
@@ -458,6 +703,14 @@ namespace {
             if (job.path == Path::GlIssued){
                 const Clock::time_point start = Clock::now();
                 job.result = sgj_gl_adopt(job.slot, &job.desc.desc, &job.issued);
+                // compiled from source with the cache on: its binary is saved (inside the frame's
+                // publishing, so within its budget)
+                if (job.cacheOn && job.result == SG_RESOURCESTATE_VALID)
+                    saveProgramBinary(s, job.slot, job.cacheKey);
+                job.createMs += msSince(start);
+            }else if (job.path == Path::GlCached){
+                const Clock::time_point start = Clock::now();
+                job.result = createCachedProgram(s, job, false);
                 job.createMs += msSince(start);
             }else if (job.path == Path::Metal){
                 job.result = sgj_mtl_job_finish(job.metal, job.slot, &job.desc.desc);
@@ -474,6 +727,17 @@ namespace {
         sgj_shader_publish(job.slot, job.handle, &job.desc.desc, job.result);
         s.stats.createdShaders++;
         noteCreate(s, job.createMs);
+        if (job.cacheOn && !job.cancelled){
+            if (job.fromCache){
+                s.stats.cachedShaders++;
+            }else{
+                s.stats.cacheMisses++;
+            }
+            if (job.cacheRejected){
+                if (s.stats.cacheRejected++ == 0)
+                    Log::warn("[gpu] compiled-shader cache: the driver refused a cached program; it was compiled again (logged once)");
+            }
+        }
 
         // the pipelines that waited for it go on (or fail at prepare, the shader having failed);
         // a shader on its way out takes them with it
@@ -596,7 +860,7 @@ namespace {
     }
 
     void writeVkCache(State& s){
-        if (s.vkCachePath.empty())
+        if (s.vkCachePath.empty() || s.vkCacheCleared)
             return;
         sgj_vk_device_identity id = {};
         if (!sgj_vk_device_identity_query(&id))
@@ -608,6 +872,11 @@ namespace {
         const size_t written = sgj_vk_pipeline_cache_data(&bytes[sizeof(VkCacheHeader)], size);
         if (written == 0)
             return;
+        // the compiled-shader cache's cap (a pipeline cache past it is not kept: the next launch compiles)
+        if (written > ShaderBinaryCache::DEFAULT_CAP_BYTES){
+            s.vkCacheDirty = false;
+            return;
+        }
         bytes.resize(sizeof(VkCacheHeader) + written);
         VkCacheHeader header = {};
         std::memcpy(header.magic, "JEVK", 4);
@@ -633,12 +902,69 @@ namespace {
         if (!sgj_vk_device_identity_query(&id))
             return;
         s.vkCachePath = vkCachePathFor(id);
+        // other devices' and driver versions' caches go (the compiled-shader cache's rule)
+        std::error_code error;
+        const std::filesystem::path own(s.vkCachePath);
+        for (std::filesystem::directory_iterator it(own.parent_path(), error), end; !error && it != end; it.increment(error)){
+            std::error_code removeError;
+            if (it->path().filename() != own.filename())
+                std::filesystem::remove(it->path(), removeError);
+        }
         const std::vector<uint8_t> data = readVkCache(s.vkCachePath, id);
         if (!sgj_vk_pipeline_cache_create(data.empty() ? nullptr : data.data(), data.size())){
             Log::warn("Vulkan pipeline cache not available: pipelines compile without one");
             s.vkCachePath.clear();
         }
         s.vkCacheSaved = Clock::now();
+    }
+
+    // The compiled-shader cache of GL program binaries, on when the setting, the mode and the
+    // driver allow it (the reason says why not); a Vulkan device's pipeline cache is setupVkCache
+    void setupProgramCache(State& s, GpuCreationMode mode){
+        s.programCacheOn = false;
+        s.programCacheReason.clear();
+        if (!s.settings.cacheCompiledShaders){
+            s.programCacheReason = "Cache Compiled Shaders is off";
+            return;
+        }
+        if (s.caps.pipeline_on_thread){
+            if (s.vkCachePath.empty())
+                s.programCacheReason = "the Vulkan pipeline cache could not be made";
+            return;
+        }
+        if (!s.caps.gl){
+            s.programCacheReason = "not implemented on this backend yet";
+            return;
+        }
+        if (mode != GpuCreationMode::GlWorker && mode != GpuCreationMode::GlParallel && mode != GpuCreationMode::GlDeferred){
+            s.programCacheReason = "asynchronous shader creation is off";
+            return;
+        }
+        if (GpuQuirks::active(GpuQuirk::GlNoProgramBinary)){
+            s.programCacheReason = "GPU quirk gl_no_program_binary";
+            return;
+        }
+        const int formats = sgj_gl_program_binary_formats();
+        if (formats <= 0){
+            s.programCacheReason = "the driver keeps no program binaries";
+            return;
+        }
+        // the device key: the driver and its version (a driver update gets a new directory), the
+        // formats it offers, and the layout of what is kept
+        std::string device = sgj_driver_version();
+        device += "|" + SokolSystem::getDeviceName() + "|" + std::to_string(formats) + "|gl-program-binary-1";
+        s.programCache.open(System::instance().getCachePath(), "gl", device);
+        try{
+            s.cacheIo.start();
+        }catch (const std::system_error&){
+            // A device out of threads can still compile every program from source.
+            s.programCache.close();
+            s.programCacheReason = "the cache IO thread could not start";
+            return;
+        }
+        ShaderBinaryCache* cache = &s.programCache;
+        s.cacheIo.push([cache](){ cache->scan(); });
+        s.programCacheOn = true;
     }
 
     // JASPER_ASYNC_SHADERS: a forced mode, as a GL mode name; empty when unset
@@ -713,11 +1039,15 @@ void SokolAsyncCreate::setup(){
         return;
     s.stats = GpuCreationStats();
     s.frameMainMs = s.frameSpentMs = 0.0;
+    s.frameIssued = 0;
+    s.frameIssueMs = 0.0;
     s.compileThreads = false;
     sgj_async_setup();
     s.caps = sgj_async_query_caps();
     const char* delay = std::getenv("JASPER_ASYNC_SHADERS_DELAY_MS");
     s.delayMs = delay ? std::max(0, std::atoi(delay)) : 0;
+    const char* publish = std::getenv("JASPER_ASYNC_SHADERS_PUBLISH_MS");
+    s.publishMs = publish ? std::max(0, std::atoi(publish)) : 0;
 
     const std::string forced = forcedMode();
     GpuCreationMode mode = GpuCreationMode::Sync;
@@ -730,8 +1060,9 @@ void SokolAsyncCreate::setup(){
             mode = GpuCreationMode::Thread;
         }
     }
-    if (s.caps.pipeline_on_thread)
+    if (s.caps.pipeline_on_thread && s.settings.cacheCompiledShaders)
         setupVkCache(s);
+    setupProgramCache(s, mode);
     // Vulkan and D3D11 create on a worker of their own (GL's started with its context above)
     if (mode == GpuCreationMode::Thread){
         std::promise<bool> started;
@@ -749,6 +1080,11 @@ void SokolAsyncCreate::setup(){
     s.compileStartDelayMs = compileDelay ? std::max(0.0, std::atof(compileDelay)) : (hardwareWorker ? COMPILE_START_DELAY_MS : 0.0);
     s.setUp = true;
     Log::print("[gpu] shader creation: %s", gpuCreationModeName(mode));
+    if (s.programCacheOn || !s.vkCachePath.empty()){
+        Log::print("[gpu] compiled-shader cache: on (%s)", s.programCacheOn ? s.programCache.getDirectory().c_str() : s.vkCachePath.c_str());
+    }else{
+        Log::print("[gpu] compiled-shader cache: off (%s)", s.programCacheReason.c_str());
+    }
     if (s.caps.gl && s.caps.gl_software && mode != GpuCreationMode::GlWorker && mode != GpuCreationMode::Sync)
         Log::verbose("[gpu] a software GL: no worker context, the driver's compile threads or a deferred link status instead");
 }
@@ -824,6 +1160,7 @@ void SokolAsyncCreate::shutdown(){
         publishPipeline(s, id);
     }
     s.completed.clear();
+    s.issueQueue.clear();
     s.shaderUsers.clear();
     flushDeferredShaderDestroys(s);
     s.deferredShaderDestroys.clear();
@@ -835,6 +1172,11 @@ void SokolAsyncCreate::shutdown(){
         sgj_vk_pipeline_cache_destroy();
     }
     s.vkCachePath.clear();
+    s.vkCacheCleared = false;
+    // the cache's file work ends (its pending writes run first)
+    s.cacheIo.stop();
+    s.programCache.close();
+    s.programCacheOn = false;
     sgj_async_shutdown();
     s.mode = GpuCreationMode::Sync;
     s.setUp = false;
@@ -849,7 +1191,7 @@ void SokolAsyncCreate::setSettings(const ShaderCreationSettings& settings){
         next.mainThreadBudgetMs = 16.0f;
     // the mode is chosen at setup: turning creation on or off sets it up again (what is pending
     // is published first)
-    const bool restart = s.setUp && next.asyncCreation != s.settings.asyncCreation;
+    const bool restart = s.setUp && (next.asyncCreation != s.settings.asyncCreation || next.cacheCompiledShaders != s.settings.cacheCompiledShaders);
     if (restart)
         shutdown();
     s.settings = next;
@@ -908,6 +1250,10 @@ void SokolAsyncCreate::initShader(sg_shader shader, const sg_shader_desc& desc){
         s.stats.createdShaders++;
         return;
     }
+    if (programCacheFor(s, job->desc.desc)){
+        job->cacheOn = true;
+        job->cacheKey = programCacheKey(job->desc.desc);
+    }
     switch (s.mode){
     case GpuCreationMode::GlWorker:
     case GpuCreationMode::Thread:
@@ -921,14 +1267,34 @@ void SokolAsyncCreate::initShader(sg_shader shader, const sg_shader_desc& desc){
         break;
     case GpuCreationMode::GlParallel:
     case GpuCreationMode::GlDeferred:
-        if (sgj_gl_issue(&job->desc.desc, &job->issued)){
-            job->path = Path::GlIssued;
-            job->issuedFrame = s.frame;
-            job->createMs = msSince(job->start);
+        // in the cache: its bytes are read on the cache's IO thread, the program made from them when
+        // it is published
+        if (job->cacheOn && s.cacheIo.running() && programMayBeCached(s, job->cacheKey)){
+            job->path = Path::GlCached;
+            job->read = std::make_shared<ProgramRead>();
+            ShaderBinaryCache* cache = &s.programCache;
+            std::shared_ptr<ProgramRead> read = job->read;
+            const ShaderCacheKey key = job->cacheKey;
+            s.cacheIo.push([cache, read, key](){
+                read->ok = cache->contains(key) && cache->read(key, read->format, read->data);
+                read->done.store(true, std::memory_order_release);
+            });
             addPendingShader(s, shader.id, std::move(job));
             return;
         }
-        break;
+        // (a compute shader: created now, below)
+        if (!job->desc.desc.vertex_func.source || !job->desc.desc.fragment_func.source)
+            break;
+        // issued now while the frame's budget lasts and none waits before it, else in order by
+        // pump() in the frames after
+        if (s.issueQueue.empty() && mayIssue(s)){
+            issueGlShaderTimed(s, *job);
+        }else{
+            job->path = Path::GlQueued;
+            s.issueQueue.push_back(shader.id);
+        }
+        addPendingShader(s, shader.id, std::move(job));
+        return;
     case GpuCreationMode::Metal:
         job->metal = sgj_mtl_shader_begin(job->slot, &job->desc.desc);
         if (job->metal){
@@ -1086,11 +1452,52 @@ uint64_t SokolAsyncCreate::requestWarmDraw(sg_pipeline pipeline, const sg_bindin
     job->key = key;
     job->program = job->draw.program;
     s.warmByProgram[job->program].push_back(key);
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    if (warmDrawsHeld){
+        // A null entry has no worker task. Its key still counts as pending until release.
+        s.warmPending.try_emplace(key);
+        return key;
+    }
+#endif
     WarmJob* raw = job.get();
     s.warmPending[key] = std::move(job);
     enqueue(s, Task{Task::Kind::Warm, 0, key, raw});
     return key;
 }
+
+#ifdef JASPERENGINE_TEST_RECEIPTS
+void jasperengine::test::setWarmDrawsHeld(bool held){
+    if (!held)
+        releaseWarmDraws();
+    warmDrawsHeld = held;
+}
+
+void jasperengine::test::releaseWarmDraws(){
+    if (!warmDrawsHeld)
+        return;
+    State& s = state();
+    for (auto it = s.warmPending.begin(); it != s.warmPending.end();){
+        // A worker task queued before the hold still owns a pointer to its job.
+        if (it->second){
+            ++it;
+            continue;
+        }
+        s.warmDone.insert(it->first);
+        s.stats.warmDraws++;
+        it = s.warmPending.erase(it);
+    }
+}
+#endif
+
+#ifdef JASPERENGINE_TEST_RECEIPTS
+void jasperengine::test::setGlCreationStepDelayMs(int ms){
+    glStepDelayMs = std::max(0, ms);
+}
+
+jasperengine::test::GlCreationSteps jasperengine::test::getGlCreationSteps(){
+    return glSteps;
+}
+#endif
 
 bool SokolAsyncCreate::beginFirstDraw(sg_shader shader){
     State& s = state();
@@ -1124,6 +1531,7 @@ namespace {
         MainWork work(s);
         JE_PROFILE_SCOPE("GPU create publish");
         const Clock::time_point start = Clock::now();
+        const double budget = frameBudgetMs(s);
 
         // what the worker finished
         std::vector<Task> finished;
@@ -1151,8 +1559,30 @@ namespace {
             s.completed.push_back(Completion{pipeline, task.id});
         }
 
-        // what the GL driver and Metal finished (asked without waiting)
+        // the programs waiting to be issued, in order, within the frame's budget
+        while (!s.issueQueue.empty() && (unlimited || mayIssue(s))){
+            const uint32_t id = s.issueQueue.front();
+            s.issueQueue.pop_front();
+            auto it = s.shaders.find(id);
+            if (it == s.shaders.end() || it->second->path != Path::GlQueued)
+                continue;
+            ShaderJob& job = *it->second;
+            if (job.destroyRequested){
+                // destroyed before its compile started: nothing is issued
+                job.cancelled = true;
+                job.stage = Stage::Completed;
+                s.completed.push_back(Completion{false, id});
+                continue;
+            }
+            issueGlShaderTimed(s, job);
+        }
+
+        // what the GL driver and Metal finished (asked without waiting). A visible frame takes one
+        // deferred program (its link status may be the driver's whole compile); a covered frame
+        // takes every one due, and publishes them within its larger budget
+        const bool covered = s.coveredBudgetMs > 0.0;
         bool deferredTaken = false;
+        size_t polled = 0;
         for (auto& [id, job] : s.shaders){
             if (job->stage != Stage::Running)
                 continue;
@@ -1162,11 +1592,32 @@ namespace {
             bool ready = false;
             if (job->path == Path::GlIssued){
                 if (s.mode == GpuCreationMode::GlParallel){
-                    ready = unlimited || sgj_gl_is_complete(&job->issued);
-                }else if (unlimited || (!deferredTaken && s.frame >= job->issuedFrame + DEFERRED_FRAMES)){
+                    // a round trip each: within the frame's budget, one at least, and not in the
+                    // frame it was issued in
+                    if (unlimited){
+                        ready = true;
+                    }else if (job->issuedFrame != s.frame && (polled == 0 || msSince(start) < budget)){
+                        noteGlPoll();
+                        polled++;
+                        ready = sgj_gl_is_complete(&job->issued);
+                    }
+                }else if (unlimited || ((covered || !deferredTaken) && s.frame >= job->issuedFrame + DEFERRED_FRAMES)){
                     // one a frame: a driver that compiled nothing meanwhile waits in one frame for one
                     ready = true;
                     deferredTaken = true;
+                }
+            }else if (job->path == Path::GlCached){
+                // its bytes read on the cache's IO thread (a wait polls until they are); held like
+                // the driver's creations by JASPER_ASYNC_SHADERS_DELAY_MS
+                ready = job->read->done.load(std::memory_order_acquire) && (unlimited || s.delayMs <= 0 || msSince(job->start) >= (double)s.delayMs);
+                // A request queued behind the scan can be a miss. Let the driver overlap
+                // its compile with other work just as for a miss known at submission.
+                if (ready && !job->cancelled && !job->read->ok){
+                    // its compile from source is issued like any other's, within the budget
+                    if (!unlimited && !mayIssue(s))
+                        continue;
+                    if (issueGlShaderTimed(s, *job))
+                        continue;
                 }
             }else if (job->path == Path::Metal){
                 ready = sgj_mtl_job_ready(job->metal);
@@ -1186,7 +1637,6 @@ namespace {
         }
 
         // published in completion order, within the budget; one at least
-        const double budget = s.settings.mainThreadBudgetMs;
         size_t published = 0;
         while (!s.completed.empty()){
             if (!unlimited && published > 0 && msSince(start) >= budget)
@@ -1196,6 +1646,8 @@ namespace {
             if (next.pipeline){
                 publishPipeline(s, next.id);
             }else{
+                if (s.publishMs > 0 && s.mode == GpuCreationMode::GlDeferred)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(s.publishMs));
                 publishShader(s, next.id);
             }
             published++;
@@ -1217,6 +1669,8 @@ void SokolAsyncCreate::update(){
         s.stats.maxMainMs = s.frameMainMs;
     s.frameMainMs = 0.0;
     s.frameSpentMs = 0.0;
+    s.frameIssued = 0;
+    s.frameIssueMs = 0.0;
     JE_PROFILE_COUNTER("Shaders pending", s.shaders.size());
     JE_PROFILE_COUNTER("Pipelines pending", s.pipelines.size());
     // the interned pipelines released a frame ago and not taken again
@@ -1299,6 +1753,10 @@ void SokolAsyncCreate::waitFor(sg_shader shader){
     noteWait(start, "shader", label);
 }
 
+void SokolAsyncCreate::setCoveredBudgetMs(double ms){
+    state().coveredBudgetMs = std::max(0.0, ms);
+}
+
 bool SokolAsyncCreate::isIdle(){
     const State& s = state();
     return s.shaders.empty() && s.pipelines.empty() && s.warmPending.empty() && s.completed.empty();
@@ -1337,6 +1795,51 @@ GpuCreationStats SokolAsyncCreate::getStats(){
     stats.pendingWarmDraws = s.warmPending.size();
     stats.internedPipelines = SokolPipelineCache::internedSize();
     return stats;
+}
+
+ShaderCacheInfo SokolAsyncCreate::getCacheInfo(){
+    State& s = state();
+    ShaderCacheInfo info;
+    info.hits = s.stats.cachedShaders;
+    info.misses = s.stats.cacheMisses;
+    info.rejected = s.stats.cacheRejected;
+    if (s.programCacheOn){
+        info.enabled = true;
+        info.entries = s.programCache.getEntryCount();
+        info.bytes = s.programCache.getBytes();
+        info.path = s.programCache.getDirectory();
+    }else if (!s.vkCachePath.empty()){
+        info.enabled = true;
+        info.path = s.vkCachePath;
+        std::error_code error;
+        const uintmax_t size = std::filesystem::file_size(s.vkCachePath, error);
+        info.entries = error ? 0 : 1;
+        info.bytes = error ? 0 : (uint64_t)size;
+    }else{
+        info.reason = s.setUp ? s.programCacheReason : std::string("the render system is not set up");
+    }
+    return info;
+}
+
+void SokolAsyncCreate::clearCache(){
+    State& s = state();
+    if (s.programCacheOn && s.cacheIo.running()){
+        // on the IO thread of the writes, after the ones already asked for: none lands after it
+        ShaderBinaryCache* cache = &s.programCache;
+        s.cacheIo.push([cache](){ cache->clear(); });
+    }
+    if (!s.vkCachePath.empty()){
+        // the cache in memory keeps what this run made: it is not saved again, the next launch starts empty
+        s.vkCacheCleared = true;
+        std::error_code error;
+        std::filesystem::remove(s.vkCachePath, error);
+    }
+}
+
+void SokolAsyncCreate::waitCacheIdle(){
+    State& s = state();
+    if (s.cacheIo.running())
+        s.cacheIo.waitIdle();
 }
 
 void SokolAsyncCreate::resetMaxMainMs(){

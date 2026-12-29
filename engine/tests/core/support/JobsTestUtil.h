@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -39,6 +40,21 @@ namespace testsupport {
         return JE_TEST_SANITIZED ? 10.0 : 1.0;
     }
 
+    // How long a test's wait for engine work may go without progress before the test fails
+    // naming what it waited on: far above any passing wait (a cold program on a software GPU),
+    // so only a hang reaches it, and a hang fails in minutes instead of running into the CI
+    // step's limit with no test named (issue #1316). A hang guard, not a budget: always on.
+    inline double hangGuardSeconds(){
+        return 120.0 * timeScale();
+    }
+
+    // "0.2 s", "120 s": a guard in a failure message (a stream prints 0.20000000000000001)
+    inline std::string secondsText(double seconds){
+        char text[32];
+        std::snprintf(text, sizeof(text), "%g s", seconds);
+        return text;
+    }
+
     // Runs `body`; a deadlock (still running after `seconds`) ends the process with a report,
     // since a hung test cannot be recovered.
     inline void runWithWatchdog(double seconds, const char* what, const std::function<void()>& body){
@@ -65,17 +81,6 @@ namespace testsupport {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
     }
 
-    // Spins until `predicate` holds or `timeoutMs` passes; whether it held.
-    inline bool spinUntil(const std::function<bool()>& predicate, double timeoutMs){
-        const auto start = std::chrono::steady_clock::now();
-        while (!predicate()){
-            if (elapsedMs(start) > timeoutMs)
-                return false;
-            std::this_thread::yield();
-        }
-        return true;
-    }
-
     // The worker-count parameter of the scheduler suites.
     inline std::string workersName(const ::testing::TestParamInfo<int>& info){
         return "workers" + std::to_string(info.param);
@@ -89,15 +94,97 @@ namespace testsupport {
         return config;
     }
 
-    // Occupies the only worker of a 1-worker system until release(): what is submitted
-    // meanwhile stays queued.
+    // A receipt for jobs already in one Background FIFO. Admission happens before
+    // dequeue, so with one slot a marker cannot run beside an earlier job. Other
+    // lanes, other gate classes, pre-admitted reads and later work are independent.
+    class SingleBackgroundSlot {
+    public:
+        SingleBackgroundSlot(){ gate.setMaxOverride(1); }
+        ~SingleBackgroundSlot(){ gate.setMaxOverride(previous); }
+
+        // Returns once the marker itself has ended, not only its receipt: a test whose last
+        // step is a drain would otherwise end with the marker still on a worker (issue #1346).
+        // False, with a test failure naming what held the slot, when no marker ran alone within
+        // guardSeconds (a job that keeps the only Background slot leaves the marker queued)
+        bool drain(jasperengine::jobs::GateClass kind = jasperengine::jobs::GateClass::Default,
+                   double guardSeconds = hangGuardSeconds()){
+            const auto start = std::chrono::steady_clock::now();
+            const auto remainingMs = [&](){ return guardSeconds * 1000.0 - elapsedMs(start); };
+            int rounds = 0;
+            int takenBeside = 0;
+            for (;;){
+                rounds++;
+                int taken = -1;
+                jasperengine::jobs::Event receipt;
+                auto marker = system.submit([&]{
+                    // A worker admitted under the old cap may still hold its slot.
+                    taken = gate.taken();
+                    // Alone, with the only slot: nothing leaves the queues meanwhile.
+                    queuedBehind = system.stats().lanes[(size_t)jasperengine::jobs::Lane::Background].queued;
+                    receipt.set();
+                }, {jasperengine::jobs::Lane::Background, kind, "background-marker"});
+                if (marker.status() == jasperengine::jobs::TaskStatus::Cancelled){
+                    ADD_FAILURE() << "SingleBackgroundSlot::drain: the job system cancelled its marker (is it shut down?)";
+                    return false;
+                }
+                // The receipt first: a wait on a marker still queued could run it inline,
+                // outside the gate. Once it has run on a worker the wait only parks
+                if (system.isSingleThreaded()){
+                    while (!receipt.isSet() && remainingMs() > 0.0) system.pump(5.0);
+                } else {
+                    receipt.waitFor(std::max(0.0, remainingMs()));
+                }
+                bool admitted = receipt.isSet();
+                // a marker still queued never runs (it writes this frame's locals); one already
+                // started ends at once
+                if (!admitted && !marker.cancel()){
+                    marker.wait();
+                    admitted = receipt.isSet();
+                }
+                if (admitted){
+                    marker.wait();
+                    if (taken <= 1)
+                        return true;
+                    takenBeside = taken - 1;
+                }
+                if (remainingMs() <= 0.0){
+                    ADD_FAILURE() << "SingleBackgroundSlot::drain("
+                                  << (kind == jasperengine::jobs::GateClass::Heavy ? "Heavy" : "Default") << ") found no marker alone in "
+                                  << secondsText(guardSeconds) << " (" << rounds << " rounds): "
+                                  << (admitted ? "its last marker ran beside " + std::to_string(takenBeside) + " other Background slots taken"
+                                               : std::string("its last marker was never admitted"))
+                                  << "; the gate has " << gate.taken() << " slots taken (" << gate.heavyTaken() << " Heavy) of "
+                                  << gate.maxBackground() << " (Heavy " << gate.heavyMax() << "), " << system.getWorkerCount() << " workers";
+                    return false;
+                }
+            }
+        }
+
+        // Drains until a marker runs alone with nothing queued behind it: every Background job of
+        // either gate class has ended, and what those submitted in turn (a then()).
+        bool drainAll(){
+            do {
+                if (!drain()) return false;
+            } while (queuedBehind > 0);
+            return true;
+        }
+
+    private:
+        jasperengine::jobs::JobSystem& system = jasperengine::jobs::system();
+        jasperengine::jobs::BackgroundGate& gate = system.getGate();
+        int previous = gate.getMaxOverride();
+        uint32_t queuedBehind = 0;
+    };
+
+    // Occupies a worker until unblock(). On the Background lane with a SingleBackgroundSlot
+    // this keeps new reads and parses queued regardless of the worker count.
     class WorkerBlocker {
     public:
-        explicit WorkerBlocker(jasperengine::jobs::JobSystem& system){
+        explicit WorkerBlocker(jasperengine::jobs::JobSystem& system, jasperengine::jobs::Lane lane = jasperengine::jobs::Lane::High){
             task = system.submit([this](){
                 started.set();
                 release.wait();
-            }, {jasperengine::jobs::Lane::High, jasperengine::jobs::GateClass::Default, "blocker"});
+            }, {lane, jasperengine::jobs::GateClass::Default, "blocker"});
             if (system.getWorkerCount() > 0)
                 started.wait();
         }

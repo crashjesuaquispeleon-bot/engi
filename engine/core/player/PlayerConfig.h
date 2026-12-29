@@ -47,15 +47,20 @@ namespace jasperengine::player {
         std::vector<uint32_t> active;      // the ones drawn: the scene itself first, then its layers
     };
 
+    // A prefab is known by its asset GUID (content-bundles R12): the same in every build of the
+    // project, so content exported apart names it as the base game does. Its runtime id is the
+    // handle PrefabManager::registerPrefab hands out.
     struct GamePrefab {
-        uint32_t id = 0;
-        std::string name;                  // its path without the extension
         std::string guid;
-        std::string file;                  // "prefabs/<id>.jpfb"
+        std::string name;                  // its path without the extension
+        std::string file;                  // "prefabs/<guid>.jpfb"
     };
 
     struct JASPERENGINE_API PlayerConfig {
-        static constexpr int SCHEMA_VERSION = 1;
+        // 2: prefabs by GUID, without the id of schema 1 (a position in a per-build list). A player
+        // of schema 1 refuses a game.json of 2 by its schema check; this one refuses 1, whose
+        // content an editor of its version never writes.
+        static constexpr int SCHEMA_VERSION = 2;
 
         std::string name;
         std::string appId;
@@ -89,6 +94,8 @@ namespace jasperengine::player {
         bool defaultFilterPoint = false;
         // Project Settings > Graphics > Bitmap Text Cache (S51), 0 = the platform's default
         int bitmapTextCacheMiB = 0;
+        // Project Settings > UI > Default Font (#984): assets-relative, "" the engine font
+        std::string uiDefaultFont;
 
         // loading
         uint32_t loadingScene = 0;         // 0: none
@@ -98,6 +105,7 @@ namespace jasperengine::player {
 
         ThreadingSettings threading;
         uint32_t particleWorldBudget = 0;   // 0: the platform's default
+        uint32_t maxDecals = 256;           // Project Settings > Graphics > Decals > Max Decals (RuntimeDecals)
         std::array<AtmosphereQuality, 3> atmosphereQuality = {AtmosphereQuality::HIGH, AtmosphereQuality::MEDIUM, AtmosphereQuality::LOW};
         std::array<FoliageQuality, 3> foliageQuality = {FoliageQuality::HIGH, FoliageQuality::HIGH, FoliageQuality::HIGH};
         bool foliageQualityUncapped = true;
@@ -113,6 +121,11 @@ namespace jasperengine::player {
         // Project Settings > Time, seconds: the fixed step and the frame delta cap
         double fixedTimestep = 1.0 / 60.0;
         double maximumDeltaTime = 0.25;
+        // Smooth Start Frames (Time.smoothStartFrames): 0 off
+        int smoothStartFrames = 0;
+        // Project Settings > Scripting > Shared Script Modules (#565, LuaBinding::setSharedScriptModules);
+        // "scripting" written only when on
+        bool sharedScriptModules = false;
         // the String Tables' manifest ("l10n/manifest.json") when the game has any (game-ui-localization.md D5)
         std::string localization;
         // the project's assets directory, project-relative ("assets"; empty: the project root),
@@ -155,6 +168,9 @@ namespace jasperengine::player {
         // Project Settings > Physics / Physics 2D > Queries Hit Triggers (absent: true)
         bool queriesHitTriggers3D = true;
         bool queriesHitTriggers2D = true;
+        // Project Settings > Physics 2D > New Scenes: what a scene made at runtime starts with (absent: off)
+        bool newSceneContinuousChains = false;
+        bool newSceneContinuousPairs = false;
 
         // Player > Logging and Crash Handling (a Compile build's macros)
         std::string logLevel;
@@ -186,6 +202,9 @@ namespace jasperengine::player {
         std::string audioMusicGroup;
         // MiB unused clips stay cached (SoundPool::setUnusedBudget)
         int audioUnusedClipCacheMb = 16;
+        // Project Settings > Player > Microphone Usage Description is set: the game may use the
+        // microphone (Microphone::setDeclared); false answers every Microphone call not_declared
+        bool audioMicrophone = false;
 
         // the project's native plugins with code for other platforms only (NativeBridge::
         // setPlatformOnlyPlugins): a call to one fails with "unavailable", and its Lua mock
@@ -226,6 +245,9 @@ namespace jasperengine::player {
         bool hasDebugSettings = false;
         BuildMode debugOverlayMode = BuildMode::Development;
         BuildMode debugAllowLuaMode = BuildMode::Development;
+        // Debug Draw (Debug.draw*) and the `events` log category at start (script-debugging R16)
+        BuildMode debugDrawMode = BuildMode::Development;
+        bool logEvents = false;
         DebugOverlaySettings debugOverlay;     // its enabled and allowLua follow the modes
         unsigned int logBufferSize = 500;
         LogStackTraces logStackTraces = LogStackTraces::Warnings;
@@ -236,6 +258,11 @@ namespace jasperengine::player {
         std::vector<std::string> defines;
         // Player > Saved Data (savegame::configure before the first scene; written only away from the defaults)
         savegame::SaveSettings saveGame;
+        // Player > Bundles > Apply Updates (content-bundles R19): what a bundle mounted while the game
+        // runs does to content it already has, unless the mount says. "bundles" is written only for
+        // When Mounted, so a game.json without it (every one before) keeps At Next Start
+        enum class ApplyUpdates { NextStart, WhenMounted };
+        ApplyUpdates applyUpdates = ApplyUpdates::NextStart;
 
         PlayerConfig();
 

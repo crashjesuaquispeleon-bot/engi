@@ -400,7 +400,11 @@ nothing ops, did-you-mean errors); `synthesize_texture` (preview, then the same 
 - **R48.** Shaping and outlines of 64 CJK glyphs with two fallback fonts ≤ 6 ms CPU, cached per
   (font set, text, layout members).
 - **R49.** With no title previewed or baking, the renderer does no work and holds no targets
-  (0 passes, 0 bytes, checked by the module's counters).
+  (0 passes, 0 bytes, checked by the module's counters). Starting a render arms a single editor
+  timer. Every two seconds of real time it checks whether another render has started or a job is
+  still alive. After a quiet interval it calls `trimIfIdle()` and stops. This also works while the
+  editor draws no frames. The S81 player scheduler uses its configured Release Delay, including
+  after the last live title returns its displayed image to the pool.
 
 ### Editor UX (human)
 
@@ -1021,6 +1025,18 @@ request depth (and MSAA where its tier says) through the same pool and hand plai
 back to the compositor. S81's Realtime intermediates and S86's bake targets come from this pool. A target unused for 3 complete renders is freed; the pool never exceeds
 `RendererLimits::poolBytes` (an acquire beyond it frees idle targets first, then fails the render
 with problem `out_of_target_memory`, never an exhaustion of the engine's GPU pools).
+
+**Shared GPU budget** (R44, R49). The renderer uses `RendererLimits::poolBytes` as its budget
+for retained GPU resources. `TitleGpuBudget` in `TitleTargetPool.h` counts pooled targets, node
+cache uploads, 3D environment cubes of all face sizes, meshes, pictures, gem copies and the glyph
+atlases of live titles. `TitleArtRenderer::keptGpuBytes()` reports this total.
+
+The caches share a clock so the renderer can evict the least recently used resources across all
+of them. It makes room on allocation and checks the total again at the end of each render. A live
+job can keep a target on loan, and a 3D call can pin the resources it uses. If nothing else can be
+evicted, the active working set can exceed the budget. The temporary cubes used to build an
+environment also consume memory until that build finishes. The separate limits of the target
+pool, node cache, 3D caches and glyph atlas still apply.
 
 **Regions of interest** (R13). For each node, bounds = content bounds (glyph and shape outline
 bounds after transform, image and SVG quads, generator `bounds(params)`; a group the union of its
@@ -1787,7 +1803,7 @@ both, the `tools/htmlui/check_golden_ledger.py` design).
 |---|---|---|---|
 | AC1 | R1: round trip is canonical; unknown members, unknown effect/layer/mask types survive parse → op batch → write | `TitleArtIOTest.CanonicalRoundTrip`, `.UnknownDataSurvivesEdits` | drop unknown-member keeping in the writer: fails |
 | AC2 | R1: lenient read warns with JSON paths and clamps; non-object, wrong format fail with line:col | `TitleArtIOTest.LenientRead`, `.Failures` | |
-| AC3 | R2, R63: newer version refused (`version_newer`); test-only migration chain runs in order, idempotent ("twice equals once"); every v1 fixture loads | `TitleArtMigrationsTest.*` | register the test step out of order: fails |
+| AC3 | R2, R63: newer version refused (`version_newer`); test-only migration chain runs in order; every v1 fixture loads | `TitleArtMigrationsTest.*` | register the test step out of order: fails |
 | AC4 | R3: `.titleart` is a TitleArt asset with an in-file GUID; `.ttc` is a Font; `assetTypeFromName("title_art")` works | `AssetTypesTest.TitleArt`, `AssetTypeTest.NamesRoundTripEveryValue` | leave the bound at `VertexAnimation`: fails |
 | AC5 | R4: edges for every AssetRef kind with fields; missing font listed in Missing Assets with document and field | `AssetIndexTest.TitleArtEdges`, `test_title_art.py::test_missing_font` | |
 | AC6 | R5: renaming a font rewrites the hint in one undo step; moving the `.titleart` moves PNGs and metas and rewrites recipes; scene references to a PNG survive | `TitleArtDocumentTest.RelinkAndMove`, `test_title_art.py::test_move_document` | |
@@ -2343,3 +2359,8 @@ rest of S82 lands in 6B.
     Now an acquire the limit refuses has the pool's reclaim hook drop the cache's least recently
     used entries (a target a job still holds stays the job's) before it fails. Test:
     `TitleTargetPoolTest.TheNodeCacheGivesWayBeforeAnAcquireFails`.
+63. **Tests: no "migrating twice equals once" test while the v1 table is empty (AC3).** The rule that
+    every step is idempotent is about the product's steps, and there are none: run on the test's own two,
+    the check could not fail for any change to the engine. The change that adds the first real step adds
+    the test for it. `TitleArtMigrationsTest.ChainRunsInOrder` and `.OutOfOrderStepsAreRefused` hold
+    the table itself.

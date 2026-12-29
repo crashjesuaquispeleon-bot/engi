@@ -16,6 +16,7 @@
 #ifdef JASPERENGINE_PHYSICS_3D
 #include "object/physics/Rigidbody.h"
 #include "util/JoltPhysicsAux.h"
+#include "physics/JoltSurfaceMaterial.h"
 #endif
 #include <algorithm>
 #include <stdlib.h>
@@ -327,6 +328,9 @@ RayReturn Ray::intersects(const Sphere& sphere) const{
 
 #ifdef JASPERENGINE_PHYSICS_2D
 RayReturn Ray::intersects(const Rigidbody2D& body) const{
+    if (Scene* scene = body.getScene()){
+        scene->getSystem<PhysicsSystem>()->prepareQueries2D();
+    }
     Rigidbody2DComponent& bodycomp = body.getComponent<Rigidbody2DComponent>();
 
     if (!b2Body_IsValid(bodycomp.body)){
@@ -380,6 +384,9 @@ RayReturn Ray::intersects(const Rigidbody2D& body) const{
 }
 
 RayReturn Ray::intersects(const Rigidbody2D& body, size_t shape) const{
+    if (Scene* scene = body.getScene()){
+        scene->getSystem<PhysicsSystem>()->prepareQueries2D();
+    }
     Rigidbody2DComponent& bodycomp = body.getComponent<Rigidbody2DComponent>();
 
     if (!findCollider2D(bodycomp, (int)shape)){
@@ -454,6 +461,7 @@ RayReturn Ray::intersects(const Rigidbody& body) const{
 
             RayReturn result = {true, hit.mFraction, getPoint(hit.mFraction), Vector3(normal.GetX(), normal.GetY(), normal.GetZ()), body.getEntity(), colliderIndex};
             result.scene = body.getScene();
+            result.part = JoltSurfaceMaterial::anyParts() ? JoltSurfaceMaterial::partOf(shapeRef->GetMaterial(hit.mSubShapeID2)) : -1;
             return result;
         }
     }
@@ -475,6 +483,7 @@ RayReturn Ray::intersects(const Rigidbody& body, size_t shape) const{
 
                 RayReturn result = {true, hit.mFraction, getPoint(hit.mFraction), Vector3(normal.GetX(), normal.GetY(), normal.GetZ()), body.getEntity(), shape};
                 result.scene = body.getScene();
+                result.part = JoltSurfaceMaterial::anyParts() ? JoltSurfaceMaterial::partOf(bodycomp.colliders[shape].shape->GetMaterial(hit.mSubShapeID2)) : -1;
                 return result;
             }
         }
@@ -589,6 +598,7 @@ RayReturn Ray::cast(Scene* scene, RayFilter raytest, int broadPhaseLayer3D, bool
 #ifdef JASPERENGINE_PHYSICS_2D
     if (raytest == RayFilter::BODY_2D){
         std::shared_ptr<PhysicsSystem> physicsSystem = scene->getSystem<PhysicsSystem>();
+        physicsSystem->prepareQueries2D();
         b2WorldId world = physicsSystem->getWorld2D();
 
         // The Box2D world is created lazily; with no 2D bodies in the scene there is nothing to hit.
@@ -692,15 +702,18 @@ RayReturn Ray::cast(Scene* scene, RayFilter raytest, int broadPhaseLayer3D, bool
                 JPH::Vec3 normal = JPH::Vec3::sZero();
                 Entity entity = NULL_ENTITY;
                 size_t colliderIndex = 0;
+                int part = -1;
                 JPH::BodyLockRead lock(physicsSystem->getBodyLockInterface3D(), bodyId);
                 if (lock.Succeeded()){
                     const JPH::Body &hit_body = lock.GetBody();
                     normal = hit_body.GetWorldSpaceSurfaceNormal(subShapeId, ray.GetPointOnRay(fraction));
                     entity = PhysicsCallbacks::bodyEntity(hit_body.GetUserData());
                     colliderIndex = hit_body.GetShape()->GetSubShapeUserData(subShapeId);
+                    part = JoltSurfaceMaterial::anyParts() ? JoltSurfaceMaterial::partOf(hit_body.GetShape()->GetMaterial(subShapeId)) : -1;
                 }
                 RayReturn result = {true, fraction, getPoint(fraction), Vector3(normal.GetX(), normal.GetY(), normal.GetZ()), entity, colliderIndex};
                 result.scene = scene;
+                result.part = part;
                 return result;
             };
 

@@ -2073,8 +2073,17 @@ OVERRIDES[('UIDocument', 'setWorldAnchor')] = {
     'doc': ["Pins `element` (of this screen document) over a GameObject, or a fixed world point: each frame, after",
             "everything moved, its left and top become the document px of the point (+ `offset`, world units) seen",
             "through `camera` (the target scene's camera by default); hidden while the point is behind the camera",
-            "or the GameObject inactive. Give the element position: absolute."],
-    'overloads': [([('element', 'UIElement'), ('target', 'EntityHandle|Vector3'), ('offset?', 'Vector3'), ('camera?', 'Camera')], '')],
+            "or the GameObject inactive. Give the element position: absolute. `options`: offscreen \"hide\" or \"clamp\"",
+            "(to the safe area's edge less `margin` px), `maxDistance`, `occlusion` (a budgeted raycast, `occlusionLayers`);",
+            "the element gets data-offscreen, data-occluded, data-in-range and --anchor-angle, --anchor-distance."],
+    'overloads': [([('element', 'UIElement'), ('target', 'EntityHandle|Vector3'), ('offset?', 'Vector3'), ('camera?', 'Camera'),
+                    ('options?', 'UIWorldAnchorOptions')], ''),
+                  ([('element', 'UIElement'), ('target', 'EntityHandle|Vector3'), ('options', 'UIWorldAnchorOptions')], '')],
+}
+OVERRIDES[('UIDocument', 'getWorldAnchorState')] = {
+    'doc': ["The element's anchor state at the last update (nil without an anchor): on screen, clamped, hidden,",
+            "occluded, in range, the angle toward the point (degrees clockwise from up), its distance and left, top."],
+    'overloads': [([('element', 'UIElement')], 'UIWorldAnchorState?')],
 }
 OVERRIDES[('Scene', 'hasComponent')] = {
     'doc': ["Whether `entity` exists and has the component of the wrapper `className` (\"Mesh\", \"Camera\"...);",
@@ -2180,6 +2189,20 @@ OVERRIDES.update({
 OVERRIDES[('Animator', 'setLayerMeshSpaceRotation')] = {'overloads': [([('layer', 'integer|string'), ('enabled', 'boolean')], '')]}
 OVERRIDES[('Animator', 'getLayerMeshSpaceRotation')] = {'overloads': [([('layer', 'integer|string')], 'boolean')]}
 
+# skeleton-sharing-spring-bones-variations.md R15, R39: read from the stack (a GameObject or its id,
+# a chain by index or name, a table of settings)
+OVERRIDES[('Model', 'getUnmatchedBones')] = {
+    'doc': ["The names of the skins' joints that found no bone of the Root Bone Source (they keep the model's own)."],
+    'overloads': [([], 'string[]')]}
+OVERRIDES[('SpringBones', 'getChain')] = {
+    'doc': ["A chain's settings by index (0-based) or name; an unknown chain is an error."],
+    'overloads': [([('chain', 'integer|string')], '{name: string, rootBone: string, enabled: boolean, stiffness: number, damping: number, '
+                                                  'gravity: Vector3, drag: number, angleLimit: number, radius: number}')]}
+OVERRIDES[('SpringBones', 'setChain')] = {
+    'doc': ["Sets the fields the table gives of a chain (by index, 0-based, or name), clamped to their ranges."],
+    'overloads': [([('chain', 'integer|string'), ('settings', '{enabled?: boolean, stiffness?: number, damping?: number, gravity?: Vector3, '
+                                                             'drag?: number, angleLimit?: number, radius?: number}')], '')]}
+
 # Line and Trail Renderers (lines and trails spec 6.6): the points by 0-based index (Unity's
 # SetPosition / GetPosition); an index out of range raises an error naming positionCount.
 # setPosition(x, y[, z]) is still the GameObject's own position
@@ -2219,6 +2242,29 @@ OVERRIDES[('NoiseGraph', 'sampleGrid')] = {'doc': ['A grid of at most 4,000,000 
 OVERRIDES[('NoiseGraph', 'sampleGridAsync')] = {'doc': ['The same bits as sampleGrid on small jobs, which keep the frame and work without worker threads.'],
                                                 'overloads': [([('args', 'NoiseGridArgs')], 'NoiseGridTask')]}
 OVERRIDES[('NoiseGridTask', 'result')] = {'doc': ['The grid once done; nil before, or after cancel.'], 'overloads': [([], 'NoiseGrid?')]}
+# docs/specs/texture-pixel-writes.md: Texture's pixel calls are lua_CFunctions (a colour is a Vector4 or r, g, b [, a])
+OVERRIDES[('Texture', 'create')] = {
+    'doc': ["Unity's new Texture2D(width, height): a writable RGBA8 texture of transparent black texels. Without an id",
+            'it gets a new one; an id that already names a texture is an error.'],
+    'overloads': [([('width', 'integer'), ('height', 'integer'), ('id?', 'string')], 'Texture')]}
+_TEXEL = [('x', 'integer'), ('y', 'integer')]
+_RECT = [('x', 'integer'), ('y', 'integer'), ('w', 'integer'), ('h', 'integer')]
+_RGBA = [('r', 'number'), ('g', 'number'), ('b', 'number'), ('a?', 'number')]
+OVERRIDES[('Texture', 'setPixel')] = {
+    'doc': ['Writes a texel: (0, 0) is the bottom-left one, channels 0..1 stored as bytes. Outside the texture x and y',
+            'wrap or clamp by wrapU and wrapV. Shown after apply().'],
+    'overloads': [(_TEXEL + [('color', 'Vector4')], ''), (_TEXEL + _RGBA, '')]}
+OVERRIDES[('Texture', 'getPixel')] = {'doc': ['A texel, as setPixel addresses it.'], 'overloads': [(_TEXEL, 'Vector4')]}
+OVERRIDES[('Texture', 'getPixelRGBA')] = {'doc': ['A texel as four numbers: no garbage.'], 'overloads': [(_TEXEL, 'number, number, number, number')]}
+OVERRIDES[('Texture', 'setPixels')] = {
+    'doc': ['Writes a rectangle inside the texture: w * h * 4 numbers, r, g, b, a a texel, rows from the bottom up.'],
+    'overloads': [(_RECT + [('values', 'number[]')], '')]}
+OVERRIDES[('Texture', 'getPixels')] = {
+    'doc': ["A rectangle's texels as setPixels takes them; into `out` (its first w * h * 4 entries) when given."],
+    'overloads': [(_RECT + [('out?', 'number[]')], 'number[]')]}
+OVERRIDES[('Texture', 'fillRect')] = {
+    'doc': ['Fills a rectangle, clipped to the texture.'],
+    'overloads': [(_RECT + [('color', 'Vector4')], ''), (_RECT + _RGBA, '')]}
 # dialogue-graphs.md R27: DialogueRunner's lua_CFunctions (DialogueClassesLua.cpp); DialogueLine in stubs/Dialogue.lua
 OVERRIDES[('DialogueRunner', 'start')] = {'doc': ['Starts at an entry ("" or nil: Start Entry, else `start`, else the lowest id) with message arguments that',
                                                   'win over variables ({player = "Ana"}). False when there is no dialogue or no such entry.'],
@@ -2235,6 +2281,15 @@ OVERRIDES[('ParticleSystemModule', 'getBurst')] = {
 OVERRIDES[('ParticleSystemModule', 'setBurst')] = {
     'doc': ['ps.emission:setBurst(index, burst): sets the burst at `index` (0-based; burstCount appends).'],
     'overloads': [([('index', 'integer'), ('burst', '{time?: number, count?: MinMaxCurve|number, cycles?: integer, interval?: number, probability?: number}')], '')]}
+# particle-limits-paths-skinned-shape.md R27: the Path's ends read by hand (a Vector3 or a GameObject each)
+OVERRIDES[('ParticleSystem', 'setPathEndpoints')] = {
+    'doc': ['Binds the Path to Endpoints, as VisualEffect does: each end a world point or a GameObject it follows.',
+            'False (and a warning) for anything else.'],
+    'overloads': [([('from', 'Vector3|GameObject'), ('to', 'Vector3|GameObject')], 'boolean')]}
+OVERRIDES[('VisualEffect', 'setPathEndpoints')] = {
+    'doc': ['Binds a path of the effect to Endpoints: each end a world point or a GameObject it follows.',
+            'False (and a warning) when the effect has no such path or an end is neither.'],
+    'overloads': [([('path', 'string'), ('from', 'Vector3|GameObject'), ('to', 'Vector3|GameObject')], 'boolean')]}
 OVERRIDES[('ParticleSystem', 'upgrade')] = {
     'doc': ['Converts a version 1 (legacy) system to the module model (version 2) and returns the report:',
             '`{upgraded = true, items = {{field, status = "exact"|"approximated"|"dropped", message, maxError}, ...}}`.',
@@ -2489,7 +2544,7 @@ OVERRIDES.update({
         'doc': ['Makes the data:// folder and the missing ones above it: true, or nil and the message.'],
         'overloads': [([('path', 'string')], 'true?, string?')]},
     ('File', 'list'): {
-        'doc': ['Names of the files and folders in a data:// folder, sorted, or nil and the message.'],
+        'doc': ['Names of the files and folders in a data://, asset:// or lua:// folder, sorted, or nil and the message.'],
         'overloads': [([('dir', 'string')], 'string[]?, string?')]},
     ('PlayerPrefs', 'getInt'): {
         'doc': ["Unity's PlayerPrefs.GetInt: the stored integer, or `default` (0) when the key is not there."],
@@ -2515,6 +2570,18 @@ OVERRIDES.update({
     ('PlayerPrefs', 'setString'): {
         'doc': ['Stores a string (Json.encode a table to store it).'],
         'overloads': [([('key', 'string'), ('value', 'string')], '')]},
+})
+
+# #1000: Base64 (UtilClassesLua.cpp) over Lua byte strings; decode's text usually comes from a save
+OVERRIDES.update({
+    ('Base64', 'encode'): {
+        'doc': ['RFC 4648 Base64 of `bytes` (any bytes, zeros included), standard alphabet (+ /), padded with =.',
+                'A non-string raises.'],
+        'overloads': [([('bytes', 'string')], 'string')]},
+    ('Base64', 'decode'): {
+        'doc': ['The bytes of standard Base64 `text` (padding optional, right when present), or nil and why:',
+                'whitespace, the URL-safe - _ and other characters are refused, never raised.'],
+        'overloads': [([('text', 'string')], 'string?, string?')]},
 })
 
 # coroutines (binding/CoroutineClassesLua.cpp, lua_CFunctions of ScriptScheduler.cpp): the wait
@@ -2600,6 +2667,17 @@ OVERRIDES.update({
         'overloads': [([('text', 'string'), ('scale?', 'integer')], 'integer, integer')]},
 })
 
+# light probes (GameObjectClassesLua.cpp, docs/specs/baked-probes-and-indirect.md R57): sample is a lua_CFunction
+OVERRIDES.update({
+    ('LightProbes', 'sample'): {
+        'doc': ["The light the scene's baked light probes give a surface at `position` facing `normal` (default up),",
+                'linear RGB to multiply by albedo; the scene ambient where no probe reaches.'],
+        'overloads': [([('scene', 'Scene'), ('position', 'Vector3'), ('normal?', 'Vector3')], 'Vector3')]},
+    ('LightProbes', 'count'): {
+        'doc': ["The baked light probes the scene's bake holds (0 without a bake or probes)."],
+        'overloads': [([('scene', 'Scene')], 'integer')]},
+})
+
 # grid tilemaps (S50, TilemapClassesLua.cpp): multiple results and name-or-index terrains
 _TERRAIN = 'string|integer'
 OVERRIDES.update({
@@ -2613,7 +2691,7 @@ OVERRIDES.update({
         'doc': ["The cell's tile id (-1: empty) and its flag bits (TileFlip)."],
         'overloads': [([('x', 'integer'), ('y', 'integer')], 'integer, integer')]},
     ('TilemapLayer', 'setCell'): {
-        'doc': ['Writes a cell: a tile id (-1 erases) and TileFlip bits; the touched chunk redraws once this frame, and a Tilemap Collider 2D has its colliders from the next physics step.'],
+        'doc': ['Writes a cell: a tile id (-1 erases) and TileFlip bits; the touched chunk redraws once this frame, and a Tilemap Collider 2D has the new cell at once: the next 2D query or physics step sees it.'],
         'overloads': [([('x', 'integer'), ('y', 'integer'), ('tile', 'integer'), ('flags?', 'integer')], '')]},
     ('TilemapLayer', 'fill'): {
         'doc': ['Fills the inclusive rectangle of cells with one tile (-1 erases), at most 1,000,000 cells.'],
@@ -2777,6 +2855,24 @@ OVERRIDES.update({
     ('Audio', 'getMusicPosition'): {
         'doc': ['Where the music is on its beat grid (bar and beat 1-based, 0 before the first beat); nil without music or tempo.'],
         'overloads': [([], 'MusicPosition?')]},
+    ('Audio', 'getMusicSmoothTime'): {
+        'doc': ['getMusicTime moving smoothly between the device\'s mix callbacks, for visuals only (never schedule from it):',
+                'up to one device block behind what was mixed, not latency-compensated (AudioSystem.getOutputLatency).',
+                'Equal to getMusicTime on the deterministic and null drivers.'],
+        'overloads': [([], 'number')]},
+    ('Audio', 'getMusicSmoothPosition'): {
+        'doc': ['getMusicPosition moving smoothly between the device\'s mix callbacks, for a beat animation: as getMusicSmoothTime.'],
+        'overloads': [([], 'MusicPosition?')]},
+    # docs/specs/ambience-zones.md R14
+    ('Audio', 'setAmbience'): {
+        'doc': ['Plays these Sound Events (a path or GUID, a list of them; {} is silence) as the ambience in place of the',
+                "Ambience Zones' choice, crossfaded over opts.fade (default 1 s), with opts.snapshot; until",
+                "Audio.setAmbience(nil [, opts]) hands back to the zones (default the active zone's Fade Time). Ends at Play stop."],
+        'overloads': [([('events', 'string|string[]|nil'), ('opts?', 'AmbienceOptions')], '')]},
+    ('Audio', 'getAmbience'): {
+        'doc': ['What the ambience plays now: the active zone (nil without one or under an override), its events, whether',
+                'it is crossfading, whether a script overrides the zones, and the snapshot it holds.'],
+        'overloads': [([], 'AmbienceStatus')]},
     ('SoundHandle', 'fadeOut'): {
         'doc': ['To silence over `seconds`, then stops (opts.pause: pauses); the volume is put back.'],
         'overloads': [([('seconds', 'number'), ('opts?', 'AudioFadeOutOptions')], '')]},
@@ -2799,7 +2895,7 @@ OVERRIDES.update({
     # S97: a source's own effects (GameObjectClassesLua.cpp)
     ('AudioSource', 'addEffect'): {
         'doc': ["Appends a mixer effect to this source's own list (Unity's Audio Low Pass Filter...): lowpass, highpass, bandpass,",
-                'echo, reverb, equalizer, distortion, flanger, lofi or bassboost, up to 4. Nil (logged) for another type or a fifth.'],
+                'echo, reverb, equalizer, distortion, flanger, lofi, bassboost, pitchshift or chorus, up to 4. Nil (logged) for another type or a fifth.'],
         'overloads': [([('type', 'string')], 'AudioSourceEffect?')]},
     ('AudioSource', 'getEffect'): {
         'doc': ["An effect of the source's own list by index (1-based) or type (\"lowpass\": the first of it); nil when none."],
@@ -2874,6 +2970,72 @@ OVERRIDES.update({
     ('HttpResponse', 'header'): {
         'doc': ['The header `name` (any case), or nil.'],
         'overloads': [([('name', 'string')], 'string?')]},
+    ('HttpResponse', 'headerValues'): {
+        'doc': ['All visible values of a header, in response order. An absent header gives an empty array.'],
+        'overloads': [([('name', 'string')], 'string[]')]},
+    ('Http', 'getStats'): {
+        'doc': ['Request counts, retries, traffic and recent failures in this player.'],
+        'overloads': [([], 'HttpStats')]},
+    ('Http', 'newCookieJar'): {
+        'doc': ['Create an in-memory cookie jar shared only by requests that use this jar. Browser requests use credentials.'],
+        'overloads': [([], 'HttpCookieJar')]},
+    ('Http', 'encodeMultipart'): {
+        'doc': ['Encode ordered form parts. Returns the binary body and its Content-Type, including the boundary.'],
+        'overloads': [([('parts', 'HttpPart[]'), ('boundary?', 'string')], 'string, string')]},
+})
+
+# SocketClassesLua.cpp uses lua_CFunctions for optional arguments and binary strings.
+_SOCKET_RESULT = 'boolean, string?'
+OVERRIDES.update({
+    ('Network', 'getStats'): {
+        'doc': ['Connection counts and socket traffic for this player.'],
+        'overloads': [([], 'NetworkStats')]},
+    ('Network', 'localNetworkPermission'): {
+        'doc': ['Check LAN permission on Android. Apple and browsers handle their own prompts and return system.'],
+        'overloads': [([], 'LocalNetworkPermission')]},
+    ('Network', 'requestLocalNetworkPermission'): {
+        'doc': ['Request Android LAN permission if required. While pending, poll Network.localNetworkPermission().'],
+        'overloads': [([], 'LocalNetworkPermission')]},
+    ('Network', 'capabilities'): {
+        'doc': ['Query transport and handshake support on this device before choosing a server endpoint.'],
+        'overloads': [([], 'NetworkCapabilities')]},
+    ('Network', 'peer'): {
+        'doc': ['Attach the optional Jasper channel protocol to a dedicated connected or connecting socket.',
+                'Both endpoints must speak the protocol in the networking guide.'],
+        'overloads': [([('socket', 'NetworkSocket'), ('options?', 'NetworkPeerOptions')], 'NetworkPeer')]},
+    ('WebSocket', 'connect'): {
+        'doc': ['Open a ws:// or wss:// connection. Send after onOpen. Browser WebSockets own their handshake headers.'],
+        'overloads': [([('url', 'string'), ('options?', 'SocketOptions')], 'NetworkSocket')]},
+    ('WebTransport', 'connect'): {
+        'doc': ['Open an HTTPS WebTransport session in supporting browsers. Choose datagrams or a bidirectional stream.'],
+        'overloads': [([('url', 'string'), ('options?', 'SocketOptions')], 'NetworkSocket')]},
+    ('Tcp', 'connect'): {
+        'doc': ['Open a byte stream. Use tls=true for verified TLS. A read can contain part of a send or multiple sends.'],
+        'overloads': [([('host', 'string'), ('port', 'integer'), ('options?', 'SocketOptions')], 'NetworkSocket')]},
+    ('Udp', 'connect'): {
+        'doc': ['Exchange datagrams with one peer. On HTML5 supply a compatible webTransportUrl or webSocketUrl.'],
+        'overloads': [([('host', 'string'), ('port', 'integer'), ('options?', 'SocketOptions')], 'NetworkSocket')]},
+    ('Udp', 'open'): {
+        'doc': ['Bind a native datagram socket for sendTo. onMessage receives the source address and port.'],
+        'overloads': [([('options?', 'SocketOptions')], 'NetworkSocket')]},
+    ('NetworkSocket', 'send'): {
+        'doc': ['Queue bytes. WebSocket defaults to UTF-8 text. Returns false and a reason if the message was not queued.'],
+        'overloads': [([('data', 'string'), ('binary?', 'boolean')], _SOCKET_RESULT)]},
+    ('NetworkSocket', 'sendBinary'): {
+        'doc': ['Queue a binary message. A Lua string can contain any bytes, including zero.'],
+        'overloads': [([('bytes', 'string')], _SOCKET_RESULT)]},
+    ('NetworkSocket', 'sendTo'): {
+        'doc': ['Queue one datagram on a socket from Udp.open.'],
+        'overloads': [([('host', 'string'), ('port', 'integer'), ('bytes', 'string')], _SOCKET_RESULT)]},
+    ('NetworkSocket', 'ping'): {
+        'doc': ['Send a native WebSocket ping with up to 125 bytes. The browser manages control frames.'],
+        'overloads': [([('bytes?', 'string')], _SOCKET_RESULT)]},
+    ('NetworkSocket', 'close'): {
+        'doc': ['Flush queued messages and close without reconnecting. Default code 1000.'],
+        'overloads': [([('code?', 'integer'), ('reason?', 'string')], _SOCKET_RESULT)]},
+    ('NetworkSocket', 'getStats'): {
+        'doc': ['Payload totals, reconnects and last measured round trip in seconds.'],
+        'overloads': [([], 'SocketStats')]},
 })
 
 # native-bridge (NativeClassesLua.cpp): the Native functions are lua_CFunctions (positional
@@ -2991,6 +3153,10 @@ PROPERTY_OVERRIDES = {
     ('Mesh', 'material'): ('Material', True),
     # the active GPU quirks' names
     ('Device', 'gpuQuirks'): ('string[]', True),
+    # Wear on Skeleton: a GameObject or its id; nil when the model wears its own skeleton
+    ('Model', 'rootBoneSource'): ('GameObject|nil', False),
+    # Removed Parts (#1061): the node paths the next load leaves out (a copy)
+    ('Model', 'removedParts'): ('string[]', True),
     # the Particle System module views (binding/stubs/ParticleSystemModules.lua, from
     # tools/gen_particle_stubs.py): live views, not copies
     **{('ParticleSystem', _m): ('ParticleSystem' + _m[0].upper() + _m[1:] + 'Module', False) for _m in (
@@ -3015,6 +3181,11 @@ PROPERTY_OVERRIDES = {
     ('Coroutine', 'owner'): ('ScriptInstance?', False),
     # the GameObject a Camera Follow follows (its scene or the persistent one), nil without one
     ('CameraFollow', 'target'): ('GameObject?', False),
+    ('CameraFollow', 'obstructedBy'): ('GameObject?', False),
+    # indicators-camera-avoidance-stick-response R8: a World Marker's GameObjects, of any scene
+    ('WorldMarker', 'target'): ('GameObject?', False),
+    ('WorldMarker', 'camera'): ('Camera?', False),
+    ('WorldMarker', 'arrow'): ('GameObject?', False),
     ('HttpRequest', 'response'): ('HttpResponse|nil', False),
     # #252: one proxy per element (HtmlUIClassesLua.cpp pushElementProxy), views of the element
     ('UIElement', 'style'): ('UIStyle', False),
@@ -3027,8 +3198,23 @@ PROPERTY_OVERRIDES = {
     ('RayReturn', 'gameObject'): ('GameObject|nil', False),
     ('RayReturn', 'rigidbody'): ('Rigidbody|Rigidbody2D|nil', False),
     ('RayReturn', 'transform'): ('GameObject|nil', False),
+    # docs/specs/physics-gameplay-volumes.md R23: the material of the part hit, nil without one
+    ('RayReturn', 'physicsMaterial'): ('PhysicsMaterial|nil', False),
     ('NativeCall', 'errorMessage'): ('string|nil', False),
     ('HttpResponse', 'headers'): ('table<string, string>', True),
+    ('HttpResponse', 'headerList'): ('string[][]', True),
+    ('NetworkSocket', 'headers'): ('table<string, string>', True),
+    ('NetworkSocket', 'headerList'): ('string[][]', True),
+    ('NetworkSocket', 'state'): ('SocketState', False),
+    ('NetworkSocket', 'transport'): ('SocketTransport', False),
+    ('NetworkSocket', 'onOpen'): ('SocketOpenHandler|nil', False),
+    ('NetworkSocket', 'onMessage'): ('SocketMessageHandler|nil', False),
+    ('NetworkSocket', 'onError'): ('SocketErrorHandler|nil', False),
+    ('NetworkSocket', 'onClose'): ('SocketCloseHandler|nil', False),
+    ('NetworkSocket', 'onReconnect'): ('SocketReconnectHandler|nil', False),
+    ('NetworkSocket', 'onPing'): ('SocketControlHandler|nil', False),
+    ('NetworkSocket', 'onPong'): ('SocketControlHandler|nil', False),
+    ('NetworkSocket', 'onUpdate'): ('SocketUpdateHandler|nil', False),
     ('HttpResponse', 'body'): ('string', False),
     ('HttpResponse', 'data'): ('JsonValue', False),
     ('HttpResponse', 'textureData'): ('TextureData|nil', True),
@@ -3075,6 +3261,8 @@ for _coll, _body, _contact in (('Collision', 'Rigidbody', 'ContactPoint'), ('Col
         'doc': ['Contact point `index` (0-based, an error out of range). Allocates nothing, unlike `contacts`.'],
         'overloads': [([('index', 'integer')], _contact)]}
 PROPERTY_OVERRIDES[('Collision2D', 'otherRigidbody')] = ('Rigidbody2D|nil', False)
+# a kept Scene (LuaBridge change 12): false once it was unloaded or deleted, read from its push
+PROPERTY_OVERRIDES[('Scene', 'exists')] = ('boolean', True)
 # S106 TilemapLayer.valueTable (engine/core/script/binding/stubs/TilemapLayer.lua)
 PROPERTY_OVERRIDES[('TilemapLayer', 'valueTable')] = ('TilemapValueInfo[]', True)
 
@@ -3156,6 +3344,19 @@ for _cls, _name, _what, _ret in (
         'doc': [f'{_what} as numbers: no userdata per read' + (' (nothing without a Transform).' if _cls == 'GameObject' else '.')],
         'overloads': [([], _ret)]}
 
+# #560: CharacterController:move / moveKinematic (GameObjectClassesLua.cpp, lua_CFunctions)
+OVERRIDES[('CharacterController', 'move')] = {
+    'doc': ['Sweeps the capsule by `motion` (world units, no gravity): stairs up to stepOffset, stuck to the floor going',
+            'down, stopped by slopes steeper than slopeLimit. Returns CollisionFlags (SIDES 1, ABOVE 2, BELOW 4) and',
+            'the part of `motion` it did not make (what blocked it).'],
+    'overloads': [([('motion', 'Vector3')], 'integer, Vector3')]}
+OVERRIDES[('CharacterController', 'moveKinematic')] = {
+    'doc': ['move along a scripted path (a mantle, a ladder, an elevator, a cutscene) instead of `move`: no step-up,',
+            'floor stick, steep-slope stop, gravity or minMoveDistance; it still collides and slides, pushes bodies and',
+            'reports onControllerColliderHit as move. 3D only (CharacterController2D has none). Returns CollisionFlags and',
+            'the part of `motion` it did not make.'],
+    'overloads': [([('motion', 'Vector3')], 'integer, Vector3')]}
+
 # S96: the shape queries (PhysicsQueriesLua.cpp, lua_CFunctions); options: stubs/Physics.lua
 _Q3 = [('layerMask?', 'integer'), ('options?', 'PhysicsQueryOptions')]
 _Q2 = [('layerMask?', 'integer'), ('options?', 'PhysicsQueryOptions2D')]
@@ -3222,6 +3423,21 @@ for _name, _shape, _args in (
     OVERRIDES[('Physics', 'check' + _name)] = {
         'doc': [f'Whether any collider touches the {_shape}, stopping at the first (Unity Physics.Check{_name}).'],
         'overloads': [([('scene', 'Scene')] + _args + _Q3, 'boolean')]}
+# docs/specs/physics-gameplay-volumes.md R4: the launch solver and the arc's sweep (PhysicsLaunchLua.cpp,
+# lua_CFunctions); options: stubs/Physics.lua
+for _cls, _vec, _units in (('Physics', 'Vector3', ''), ('Physics2D', 'Vector2', ' (points)')):
+    OVERRIDES[(_cls, 'solveLaunch')] = {
+        'doc': [f'The velocity that takes a point from `from` to `to`{_units} under gravity: given options.flightTime (always',
+                'reaches) or options.speed with arc "low" or "high". Returns velocity, flightTime; nil, minSpeed when the speed',
+                'cannot reach. options.rigidbody takes its gravity, damping and the fixed step so the body lands on `to`.',
+                'An optional Scene first gives the gravity (else the current scene\'s).'],
+        'overloads': [([('scene?', 'Scene'), ('from', _vec), ('to', _vec), ('options', 'LaunchSolveOptions')], f'{_vec}|nil, number')]}
+    OVERRIDES[(_cls, 'predictTrajectory')] = {
+        'doc': [f'The arc of a point launched at `velocity`{_units}, one point per fixed step, and the first collider a sphere',
+                'of options.radius (0: a ray) swept along it hits (triggers ignored unless options.triggers says).',
+                'Returns points, hit (nil for none), time (the hit\'s, else the last point\'s).'],
+        'overloads': [([('scene?', 'Scene'), ('position', _vec), ('velocity', _vec), ('options?', 'TrajectoryQueryOptions')],
+                       f'{_vec}[], RayReturn|nil, number')]}
 OVERRIDES[('Physics', 'closestPoint')] = {
     'doc': ['The point of a convex collider nearest to `point`, `point` itself inside (Unity Physics.ClosestPoint);',
             'an error for a mesh or heightfield collider.'],
@@ -3303,6 +3519,24 @@ OVERRIDES[('InputActions', 'startRebind')] = {
                     ('options?', '{groups?: string[], exclude?: string[], cancel?: string|false, timeout?: number}'),
                     ('onComplete?', 'fun(result: {status: string, action: string, bindingId: string, path: string})')],
                    'boolean')]}
+# indicators-camera-avoidance-stick-response R8: a timed marker (a ping) from a template
+OVERRIDES[('WorldMarker', 'spawn')] = {
+    'doc': ['A copy of `template` (a GameObject with a World Marker, made active under the same parent) or an instance',
+            'of a prefab path whose root has one (under `options.parent`), aimed at the world point `point` of',
+            '`options.scene` (the main scene by default) and destroyed after `options.lifetime` game seconds (the',
+            'template\'s Lifetime when left out). nil when nothing was made.'],
+    'overloads': [([('template', 'GameObject|string'), ('point', 'Vector3'),
+                    ('options?', '{lifetime?: number, scene?: Scene, parent?: GameObject}')], 'WorldMarker?')]}
+# indicators-camera-avoidance-stick-response R26: a player's per-binding scale and invert
+_PROCESSOR_OVERRIDE = '{scale?: number, invert?: boolean, invertX?: boolean, invertY?: boolean}'
+OVERRIDES[('InputActions', 'setBindingProcessorOverride')] = {
+    'doc': ['A player\'s run-time sensitivity and invert of a binding (a settings screen): `scale` and `invert`',
+            'replace the asset\'s, `invertX` / `invertY` flip one component after. nil or {} removes it. Saved and',
+            'loaded with saveOverrides / loadOverrides, cleared by resetOverrides.'],
+    'overloads': [([('bindingId', 'string'), ('override?', _PROCESSOR_OVERRIDE)], '')]}
+OVERRIDES[('InputActions', 'getBindingProcessorOverride')] = {
+    'doc': ['The binding\'s player override, nil without one.'],
+    'overloads': [([('bindingId', 'string')], _PROCESSOR_OVERRIDE + '?')]}
 OVERRIDES[('InputActions', 'getConflicts')] = {
     'doc': ['The bindings of enabled maps in the same group as the binding with its path.'],
     'overloads': [([('action', 'string'), ('bindingId', 'string')],
@@ -3393,7 +3627,10 @@ OVERRIDES[('Transition', 'reveal')] = {
 OVERRIDES[('Transition', 'loadScene')] = {
     'doc': ['Covers, calls `options.onCovered`, loads the scene stack (SceneManager.loadScene), holds while it',
             'loads and reveals once the new scenes drew a frame; a loading scene shown meanwhile is revealed',
-            'and covered again. The handle is invalid when SceneManager has no such scene.',
+            'and covered again. The handle is invalid when SceneManager has no such scene. That first frame',
+            'waits for the new scenes\' shaders: a slow GPU can hold the cover for minutes. To show progress',
+            'before it, use a loading scene (SceneManager.setLoadingScene, loadingDelay) drawing',
+            'ShaderPool.getCreatedShaderCount() / ShaderPool.getShaderCreationTotal().',
             '`Transition.loadScene("Level2", "iris", 0.8, {shape = "diamond"})`'],
     'overloads': [([('scene', 'string')] + _TRANSITION_ARGS, 'TransitionHandle')]}
 
@@ -3413,6 +3650,33 @@ OVERRIDES[('VisualEffect', 'onMarker')] = {
     'doc': ['Calls `handler` each time playback crosses the marker going forward (never on a seek); replaces the',
             'previous handler of that marker.'],
     'overloads': [([('marker', 'string'), ('handler', 'fun(name: string)')], '')]}
+
+# Runtime decals (docs/specs/scene-rendering-controls.md R32, R39, R40; DecalProjectorLua.cpp): plain
+# lua_CFunctions taking an options table (DecalSpawnOptions in engine/core/script/binding/stubs/Decals.lua)
+OVERRIDES[('Decals', 'spawn')] = {
+    'doc': ['Puts a decal on the opaque meshes and Terrain in a box centred on `point`, projected along `-normal`;',
+            '`size` is a number (a square as deep as wide) or a Vector3 (width, height, depth). `material` is a',
+            '`.material` on a mesh of the running scenes, or a texture path drawn alpha-blended. Returns its handle,',
+            'or nil with the reason in the log when nothing can receive it. Drawn from the next frame (clipped on',
+            'a job); a full pool (Decals.max()) recycles the oldest non-permanent decal; a moving receiver drops it.',
+            '`local id = Decals.spawn("Decals/hole.png", hit.point, hit.normal, 0.2, {lifetime = 20, fade = 2})`'],
+    'overloads': [([('material', 'string'), ('point', 'Vector3'), ('normal', 'Vector3'), ('size', 'number|Vector3'),
+                    ('options?', 'DecalSpawnOptions')], 'integer|nil')]}
+OVERRIDES[('Decals', 'remove')] = {
+    'doc': ['Removes the decal; false when it is not alive.'],
+    'overloads': [([('handle', 'integer')], 'boolean')]}
+OVERRIDES[('Decals', 'clear')] = {
+    'doc': ['Removes every runtime decal of the scene (default Engine.scene).'],
+    'overloads': [([('scene?', 'Scene')], '')]}
+OVERRIDES[('Decals', 'count')] = {
+    'doc': ['The live runtime decals of the scene (default Engine.scene), those still being clipped included.'],
+    'overloads': [([('scene?', 'Scene')], 'integer')]}
+OVERRIDES[('Decals', 'max')] = {
+    'doc': ['The pool size: Project Settings > Graphics > Decals > Max Decals under the Device Tier\'s Max Decals.'],
+    'overloads': [([], 'integer')]}
+OVERRIDES[('Decals', 'isAlive')] = {
+    'doc': ['Whether the decal is still there (not removed, recycled, replaced, expired or dropped by its receiver).'],
+    'overloads': [([('handle', 'integer')], 'boolean')]}
 
 # HTML UI (phase 1, p1-lua): the element API's lua_CFunctions (they take Lua functions and
 # option tables, and raise errors with no C++ object alive)
@@ -3553,6 +3817,12 @@ OVERRIDES[('UIElement', 'setTooltip')] = {
             'function called on each show that returns a text or an element (nil: none); nil removes it.',
             '`options`: placement ("top" default, "bottom", "left", "right", "auto"), delay (s), arrow, interactive.'],
     'overloads': [([('content', 'string|UIElement|fun(): string|UIElement|nil|nil'), ('options?', 'UITooltipOptions')], '')]}
+OVERRIDES[('UIElement', 'setTexture')] = {
+    'doc': ['An <img> shows a render target live in place of its src (`el:setTexture(camera:getFramebuffer())`),',
+            'inside the document\'s clips, transforms and stacking; nil shows the src again. This frame\'s image when the',
+            'camera draws first (a lower scene layer, or the own scene for a screen document), else the last frame\'s.',
+            'Raises on an element that is not an <img> or a target with no colour image.'],
+    'overloads': [([('framebuffer', 'Framebuffer|nil')], '')]}
 OVERRIDES[('UIDataTransfer', 'setData')] = {
     'doc': ['Puts a value of a type ("item", "text/plain") in the drag: any Lua value, kept by reference until',
             'the drag ends (a table arrives by identity).'],
@@ -3775,7 +4045,13 @@ OVERRIDES[('Fog', 'clearOverride')] = {
     'doc': ['Drops the script\'s writes to the field in Play: the profile, blend and zones show again.'],
     'overloads': [([('field', 'string')], '')]}
 PROPERTY_OVERRIDES[('Fog', 'profile')] = ('FogProfile|nil', False)
+# docs/specs/ambience-zones.md R25: the zone's events as paths (a copy: assign the whole list), its box size
+PROPERTY_OVERRIDES[('AmbienceZoneComponent', 'events')] = ('string[]', True)
+PROPERTY_OVERRIDES[('AmbienceZoneComponent', 'size')] = ('Vector3', True)
 PROPERTY_OVERRIDES[('FogZone', 'profile')] = ('FogProfile|nil', False)
+# scene-rendering-controls.md R13: a .postprofile path or nil, and the resolved settings (a copy)
+PROPERTY_OVERRIDES[('PostProcessingVolume', 'profile')] = ('string|nil', False)
+PROPERTY_OVERRIDES[('Scene', 'resolvedPostProcessing')] = ('PostProcessingSettings', True)
 
 # S48 PixelFX player: lua_CFunctions taking a GameObject, an effect name and an options table
 # (PixelFXOptions in engine/core/script/binding/stubs/PixelFX.lua)
@@ -3794,6 +4070,28 @@ OVERRIDES[('PixelFX', 'set')] = {
             '`PixelFX.set(player, "fade", 0.5)`'],
     'overloads': [([('go', 'EntityHandle'), ('name', 'string'), ('value', 'number|Vector2|Vector3|Vector4')], '')]}
 PROPERTY_OVERRIDES[('PixelFXHandle', 'onFinished')] = ('fun()|nil', False)
+
+# Microphone (docs/specs/microphone-capture.md R15): its lua_CFunctions and the shapes of stubs/Microphone.lua
+OVERRIDES[('Microphone', 'requestPermission')] = {
+    'doc': ['Shows the OS prompt when the permission is "undetermined" (Android, iOS, macOS, the Web); the function',
+            'runs on a later frame with the answer, also when it was known already. Without a Microphone Usage',
+            'Description in Project Settings > Player it answers false, "not_declared".'],
+    'overloads': [([('callback?', 'fun(granted: boolean, permission: MicrophonePermission)')], '')]}
+OVERRIDES[('Microphone', 'start')] = {
+    'doc': ["Unity's Microphone.Start: records the device (default the system's) into a buffer of `seconds` (at most",
+            'Microphone.maxSeconds); with loop it keeps the last `seconds`, else it stops when full (onStopped "full").',
+            'Mono, at sampleRate (default the audio output\'s). A recording in progress is replaced. True, or false and',
+            'the reason (not declared, the permission, no device).'],
+    'overloads': [([('opts?', 'MicrophoneStartOptions')], 'boolean, string?')]}
+OVERRIDES[('Microphone', 'createClip')] = {
+    'doc': ['Copies the last recording (from `fromSeconds`, `lengthSeconds` long; default all it holds) into a clip and',
+            'returns its name ("microphone:<name>") for AudioSource:loadSound: its pitch then plays it higher and',
+            'shorter. A clip of the same name is replaced; at most 8. Nil and the reason when nothing is recorded.'],
+    'overloads': [([('name', 'string'), ('fromSeconds?', 'number'), ('lengthSeconds?', 'number')], 'string?, string?')]}
+PROPERTY_OVERRIDES[('Microphone', 'permission')] = ('MicrophonePermission', True)
+PROPERTY_OVERRIDES[('Microphone', 'devices')] = ('string[]', True)
+PROPERTY_OVERRIDES[('Microphone', 'stopReason')] = ('MicrophoneStopReason', True)
+PROPERTY_OVERRIDES[('Microphone', 'onStopped')] = ('fun(reason: MicrophoneStopReason)|nil', False)
 
 # HTML UI (phase 4, p4-guide): class doc lines appended to the generated ones (the guide's URI)
 HTML_UI_CLASS_DOCS = {
@@ -4472,6 +4770,61 @@ OVERRIDES[('DebugOverlay', 'resetCheatsUsed')] = {
 OVERRIDES[('DebugOverlay', 'getCommands')] = {
     'doc': ['Every command listed, sorted by name.'],
     'overloads': [([], 'ConsoleCommandInfo[]')]}
+# console variables (docs/specs/console-variables-and-remote-console.md R14)
+OVERRIDES[('DebugOverlay', 'addVariable')] = {
+    'doc': ['Adds a console variable: a typed value the console reads by its name and sets with `name value`',
+            '(clamped to min/max, and said), never saved. A cheat variable goes back to its default when Console',
+            'Commands turns off and when Play stops. It goes with `owner` (default: the `self` of the calling',
+            'script method). Its handle, or nil and the reason.'],
+    'overloads': [([('spec', 'ConsoleVariableSpec')], 'ConsoleVariable?, string?')]}
+OVERRIDES[('DebugOverlay', 'getVariable')] = {
+    'doc': ['A variable\'s value (nil when there is none).'],
+    'overloads': [([('name', 'string')], 'number|boolean|string|Vector3|nil')]}
+OVERRIDES[('DebugOverlay', 'setVariable')] = {
+    'doc': ['Sets a variable as the game\'s own code: parsed, clamped and called back like a typed line, but silent',
+            '(no log line) and never a cheat. The result says whether it clamped.'],
+    'overloads': [([('name', 'string'), ('value', 'number|boolean|string|Vector3')], 'ConsoleResult')]}
+OVERRIDES[('DebugOverlay', 'removeVariable')] = {
+    'doc': ['Removes a variable; false when there is no variable of that name.'],
+    'overloads': [([('name', 'string')], 'boolean')]}
+OVERRIDES[('DebugOverlay', 'getVariables')] = {
+    'doc': ['Every variable as `help` describes it, sorted by name.'],
+    'overloads': [([], 'ConsoleCommandInfo[]')]}
+OVERRIDES[('DebugOverlay', 'differences')] = {
+    'doc': ['The variables off their default (the console\'s `differences`).'],
+    'overloads': [([], 'ConsoleDifference[]')]}
+
+# Debug (engine/core/script/binding/DebugClassesLua.cpp, docs/specs/script-debugging.md): Debug Draw's
+# shapes and Debug.breakPlay, lua_CFunctions reading their optional arguments by type
+_DEBUG_STYLE = [('color?', 'Vector4|Vector3'), ('duration?', 'number'), ('depthTest?', 'boolean')]
+_DEBUG_DURATION = ('Duration 0 (default) lasts one fixed step (it stays while paused), seconds are unscaled, -1 lasts until the '
+                   'scene unloads. Play and development players only (Project Settings > Debug > Debug Draw); off, the call does nothing.')
+OVERRIDES[('Debug', 'drawLine')] = {
+    'doc': ['Draws a line in the world (Unity\'s Debug.DrawLine), white unless `color`; depth tested unless `depthTest` is false.',
+            _DEBUG_DURATION],
+    'overloads': [([('from', 'Vector3'), ('to', 'Vector3')] + _DEBUG_STYLE, '')]}
+OVERRIDES[('Debug', 'drawRay')] = {
+    'doc': ['Draws a ray `direction` long from `origin` (Unity\'s Debug.DrawRay).', _DEBUG_DURATION],
+    'overloads': [([('origin', 'Vector3'), ('direction', 'Vector3')] + _DEBUG_STYLE, '')]}
+OVERRIDES[('Debug', 'drawWireBox')] = {
+    'doc': ['Draws the edges of a box of `size` centred on `center`, turned by `rotation`.', _DEBUG_DURATION],
+    'overloads': [([('center', 'Vector3'), ('size', 'Vector3'), ('rotation?', 'Quaternion')] + _DEBUG_STYLE, ''),
+                  ([('center', 'Vector3'), ('size', 'Vector3')] + _DEBUG_STYLE, '')]}
+OVERRIDES[('Debug', 'drawWireSphere')] = {
+    'doc': ['Draws three circles of `radius` round `center`.', _DEBUG_DURATION],
+    'overloads': [([('center', 'Vector3'), ('radius', 'number')] + _DEBUG_STYLE, '')]}
+OVERRIDES[('Debug', 'drawText')] = {
+    'doc': ['Draws a label at a world position, facing the camera, at most 63 characters; on top of the scene unless',
+            '`depthTest` is true.', _DEBUG_DURATION],
+    'overloads': [([('position', 'Vector3'), ('text', 'string|number')] + _DEBUG_STYLE, '')]}
+OVERRIDES[('Debug', 'clear')] = {
+    'doc': ['Removes every shape Debug.draw* made, in every scene.'],
+    'overloads': [([], '')]}
+OVERRIDES[('Debug', 'breakPlay')] = {
+    'doc': ['Pauses the editor\'s Play at the end of this frame (Unity\'s Debug.Break) and logs the line it was called from,',
+            'with the locals (get_play_state breakpoint_hits). Does nothing in exported games.'],
+    'overloads': [([], '')]}
+PROPERTY_OVERRIDES[('Debug', 'drawEnabled')] = ('boolean', False)
 
 # Culling Groups and Simulation Culling (engine/core/script/binding/CullingClassesLua.cpp): the
 # lua_CFunctions taking 1-based indices, GameObjects or ids, Lua lists and functions

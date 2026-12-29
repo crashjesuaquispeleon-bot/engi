@@ -16,6 +16,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,22 +26,25 @@ namespace jasperengine{
     // A vertex bind slot: the buffer, its offset, and the layout the slot steps it with. Two
     // attributes of the same GPU buffer at the same offset share a slot only when they also step it
     // the same way: buffers shared by content (MeshBufferPool) give equal bytes of different
-    // attributes one GPU buffer, which must not fold an 8-byte stride into a 16-byte one.
+    // attributes one GPU buffer, which must not fold an 8-byte stride into a 16-byte one. `copy`
+    // numbers the slots that bind the same buffer again (SokolObject::addAttribute).
     struct BufferInfo{
         uint32_t id;
         size_t offset;
         unsigned int stride = 0;
         bool perInstance = false;
+        uint8_t copy = 0;
 
         bool operator==(const BufferInfo &o) const {
-            return id == o.id && offset == o.offset && stride == o.stride && perInstance == o.perInstance;
+            return id == o.id && offset == o.offset && stride == o.stride && perInstance == o.perInstance && copy == o.copy;
         }
 
         bool operator<(const BufferInfo &o) const {
             if (id != o.id) return id < o.id;
             if (offset != o.offset) return offset < o.offset;
             if (stride != o.stride) return stride < o.stride;
-            return perInstance < o.perInstance;
+            if (perInstance != o.perInstance) return perInstance < o.perInstance;
+            return copy < o.copy;
         }
     };
 
@@ -179,7 +183,7 @@ namespace jasperengine{
         // held (its uniforms copied, its draw drawn with its batch)
         static void beginHeld(SokolObject* object, sg_pipeline pipeline);
         static bool holdUniforms(SokolObject* object, int slot, unsigned int size, const void* data);
-        static bool holdDraw(SokolObject* object, unsigned int base, unsigned int count, unsigned int instances);
+        static bool holdDraw(SokolObject* object, unsigned int base, unsigned int count, unsigned int instances, bool tagged);
         // (docs/specs/instance-fast-path.md) one more instance of the held batch: what a draw equal to
         // `last`'s last held draw in all but its object block would have added. False (nothing appended)
         // when no batch is held, its last draw was not `last`'s, or the block is not an object block
@@ -199,6 +203,10 @@ namespace jasperengine{
                           bool normalized, bool perInstance, bool interleaved);
 
         sg_bindings bind;
+        // the render context its bindings, shader and pipelines are of (SystemRender::getContextId,
+        // set by beginLoad): an object of a lost context draws nothing and releases nothing, as
+        // sokol may have handed its ids to other objects
+        uint64_t context = 0;
         sg_buffer loadIndexBuffer;
         size_t loadIndexOffset;
 
@@ -210,6 +218,10 @@ namespace jasperengine{
         // endLoadDynamic only (a description is 808 bytes: every render object kept two for life)
         struct LoadingDesc {
             sg_pipeline_desc desc = {};
+            // the loading shader's ShaderRender::identity (setShader), for the sort keys endLoad makes
+            uint64_t shaderIdentity = 0;
+            // the loading shader (setShader): its reflection names the inputs a load leaves unfed
+            const ShaderRender* shaderRender = nullptr;
             LoadingDesc();
             LoadingDesc(const LoadingDesc& other);
             LoadingDesc& operator=(const LoadingDesc& other) = default;
@@ -240,6 +252,8 @@ namespace jasperengine{
         // the last beginDraw drew nothing because its pipeline (or shader) is still being created
         // or warmed, not because it failed: the object needs no reload (isDrawWaiting)
         bool drawWaiting = false;
+        // the last beginDraw drew with its view variant (isViewDrawn)
+        bool viewDrawn = false;
         // the pipelines made ahead for another variant of the shader (prewarmWith), per type
         struct Prewarmed {
             uint32_t shader;
@@ -247,6 +261,12 @@ namespace jasperengine{
             sg_pipeline pipeline;
         };
         std::vector<Prewarmed> prewarmed;
+        // the variant prewarmWith last made pipelines on, and their types (bit per index): once the
+        // object loads on it, a first draw of those types whose warm draw is not done draws
+        // anyway (it was on screen; spec S32 deviation 9). Kept through destroy(), as the load
+        // that switches destroys the object first
+        uint32_t switchShader = SG_INVALID_ID;
+        uint32_t switchTypes = 0;
         // per pipeline type, the pipeline confirmed warm and the warm draw asked for, and the same
         // for the LOD fade variants (apart from the base pipelines', which the same object keeps
         // drawing): made on the first draw that needs a warm draw (never where none runs)
@@ -265,6 +285,7 @@ namespace jasperengine{
         enum class WarmShader { BASE, LOD_FADE, VIEW };
         bool isWarm(sg_pipeline pipeline, int index, WarmShader table, sg_shader warmShader);
         bool isDynamicWarm(sg_pipeline pipeline);
+        bool selectDynamicPipeline(const PipelineState& state, sg_pipeline& pipeline);
         void resetWarm();
 
         // the render state endLoad built the pipelines with, so a variant can be rebuilt from base
@@ -306,6 +327,9 @@ namespace jasperengine{
         // the pipeline of a type for a draw: a variant made on first use (mirrored, no cull,
         // LOD fade), or the type's own; waits (false, drawWaiting) while it is being made
         enum class Selection { READY, WAIT, FAIL };
+        // a draw into an offscreen colour target found no pipeline for it while the object has the
+        // window's (watchWindowOnlyDraws): counted, the first ones named
+        void noteWindowOnlyDraw(PipelineType pipType) const;
         Selection selectPipeline(PipelineType pipType, bool disableFaceCulling, bool mirrored, ShaderRender* lodFadeShader, ShaderRender* viewShader,
                                  sg_pipeline& selected);
         // types whose pipeline already culls nothing (its no-cull variant is itself), by bit index
@@ -367,9 +391,46 @@ namespace jasperengine{
         void resetPipelines();
 
     public:
+        // What is being loaded, named by the unfed vertex input warning only (the shader and the
+        // inputs it names itself): a load path ("mesh", "mesh depth", "outline", ...) and what
+        // describe(*this) says of the object (an entity's name, its scene's). Set for the loads
+        // of a scope (ObjectRender::LoadOwnerScope); describe runs only when a load warns.
+        struct LoadOwner {
+            const char* path = "";
+            std::string (*describe)(const LoadOwner& owner) = nullptr;
+            const void* object = nullptr;
+            uint32_t id = 0;
+        };
+        // makes owner the current thread's load owner (null: none), returns the one before
+        static const LoadOwner* swapLoadOwner(const LoadOwner* owner);
+        // the shader's vertex inputs at the locations of the mask by name, numbered runs joined
+        // ("i_matrix_col1..4, i_color, i_textureRect"); a location the reflection does not name
+        // as "location N"
+        static std::string describeVertexInputs(const ShaderData& shaderData, uint32_t locations);
+    private:
+        static const LoadOwner*& currentLoadOwner();
+        static bool floatTargets;
+        // the pipeline a draw of the open pass applies in place of `pipeline`; false when it
+        // could not be made (nothing is drawn)
+        static bool toFloatTarget(sg_pipeline& pipeline);
+    public:
+
         // the colour draws until it is turned off take the Overdraw variant (the editor's Scene
         // view Draw Mode; ignored outside the editor)
         static void setOverdraw(bool overdraw);
+        // The Recorder's linear capture (RenderSystem::setFloatSceneCapture; ignored where the Draw
+        // Modes are not drawn): while on, a draw into an RGBA16F target with a pipeline made for the
+        // RGBA8 ones takes a copy of that pipeline for the float target, made on its first draw.
+        // Turning it off lets the copies go
+        static void setFloatTargets(bool on);
+        static bool hasFloatTargets(){ return floatTargets; }
+        // the pass that begins (SokolCamera, only while hasFloatTargets), and its end
+        static void beginFloatPass(const sg_pass& pass);
+        static void endFloatPass();
+        // the copies alive, and whether one could not be made since the capture began: its draws
+        // are missing
+        static size_t getFloatVariantCount();
+        static bool hasFloatVariantFailed();
         // pipelines made by every object and not destroyed yet (diagnostics)
         static int getLivePipelineCount();
         // the shared pipeline variants alive (SokolPipelineCache::variantCount)
@@ -415,9 +476,23 @@ namespace jasperengine{
         void setImmediatePipelines(bool immediate);
         bool isReady() const;
         uint32_t getPipelineId(PipelineType pipType) const;
-        bool prewarmWith(ShaderRender* shader);
+        // the pipeline of the type by its description's content, its shader by identity: equal
+        // for equal pipelines, and the same in every run (getPipelineId's handle is given as
+        // programs finish compiling); 0 when it has none
+        uint32_t getPipelineSortKey(PipelineType pipType) const;
+        bool prewarmWith(ShaderRender* shader, ShaderData* current, const SokolObject* predicted);
+    private:
+        sg_bindings bindingsFor(ShaderData& target, ShaderData* current, const SokolObject* predicted) const;
+    public:
         bool isDrawWaiting() const;
+        bool isViewDrawn() const;
         static uint32_t getWaitingDrawCount();
+        void tagSubmission();
+        static uint32_t getTaggedSubmissionCount();
+        // ObjectRender::watchWindowOnlyDraws
+        static void watchWindowOnlyDraws(bool watch);
+        static uint32_t getWindowOnlyDrawCount();
+        static const std::string& describeWindowOnlyDraws();
         bool endLoad(uint32_t pipelines, const RenderState& state, int msaaSamples = 1);
         // records shader, vertex layout and index type for beginDraw(PipelineState); creates no pipeline
         bool endLoadDynamic(PrimitiveType primitiveType, IndexType indexType);
@@ -445,6 +520,7 @@ namespace jasperengine{
         // the cached pipeline of that state (SokolPipelineCache), applied unless it is the one
         // applied last in this pass
         bool beginDraw(const PipelineState& state);
+        bool isStateReady(const PipelineState& state);
         void applyUniformBlock(int slot, unsigned int count, void* data);
 
         // (spec S55) The per-instance attributes of a batch variant (BatchLayout's vectors, at the

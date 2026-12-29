@@ -9,6 +9,7 @@
 #include "imgui.h"
 #include "util/EntityPayload.h"
 #include "window/HierarchyKeys.h"
+#include "project/PrefabRecords.h"
 #include <list>
 #include <string>
 #include <vector>
@@ -42,6 +43,7 @@ namespace jasperengine::editor{
         bool isLocked = false;
         bool isPlayCreated = false;         // Made by the running scene, gone again on Stop
         bool canEditModelHierarchy = false;
+        bool isModelNode = false;           // A node of a loaded model's file: Delete leaves it out of the model (#1061)
         std::string hierarchyReason;        // Why a model node or part stays put, shown in its tooltip
         bool separator = false;
         bool hasTransform = false;
@@ -148,6 +150,20 @@ namespace jasperengine::editor{
         // Selection made outside this panel: expand its ancestors and scroll to its row
         EntitySelectionEntry revealRequest;
         std::unordered_set<const TreeNode*> revealOpenNodes;
+        // The rows a search opened that were closed (their ImGui ids): closed again once it is
+        // cleared, each as it is next drawn (a row under a closed one waits until it shows)
+        std::unordered_set<ImGuiID> searchOpenedRows;
+        bool searchActive = false;            // the search field held text last frame
+        bool searchRevealPending = false;     // the search changed: its first match goes in view
+        size_t searchMatches = 0;
+        const TreeNode* findSearchMatch(const TreeNode& node, bool selectedOnly) const;
+        void revealSelection();
+        // the room a row's name leaves at its right for its icons and button
+        float rowTrailingWidth(const TreeNode& node, bool showsScript, bool showsInstances) const;
+        // as much of a name as sideways scrolling brings in view
+        static constexpr float READABLE_NAME_EMS = 10.0f;
+        // Scrolls sideways so the last row drawn, its label at `labelX`, can be read
+        void scrollRowIntoViewX(float labelX, float labelWidth, float trailing) const;
         const TreeNode* revealTargetNode = nullptr;
 
         std::vector<Entity> getTopLevelSelectedEntities(Entity draggedEntity);
@@ -267,7 +283,8 @@ namespace jasperengine::editor{
         void drawPrefabRowOverlay(const TreeNode& node, const ImVec2& rowMin, const ImVec2& rowMax);
         // S29 (HierarchyVcs.cpp): the version control state of a row, the toolbar's Show VCS
         // Changes toggle and the scene row's Version Control menu
-        void drawVcsRowOverlay(const TreeNode& node, const ImVec2& rowMin, const ImVec2& rowMax);
+        // labelEnd: where the name drawn ends (screen x)
+        void drawVcsRowOverlay(const TreeNode& node, const ImVec2& rowMin, const ImVec2& rowMax, float labelEnd);
         void showVcsToolbarToggle();
         void showVcsMenu(const SceneProject* sceneProject);
         bool showsVcsChanges() const;

@@ -3,14 +3,27 @@
 
 #include "PhysicsSystem.h"
 #include "physics/PhysicsQueryDebug.h"
+#include "physics/PhysicsVolumes.h"
+#include "physics/PhysicsSurfaces.h"
+#include "component/EffectorComponents.h"
+#include "component/LaunchPadComponent.h"
 #include "terrain/TerrainEditModule.h"
 #if JASPERENGINE_TERRAIN_EDIT
 #include "physics/JoltTerrainRefresh.h"
 #endif
 #include "component/Joint3DComponent.h"
 #include "component/Transform.h"
+#ifdef JASPERENGINE_PHYSICS_3D
+#include "component/RigidbodyComponent.h"
+#endif
+#ifdef JASPERENGINE_PHYSICS_2D
+#include "component/Rigidbody2DComponent.h"
+#endif
 #include "Scene.h"
 #include "physics/JoltShapeBuilder.h"
+#if defined(JASPERENGINE_PHYSICS_3D) && !defined(JE_JOLT_OWN_POOL)
+#include "util/JoltJobAdapter.h"
+#endif
 #include "subsystem/MeshSystem.h"
 #include "subsystem/RenderSystem.h"
 #include "subsystem/WaterSystem.h"
@@ -26,6 +39,11 @@
 #include "subsystem/CharacterController2DSystem.h"
 #include "object/physics/Joint2D.h"
 #include "physics/PolygonDecomposition2D.h"
+#include "component/Rigidbody2DComponent.h"
+#include "component/TilemapCollider2DComponent.h"
+#include "jobs/JobSystem.h"
+#include "subsystem/TilemapSystem.h"
+#include "tilemap/TileCells.h"
 #include "pool/PhysicsMaterialPool.h"
 #include "script/ScriptMessages.h"
 #include "lua.hpp"
@@ -89,6 +107,22 @@ namespace {
         }
     }
 
+    // The world pose of a Transform that it or an ancestor was moved to since the last transform
+    // pass (a script's onFixedUpdate, a coroutine after the update, a parent's move), parents
+    // first; true when one was. needUpdate stays set: the pass still does its whole work for them.
+    bool resolveMovedWorldPose(Scene* scene, Transform& transform, Entity entity, int depth = 0){
+        bool moved = transform.needUpdate;
+        if (transform.parent != NULL_ENTITY && depth < 64){
+            if (Transform* parent = scene->findComponent<Transform>(transform.parent)){
+                moved = resolveMovedWorldPose(scene, *parent, transform.parent, depth + 1) || moved;
+            }
+        }
+        if (moved){
+            scene->getSystem<RenderSystem>()->updateTransform(transform, entity);
+        }
+        return moved;
+    }
+
     // still the pose physics and the Transform last agreed on: not moved by a script, an
     // animation or the editor since
     template<typename T>
@@ -97,10 +131,44 @@ namespace {
     }
 
     template<typename T>
-    void setSynced(T& body, const Vector3& position, const Quaternion& rotation){
+    void setSynced(T& body, const Transform& transform, const Vector3& position, const Quaternion& rotation){
         body.hasSyncedPose = true;
         body.syncedPosition = position;
         body.syncedRotation = rotation;
+        body.syncedLocalPosition = transform.position;
+        body.syncedLocalRotation = transform.rotation;
+    }
+
+    // Still where physics left it for the interpolation: neither it nor a GameObject above it
+    // without a body of its own moved since, including by a write after the transform pass
+    // (a coroutine, a timer: its world values are not computed yet). A walk up the parents' flags.
+    template<typename T>
+    bool isSyncedForDrawing(Scene* scene, const Transform& transform, const T& body){
+        if (!isSynced(transform, body) || transform.position != body.syncedLocalPosition || transform.rotation != body.syncedLocalRotation){
+            return false;
+        }
+        Entity parent = transform.parent;
+        for (int depth = 0; parent != NULL_ENTITY && depth < 64; depth++){
+            const Transform* ancestor = scene->findComponent<Transform>(parent);
+            if (!ancestor){
+                break;
+            }
+            // a body's Transform is written by physics in the step (and checked on its own)
+            if (ancestor->needUpdate){
+                bool hasBody = false;
+#ifdef JASPERENGINE_PHYSICS_3D
+                hasBody = hasBody || scene->findComponent<RigidbodyComponent>(parent);
+#endif
+#ifdef JASPERENGINE_PHYSICS_2D
+                hasBody = hasBody || scene->findComponent<Rigidbody2DComponent>(parent);
+#endif
+                if (!hasBody){
+                    return false;
+                }
+            }
+            parent = ancestor->parent;
+        }
+        return true;
     }
 
     // A kinematic body moved by its Transform further than its own size in a frame, or turned
@@ -293,8 +361,17 @@ PhysicsSystem::PhysicsSystem(Scene* scene): SubSystem(scene){
 	declareHookType(scene->getComponentId<RagdollComponent>());
 #endif
 
+	// their removal changes what the bodies' contacts are recorded for
+	declareHookType(scene->getComponentId<LaunchPadComponent>());
+	declareHookType(scene->getComponentId<LaunchPad2DComponent>());
+	declareHookType(scene->getComponentId<AreaEffectorComponent>());
+	declareHookType(scene->getComponentId<AreaEffector2DComponent>());
+	declareHookType(scene->getComponentId<SurfaceEffectorComponent>());
+	declareHookType(scene->getComponentId<SurfaceEffector2DComponent>());
+
 	this->scene = scene;
 	water = std::make_unique<WaterSystem>(scene, this);
+	volumes = std::make_unique<PhysicsVolumes>(scene, this);
 
     // the contact callbacks follow the scripts that define them
     ScriptMessages::addReceiversChangedListener(&PhysicsSystem::onScriptReceiversChanged);
@@ -911,7 +988,7 @@ void PhysicsSystem::updateTransformFromRigidbody2D(Entity entity, Rigidbody2DCom
 
     // the parts a following body is on its way to stay as the Transform has them
     setTransformWorldPose(scene, *transform, position, rotation, body.followingPosition, body.followingRotation);
-    setSynced(body, position, rotation);
+    setSynced(body, *transform, position, rotation);
 }
 #endif
 
@@ -974,7 +1051,7 @@ void PhysicsSystem::updateTransformFromRigidbody(Entity entity, RigidbodyCompone
 
     // the parts a following body is on its way to stay as the Transform has them
     setTransformWorldPose(scene, *transform, position, rotation, body.followingPosition, body.followingRotation);
-    setSynced(body, position, rotation);
+    setSynced(body, *transform, position, rotation);
 }
 #endif
 
@@ -987,8 +1064,12 @@ void PhysicsSystem::stopFollowing2D(Rigidbody2DComponent& body, bool position, b
     }
 
     if (b2Body_IsValid(body.body)){
-        if (position && b2Body_GetLinearVelocity(body.body) == body.followedLinearVelocity){
+        const b2Vec2 linearVelocity = b2Body_GetLinearVelocity(body.body);
+        if (position && linearVelocity == body.followedLinearVelocity){
             b2Body_SetLinearVelocity(body.body, b2Vec2_zero);
+        }else if (rotation && !body.followingPosition && linearVelocity == body.followedLinearVelocity){
+            // the centre of mass stops going round the origin with the turn
+            b2Body_SetLinearVelocity(body.body, linearVelocity - body.followedTurnVelocity);
         }
         if (rotation && b2Body_GetAngularVelocity(body.body) == body.followedAngularVelocity){
             b2Body_SetAngularVelocity(body.body, 0.0f);
@@ -1009,6 +1090,10 @@ void PhysicsSystem::updateRigidbody2DPosition(Signature signature, Entity entity
 
             if (body.newBody){
                 resolveWorldPose(scene, entity);
+            }else if (body.type == BodyType::KINEMATIC){
+                // a kinematic body follows its Transform (Unity): a move made after the transform
+                // pass is its target in this step too, not undone by the write-back after it
+                resolveMovedWorldPose(scene, transform, entity);
             }
 
             b2Transform bTransform = b2Body_GetTransform(body.body);
@@ -1051,17 +1136,35 @@ void PhysicsSystem::updateRigidbody2DPosition(Signature signature, Entity entity
                 // a body without colliders (a joint anchor) has no size to go through
                 const b2AABB bounds = b2Body_ComputeAABB(body.body);
                 const float size = std::max(bounds.upperBound.x - bounds.lowerBound.x, bounds.upperBound.y - bounds.lowerBound.y);
-                followPosition = positionMoved && (size <= 0.0f || b2Length(bNewPosition - bTransform.p) / steps <= size);
-                followRotation = rotationMoved && std::fabs(b2UnwindAngle(bNewAngle - bAngle)) / steps <= maxFollowedTurn;
+                // nor faster than Box2D lets a body go in a step: it would fall behind its Transform
+                // and keep the capped velocity, which no longer reads as the one it was given
+                const float stepDistance = b2Length(bNewPosition - bTransform.p) / steps;
+                const float stepTurn = std::fabs(b2UnwindAngle(bNewAngle - bAngle)) / steps;
+                const float maxTurn = body.allowFastRotation ? maxFollowedTurn : std::min(maxFollowedTurn, b2World_GetMaximumRotation(world2D));
+                followPosition = positionMoved && (size <= 0.0f || stepDistance <= size) && stepDistance <= b2World_GetMaximumLinearSpeed(world2D) * stepTime;
+                followRotation = rotationMoved && stepTurn <= maxTurn;
             }
 
             // the parts no longer followed stop
             stopFollowing2D(body, !followPosition, !followRotation);
 
             const float duration = stepTime * steps;
-            if (followPosition){
-                b2Body_SetLinearVelocity(body.body, (bNewPosition - bTransform.p) * (1.0f / duration));
+            if (followPosition || followRotation){
+                // Box2D's linear velocity is its centre of mass's. The body turns about its origin (the
+                // Transform's pivot), so a centre of mass off the origin goes round with a followed
+                // turn: the velocity takes it to where the turned origin puts it. A position not
+                // followed goes on with the body's own velocity (less what a followed turn gave it).
+                const b2Vec2 linearVelocity = b2Body_GetLinearVelocity(body.body);
+                b2Vec2 ownVelocity = linearVelocity;
+                if (!followPosition && body.followingRotation && linearVelocity == body.followedLinearVelocity){
+                    ownVelocity = linearVelocity - body.followedTurnVelocity;
+                }
+                const b2Vec2 origin = followPosition ? bNewPosition : bTransform.p + ownVelocity * duration;
+                const b2Rot rotation = followRotation ? b2MakeRot(bNewAngle) : bTransform.q;
+                const b2Vec2 center = origin + b2RotateVector(rotation, b2Body_GetLocalCenterOfMass(body.body));
+                b2Body_SetLinearVelocity(body.body, (center - b2Body_GetWorldCenterOfMass(body.body)) * (1.0f / duration));
                 body.followedLinearVelocity = b2Body_GetLinearVelocity(body.body);
+                body.followedTurnVelocity = followPosition ? b2Vec2_zero : body.followedLinearVelocity - ownVelocity;
             }
             if (followRotation){
                 b2Body_SetAngularVelocity(body.body, b2UnwindAngle(bNewAngle - bAngle) / duration);
@@ -1083,7 +1186,7 @@ void PhysicsSystem::updateRigidbody2DPosition(Signature signature, Entity entity
             }
             body.followingPosition = followPosition;
             body.followingRotation = followRotation;
-            setSynced(body, transform.worldPosition, transform.worldRotation);
+            setSynced(body, transform, transform.worldPosition, transform.worldRotation);
 
             // drawn from here towards where the step ends
             body.previousTransform = b2Body_GetTransform(body.body);
@@ -1130,8 +1233,14 @@ void PhysicsSystem::stopFollowing3D(RigidbodyComponent& body, bool position, boo
         JPH::Vec3 angularVelocity;
         body_interface.GetLinearAndAngularVelocity(body.body, linearVelocity, angularVelocity);
         bool stopped = false;
-        if (position && Vector3(linearVelocity.GetX(), linearVelocity.GetY(), linearVelocity.GetZ()) == body.followedLinearVelocity){
+        const bool followedLinear = Vector3(linearVelocity.GetX(), linearVelocity.GetY(), linearVelocity.GetZ()) == body.followedLinearVelocity;
+        if (position && followedLinear){
             linearVelocity = JPH::Vec3::sZero();
+            stopped = true;
+        }else if (rotation && !body.followingPosition && followedLinear){
+            // the centre of mass stops going round the origin with the turn
+            const Vector3& turn = body.followedTurnVelocity;
+            linearVelocity -= JPH::Vec3(turn.x, turn.y, turn.z);
             stopped = true;
         }
         if (rotation && Vector3(angularVelocity.GetX(), angularVelocity.GetY(), angularVelocity.GetZ()) == body.followedAngularVelocity){
@@ -1156,6 +1265,10 @@ void PhysicsSystem::updateRigidbodyPosition(Signature signature, Entity entity, 
         if (!body.body.IsInvalid()){
             if (body.newBody){
                 resolveWorldPose(scene, entity);
+            }else if (body.type == BodyType::KINEMATIC){
+                // a kinematic body follows its Transform (Unity): a move made after the transform
+                // pass is its target in this step too, not undone by the write-back after it
+                resolveMovedWorldPose(scene, transform, entity);
             }
 
             JPH::BodyInterface &body_interface = world3D.GetBodyInterfaceNoLock();
@@ -1213,22 +1326,29 @@ void PhysicsSystem::updateRigidbodyPosition(Signature signature, Entity entity, 
                 JPH::Vec3 angularVelocity;
                 body_interface.GetLinearAndAngularVelocity(body.body, linearVelocity, angularVelocity);
 
+                // A position not followed goes on with the body's own velocity: what it has, less what a
+                // followed turn gave it. The body turns about its origin (the Transform's pivot), so its
+                // centre of mass, off the origin, goes round with the turn: MoveKinematic gives the
+                // linear velocity that carries it, which stays.
+                JPH::Vec3 ownVelocity = linearVelocity;
+                if (!followPosition && body.followingRotation &&
+                        Vector3(linearVelocity.GetX(), linearVelocity.GetY(), linearVelocity.GetZ()) == body.followedLinearVelocity){
+                    ownVelocity -= JPH::Vec3(body.followedTurnVelocity.x, body.followedTurnVelocity.y, body.followedTurnVelocity.z);
+                }
+
                 float fraction = 1.0f / steps;
-                JPH::Vec3 stepPosition = followPosition ? jPosition + (jNewPosition - jPosition) * fraction : jPosition;
+                JPH::Vec3 stepPosition = followPosition ? jPosition + (jNewPosition - jPosition) * fraction : jPosition + ownVelocity * stepTime;
                 JPH::Quat stepRotation = followRotation ? jQuat.SLERP(jNewQuat, fraction).Normalized() : jQuat;
                 body_interface.MoveKinematic(body.body, stepPosition, stepRotation, stepTime);
 
-                if (!followPosition){
-                    body_interface.SetLinearVelocity(body.body, linearVelocity);
-                }
                 if (!followRotation){
                     body_interface.SetAngularVelocity(body.body, angularVelocity);
                 }
 
                 body_interface.GetLinearAndAngularVelocity(body.body, linearVelocity, angularVelocity);
-                if (followPosition){
-                    body.followedLinearVelocity = Vector3(linearVelocity.GetX(), linearVelocity.GetY(), linearVelocity.GetZ());
-                }
+                body.followedLinearVelocity = Vector3(linearVelocity.GetX(), linearVelocity.GetY(), linearVelocity.GetZ());
+                const JPH::Vec3 turnVelocity = followPosition ? JPH::Vec3::sZero() : linearVelocity - ownVelocity;
+                body.followedTurnVelocity = Vector3(turnVelocity.GetX(), turnVelocity.GetY(), turnVelocity.GetZ());
                 if (followRotation){
                     body.followedAngularVelocity = Vector3(angularVelocity.GetX(), angularVelocity.GetY(), angularVelocity.GetZ());
                 }
@@ -1244,7 +1364,7 @@ void PhysicsSystem::updateRigidbodyPosition(Signature signature, Entity entity, 
 
             body.followingPosition = followPosition;
             body.followingRotation = followRotation;
-            setSynced(body, transform.worldPosition, transform.worldRotation);
+            setSynced(body, transform, transform.worldPosition, transform.worldRotation);
 
             // drawn from here towards where the step ends
             body_interface.GetPositionAndRotation(body.body, jPosition, jQuat);
@@ -1534,8 +1654,8 @@ void PhysicsSystem::createCollider2DShapesOf(Entity entity, Rigidbody2DComponent
     shapeDef.enableHitEvents = shapeData.enableHitEvents;
     shapeDef.enablePreSolveEvents = shapeData.preSolveEvents;
     // authored, or a script of the body listens (physics-contacts D16)
-    shapeDef.enableContactEvents = shapeData.contactEvents || (body.listenerMask & PhysicsCallbacks::COLLISION_2D) != 0;
-    shapeDef.enableSensorEvents = shapeData.sensorEvents || shapeData.sensor || (body.listenerMask & PhysicsCallbacks::TRIGGER_2D) != 0;
+    shapeDef.enableContactEvents = shapeData.contactEvents || (body.listenerMask & (PhysicsCallbacks::COLLISION_2D | PhysicsCallbacks::VOLUME_2D)) != 0;
+    shapeDef.enableSensorEvents = shapeData.sensorEvents || shapeData.sensor || (body.listenerMask & (PhysicsCallbacks::TRIGGER_2D | PhysicsCallbacks::VOLUME_2D)) != 0;
     shapeDef.filter = Box2DLayers::makeFilter(layer, shapeData.categoryBits, shapeData.maskBits, shapeData.groupIndex);
     // the body's mass is computed once its dirty colliders are all made
     shapeDef.updateBodyMass = false;
@@ -2022,6 +2142,23 @@ bool PhysicsSystem::createCollider3DForIndex(Entity bodyEntity, RigidbodyCompone
         shapeData.surface = new JoltSurfaceMaterial();
     }
     shapeData.surface->colliderIndex = (uint32_t)index;
+    // and its parts' with materials of their own, on their triangles or squares
+    // (docs/specs/physics-gameplay-volumes.md R19-R22)
+    const size_t parts = PhysicsSurfaces::partCount(scene, entity, shapeData);
+    shapeData.partSurfaces.resize(parts);
+    for (size_t part = 0; part < parts; part++){
+        const std::string path = PhysicsSurfaces::partPath(scene, entity, shapeData, (int)part);
+        if (path.empty()){
+            shapeData.partSurfaces[part] = nullptr;
+            continue;
+        }
+        if (!shapeData.partSurfaces[part]){
+            shapeData.partSurfaces[part] = new JoltSurfaceMaterial();
+        }
+        shapeData.partSurfaces[part]->setPart((int)part);
+        shapeData.partSurfaces[part]->partPath = path;
+        shapeData.partSurfaces[part]->colliderIndex = (uint32_t)index;
+    }
 
     std::string error;
     shapeData.shape = JoltShapeBuilder::buildColliderShape(scene, entity, shapeData, &error, shapeData.surface.GetPtr());
@@ -2095,17 +2232,7 @@ namespace {
 
     // the material a collider uses: its own (a script's, else its asset), else the body's
     std::shared_ptr<PhysicsMaterialRuntime> colliderMaterial3D(const RigidbodyComponent& body, const Collider3D& collider){
-        std::shared_ptr<PhysicsMaterialRuntime> material = collider.materialInstance;
-        if (!material && !collider.material.empty()){
-            material = PhysicsMaterialPool::getOrLoad(collider.material);
-        }
-        if (!material){
-            material = body.materialInstance;
-        }
-        if (!material && !body.material.empty()){
-            material = PhysicsMaterialPool::getOrLoad(body.material);
-        }
-        return material;
+        return PhysicsSurfaces::colliderMaterial3D(body, collider);
     }
 
     bool anyTrigger3D(const RigidbodyComponent& body){
@@ -2194,7 +2321,8 @@ void PhysicsSystem::resolveColliderSurfaces3D(const RigidbodyComponent& body){
         JoltSurfaceMaterial& surface = *collider.surface;
         surface.colliderIndex = (uint32_t)i;
         surface.isTrigger = collider.isTrigger;
-        if (std::shared_ptr<PhysicsMaterialRuntime> material = colliderMaterial3D(body, collider)){
+        surface.resolved = colliderMaterial3D(body, collider);
+        if (std::shared_ptr<PhysicsMaterialRuntime> material = surface.resolved){
             surface.friction = material->getFriction();
             surface.restitution = material->getBounciness();
             surface.frictionCombine = material->getFrictionCombine();
@@ -2208,12 +2336,39 @@ void PhysicsSystem::resolveColliderSurfaces3D(const RigidbodyComponent& body){
             surface.frictionCombine = PhysicsMaterialCombine::NONE;
             surface.bounceCombine = PhysicsMaterialCombine::NONE;
         }
+        // a part with a material of its own: that material's surface, the collider's otherwise
+        for (const JPH::Ref<JoltSurfaceMaterial>& part : collider.partSurfaces){
+            if (!part){
+                continue;
+            }
+            part->colliderIndex = surface.colliderIndex;
+            part->isTrigger = surface.isTrigger;
+            part->friction = surface.friction;
+            part->restitution = surface.restitution;
+            part->frictionCombine = surface.frictionCombine;
+            part->bounceCombine = surface.bounceCombine;
+            part->resolved = surface.resolved;
+            if (std::shared_ptr<PhysicsMaterialRuntime> material = PhysicsMaterialPool::getOrLoad(part->partPath)){
+                part->resolved = material;
+                part->friction = material->getFriction();
+                part->restitution = material->getBounciness();
+                part->frictionCombine = material->getFrictionCombine() == PhysicsMaterialCombine::NONE ? PhysicsMaterialCombine::AVERAGE : material->getFrictionCombine();
+                part->bounceCombine = material->getBounceCombine() == PhysicsMaterialCombine::NONE ? PhysicsMaterialCombine::AVERAGE : material->getBounceCombine();
+            }
+        }
     }
 }
 
 // Jolt merges the manifolds of a body pair into one when it can; a body whose colliders differ
 // (a trigger, another surface) needs each collider's own contacts (physics-contacts 6.1.4)
 bool PhysicsSystem::usesManifoldReduction3D(const RigidbodyComponent& body) const{
+    // parts with materials of their own (docs/specs/physics-gameplay-volumes.md R24): a merged
+    // manifold would report one triangle's material for another's
+    if (JoltSurfaceMaterial::anyParts()) for (size_t i = 0; i < AttachedColliders::colliderCount(body); i++){
+        if (!AttachedColliders::colliderAt(body, i).partSurfaces.empty()){
+            return false;
+        }
+    }
     if (AttachedColliders::colliderCount(body) <= 1){
         return true;
     }
@@ -2612,15 +2767,17 @@ bool PhysicsSystem::reshapeRigidbody3D(Entity entity, RigidbodyComponent& body){
             JPH::Body& jbody = lock.GetBody();
             JPH::MotionProperties* motion = jbody.GetMotionPropertiesUnchecked();
             if (motion){
+                // the component's DOFs: an editor edit of the constraints sets them there only
+                const JPH::EAllowedDOFs allowedDOFs = body.allowedDOFs != 0 ? static_cast<JPH::EAllowedDOFs>(body.allowedDOFs) : motion->GetAllowedDOFs();
                 if (body.overrideMassProperties){
                     JPH::MassProperties box;
                     box.SetMassAndInertiaOfSolidBox(toJolt(body.solidBoxSize), body.solidBoxDensity);
-                    motion->SetMassProperties(motion->GetAllowedDOFs(), box);
+                    motion->SetMassProperties(allowedDOFs, box);
                 }else if (overrideMass){
-                    motion->SetMassProperties(motion->GetAllowedDOFs(), mass);
+                    motion->SetMassProperties(allowedDOFs, mass);
                 }else if (!shape->MustBeStatic()){
                     // Jolt's own again (SetShape skips it for the same shape: back to automatic)
-                    motion->SetMassProperties(motion->GetAllowedDOFs(), shape->GetMassProperties());
+                    motion->SetMassProperties(allowedDOFs, shape->GetMassProperties());
                 }
             }
             jbody.SetUseManifoldReduction(usesManifoldReduction3D(body));
@@ -3123,6 +3280,29 @@ void PhysicsSystem::removeRigidbody(Entity entity){
 #ifdef JASPERENGINE_PHYSICS_2D
 b2WorldId PhysicsSystem::getWorld2D() const{
      return world2D;
+}
+
+void PhysicsSystem::prepareQueries2D(){
+    const uint64_t revision = TileCells::latestRevision();
+    // a step holds the world; a job (particle world collision) only reads it
+    if (revision == queriedCellsRevision || steppingWorld2D || !jobs::isMainThread() || jobs::isExecutingJob() || !b2World_IsValid(world2D)){
+        return;
+    }
+    queriedCellsRevision = revision;
+    const std::shared_ptr<TilemapSystem> tilemaps = scene->findSystem<TilemapSystem>();
+    auto colliders = scene->getComponentArray<TilemapCollider2DComponent>();
+    if (!tilemaps || colliders->size() == 0){
+        return;
+    }
+    tilemaps->updateColliders();
+    // the bodies take what changed now; the step's own sync then finds nothing left to do
+    for (size_t i = 0; i < colliders->size(); i++){
+        const Entity entity = colliders->getEntity(i);
+        Rigidbody2DComponent* body = scene->findComponent<Rigidbody2DComponent>(entity);
+        if (body && body->needUpdateColliders && !body->needReloadBody && b2Body_IsValid(body->body)){
+            loadRigidbody2D(entity);
+        }
+    }
 }
 #endif
 
@@ -4558,6 +4738,8 @@ void PhysicsSystem::restartWorlds(bool keepContactPairs){
         vehicles3D = std::make_unique<VehicleSystem>(scene, this);
     }
 #endif
+    // the pads' launch times and what acted on what belong to the worlds that went
+    volumes->clear();
 }
 
 bool PhysicsSystem::rebuildWorlds(bool keepVelocities){
@@ -4750,6 +4932,8 @@ void PhysicsSystem::fixedUpdate(double dt){
             }
             // where the platforms the 2D controllers stand on are before the step
             characters2D->preStep();
+            // the Launch Pads and effectors act on what touched them in the last step
+            volumes->preStep2D(fixedStep);
             steppingWorld2D = true;
             {
                 // what the PreSolve and filter callbacks destroy goes after the step
@@ -4844,11 +5028,25 @@ void PhysicsSystem::fixedUpdate(double dt){
             JPH::BodyInterface& bodyInterface = getBodyInterface3D();
             if (bodyInterface.IsAdded(body.body) != simulate){
                 if (simulate){
-                    bodyInterface.AddBody(body.body, body.type == BodyType::STATIC ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+                    // back at rest, as Jolt left it when it went (#432): what any path gave it while
+                    // out of the world was never simulated
+                    {
+                        JPH::BodyLockWrite lock(getBodyLockInterface3D(), body.body);
+                        if (lock.Succeeded() && !lock.GetBody().IsStatic()){
+                            JPH::Body& joltBody = lock.GetBody();
+                            joltBody.SetLinearVelocity(JPH::Vec3::sZero());
+                            joltBody.SetAngularVelocity(JPH::Vec3::sZero());
+                            if (joltBody.IsDynamic()){
+                                joltBody.ResetForce();
+                                joltBody.ResetTorque();
+                            }
+                        }
+                    }
+                    (body.type == BodyType::STATIC ? joiningStatic3D : joiningMoving3D).push_back(body.body);
                 }else{
                     // what rests on it falls (Unity): Jolt leaves a sleeping body on a floor it removes asleep
                     wakeAround3D(body.body);
-                    bodyInterface.RemoveBody(body.body);
+                    leaving3D.push_back(body.body);
                 }
             }
 
@@ -4857,6 +5055,21 @@ void PhysicsSystem::fixedUpdate(double dt){
 
                 body.newBody = false;
             }
+        }
+    }
+    // in batches: one broad phase insert for a whole level section, not one per body
+    if (!leaving3D.empty()){
+        getBodyInterface3D().RemoveBodies(leaving3D.data(), static_cast<int>(leaving3D.size()));
+        leaving3D.clear();
+    }
+    for (std::vector<JPH::BodyID>* joining : {&joiningStatic3D, &joiningMoving3D}){
+        if (!joining->empty()){
+            JPH::BodyInterface& bodyInterface = getBodyInterface3D();
+            const int count = static_cast<int>(joining->size());
+            const JPH::BodyInterface::AddState state = bodyInterface.AddBodiesPrepare(joining->data(), count);
+            bodyInterface.AddBodiesFinalize(joining->data(), count, state,
+                                            joining == &joiningStatic3D ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+            joining->clear();
         }
     }
     composeAttached3D();
@@ -4915,6 +5128,8 @@ void PhysicsSystem::fixedUpdate(double dt){
 		Water::applyBuoyancy(scene, fixedStep);
 		// and the ones a Buoyancy floats in Water Volumes, by its columns (WaterSystem)
 		water->applyBuoyancy(fixedStep);
+		// the Launch Pads and effectors act on what touched them in the last step
+		volumes->preStep3D(fixedStep);
 
 		JPH::EPhysicsUpdateError errors = JPH::EPhysicsUpdateError::None;
 		{
@@ -4975,6 +5190,9 @@ void PhysicsSystem::fixedUpdate(double dt){
     characters3D->postStep(fixedStep);
     vehicles3D->postStep(fixedStep);
 #endif
+
+    // the Launch Pads' onLaunched of this step, after its contact callbacks
+    volumes->dispatchEvents();
 }
 
 void PhysicsSystem::interpolate(double alpha){
@@ -5078,7 +5296,7 @@ void PhysicsSystem::writeBackBodies2D(float alpha, bool interpolating){
             Entity entity = bodies2d->getEntity(i);
             Transform* transform = scene->findComponent<Transform>(entity);
             if (body.type != BodyType::STATIC && b2Body_IsValid(body.body) && b2Body_IsEnabled(body.body) &&
-                    transform && isSynced(*transform, body) && interpolationOf(body.interpolation) != RigidbodyInterpolation::NONE){
+                    transform && isSyncedForDrawing(scene, *transform, body) && interpolationOf(body.interpolation) != RigidbodyInterpolation::NONE){
                 entities.push_back(entity);
             }
         }
@@ -5129,7 +5347,7 @@ void PhysicsSystem::writeBackBodies3D(float alpha, bool interpolating){
         Entity entity = bodies3d->getEntity(i);
         if (interpolating){
             Transform* transform = scene->findComponent<Transform>(entity);
-            if (body.type == BodyType::STATIC || !transform || !isSynced(*transform, body) ||
+            if (body.type == BodyType::STATIC || !transform || !isSyncedForDrawing(scene, *transform, body) ||
                     interpolationOf(body.interpolation) == RigidbodyInterpolation::NONE){
                 continue;
             }
@@ -5205,7 +5423,52 @@ void PhysicsSystem::onEntityLayerChanged(Entity entity) {
 #endif
 }
 
+void PhysicsSystem::takeOutOfWorld(const Entity* entities, size_t count) {
+#ifdef JASPERENGINE_PHYSICS_2D
+    if (!steppingWorld2D){
+        for (size_t i = 0; i < count; i++){
+            const Entity entity = entities[i];
+            Rigidbody2DComponent* body = scene->findComponent<Rigidbody2DComponent>(entity);
+            if (body && b2Body_IsValid(body->body) && b2Body_IsEnabled(body->body)){
+                b2Body_Disable(body->body);
+            }
+        }
+    }
+#endif
+#ifdef JASPERENGINE_PHYSICS_3D
+    if (steppingWorld3D || !world3DReady){
+        return;
+    }
+    JPH::BodyInterface& bodyInterface = getBodyInterface3D();
+    for (size_t i = 0; i < count; i++){
+        const Entity entity = entities[i];
+        const RigidbodyComponent* body = scene->findComponent<RigidbodyComponent>(entity);
+        // a body whose batch is being added joins at its finalizeBodies (as in the step's sync)
+        if (!body || body->body.IsInvalid() || batchAdding3D.count(body->body.GetIndexAndSequenceNumber()) ||
+                !bodyInterface.IsAdded(body->body)){
+            continue;
+        }
+        // what rests on it falls (Unity), as when the step takes it out
+        wakeAround3D(body->body);
+        leaving3D.push_back(body->body);
+        if (!body->triggerBody.IsInvalid() && bodyInterface.IsAdded(body->triggerBody)){
+            leaving3D.push_back(body->triggerBody);
+        }
+    }
+    if (!leaving3D.empty()){
+        bodyInterface.RemoveBodies(leaving3D.data(), static_cast<int>(leaving3D.size()));
+        leaving3D.clear();
+    }
+#endif
+}
+
 void PhysicsSystem::onComponentRemoved(Entity entity, ComponentId componentId) {
+	if (componentId == scene->getComponentId<LaunchPadComponent>() || componentId == scene->getComponentId<LaunchPad2DComponent>() ||
+	        componentId == scene->getComponentId<AreaEffectorComponent>() || componentId == scene->getComponentId<AreaEffector2DComponent>() ||
+	        componentId == scene->getComponentId<SurfaceEffectorComponent>() || componentId == scene->getComponentId<SurfaceEffector2DComponent>()) {
+		// its body no longer needs its pairs recorded (unless another pad or effector does)
+		markListenerMasksDirty();
+	}
 #ifdef JASPERENGINE_PHYSICS_2D
 	if (componentId == scene->getComponentId<Rigidbody2DComponent>()) {
 		// the other sides get their Exit now, while this GameObject still exists (D6)
@@ -5242,9 +5505,14 @@ void PhysicsSystem::onComponentRemoved(Entity entity, ComponentId componentId) {
 
 #ifdef JASPERENGINE_PHYSICS_3D
 // a script may move a controller before the first step: its CharacterVirtual needs the world
-int PhysicsSystem::moveCharacter(Entity entity, const Vector3& motion){
+int PhysicsSystem::moveCharacter(Entity entity, const Vector3& motion, Vector3* remaining){
     ensureWorld3D();
-    return characters3D->move(entity, motion);
+    return characters3D->move(entity, motion, remaining);
+}
+
+int PhysicsSystem::moveCharacterKinematic(Entity entity, const Vector3& motion, Vector3* remaining){
+    ensureWorld3D();
+    return characters3D->moveKinematic(entity, motion, remaining);
 }
 
 bool PhysicsSystem::simpleMoveCharacter(Entity entity, const Vector3& speed){
@@ -5326,3 +5594,13 @@ void PhysicsSystem::setSimulationFrozen2D(Entity, bool){
 void PhysicsSystem::setSimulationFrozen3D(Entity, bool){
 }
 #endif
+
+bool PhysicsSystem::waitForPhysicsJobs(double timeoutSeconds){
+#if defined(JASPERENGINE_PHYSICS_3D) && !defined(JE_JOLT_OWN_POOL)
+    JPH::JobSystem* shared = JoltShapeBuilder::existingPhysicsJobSystem();
+    return !shared || static_cast<JoltJobAdapter*>(shared)->waitForQueued(timeoutSeconds);
+#else
+    (void)timeoutSeconds;
+    return true;
+#endif
+}

@@ -3,6 +3,9 @@
 
 #include "localization/StringTableDocument.h"
 #include "AssetDatabase.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../tests/asset/LinkedEntryLimit.h"
+#endif
 #include "io/AtomicFile.h"
 
 #include "Out.h"
@@ -12,6 +15,7 @@
 #include "asset/AssetTypes.h"
 #include "asset/ContentHash.h"
 #include "asset/ModelSubAssets.h"
+#include "io/watch/FileWatchService.h"
 #include "io/watch/LinkedFolders.h"
 #include "pixelart/aseprite/AsepriteImport.h"
 #include "sprite/SpriteAtlasDocument.h"
@@ -31,11 +35,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <random>
 #include <set>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 #include "recorder/RecorderSettings.h"
 #include "ecs/View.h"
 #include "profiler/GpuMemory.h"
@@ -75,6 +81,7 @@ namespace {
     }
 
     constexpr int databaseCacheVersion = 1;
+    constexpr uint64_t maxHashedVideoBytes = 64ull << 20;
 
     // A top-level key line: a key at column 0, which in block style YAML is a key of the
     // document's own map (a block scalar's lines are indented)
@@ -197,12 +204,21 @@ namespace {
         return line + "]";
     }
 
+#ifdef _MSC_VER
+    // MSVC counts 100 ns ticks since 1601. Current dates fit in unsigned nanoseconds only.
+    // Keep the cache's signed 64-bit representation, but recover the high bit before dividing.
+    using AssetCacheNanoseconds = std::chrono::duration<uint64_t, std::nano>;
+#else
+    using AssetCacheNanoseconds = std::chrono::nanoseconds;
+#endif
+
     int64_t timeValue(const fs::file_time_type& time) {
-        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+        return static_cast<int64_t>(std::chrono::duration_cast<AssetCacheNanoseconds>(time.time_since_epoch()).count());
     }
 
     fs::file_time_type timeFrom(int64_t value) {
-        return fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::nanoseconds(value)));
+        const AssetCacheNanoseconds ns(static_cast<AssetCacheNanoseconds::rep>(value));
+        return fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(ns));
     }
 
     std::string swapCase(const std::string& text) {
@@ -431,6 +447,27 @@ namespace {
         return !guid.isNull();
     }
 
+    // The GUID a text of an in-file identity holds (null: none, or not a valid one), and whether
+    // the text parses as such a file at all (a JSON object, a YAML map): an empty or a cut text does not
+    Guid heldInFileGuid(const fs::path& path, const std::string& text, bool& parses) {
+        parses = false;
+        if (isClipFile(path)) {
+            const Json root = Json::parse(text, nullptr, false);
+            parses = root.is_object();
+            std::vector<Guid> former;
+            Guid guid;
+            return parses && clipIdentity(text, guid, former) ? guid : Guid();
+        }
+        try {
+            const YAML::Node node = YAML::Load(text);
+            parses = node.IsMap();
+            if (parses && node["guid"] && node["guid"].IsScalar()) return Guid::parse(node["guid"].Scalar());
+        } catch (const std::exception&) {
+            parses = false;
+        }
+        return Guid();
+    }
+
     // `unknown` (a JSON asset's unknown top-level keys) holding `formerGuids` as the list; false
     // when it already did (the text needs no rewrite for them)
     bool setFormerGuids(std::vector<std::pair<std::string, std::string>>& unknown, const std::vector<Guid>& formerGuids) {
@@ -594,13 +631,18 @@ struct editor::AssetDatabase::LinkTable {
 };
 
 namespace {
-    constexpr size_t DEFAULT_LINKED_ENTRY_LIMIT = 500000;
-    std::atomic<size_t> linkedEntryLimit{DEFAULT_LINKED_ENTRY_LIMIT};
+    size_t linkedEntryLimit() {
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        if (editor::test::LinkedEntryLimit::active) return editor::test::LinkedEntryLimit::active;
+#endif
+        return 500000; // S68 R7
+    }
 
     bool inSkippedDirectory(const fs::path& relative) {
         for (const fs::path& part : relative) {
             if (editor::AssetTypes::isSkippedDirectory(part.string())) return true;
         }
+        if (!relative.empty() && editor::AssetTypes::isNonAssetTopLevelName(relative.begin()->string())) return true;
         return editor::ExcludedFolders::isExcludedRelative(relative.generic_string());
     }
 
@@ -615,23 +657,43 @@ namespace {
     }
 }
 
-void editor::AssetDatabase::setLinkedEntryLimitForTesting(size_t limit) {
-    linkedEntryLimit = limit ? limit : DEFAULT_LINKED_ENTRY_LIMIT;
-}
-
-namespace {
-    constexpr std::chrono::milliseconds DEFAULT_META_RESTORE_DELAY{1000};
-    std::atomic<std::chrono::milliseconds::rep> metaRestoreDelayMs{DEFAULT_META_RESTORE_DELAY.count()};
-}
-
-void editor::AssetDatabase::setMetaRestoreDelayForTesting(std::chrono::milliseconds delay) {
-    metaRestoreDelayMs = delay.count() >= 0 ? delay.count() : DEFAULT_META_RESTORE_DELAY.count();
-}
-
-bool editor::AssetDatabase::isMetaRestoreDue() const {
+size_t editor::AssetDatabase::writeMissingMetas() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    const auto now = std::chrono::steady_clock::now();
-    return std::any_of(metaRestores.begin(), metaRestores.end(), [now](const auto& pending) { return pending.second <= now; });
+    size_t written = 0;
+    for (auto it = metasMissing.begin(); it != metasMissing.end();) {
+        auto known = byPath.find(*it);
+        // as the disk is now: a file gone since, or a meta back, needs nothing
+        if (known == byPath.end() || !fileExists(known->second.path) || fileExists(AssetTypes::metaPathFor(known->second.path).generic_string())) {
+            it = metasMissing.erase(it);
+            continue;
+        }
+        Entry& entry = known->second;
+        const bool ok = writeIdentity(entry);
+        stampAfterIdentityWrite(entry, ok);
+        noteIdentityWrite(entry, ok);
+        if (!ok) {
+            // kept for the next moment that writes (a read-only folder says so in the log)
+            ++it;
+            continue;
+        }
+        written++;
+        it = metasMissing.erase(it);
+    }
+    if (written) {
+        version++;
+        requestCacheSave();
+    }
+    return written;
+}
+
+std::vector<std::string> editor::AssetDatabase::missingMetas() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    std::vector<std::string> paths;
+    for (const std::string& k : metasMissing) {
+        auto known = byPath.find(k);
+        if (known != byPath.end()) paths.push_back(known->second.path);
+    }
+    return paths;
 }
 
 std::shared_ptr<const editor::AssetDatabase::LinkTable> editor::AssetDatabase::linkTable() const {
@@ -656,12 +718,13 @@ void editor::AssetDatabase::installLinks(std::shared_ptr<const LinkTable> table)
             }
         }
         if (table->truncated && warnedLinks.insert(std::string()).second) {
-            Out::warning("The folders linked into the project hold more than %zu entries: the asset database stops there", linkedEntryLimit.load());
+            Out::warning("The folders linked into the project hold more than %zu entries: the asset database stops there", linkedEntryLimit());
         }
     }
     if (same) return;
     std::atomic_store(&links, std::move(table));
     version++;
+    placesVersion++;
 }
 
 void editor::AssetDatabase::renameInLinks(const std::string& oldRelative, const std::string& newRelative) {
@@ -954,14 +1017,21 @@ bool editor::AssetDatabase::readInFileIdentity(const fs::path& assetPath, Guid& 
     return !guid.isNull();
 }
 
-bool editor::AssetDatabase::writeInFileIdentity(const fs::path& fullPath, const Guid& guid, const std::vector<Guid>& formerGuids) {
+bool editor::AssetDatabase::writeInFileIdentity(const fs::path& fullPath, const Guid& guid, const std::vector<Guid>& formerGuids,
+                                                bool yieldToFile, bool* yielded, std::optional<SeenStamp> seen) {
+    if (yielded) *yielded = false;
     // The GUID goes into the bytes on disk: a save of another program that lands between the
     // read and the write (an agent editing the clip while the asset refresh adds its GUID) is
     // read again, not overwritten with what was read before it
     constexpr int ATTEMPTS = 5;
     for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
         bool superseded = false;
-        const bool ok = writeInFileIdentityOnce(fullPath, guid, formerGuids, &superseded);
+        bool held = false;
+        const bool ok = writeInFileIdentityOnce(fullPath, guid, formerGuids, &superseded, yieldToFile, &held, seen);
+        if (held) {
+            if (yielded) *yielded = true;
+            return false;
+        }
         if (!superseded) return ok;
     }
     Out::warning("Could not write the GUID of %s: it kept changing while it was written", fullPath.string().c_str());
@@ -969,21 +1039,41 @@ bool editor::AssetDatabase::writeInFileIdentity(const fs::path& fullPath, const 
 }
 
 bool editor::AssetDatabase::writeInFileIdentityOnce(const fs::path& assetPath, const Guid& guid, const std::vector<Guid>& formerGuids,
-                                                    bool* superseded) {
+                                                    bool* superseded, bool yieldToFile, bool* yielded, std::optional<SeenStamp> seen) {
     const fs::path fullPath = AssetTypes::identityFileOf(assetPath);
     const assetio::ReadStamp read = assetio::stampOf(fullPath);
     std::string text;
     if (!read.exists || !assetio::readFile(fullPath, text)) {
         return false;
     }
+    // in the bytes this edit starts from: a GUID the file holds now (it was being written when it was
+    // first read: truncated, then written) is its own; a file that is empty or does not parse is not
+    // that asset yet, whatever its age (a slow writer, a checkout under load); and one whose size or
+    // time changed since it was found without its identity is still being written. Nothing is put into
+    // those, or published over the bytes their writer is still adding
+    const bool growing = seen && (seen->size != read.size || seen->time != read.modified);
+    if (growing) {
+        *yielded = true;
+        return false;
+    }
+    if (yieldToFile) {
+        bool parses = false;
+        const Guid held = heldInFileGuid(fullPath, text, parses);
+        if ((!held.isNull() && held != guid) || !parses) {
+            *yielded = true;
+            return false;
+        }
+    }
     if (isClipFile(fullPath)) {
         // a file that is not a clip (a Unity YAML .anim, broken JSON: its error must keep its
         // line) is left alone
+        const std::string before = text;
         if (!withJsonAssetIdentity(fullPath, text, guid, formerGuids)) {
             return false;
         }
+        assetio::noteOwnWrite(before, text);
         std::string error;
-        if (!assetio::rewriteFile(fullPath, text, assetio::Durability::Document, read, superseded, &error)) {
+        if (!assetio::rewriteFile(fullPath, text, assetio::Durability::Document, read, superseded, &error, &before)) {
             if (!*superseded) Out::warning("Could not write the GUID of %s: %s", fullPath.string().c_str(), error.c_str());
             return false;
         }
@@ -1089,8 +1179,9 @@ bool editor::AssetDatabase::writeInFileIdentityOnce(const fs::path& assetPath, c
         }
     }
 
+    assetio::noteOwnWrite(text, updated);
     std::string error;
-    if (!assetio::rewriteFile(fullPath, updated, assetio::Durability::Document, read, superseded, &error)) {
+    if (!assetio::rewriteOwnLines(fullPath, text, updated, read, superseded, &error)) {
         if (!*superseded) Out::warning("Could not write the GUID of %s: %s", fullPath.string().c_str(), error.c_str());
         return false;
     }
@@ -1217,6 +1308,15 @@ void editor::AssetDatabase::statFile(const std::string& relative, fs::file_time_
 void editor::AssetDatabase::insert(Entry entry) {
     const std::string k = relativeKeyOf(entry.path);
     auto old = byPath.find(k);
+    const auto owner = byGuid.find(entry.guid);
+    const auto sameSubAsset = [](const SubAsset& a, const SubAsset& b) {
+        return a.guid == b.guid && a.key == b.key && a.name == b.name && a.kind == b.kind;
+    };
+    const bool stays = old != byPath.end() && owner != byGuid.end() && owner->second == k && old->second.path == entry.path &&
+                       old->second.type == entry.type && old->second.guid == entry.guid && old->second.formerGuids == entry.formerGuids &&
+                       std::equal(old->second.subAssets.begin(), old->second.subAssets.end(), entry.subAssets.begin(), entry.subAssets.end(),
+                                  sameSubAsset);
+    if (!stays) placesVersion++;
     if (old != byPath.end()) {
         auto guidIt = byGuid.find(old->second.guid);
         if (guidIt != byGuid.end() && guidIt->second == k) {
@@ -1246,9 +1346,12 @@ void editor::AssetDatabase::erase(const std::string& relative) {
     byPath.erase(it);
     readOnlyLinked.erase(k);
     version++;
+    placesVersion++;
 }
 
 void editor::AssetDatabase::reindexRedirects() {
+    const auto formerBefore = std::move(byFormer);
+    const auto subAssetBefore = std::move(bySubAsset);
     byFormer.clear();
     bySubAsset.clear();
     conflicts.clear();
@@ -1270,6 +1373,7 @@ void editor::AssetDatabase::reindexRedirects() {
             conflict.guid.str().c_str(), conflict.livePath.c_str(), conflict.formerOwnerPath.c_str(), conflict.livePath.c_str());
     }
     version++;
+    if (byFormer != formerBefore || bySubAsset != subAssetBefore) placesVersion++;
 }
 
 void editor::AssetDatabase::indexRedirectsOf(const std::string& relative) {
@@ -1286,6 +1390,7 @@ void editor::AssetDatabase::indexRedirectsOf(const std::string& relative) {
         bySubAsset[sub.guid] = {it->first, sub.key};
     }
     version++;
+    placesVersion++;
 }
 
 bool editor::AssetDatabase::guidInUse(const Guid& guid) const {
@@ -1381,7 +1486,50 @@ void editor::AssetDatabase::stampAfterIdentityWrite(Entry& entry, bool written) 
     }
 }
 
-bool editor::AssetDatabase::writeIdentity(const Entry& entry) const {
+void editor::AssetDatabase::forgetStampOfUnsettled(Entry& entry, bool unsettled) const {
+    // an in-file identity that could not be read or written (an empty file, or one still being
+    // written): the stamp of the bytes that did not parse, so the next refresh reads the file once it
+    // changes; when it parses by now (its writer finished meanwhile) the stamp is left unknown, so
+    // the next refresh reads it at once
+    if (!unsettled || AssetTypes::info(entry.type).identity != AssetIdentity::InFile) {
+        return;
+    }
+    statFile(entry.path, entry.writeTime, entry.size);
+    std::string text;
+    bool parses = false;
+    const fs::path fullPath = AssetTypes::identityFileOf(projectPath / entry.path);
+    if (assetio::readFile(fullPath, text)) heldInFileGuid(fullPath, text, parses);
+    if (parses) {
+        entry.writeTime = fs::file_time_type{};
+        entry.size = 0;
+    }
+}
+
+void editor::AssetDatabase::settleStamp(Entry& entry, bool written, bool yielded) {
+    if (written) entry.guidInMemory = false;
+    const auto it = written ? waiting.end() : waiting.find(relativeKeyOf(entry.path));
+    if (it != waiting.end()) {
+        statFile(entry.path, entry.writeTime, entry.size);
+        if (!AssetTypes::isFolderAsset(fs::path(entry.path).filename().string())) {
+            entry.writeTime = it->second.stamp.time;
+            entry.size = it->second.stamp.size;
+        }
+        return;
+    }
+    stampAfterIdentityWrite(entry, written);
+    noteIdentityWrite(entry, written);
+    forgetStampOfUnsettled(entry, yielded && !written);
+}
+
+std::optional<editor::AssetDatabase::SeenStamp> editor::AssetDatabase::seenStampOf(const Entry& entry) {
+    if (AssetTypes::isFolderAsset(fs::path(entry.path).filename().string())) {
+        return std::nullopt;
+    }
+    return SeenStamp{entry.size, entry.writeTime};
+}
+
+bool editor::AssetDatabase::writeIdentity(const Entry& entry, bool yieldToFile, bool* yielded, std::optional<SeenStamp> seen) const {
+    if (yielded) *yielded = false;
     // read-only: the identity lives in memory (a legacy file's GUID is the one an editor
     // upgrading it writes, R3)
     if (readOnly) {
@@ -1399,43 +1547,265 @@ bool editor::AssetDatabase::writeIdentity(const Entry& entry) const {
         std::sort(wanted.begin(), wanted.end());
         std::sort(currentFormer.begin(), currentFormer.end());
         if (current == entry.guid && currentFormer == wanted) {
+            forgetWaiting(relativeKeyOf(entry.path));
             return true;
         }
-        return writeInFileIdentity(projectPath / entry.path, entry.guid, entry.formerGuids);
+        if (yielded && !keepsStill(entry, seen)) {
+            *yielded = true;
+            return false;
+        }
+        return writeInFileIdentity(projectPath / entry.path, entry.guid, entry.formerGuids, yieldToFile, yielded, seen);
     }
 
+    // The meta is read, its identity set, and published only if it is still what was read: a
+    // meta another program writes at the same moment (a hand edit, a checkout, a sync tool) is
+    // read again, its import settings, labels and GUID kept (#704)
     const fs::path metaPath = projectPath / AssetTypes::metaPathFor(entry.path);
-    AssetMeta meta;
-    std::string text;
-    if (assetio::readFile(metaPath, text) && !AssetMeta::parse(text, meta)) {
-        // a sidecar written before its GUID (an importer's settings set while the asset was being
-        // imported) keeps its sections: the GUID goes in front of them
-        if (text.find("guid:") != std::string::npos || !AssetMeta::parse("guid: " + entry.guid.str() + "\n" + text, meta)) {
-            meta = AssetMeta();
+    constexpr int ATTEMPTS = 5;
+    for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+        const assetio::ReadStamp read = assetio::stampOf(metaPath);
+        AssetMeta meta;
+        std::string text;
+        const bool hadText = read.exists && assetio::readFile(metaPath, text);
+        const bool parsed = hadText && AssetMeta::parse(text, meta);
+        if (hadText && !parsed) {
+            // a sidecar written before its GUID (an importer's settings set while the asset was being
+            // imported) keeps its sections: the GUID goes in front of them
+            const bool beforeItsGuid = text.find("guid:") == std::string::npos &&
+                                       AssetMeta::parse("guid: " + entry.guid.str() + "\n" + text, meta);
+            if (!beforeItsGuid) {
+                // being written by another program (a non-atomic writer truncates, then writes): the
+                // next walk reads it whole, instead of giving its asset a new identity now
+                if ((yieldToFile || attempt > 0) && metaBeingWritten(read)) {
+                    if (yielded) *yielded = true;
+                    metasToReread.insert(relativeKeyOf(entry.path));
+                    return false;
+                }
+                meta = AssetMeta();
+            }
         }
+        // what another program wrote names another asset: its GUID wins
+        if (parsed && !meta.guid.isNull() && meta.guid != entry.guid && (yieldToFile || attempt > 0)) {
+            if (yielded) *yielded = true;
+            metasToReread.insert(relativeKeyOf(entry.path));
+            return false;
+        }
+        meta.guid = entry.guid;
+        meta.formerGuids.clear();
+        for (const Guid& former : entry.formerGuids) {
+            meta.addFormerGuid(former);
+        }
+        std::vector<AssetMeta::SubAsset> subAssets;
+        for (const SubAsset& sub : entry.subAssets) {
+            subAssets.push_back({sub.key, sub.guid, sub.name});
+        }
+        meta.setSubAssets(std::move(subAssets));
+        // A new meta holding only what its path derives (the legacy GUID, sub-asset GUIDs derived
+        // from it) is written again identically if a crash loses it: no sync for it, which keeps the
+        // first open of a large project written before GUIDs fast (thousands of metas)
+        const bool reproducible = text.empty() && entry.formerGuids.empty() &&
+                                  entry.guid == Guid::parse(legacyGuid(entry.path));
+        const assetio::Durability durability = reproducible ? assetio::Durability::Cache : assetio::Durability::Document;
+        const std::string bytes = meta.serialize();
+        // the identity it already holds: the meta stays as it is
+        if (parsed && bytes == text) {
+            return true;
+        }
+        // (a meta that is there and can't be read starts from bytes nobody knows)
+        if (hadText || !read.exists) assetio::noteOwnWrite(text, bytes);
+        std::string error;
+        bool superseded = false;
+        const bool ok = read.exists ? assetio::rewriteFile(metaPath, bytes, durability, read, &superseded, &error)
+                                    : assetio::createFile(metaPath, bytes, durability, &superseded, &error);
+        if (superseded) {
+            continue;
+        }
+        if (!ok) {
+            // under a link out of the project: a read-only target, reported as one (noteIdentityWrite)
+            if (!isLinkedOut(entry.path)) Out::warning("Could not write %s: %s", metaPath.string().c_str(), error.c_str());
+            return false;
+        }
+        return true;
     }
-    meta.guid = entry.guid;
-    meta.formerGuids.clear();
-    for (const Guid& former : entry.formerGuids) {
-        meta.addFormerGuid(former);
+    Out::warning("Could not write %s: another program kept changing it while it was written", metaPath.string().c_str());
+    if (yielded) *yielded = true;
+    metasToReread.insert(relativeKeyOf(entry.path));
+    return false;
+}
+
+namespace {
+
+    std::chrono::milliseconds settleTime = editor::AssetDatabase::SETTLE_TIME;
+    editor::AssetDatabase::SettleClock settleClock;
+
+    std::chrono::steady_clock::time_point settleNow() {
+        return settleClock ? settleClock() : std::chrono::steady_clock::now();
     }
-    std::vector<AssetMeta::SubAsset> subAssets;
-    for (const SubAsset& sub : entry.subAssets) {
-        subAssets.push_back({sub.key, sub.guid, sub.name});
+
+}
+
+void editor::AssetDatabase::setSettling(std::chrono::milliseconds time, SettleClock clock) {
+    settleTime = time;
+    settleClock = std::move(clock);
+}
+
+bool editor::AssetDatabase::keptStill(const fs::path& file, Stillness& known) {
+    if (settleTime.count() <= 0) {
+        return true;
     }
-    meta.setSubAssets(std::move(subAssets));
-    // A new meta holding only what its path derives (the legacy GUID, sub-asset GUIDs derived
-    // from it) is written again identically if a crash loses it: no sync for it, which keeps the
-    // first open of a large project written before GUIDs fast (thousands of metas)
-    const bool reproducible = text.empty() && entry.formerGuids.empty() &&
-                              entry.guid == Guid::parse(legacyGuid(entry.path));
-    std::string error;
-    if (!assetio::writeFile(metaPath, meta.serialize(),
-                            reproducible ? assetio::Durability::Cache : assetio::Durability::Document, &error)) {
-        // under a link out of the project: a read-only target, reported as one (noteIdentityWrite)
-        if (!isLinkedOut(entry.path)) Out::warning("Could not write %s: %s", metaPath.string().c_str(), error.c_str());
+    const assetio::ReadStamp looked = assetio::stampOf(file);
+    if (!looked.exists || FileWatchService::get().ledger().isEchoOfOurWrite(file)) {
+        return true;
+    }
+    const auto time = settleNow();
+    if (!known.seen) {
+        known = {looked, time, true};
+        return fs::file_time_type::clock::now() - looked.modified >= settleTime;
+    }
+    if (known.stamp != looked) {
+        known.stamp = looked;
+        known.since = time;
+    }
+    return time - known.since >= settleTime;
+}
+
+bool editor::AssetDatabase::writeSettledMeta(const Entry& entry) const {
+    if (!readOnly && AssetTypes::info(entry.type).identity == AssetIdentity::Sidecar) {
+        const std::string k = relativeKeyOf(entry.path);
+        const bool still = keptStill(projectPath / AssetTypes::metaPathFor(entry.path), metasWaiting[k]);
+        if (still) metasWaiting.erase(k);
+        countWaiting();
+        if (!still) return false;
+    }
+    return writeIdentity(entry);
+}
+
+bool editor::AssetDatabase::keepsStill(const Entry& entry, std::optional<SeenStamp>& stamp) const {
+    if (settleTime.count() <= 0) {
+        return true;
+    }
+    const fs::path file = AssetTypes::identityFileOf(projectPath / entry.path);
+    const assetio::ReadStamp now = assetio::stampOf(file);
+    const std::string k = relativeKeyOf(entry.path);
+    if (!now.exists) {
+        forgetWaiting(k);
+        return true;   // nothing to write into: the write says so
+    }
+    const SeenStamp looked{now.size, now.modified};
+    // The editor wrote it, or open() finds it as it was left long ago. (A time in the future says
+    // nothing: a clock set back must not keep the GUID out, so such a file is watched like a new one)
+    const auto age = fs::file_time_type::clock::now() - now.modified;
+    if (importingCopy || FileWatchService::get().ledger().isEchoOfOurWrite(file) || (opening && age >= settleTime)) {
+        forgetWaiting(k);
+        stamp = looked;
+        return true;
+    }
+    const auto time = settleNow();
+    const auto [it, added] = waiting.try_emplace(k, Waiting{looked, time, entry.guid});
+    countWaiting();
+    Waiting& known = it->second;
+    known.guid = entry.guid;
+    if (known.stamp.size != looked.size || known.stamp.time != looked.time) {
+        known.stamp = looked;
+        known.since = time;
+    }
+    if (added || time - known.since < settleTime) {
         return false;
     }
+    forgetWaiting(k);
+    stamp = looked;
+    return true;
+}
+
+bool editor::AssetDatabase::isWaiting(const Entry& entry) const {
+    return waiting.count(relativeKeyOf(entry.path)) != 0;
+}
+
+void editor::AssetDatabase::forgetWaiting(const std::string& k) const {
+    waiting.erase(k);
+    countWaiting();
+}
+
+bool editor::AssetDatabase::identitiesDue() const {
+    if (waitingCount == 0) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto time = settleNow();
+    const auto due = [&](const auto& item) { return time - item.second.since >= settleTime; };
+    return std::any_of(waiting.begin(), waiting.end(), due) || std::any_of(metasWaiting.begin(), metasWaiting.end(), due);
+}
+
+std::vector<std::string> editor::AssetDatabase::waitingIdentities() const {
+    std::vector<std::string> paths;
+    if (waitingCount == 0) {
+        return paths;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    for (const auto& [k, item] : waiting) {
+        const auto known = byPath.find(k);
+        if (known != byPath.end() && known->second.guid == item.guid) paths.push_back(known->second.path);
+    }
+    for (const auto& [k, item] : metasWaiting) {
+        const auto known = byPath.find(k);
+        if (known != byPath.end()) paths.push_back(AssetTypes::metaPathFor(known->second.path).generic_string());
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
+}
+
+Guid editor::AssetDatabase::replacementOf(const Guid& guid) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto it = replacedGuids.find(guid);
+    return it == replacedGuids.end() || guidInUse(guid) ? Guid() : it->second;
+}
+
+bool editor::AssetDatabase::changedWhileWaiting(const fs::path& path) const {
+    if (waitingCount == 0) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto it = waiting.find(key(path));
+    if (it == waiting.end()) {
+        return false;
+    }
+    const assetio::ReadStamp now = assetio::stampOf(AssetTypes::identityFileOf(projectPath / toRelative(path)));
+    return now.size != it->second.stamp.size || now.modified != it->second.stamp.time;
+}
+
+bool editor::AssetDatabase::metaBeingWritten(const assetio::ReadStamp& read) {
+    // modified moments ago (the file system's clock, as the stamp)
+    const auto age = fs::file_time_type::clock::now() - read.modified;
+    return read.exists && age < std::chrono::seconds(2);
+}
+
+bool editor::AssetDatabase::adoptFileIdentity(Entry& entry) {
+    const std::string relative = entry.path;
+    Entry found;
+    if (!readIdentity(relative, entry.type, found, nullptr)) {
+        // still unreadable (being written): the next walk reads it; the identity stays in memory
+        return false;
+    }
+    // the duplicate rule (refresh's copies): a GUID another asset has makes this file a copy, with
+    // a new GUID of its own, the meta's other sections kept
+    const auto owner = byGuid.find(found.guid);
+    const bool duplicate = (owner != byGuid.end() && owner->second != relativeKeyOf(relative)) ||
+                           (owner == byGuid.end() && (byFormer.count(found.guid) || bySubAsset.count(found.guid)));
+    found.writeTime = entry.writeTime;
+    found.size = entry.size;
+    found.hasContentHash = entry.hasContentHash;
+    found.contentHash = entry.contentHash;
+    if (duplicate) {
+        found.guid = freshGuid();
+        found.subAssets.clear();
+        found.subAssetIndices.clear();
+        refreshSubAssets(found, nullptr);
+        entry = std::move(found);
+        bool waits = false;
+        return writeIdentity(entry, false, &waits);
+    }
+    metasToReread.erase(relativeKeyOf(relative));
+    entry = std::move(found);
     return true;
 }
 
@@ -1460,8 +1830,21 @@ bool editor::AssetDatabase::refreshSubAssets(Entry& entry, const Entry* previous
 
     // §6.4: match by key, then an unmatched old entry to an unmatched new one of the same
     // kind at the same index; what stays unmatched is dropped
-    const std::vector<SubAsset> old = previous ? previous->subAssets : entry.subAssets;
-    const std::vector<size_t> oldIndices = previous ? previous->subAssetIndices : entry.subAssetIndices;
+    // The entry's own win: its meta may have been read again. `previous` has the ones it lacks, and each one's index
+    std::vector<SubAsset> old = entry.subAssets;
+    std::vector<size_t> oldIndices = entry.subAssetIndices;
+    oldIndices.resize(old.size(), SIZE_MAX);
+    for (size_t p = 0; previous && p < previous->subAssets.size(); p++) {
+        const SubAsset& had = previous->subAssets[p];
+        const size_t index = p < previous->subAssetIndices.size() ? previous->subAssetIndices[p] : SIZE_MAX;
+        const auto own = std::find_if(old.begin(), old.end(), [&](const SubAsset& sub) { return sub.key == had.key || sub.guid == had.guid; });
+        if (own == old.end()) {
+            old.push_back(had);
+            oldIndices.push_back(index);
+        } else if (size_t& known = oldIndices[static_cast<size_t>(own - old.begin())]; known == SIZE_MAX) {
+            known = index;
+        }
+    }
     std::vector<bool> oldUsed(old.size(), false);
     std::vector<SubAsset> fresh;
     std::vector<size_t> freshIndices;
@@ -1529,16 +1912,24 @@ bool editor::AssetDatabase::refreshSubAssets(Entry& entry, const Entry* previous
     return changed;
 }
 
-editor::AssetDatabase::Entry editor::AssetDatabase::identify(const std::string& relative, AssetType type, const std::string& preferredGuid) {
+editor::AssetDatabase::Entry editor::AssetDatabase::identify(const std::string& relative, AssetType type, const std::string& preferredGuid,
+                                                            std::optional<SeenStamp> seen, const Entry* previous) {
     Entry entry;
     entry.path = relative;
     entry.type = type;
     statFile(relative, entry.writeTime, entry.size);
     // R3: the legacy GUID when nothing uses it, so two machines upgrading the same commit agree
     entry.guid = freshGuid(preferredGuid);
-    refreshSubAssets(entry, nullptr);
-    const bool written = writeIdentity(entry);
-    if (!written && !isLinkedOut(relative)) {
+    // the identity the cache kept, when it is that GUID's (open's adoption): the same meta again
+    if (previous && previous->guid == entry.guid) entry.formerGuids = previous->formerGuids;
+    refreshSubAssets(entry, previous && previous->guid == entry.guid ? previous : nullptr);
+    bool yielded = false;
+    bool written = writeIdentity(entry, true, &yielded, seen);
+    if (yielded) {
+        // another program wrote its meta meanwhile: that meta's GUID and settings are the asset's
+        written = adoptFileIdentity(entry);
+    }
+    if (!written && !yielded && !isLinkedOut(relative)) {
         // a clip that does not parse (a Unity YAML .anim, broken JSON) is reported by the clip
         // checks, not here
         std::string text;
@@ -1546,8 +1937,8 @@ editor::AssetDatabase::Entry editor::AssetDatabase::identify(const std::string& 
             Out::warning("The GUID of %s is kept in memory only", relative.c_str());
         }
     }
-    stampAfterIdentityWrite(entry, written);
-    noteIdentityWrite(entry, written);
+    entry.guidInMemory = !written;
+    settleStamp(entry, written, yielded);
     return entry;
 }
 
@@ -1667,7 +2058,7 @@ void editor::AssetDatabase::collectLinks(std::set<std::string>& pending, std::ve
     const fs::path realProject = safewrite::resolvedPath(projectPath);
     if (realProject.empty()) return;
     const WalkPaths walkPaths(projectPath);
-    size_t budget = linkedEntryLimit.load();
+    size_t budget = linkedEntryLimit();
     bool stopped = false;
     auto typeOfPath = [&](const std::string& relative) {
         const AssetTypeInfo* info = AssetTypes::find(relative, assetsDir);
@@ -1916,7 +2307,7 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::adoptOrphans(s
             entry.contentHash = previous->contentHash;
         }
         if (refreshSubAssets(entry, nullptr)) {
-            writeIdentity(entry);
+            writeSettledMeta(entry);
         }
         Out::info("%s moved outside the editor without its meta: it keeps its GUID (from %s)", relative.c_str(), orphan.metaPath.c_str());
         orphanLast.erase(relativeKeyOf(orphan.assetPath));
@@ -1937,7 +2328,7 @@ fs::path editor::AssetDatabase::cacheFile() const {
     return cacheDir() / "index.json";
 }
 
-void editor::AssetDatabase::loadCache(std::map<std::string, Entry>& cached) const {
+bool editor::AssetDatabase::loadCache(std::map<std::string, Entry>& cached) const {
     std::string text;
     if (assetio::readFile(cacheFile(), text)) {
         Json root = Json::parse(text, nullptr, false);
@@ -1979,7 +2370,7 @@ void editor::AssetDatabase::loadCache(std::map<std::string, Entry>& cached) cons
                     cached[relativeKeyOf(entry.path)] = entry;
                 }
             }
-            return;
+            return true;
         }
     }
     // The cache before S04 only told who owned a duplicated prefab GUID
@@ -2000,6 +2391,7 @@ void editor::AssetDatabase::loadCache(std::map<std::string, Entry>& cached) cons
             Out::warning("Ignoring the asset database cache: %s", e.what());
         }
     }
+    return false;
 }
 
 void editor::AssetDatabase::saveCache() const {
@@ -2014,6 +2406,14 @@ editor::AssetDatabase::CacheSnapshot editor::AssetDatabase::snapshotCache() cons
     snapshot.entries.reserve(byPath.size());
     for (const auto& [k, entry] : byPath) {
         snapshot.entries.push_back(entry);
+        // its file does not hold the GUID yet, or its meta the sub-assets: the next session reads the
+        // files, not this
+        const bool metaWaits = metasWaiting.count(k) != 0;
+        if (metaWaits || waiting.count(k)) {
+            snapshot.entries.back().writeTime = fs::file_time_type{};
+            snapshot.entries.back().size = 0;
+        }
+        if (metaWaits) snapshot.entries.back().metaWriteTime = fs::file_time_type{};
     }
     // what is known of the assets whose metas are orphans, for R5 next session
     for (const auto& [k, entry] : orphanLast) {
@@ -2091,6 +2491,16 @@ void editor::AssetDatabase::writeCache(const CacheSnapshot& snapshot) {
     fs::remove(snapshot.legacyFile, ec);
 }
 
+std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::takeOpenChanges() {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return std::exchange(openChanges, {});
+}
+
+std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::takeOpenMoves() {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return std::exchange(openMoves, {});
+}
+
 std::vector<fs::path> editor::AssetDatabase::takeTemporaryFiles() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     return std::move(temporaryFiles);
@@ -2112,7 +2522,14 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
     forgetWritableFolders();
 
     std::map<std::string, Entry> cached;
-    loadCache(cached);
+    const bool sessionCache = loadCache(cached);
+    openChanges.clear();
+    openMoves.clear();
+    opening = true;
+    struct EndOpening {
+        bool& flag;
+        ~EndOpening() { flag = false; }
+    } endOpening{opening};
 
     std::vector<std::string> assets, metas;
     temporaryFiles.clear();
@@ -2148,9 +2565,11 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
         if (!file.identified) {
             const bool inFile = AssetTypes::info(type).identity == AssetIdentity::InFile;
             const std::string written = inFile ? readGuid(projectPath / relative) : std::string();
-            if (!written.empty()) {
+            // a valid one read now was being written when readIdentity read the file (truncated, then
+            // written): identify adopts it
+            if (!written.empty() && Guid::parse(written).isNull()) {
                 Out::warning("%s has an invalid GUID \"%s\", it gets a new one", relative.c_str(), written.c_str());
-            } else {
+            } else if (written.empty()) {
                 file.legacy = true;
             }
         } else if (AssetTypes::info(type).hasSubAssets) {
@@ -2213,7 +2632,7 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
     for (Found& file : found) {
         if (file.identified && !file.hardLink) {
             if (file.needsWrite) {
-                writeIdentity(file.entry);
+                writeSettledMeta(file.entry);
                 statFile(AssetTypes::metaPathFor(file.entry.path).generic_string(), file.entry.metaWriteTime, file.entry.metaSize);
             }
             insert(std::move(file.entry));
@@ -2228,6 +2647,8 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
     for (const std::string& relative : assets) presentKeys.insert(relativeKeyOf(relative));
     collectOrphans(metas, cached, &presentKeys);
     std::vector<std::string> withoutIdentity;
+    // the stamp each had when it was read without its identity (identify's writer check)
+    std::unordered_map<std::string, std::optional<SeenStamp>> seenStamps;
     std::set<std::string> legacyFiles;
     for (const Found& file : found) {
         if (!file.identified) {
@@ -2237,6 +2658,7 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
                 continue;
             }
             withoutIdentity.push_back(file.entry.path);
+            seenStamps[file.entry.path] = seenStampOf(file.entry);
             if (file.legacy) legacyFiles.insert(file.entry.path);
         }
     }
@@ -2248,8 +2670,29 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
             continue;
         }
         const AssetType type = AssetTypes::find(relative, assetsDir)->type;
-        const std::string preferred = legacyFiles.count(relative) ? legacyGuid(relative) : std::string();
-        Entry entry = identify(relative, type, preferred);
+        std::string preferred = legacyFiles.count(relative) ? legacyGuid(relative) : std::string();
+        // its meta gone since the last session (a crash before it was written again, or deleted while
+        // the editor was closed), the file as the cache knew it: the identity the cache kept (GUID,
+        // sub-asset and former GUIDs), unless another file holds any of them now (a copy that came
+        // with the meta, then lost it, gets a new one)
+        const Entry* adopted = nullptr;
+        if (AssetTypes::info(type).identity == AssetIdentity::Sidecar) {
+            auto cachedIt = cached.find(relativeKeyOf(relative));
+            fs::file_time_type time{};
+            uint64_t size = 0;
+            statFile(relative, time, size);
+            if (cachedIt != cached.end() && cachedIt->second.type == type && cachedIt->second.writeTime == time &&
+                cachedIt->second.size == size && !guidInUse(cachedIt->second.guid) &&
+                std::none_of(cachedIt->second.subAssets.begin(), cachedIt->second.subAssets.end(),
+                             [&](const SubAsset& sub) { return guidInUse(sub.guid); }) &&
+                std::none_of(cachedIt->second.formerGuids.begin(), cachedIt->second.formerGuids.end(),
+                             [&](const Guid& former) { return guidInUse(former); })) {
+                preferred = cachedIt->second.guid.str();
+                adopted = &cachedIt->second;
+            }
+        }
+        const auto seen = seenStamps.find(relative);
+        Entry entry = identify(relative, type, preferred, seen != seenStamps.end() ? seen->second : std::nullopt, adopted);
         // the redirect maps change only with sub-assets (the next identity's collision check
         // reads them); rebuilding them per file made a first open quadratic
         const bool redirects = !entry.subAssets.empty() || !entry.formerGuids.empty();
@@ -2257,6 +2700,24 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
         if (redirects) reindexRedirects();
     }
     reindexRedirects();
+
+    // what arrived since the last session (copied in while the editor was closed) is a new
+    // import, as when it arrives with the project open: a refresh reports it Added. A cached
+    // asset found at another path moved, it is not new
+    if (sessionCache && !readOnly) {
+        std::unordered_map<Guid, const std::string*> cachedGuids;
+        for (const auto& [k, entry] : cached) cachedGuids.emplace(entry.guid, &entry.path);
+        for (const auto& [k, entry] : byPath) {
+            const auto known = cachedGuids.find(entry.guid);
+            if (known == cachedGuids.end()) {
+                if (!cached.count(k)) openChanges.push_back({Change::Type::Added, entry.guid.str(), entry.path, {}});
+            } else if (*known->second != entry.path) {
+                openMoves.push_back({Change::Type::Moved, entry.guid.str(), entry.path, *known->second});
+            }
+        }
+    } else if (!readOnly) {
+        for (const auto& [k, entry] : byPath) openMoves.push_back({Change::Type::Moved, entry.guid.str(), entry.path, {}});
+    }
 
     // a warm open that found everything as the cache describes it writes nothing
     bool cacheCurrent = withoutIdentity.empty() && orphans.empty() && cached.size() == byPath.size();
@@ -2283,18 +2744,24 @@ void editor::AssetDatabase::open(const fs::path& path, const fs::path& assetsDir
 void editor::AssetDatabase::close() {
     stopHashing();
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    // a meta still waiting to be written again: without it the next open() gives the file a new GUID
-    for (const auto& [k, due] : metaRestores) {
+    // a meta still waiting to be written again: the next open() would otherwise go by the cache alone
+    for (const std::string& k : metasMissing) {
         auto it = byPath.find(k);
-        if (it != byPath.end() && fileExists(it->second.path) && !fileExists(AssetTypes::metaPathFor(it->second.path).generic_string())) {
-            writeIdentity(it->second);
+        if (it != byPath.end() && fileExists(it->second.path) && !fileExists(AssetTypes::metaPathFor(it->second.path).generic_string()) &&
+            writeIdentity(it->second)) {
+            noteIdentityWrite(it->second, true);
+            cacheDirty = true;
         }
     }
-    metaRestores.clear();
+    metasMissing.clear();
     const bool dirty = cacheDirty.exchange(false);
     if (dirty && !projectPath.empty()) {
         saveCache();
     }
+    waiting.clear();
+    metasWaiting.clear();
+    waitingCount = 0;
+    replacedGuids.clear();
     projectPath.clear();
     assetsDir.clear();
     byPath.clear();
@@ -2312,6 +2779,7 @@ void editor::AssetDatabase::close() {
     readOnlyLinked.clear();
     warnedReadOnly.clear();
     version++;
+    placesVersion++;
 }
 
 bool editor::AssetDatabase::isOpen() const {
@@ -2321,6 +2789,10 @@ bool editor::AssetDatabase::isOpen() const {
 
 uint64_t editor::AssetDatabase::getVersion() const {
     return version.load();
+}
+
+uint64_t editor::AssetDatabase::getPlacesVersion() const {
+    return placesVersion.load();
 }
 
 // ==================================================================== refresh
@@ -2371,26 +2843,53 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
     bool dirty = false;
     forgetWritableFolders();
     installLinks(scan.links);
-    const auto now = std::chrono::steady_clock::now();
-    const std::chrono::milliseconds metaRestoreDelay{metaRestoreDelayMs.load()};
+    // the files that kept still long enough: looked at whatever their stamps say
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> due;
+    for (const auto& [k, item] : waiting) {
+        if (settleNow() - item.since >= settleTime) due.emplace(k, item.since);
+    }
+    // the metas that kept still, which get the sub-assets the database has for them
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> dueMetas;
+    for (const auto& [k, item] : metasWaiting) {
+        if (settleNow() - item.since >= settleTime) dueMetas.emplace(k, item.since);
+    }
     // the identity a tracked file lost written again: it is still the same asset
-    auto restoreIdentity = [&](const std::string& relative, const Entry& known, bool fileSame) {
+    auto restoreIdentity = [&](const std::string& relative, const Entry& known, bool fileSame, bool overwriteFileGuid, std::optional<SeenStamp> seen) {
         Entry updated = known;
         statFile(relative, updated.writeTime, updated.size);
         if (!fileSame) {
             updated.hasContentHash = false;
             refreshSubAssets(updated, &known);
         }
-        const bool written = writeIdentity(updated);
-        stampAfterIdentityWrite(updated, written);
-        noteIdentityWrite(updated, written);
-        changes.push_back({Change::Type::Modified, updated.guid.str(), relative, {}});
+        bool yielded = false;
+        // a clip that holds another clip's GUID is still this asset: its own is written over it
+        bool written = writeIdentity(updated, !overwriteFileGuid, &yielded, seen);
+        if (yielded && !overwriteFileGuid) {
+            // a meta another program wrote meanwhile (or is still writing) is the asset's
+            written = adoptFileIdentity(updated);
+        }
+        settleStamp(updated, written, yielded);
+        if (updated.guid != known.guid) {
+            // another asset now, as a checkout that replaced it
+            const Guid knownGuid = known.guid;
+            const std::string knownPath = known.path;
+            changes.push_back({Change::Type::Removed, knownGuid.str(), knownPath, {}});
+            erase(relative);
+            changes.push_back({Change::Type::Added, updated.guid.str(), relative, {}});
+            insert(std::move(updated));
+            if (!fileSame) queueHash(relative);
+            return;
+        }
+        // the GUID it was given earlier, written now that the file keeps still: nothing else changed
+        const bool guidOnly = fileSame && AssetTypes::info(updated.type).identity == AssetIdentity::InFile;
+        if (!guidOnly) changes.push_back({Change::Type::Modified, updated.guid.str(), relative, {}});
+        else if (written) updated.hasContentHash = false;
+        const bool hashed = updated.hasContentHash;
         insert(std::move(updated));
-        if (!fileSame) queueHash(relative);
+        if (!hashed) queueHash(relative);
     };
-    // metaRestores: the files still without their metas, and those of them due now
-    std::unordered_set<std::string> metaRestoresWaiting;
-    std::vector<std::string> metaRestoresDue;
+    // the files this walk found still without their metas (metasMissing)
+    std::unordered_set<std::string> stillMissing;
 
     const std::vector<std::string>& metas = scan.metas;
     std::unordered_set<std::string> present;
@@ -2433,18 +2932,18 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
         const bool sidecar = AssetTypes::info(type).identity == AssetIdentity::Sidecar;
         const bool metaPresent = file.metaPresent;
         const bool fileSame = time == known.writeTime && size == known.size;
-        const bool metaSame = !sidecar || (metaPresent == known.hasMeta && metaTime == known.metaWriteTime && metaSize == known.metaSize);
-        if (fileSame && metaSame) {
+        const bool metaSame = !sidecar || (metaPresent == known.hasMeta && metaTime == known.metaWriteTime && metaSize == known.metaSize &&
+                                           !metasToReread.count(k) && !dueMetas.count(k));
+        if (!metaSame) metasToReread.erase(k);
+        if (fileSame && metaSame && !due.count(k)) {
             continue;
         }
         if (sidecar && known.hasMeta && !metaPresent && fileSame) {
-            // its meta deleted, the file still there as it was: written again later (metaRestores).
-            // A file written again without it (a tool replacing the file) gets it at once below
-            metaRestoresWaiting.insert(k);
-            auto pending = metaRestores.try_emplace(k, now + metaRestoreDelay);
-            if (!pending.second && pending.first->second <= now) {
-                metaRestoresDue.push_back(relative);
-            }
+            // its meta deleted, the file still there as it was: the GUID stays in memory until the
+            // editor writes it (writeMissingMetas); a refresh writes nothing into a folder that may be
+            // being deleted file by file. A file written again without it: the same, below
+            stillMissing.insert(k);
+            metasMissing.insert(k);
             continue;
         }
         dirty = true;
@@ -2456,7 +2955,7 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
             updated.size = size;
             updated.hasContentHash = false;
             if (refreshSubAssets(updated, &known)) {
-                writeIdentity(updated);
+                writeSettledMeta(updated);
                 statFile(AssetTypes::metaPathFor(relative).generic_string(), updated.metaWriteTime, updated.metaSize);
             }
             changes.push_back({Change::Type::Modified, updated.guid.str(), relative, {}});
@@ -2465,34 +2964,64 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
             continue;
         }
         Entry updated;
+        // its GUID is one the database chose and never wrote: gone once the file shows its own
+        const bool neverWritten = known.guidInMemory;
+        const Guid knownGuid = known.guid;
         const bool identified = readIdentity(relative, type, updated, nullptr);
         // A clip rewritten with another existing clip's GUID (JSON copied from it by an agent):
         // still this asset, its references keep finding it (written again with its own)
         auto owner = identified ? byGuid.find(updated.guid) : byGuid.end();
-        const bool copiedClipGuid = isClipFile(relative) && owner != byGuid.end() && owner->second != relativeKeyOf(relative) &&
-                                    byPath.count(owner->second) && fileExists(byPath.at(owner->second).path);
+        // The same for a copy the GUID chosen for it was not written into yet: it still shows its
+        // original's
+        const bool copiedClipGuid = (isClipFile(relative) || isWaiting(known)) && owner != byGuid.end() &&
+                                    owner->second != relativeKeyOf(relative) && byPath.count(owner->second) &&
+                                    fileExists(byPath.at(owner->second).path);
         // (a walk older than the file's deletion: the next one finds it gone)
         if (!identified && !fileExists(relative)) {
             continue;
         }
+        if (!identified && sidecar && known.hasMeta && !metaPresent) {
+            // written again without its meta (a tool replacing the file): still the same asset, its
+            // GUID in memory until the editor writes the meta (writeMissingMetas)
+            Entry updated = known;
+            updated.writeTime = time;
+            updated.size = size;
+            if (!fileSame) {
+                updated.hasContentHash = false;
+                refreshSubAssets(updated, &known);
+            }
+            stillMissing.insert(k);
+            metasMissing.insert(k);
+            changes.push_back({Change::Type::Modified, updated.guid.str(), relative, {}});
+            insert(std::move(updated));
+            if (!fileSame) queueHash(relative);
+            continue;
+        }
         if (!identified || copiedClipGuid) {
             // Written again without its identity (another tool): it is still the same asset
-            restoreIdentity(relative, known, fileSame);
+            restoreIdentity(relative, known, fileSame, copiedClipGuid, seenStampOf(updated));
+            if (const auto now = byPath.find(k); neverWritten && now != byPath.end() && now->second.guid != knownGuid) {
+                replacedGuids[knownGuid] = now->second.guid;
+            }
             continue;
         }
         if (updated.guid != known.guid) {
             // Another asset now (a checkout replaced it)
+            if (neverWritten) replacedGuids[knownGuid] = updated.guid;
             changes.push_back({Change::Type::Removed, known.guid.str(), known.path, {}});
             erase(relative);
             fresh.push_back(relative);
             continue;
         }
-        if (!fileSame) {
-            updated.hasContentHash = false;
+        forgetWaiting(k);
+        if (!fileSame || metasWaiting.count(k)) {
             if (refreshSubAssets(updated, &known)) {
-                writeIdentity(updated);
+                writeSettledMeta(updated);
                 if (sidecar) statFile(AssetTypes::metaPathFor(relative).generic_string(), updated.metaWriteTime, updated.metaSize);
             }
+        }
+        if (!fileSame) {
+            updated.hasContentHash = false;
         } else {
             updated.hasContentHash = known.hasContentHash;
             updated.contentHash = known.contentHash;
@@ -2520,13 +3049,35 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
         }
         it = byPath.erase(it);
         version++;
+        placesVersion++;
         dirty = true;
     }
     if (!gone.empty()) {
         reindexRedirects();
     }
 
+    // A file another program renamed while it waited for its GUID: only its size and time say which it was
+    std::multimap<std::pair<uint64_t, fs::file_time_type>, Guid> goneWaiting;
+    if (!waiting.empty()) {
+        for (const auto& [guid, entry] : gone) {
+            const auto item = waiting.find(relativeKeyOf(entry.path));
+            if (item != waiting.end()) goneWaiting.emplace(std::pair(item->second.stamp.size, item->second.stamp.time), guid);
+        }
+    }
+    const auto renamedWhileWaiting = [&](const Entry& entry) {
+        auto found = gone.end();
+        const auto [first, last] = goneWaiting.equal_range({entry.size, entry.writeTime});
+        for (auto it = first; it != last; ++it) {
+            const auto item = gone.find(it->second);
+            if (item == gone.end() || item->second.type != entry.type) continue;   // taken already, or another kind
+            if (found != gone.end()) return gone.end();   // two alike
+            found = item;
+        }
+        return found;
+    };
+
     std::vector<std::string> withoutIdentity;
+    std::unordered_map<std::string, std::optional<SeenStamp>> seenStamps;
     for (const std::string& relative : fresh) {
         // the walk is older than this file's deletion (a later step took it back, with the folder
         // made for it): no asset, and writing its identity would make the meta and the folder again
@@ -2537,13 +3088,27 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
         dirty = true;
         const AssetType type = AssetTypes::find(relative, assetsDir)->type;
         Entry entry;
-        if (!readIdentity(relative, type, entry, nullptr)) {
+        const bool identified = readIdentity(relative, type, entry, nullptr);
+        if (auto renamed = renamedWhileWaiting(entry); renamed != gone.end()) {
+            entry = renamed->second;
+            entry.path = relative;
+            auto waits = waiting.extract(relativeKeyOf(renamed->second.path));
+            waits.key() = relativeKeyOf(relative);
+            waiting.insert(std::move(waits));
+            changes.push_back({Change::Type::Moved, entry.guid.str(), relative, renamed->second.path});
+            orphanLast.erase(relativeKeyOf(renamed->second.path));
+            gone.erase(renamed);
+            insert(std::move(entry));
+            continue;
+        }
+        if (!identified) {
             // a hard link of a tracked file, written without its identity: that file's
             if (const std::string owner = hardLinkOwner(relative, Guid()); !owner.empty()) {
                 addHardLink(relative, owner);
                 continue;
             }
             withoutIdentity.push_back(relative);
+            seenStamps[relative] = seenStampOf(entry);
             continue;
         }
         auto moved = gone.find(entry.guid);
@@ -2551,7 +3116,7 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
             // moved with its identity (git mv, a file manager moving the meta too)
             entry.hasContentHash = moved->second.hasContentHash && moved->second.size == entry.size;
             entry.contentHash = moved->second.contentHash;
-            if (refreshSubAssets(entry, &moved->second)) writeIdentity(entry);
+            if (refreshSubAssets(entry, &moved->second)) writeSettledMeta(entry);
             changes.push_back({Change::Type::Moved, entry.guid.str(), relative, moved->second.path});
             orphanLast.erase(relativeKeyOf(moved->second.path));
             gone.erase(moved);
@@ -2571,16 +3136,22 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
             entry.subAssets.clear();
             entry.subAssetIndices.clear();
             refreshSubAssets(entry, nullptr);
-            const bool written = writeIdentity(entry);
-            if (!written || entry.hasMeta) noteIdentityWrite(entry, written);
-            statFile(relative, entry.writeTime, entry.size);
+            bool yielded = false;
+            const bool written = writeIdentity(entry, false, &yielded, seenStampOf(entry));
+            if (yielded) {
+                entry.guidInMemory = true;
+                settleStamp(entry, written, yielded);
+            } else {
+                if (!written || entry.hasMeta) noteIdentityWrite(entry, written);
+                statFile(relative, entry.writeTime, entry.size);
+            }
             changes.push_back({Change::Type::Added, entry.guid.str(), relative, {}});
             insert(std::move(entry));
             indexRedirectsOf(relative);
             queueHash(relative);
             continue;
         }
-        if (refreshSubAssets(entry, nullptr)) writeIdentity(entry);
+        if (refreshSubAssets(entry, nullptr)) writeSettledMeta(entry);
         changes.push_back({Change::Type::Added, entry.guid.str(), relative, {}});
         insert(std::move(entry));
         indexRedirectsOf(relative);
@@ -2602,8 +3173,14 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
             addHardLink(relative, owner);
             continue;
         }
+        // deleted since the check above (an rm -rf of its folder meanwhile): its meta would be an
+        // orphan that keeps the folder from being removed
+        if (!fileExists(relative)) {
+            continue;
+        }
         const AssetType type = AssetTypes::find(relative, assetsDir)->type;
-        Entry entry = identify(relative, type, legacyGuid(relative));
+        const auto seen = seenStamps.find(relative);
+        Entry entry = identify(relative, type, legacyGuid(relative), seen != seenStamps.end() ? seen->second : std::nullopt);
         changes.push_back({Change::Type::Added, entry.guid.str(), relative, {}});
         insert(std::move(entry));
         indexRedirectsOf(relative);
@@ -2614,35 +3191,23 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::refresh(const 
         changes.push_back({Change::Type::Removed, guid.str(), entry.path, {}});
     }
 
-    // the metas of files gone since, or back, are not written
-    for (auto it = metaRestores.begin(); it != metaRestores.end();) {
-        it = metaRestoresWaiting.count(it->first) ? std::next(it) : metaRestores.erase(it);
+    // the files gone since, or that show a GUID of their own, wait for nothing; nor does one that was
+    // due and could not be written (each refresh would look at it again)
+    for (auto it = waiting.begin(); it != waiting.end();) {
+        const auto known = byPath.find(it->first);
+        const auto looked = due.find(it->first);
+        const bool over = known == byPath.end() || known->second.guid != it->second.guid ||
+                          (looked != due.end() && looked->second == it->second.since);
+        it = over ? waiting.erase(it) : std::next(it);
     }
-    const size_t walkChanges = changes.size();
-    for (const std::string& relative : metaRestoresDue) {
-        const std::string k = relativeKeyOf(relative);
-        auto known = byPath.find(k);
-        if (known == byPath.end()) {
-            continue;
-        }
-        // something else changed in its folder: a delete may still be going on there
-        const std::string folder = relativeKeyOf(fs::path(relative).parent_path().generic_string()) + "/";
-        const auto under = [&](const fs::path& path) { return !path.empty() && relativeKeyOf(path.generic_string()).rfind(folder, 0) == 0; };
-        if (std::any_of(changes.begin(), changes.begin() + static_cast<std::ptrdiff_t>(walkChanges),
-                        [&](const Change& change) { return under(change.path) || under(change.oldPath); })) {
-            metaRestores[k] = now + metaRestoreDelay;
-            continue;
-        }
-        // as the disk is now, not as the walk saw it: the file gone or the meta back is the next walk's
-        if (!fileExists(relative) || fileExists(AssetTypes::metaPathFor(relative).generic_string())) {
-            continue;
-        }
-        metaRestores.erase(k);
-        dirty = true;
-        fs::file_time_type time{};
-        uint64_t size = 0;
-        statFile(relative, time, size);
-        restoreIdentity(relative, known->second, time == known->second.writeTime && size == known->second.size);
+    // (one that was due and had nothing to be written: looked at once)
+    for (const auto& [k, since] : dueMetas) {
+        if (const auto it = metasWaiting.find(k); it != metasWaiting.end() && it->second.since == since) metasWaiting.erase(it);
+    }
+    countWaiting();
+    // the files gone since, or whose metas are back, need nothing written
+    for (auto it = metasMissing.begin(); it != metasMissing.end();) {
+        it = stillMissing.count(*it) ? std::next(it) : metasMissing.erase(it);
     }
     // what was known of an asset whose meta is no longer an orphan is not needed
     for (auto it = orphanLast.begin(); it != orphanLast.end();) {
@@ -2807,9 +3372,41 @@ editor::AssetDatabase::Resolution editor::AssetDatabase::resolve(const Guid& gui
     return atHint;
 }
 
+namespace {
+
+    // The characters to take out of "assets/assets/x" for "assets/x"; 0: the path names the folder once
+    size_t doubledAssetsDirLength(const fs::path& assetsDir, const std::string& path) {
+        std::string dir = assetsDir.lexically_normal().generic_string();
+        while (!dir.empty() && dir.back() == '/') dir.pop_back();
+        if (dir.empty() || dir == "." || path.compare(0, dir.size() * 2 + 2, dir + "/" + dir + "/") != 0) return 0;
+        return dir.size() + 1;
+    }
+
+}
+
 editor::AssetDatabase::Resolution editor::AssetDatabase::resolveInAssetsDir(const std::string& hint) const {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     return hint.empty() || assetsDir.empty() ? Resolution() : lookupPath((assetsDir / FileUtils::pathFromUtf8(hint)).generic_string());
+}
+
+editor::AssetDatabase::Resolution editor::AssetDatabase::resolveDoubledAssetsDir(const std::string& path, AssetType expected) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const size_t doubled = doubledAssetsDirLength(assetsDir, path);
+    if (doubled == 0 || lookupPath(path).found()) {
+        return Resolution();
+    }
+    Resolution found = lookupPath(path.substr(doubled));
+    if (found.found() && expected != AssetType::Unknown && found.type != expected && found.type != AssetType::SubAsset) {
+        return Resolution();
+    }
+    return found;
+}
+
+std::string editor::AssetDatabase::withoutDoubledAssetsDir(const std::string& path) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const size_t doubled = doubledAssetsDirLength(assetsDir, path);
+    std::error_code ec;
+    return doubled == 0 || fs::exists(projectPath / FileUtils::pathFromUtf8(path), ec) ? path : path.substr(doubled);
 }
 
 std::vector<editor::AssetDatabase::OrphanMeta> editor::AssetDatabase::getOrphanMetas() const {
@@ -2924,6 +3521,7 @@ bool editor::AssetDatabase::removeOrphanMeta(const std::string& metaPath, const 
     orphanLast.erase(relativeKeyOf(it->second.assetPath));
     orphans.erase(it);
     version++;
+    placesVersion++;
     requestCacheSave();
     return true;
 }
@@ -2955,7 +3553,13 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::moveAssets(con
             moved.push_back(entry);
         }
     }
+    // a file still waiting for its GUID waits under its new name
+    std::unordered_map<std::string, Waiting> movedWaiting;
     for (const Entry& entry : moved) {
+        if (auto it = waiting.find(relativeKeyOf(entry.path)); it != waiting.end()) {
+            movedWaiting.emplace(entry.path, it->second);
+            waiting.erase(it);
+        }
         erase(entry.path);
     }
     for (Entry entry : moved) {
@@ -2966,6 +3570,10 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::moveAssets(con
             entry.path = updated;
             statFile(updated, entry.writeTime, entry.size);
             if (entry.hasMeta) statFile(AssetTypes::metaPathFor(updated).generic_string(), entry.metaWriteTime, entry.metaSize);
+            if (auto it = movedWaiting.find(oldEntryPath); it != movedWaiting.end()) {
+                waiting[relativeKeyOf(updated)] = it->second;
+                countWaiting();
+            }
             changes.push_back({Change::Type::Moved, entry.guid.str(), updated, oldEntryPath});
             insert(std::move(entry));
         } else {
@@ -3024,6 +3632,14 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::importAssets(c
         return changes;
     }
     bool dirty = false;
+    bool rebuildRedirects = true;
+    // the editor's own copy is whole (of a folder, only the folder is in the ledger): the step that made
+    // it ends with the GUIDs in its files
+    importingCopy = copy;
+    struct EndCopy {
+        bool& flag;
+        ~EndCopy() { flag = false; }
+    } endCopy{importingCopy};
     forgetWritableFolders();
     std::vector<std::string> assets, metas;
     // what this walk meets joins what the last scan knows; the next scan has the whole picture
@@ -3037,10 +3653,15 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::importAssets(c
         const bool identified = readIdentity(relative, type, entry, nullptr);
 
         auto existing = byPath.find(relativeKeyOf(relative));
-        if (existing != byPath.end()) {
+        const bool newPath = existing == byPath.end();
+        // still waiting to get its GUID written (a move, a second import): the same asset
+        if (!newPath && !copy && isWaiting(existing->second) && !changedWhileWaiting(relative)) {
+            continue;
+        }
+        if (!newPath) {
             if (identified && existing->second.guid == entry.guid && !(copy && copyGuids && copyGuids->count(relative))) {
                 entry.hasContentHash = false;
-                if (refreshSubAssets(entry, &existing->second)) writeIdentity(entry);
+                if (refreshSubAssets(entry, &existing->second)) writeSettledMeta(entry);
                 insert(std::move(entry));
                 dirty = true;
                 continue;
@@ -3066,7 +3687,8 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::importAssets(c
                 entry.subAssets.clear();
                 entry.subAssetIndices.clear();
                 refreshSubAssets(entry, nullptr);
-                if (!sameIdentity || AssetTypes::info(type).hasSubAssets) writeIdentity(entry);
+                if (!sameIdentity) writeIdentity(entry);
+                else if (AssetTypes::info(type).hasSubAssets) writeSettledMeta(entry);
                 statFile(relative, entry.writeTime, entry.size);
                 if (AssetTypes::info(type).identity == AssetIdentity::Sidecar) {
                     entry.hasMeta = true;
@@ -3101,14 +3723,20 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::importAssets(c
                 entry.subAssets.clear();
                 entry.subAssetIndices.clear();
                 refreshSubAssets(entry, nullptr);
-                const bool written = writeIdentity(entry);
-                stampAfterIdentityWrite(entry, written);
-                if (!written || entry.hasMeta) noteIdentityWrite(entry, written);
+                bool yielded = false;
+                const bool written = writeIdentity(entry, false, &yielded, seenStampOf(entry));
+                if (yielded) {
+                    entry.guidInMemory = true;
+                    settleStamp(entry, written, yielded);
+                } else {
+                    stampAfterIdentityWrite(entry, written);
+                    if (!written || entry.hasMeta) noteIdentityWrite(entry, written);
+                }
             } else {
                 // The file the database knew is gone: this is it, moved
                 const std::string otherPath = byPath.at(other->second).path;
                 erase(otherPath);
-                if (refreshSubAssets(entry, nullptr)) writeIdentity(entry);
+                if (refreshSubAssets(entry, nullptr)) writeSettledMeta(entry);
                 changes.push_back({Change::Type::Moved, entry.guid.str(), relative, otherPath});
                 if (copy && copyGuids) (*copyGuids)[relative] = entry.guid.str();
                 insert(std::move(entry));
@@ -3117,19 +3745,24 @@ std::vector<editor::AssetDatabase::Change> editor::AssetDatabase::importAssets(c
                 continue;
             }
         } else if (refreshSubAssets(entry, nullptr)) {
-            writeIdentity(entry);
+            writeSettledMeta(entry);
         }
         const std::string guid = entry.guid.str();
         changes.push_back({Change::Type::Added, guid, relative, {}});
         if (copy && copyGuids) {
             (*copyGuids)[relative] = guid;
         }
+        // The editor registers its own new files one at a time. A single addition with a free
+        // GUID and no redirects changes neither redirect map. Scanning every asset on every
+        // such write would make a batch quadratic.
+        rebuildRedirects = !newPath || copy || assets.size() != 1 || !entry.formerGuids.empty() ||
+                           !entry.subAssets.empty() || guidInUse(entry.guid);
         insert(std::move(entry));
-        reindexRedirects();
+        if (rebuildRedirects) reindexRedirects();
         queueHash(relative);
     }
     if (dirty) {
-        reindexRedirects();
+        if (rebuildRedirects) reindexRedirects();
         requestCacheSave();
     }
     return changes;
@@ -3173,6 +3806,7 @@ void editor::AssetDatabase::registerAsset(const fs::path& path, const std::strin
         } else {
             writeIdentity(entry);
         }
+        forgetWaiting(relativeKeyOf(relative));
     } else {
         refreshSubAssets(entry, existing != byPath.end() ? &existing->second : nullptr);
         noteIdentityWrite(entry, writeIdentity(entry));
@@ -3254,6 +3888,9 @@ void editor::AssetDatabase::hashOne(const std::string& relative) {
         full = projectPath / it->second.path;
         time = it->second.writeTime;
         size = it->second.size;
+        // reading gigabytes of video for a hash would hold the disk for minutes after a project opens; a
+        // video that lost its .meta is told by its name and size (adoptOrphans)
+        if (it->second.type == AssetType::Video && size > maxHashedVideoBytes) return;
     }
     uint64_t hash = 0;
     if (!ContentHash::ofFile(full, hash)) {

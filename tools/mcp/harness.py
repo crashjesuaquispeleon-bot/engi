@@ -31,10 +31,18 @@ Environment:
     JASPER_XVFB      editor | harness | none   (see Editor's xvfb argument)
     JASPER_FAKE=1    use tools/mcp/fake_server.py instead of the editor (harness self-test)
     JASPER_KEEP_SCRATCH=1   keep scratch directories
+    JASPER_MCP_CRASH_DIR  a directory: each editor's crash reports are copied there as it closes
+                     (save_crash_reports; CI: tools/ci/mcp_shard.sh, as the shard's scratch dirs die with its container)
+    JASPER_MCP_LOG_DIR  a directory: the tail of editor.log and editor.stderr.log of each failed test's
+                     editor, with the image comparisons the test wrote beside them, in a folder named by
+                     the test (save_failed_logs; CI: tools/ci/mcp_shard.sh)
     JASPER_MCP_URL   when set, Editor() with no project/url attaches to this URL instead
     JASPER_MCP_PERF_SLACK   the factor wall-clock budgets are enforced with (over_budget); unset
                      or 0: budgets are printed only (the benchmark run sets it, docs/testing.md)
     JASPER_MCP_TOKEN bearer token for url mode (the editor's MCP window copies it)
+    JASPER_MCP_HEAP_CHECK=1  glibc's heap checks in every editor (heap_check_env; CI: the nightly)
+    JASPER_MCP_GRAPHICS_RECORD  a file: run_tests.py appends what the editors render with (graphics_record;
+                     CI: tools/ci/mcp_shard.sh, the shard's mcp-build-ids.txt)
     JASPER_MCP_CALL_LOG  a directory: every tool call's tool, test, arguments (shortened) and
                      seconds, one JSON line per call in <dir>/<file stem>.jsonl (where a slow
                      test's time goes: tools/mcp/call_profile.py sums it up)
@@ -47,12 +55,15 @@ import base64
 import contextlib
 import json
 import os
+import re
+import selectors
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +72,9 @@ from typing import Any
 import yaml
 
 import build_cache
+import contextvars
+
+import mcp.client.stdio as _mcp_stdio
 from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.exceptions import MCPError
@@ -68,9 +82,59 @@ from mcp.shared.exceptions import MCPError
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
+# The in-flight name of an atomic write, ".<name>.<pid>-<counter>.je-tmp" beside <name>
+# (makeTemporarySiblingPath and kTempSuffix in engine/core/io/AtomicFile.cpp), as an fnmatch pattern.
+# A running editor renames one over its target at any moment, anywhere in its project (the asset cache,
+# a .meta under assets/): a copy of a live project leaves these out, they are never project content.
+ATOMIC_TEMP_PATTERN = ".*.*-*.je-tmp"
+
+# The editor process stdio_client spawns (its pid and, once reaped, its returncode), so a lost
+# connection can say why the editor went away (#706). The SDK does not hand it out: its process
+# factory is wrapped, and the process goes to the list of the Editor starting in this context.
+_spawn_sink: contextvars.ContextVar[list | None] = contextvars.ContextVar("jasper_spawn_sink", default=None)
+_sdk_create_process = getattr(_mcp_stdio, "_create_platform_compatible_process", None)
+if _sdk_create_process is not None:
+    async def _recording_create_process(*args, **kwargs):
+        process = await _sdk_create_process(*args, **kwargs)
+        sink = _spawn_sink.get()
+        if sink is not None:
+            sink.append(process)
+        return process
+    _mcp_stdio._create_platform_compatible_process = _recording_create_process
+
+# An editor that has not exited within the SDK's grace after its stdin closed gets SIGTERM to its whole
+# process group, which holds the Xvfb a headless editor forks (editor/mcp/McpLaunch.cpp): the display
+# went down under an editor still busy (a long llvmpipe draw on a loaded runner), which then reported
+# "the X display connection was lost" (run 47773864846). The editor alone is stopped first, SIGTERM then
+# SIGKILL, and the group (its display) only once it has exited.
+EDITOR_EXIT_SECONDS = 20.0
+EDITOR_KILL_SECONDS = 5.0
+_sdk_terminate_tree = getattr(_mcp_stdio, "_terminate_process_tree", None)
+_sdk_wait_for_exit = getattr(_mcp_stdio, "_wait_for_process_exit", None)
+if _sdk_terminate_tree is not None and _sdk_wait_for_exit is not None and os.name == "posix":
+    async def _terminate_editor_first(process) -> None:
+        for sig, seconds in ((signal.SIGTERM, EDITOR_EXIT_SECONDS), (signal.SIGKILL, EDITOR_KILL_SECONDS)):
+            if process.returncode is not None:
+                break
+            with contextlib.suppress(ProcessLookupError):
+                process.send_signal(sig)
+            if await _sdk_wait_for_exit(process, seconds):
+                break
+        await _sdk_terminate_tree(process)
+    _mcp_stdio._terminate_process_tree = _terminate_editor_first
+
+# JSON-RPC codes the SDK raises itself when the editor stops answering (mcp.types)
+CONNECTION_CLOSED = -32000
+REQUEST_TIMEOUT = -32001
+# The lines of each log a lost-connection report quotes
+LOST_TAIL_LINES = 25
+
 # The bearer token of the editors the harness starts (settings.yaml mcp.http_token): HTTP
 # requires one, and an editor with none would make a random one
 HTTP_TOKEN = "jasper-harness-http-token"
+
+# the view tag of what the editor draws for itself (SystemRender::EDITOR_DRAWS): thumbnails, previews
+EDITOR_DRAWS = 0xFFFFFFFE
 
 
 # ---------------------------------------------------------------------------
@@ -94,11 +158,14 @@ class ToolError(Exception):
 class ProtocolError(Exception):
     """The server answered with a JSON-RPC error (unknown tool, bad params shape...)."""
 
-    def __init__(self, method: str, error: MCPError):
-        super().__init__(f"{method}: JSON-RPC error {getattr(error, 'code', '?')}: {error}")
+    def __init__(self, method: str, error: MCPError, lost: str = ""):
+        text = f"{method}: JSON-RPC error {getattr(error, 'code', '?')}: {error}"
+        super().__init__(text + ("\n" + lost if lost else ""))
         self.method = method
         self.code = getattr(error, "code", None)
         self.error = error
+        # why the editor stopped answering (Editor.lost_report): "" for an answer of the editor's
+        self.lost = lost
 
 
 class TestFailure(AssertionError):
@@ -298,21 +365,15 @@ class Xvfb:
             os.close(w)
         deadline = time.monotonic() + timeout
         buf = b""
-        os.set_blocking(r, False)
         try:
-            while not buf.endswith(b"\n"):
-                if time.monotonic() > deadline or self.proc.poll() is not None:
-                    self.stop()
-                    raise HarnessError("Xvfb did not report a display number")
-                try:
-                    chunk = os.read(r, 64)
-                except BlockingIOError:
-                    time.sleep(0.02)
-                    continue
-                if not chunk:
-                    time.sleep(0.02)
-                    continue
-                buf += chunk
+            with selectors.DefaultSelector() as selector:
+                selector.register(r, selectors.EVENT_READ)
+                while not buf.endswith(b"\n"):
+                    readable = selector.select(deadline - time.monotonic())
+                    if not readable or not (chunk := os.read(r, 64)) or self.proc.poll() is not None:
+                        self.stop()
+                        raise HarnessError("Xvfb did not report a display number")
+                    buf += chunk
         finally:
             os.close(r)
         self.display = ":" + buf.decode().strip()
@@ -374,6 +435,169 @@ class Scratch:
     def remove(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
 
+    def save_crash_reports(self, label: str, failed: bool, closing_since: float | None = None) -> list[Path]:
+        """Copies the editor's report folders to JASPER_MCP_CRASH_DIR, where they outlive the scratch dir."""
+        dest = os.environ.get("JASPER_MCP_CRASH_DIR")
+        try:
+            return save_crash_reports(self.root / "reports", Path(dest), label, failed, closing_since) if dest else []
+        except OSError as error:   # (never the close's failure: the scratch dir still goes or stays)
+            print(f"[harness] crash reports not saved to {dest}: {error}", file=sys.stderr)
+            return []
+
+    def save_failed_logs(self, test: str) -> Path | None:
+        """Copies the tails of the editor's logs to JASPER_MCP_LOG_DIR, for a test that failed."""
+        dest = os.environ.get("JASPER_MCP_LOG_DIR")
+        try:
+            return save_failed_logs(self.root, Path(dest), test) if dest else None
+        except OSError as error:
+            print(f"[harness] editor logs not saved to {dest}: {error}", file=sys.stderr)
+            return None
+
+
+# What save_crash_reports keeps: a crash.txt's head holds the backtrace, its tail the process's maps
+CRASH_REPORT_FILE_BYTES = 512 * 1024
+CRASH_REPORT_FOLDERS = 10
+
+
+# What save_failed_logs keeps: the end of each log (where the test's own lines are), and no more once
+# the directory holds SAVED_LOG_BYTES (a shard's results stay small however many tests fail)
+LOG_TAIL_BYTES = 256 * 1024
+SAVED_LOG_BYTES = 16 * 1024 * 1024
+# the logs a failed test's folder holds, under names that no build-log parser takes for its own
+FAILED_LOGS = {"editor.log": "editor-log.txt", "editor.stderr.log": "editor-stderr.txt"}
+# and the images a test writes to the scratch root when a comparison fails: <name>_diff.png, <name>_actual.png
+FAILED_IMAGE = re.compile(r"[_.-](diff|actual)\.png$")
+FAILED_IMAGE_BYTES = 4 * 1024 * 1024
+FAILED_IMAGES = 6
+
+
+def _folder_name(label: str) -> str:
+    return re.sub(r"[^\w.-]+", "_", label or "editor").strip("_")[:120]
+
+
+def save_failed_logs(root: Path, dest: Path, test: str) -> Path | None:
+    """Copies the last LOG_TAIL_BYTES of the editor.log and editor.stderr.log in an editor's scratch
+    root to dest/<test>/ (FAILED_LOGS names them), with test.txt naming the test and the newest
+    FAILED_IMAGES images of a failed comparison (FAILED_IMAGE) of at most FAILED_IMAGE_BYTES each;
+    nothing once dest holds SAVED_LOG_BYTES. Returns the folder it made."""
+    logs = [(root / name, saved) for name, saved in FAILED_LOGS.items() if (root / name).is_file()]
+    if not logs:
+        return None
+    dest.mkdir(parents=True, exist_ok=True)
+    if sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()) >= SAVED_LOG_BYTES:
+        print(f"[harness] editor logs not saved: {dest} holds {SAVED_LOG_BYTES} bytes already ({test})", file=sys.stderr)
+        return None
+    base = _folder_name(test)
+    out, n = dest / base, 2
+    while out.exists():   # (the test's other editor)
+        out, n = dest / f"{base}-{n}", n + 1
+    out.mkdir()
+    (out / "test.txt").write_text(test + "\n")
+    for log, saved in logs:
+        with open(log, "rb") as src:
+            size = src.seek(0, os.SEEK_END)
+            src.seek(max(0, size - LOG_TAIL_BYTES))
+            data = src.read()
+        if size > LOG_TAIL_BYTES:
+            data = b"[harness: the last %d of %d bytes]\n" % (len(data), size) + data
+        (out / saved).write_bytes(data)
+    images = [p for p in root.iterdir() if p.is_file() and FAILED_IMAGE.search(p.name) and p.stat().st_size <= FAILED_IMAGE_BYTES]
+    for image in sorted(images, key=lambda p: p.stat().st_mtime)[-FAILED_IMAGES:]:
+        shutil.copyfile(image, out / image.name)
+    print(f"[harness] editor logs saved: {out}", file=sys.stderr)
+    return out
+
+
+# what save_crash_reports writes into a saved folder whose crash.txt is no crash: the editor lost its X
+# display (editor/backend/BackendLinux.cpp onDisplayLost: a reason and no signal) while the harness was
+# closing it. tools/ci/report.py lists those apart from the crashes
+DISPLAY_LOST_AT_SHUTDOWN = "kind: display lost at shutdown"
+
+
+def display_lost_at_shutdown(crash: Path, closing_since: float | None) -> bool:
+    """Whether crash.txt says the X display went away, with no signal ("stack: none (no signal: ...)";
+    an editor built before that line: no "signal:" line), written after the harness began closing its
+    editor (wall-clock seconds; None: it was not closing it)."""
+    if closing_since is None:
+        return False
+    text = crash.read_text(errors="replace")
+    no_signal = re.search(r"^stack: none \(no signal", text, re.M) or not re.search(r"^signal:", text, re.M)
+    return bool("reason: the X display connection was lost" in text and no_signal
+                and crash.stat().st_mtime >= closing_since - 1.0)
+
+
+# An editor that dies by one of these as it exits, after its file's tests, crashed: the file gets one more
+# result, `<file>::(editor exit)`, that fails (run_tests.py). The stdio client stops an editor slow to exit
+# with SIGTERM, then SIGKILL: neither is a crash of the editor's own.
+EXIT_CRASH_TEST = "(editor exit)"
+CRASH_SIGNALS = (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE)
+# the lines of its crash.txt the failure quotes (the head: reason, signal, fault address, backtrace)
+EXIT_CRASH_REPORT_LINES = 40
+
+
+def exit_crash_test(test: str) -> str:
+    """The result name of an exit crash of the editor that ran `test` (`<file>::<test>`, or a label)."""
+    return f"{test.partition('::')[0] or 'editor'}::{EXIT_CRASH_TEST}"
+
+
+def exit_crash(returncode: int | None, reports: Path, closing_since: float | None) -> str:
+    """Why an editor's exit is a crash, or "" when it is none: a crash signal, and no report of its says it
+    was a debug_crash (deliberate: true) or the display lost while the harness was closing it (#838)."""
+    if returncode is None or returncode >= 0 or -returncode not in CRASH_SIGNALS:
+        return ""
+    crashes = sorted(reports.glob("*/crash.txt"), key=lambda p: p.stat().st_mtime) if reports.is_dir() else []
+    for crash in crashes:
+        if "deliberate: true" in crash.read_text(errors="replace") or display_lost_at_shutdown(crash, closing_since):
+            return ""
+    why = f"the editor was killed by {signal.Signals(-returncode).name} as it exited, after its tests had run"
+    if not crashes:
+        return why + " (it left no crash report)"
+    lines = crashes[-1].read_text(errors="replace").splitlines()
+    head = lines[:next((i for i, line in enumerate(lines) if line.startswith("modules:")), len(lines))]
+    return (why + f"; its crash report ({crashes[-1].parent.name}/crash.txt):\n"
+            + "\n".join(head[:EXIT_CRASH_REPORT_LINES]))
+
+
+def save_crash_reports(reports: Path, dest: Path, label: str, failed: bool,
+                       closing_since: float | None = None) -> list[Path]:
+    """Copies the report folders an editor's crash handler wrote (<its working directory, the scratch
+    root>/reports/<session>/: engine/core/diag/CrashHandler.cpp install) to dest/<label>-<session>/: all of
+    them when the editor failed, else those whose crash.txt is not a debug_crash (deliberate: true).
+    Only their .txt and .json files, each cut to CRASH_REPORT_FILE_BYTES, and no more than
+    CRASH_REPORT_FOLDERS folders in dest; a display lost while the harness was closing the editor
+    (closing_since, display_lost_at_shutdown) gets a harness.txt saying so. Returns the folders it made."""
+    if not reports.is_dir():
+        return []
+    saved = []
+    name = _folder_name(label)
+    for folder in sorted(p for p in reports.iterdir() if p.is_dir()):
+        crash = folder / "crash.txt"
+        if not failed and (not crash.is_file() or "deliberate: true" in crash.read_text(errors="replace")):
+            continue
+        out = dest / f"{name}-{folder.name}"
+        if out.exists():   # (an editor closed twice)
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        if sum(1 for p in dest.iterdir() if p.is_dir()) >= CRASH_REPORT_FOLDERS:
+            print(f"[harness] crash report not saved: {dest} holds {CRASH_REPORT_FOLDERS} already ({folder})", file=sys.stderr)
+            break
+        out.mkdir()
+        for file in sorted(folder.iterdir()):
+            if file.is_file() and file.suffix in (".txt", ".json"):
+                with open(file, "rb") as src:
+                    data = src.read(CRASH_REPORT_FILE_BYTES + 1)
+                if len(data) > CRASH_REPORT_FILE_BYTES:
+                    data = data[:CRASH_REPORT_FILE_BYTES] + b"\n[harness: cut at %d bytes]\n" % CRASH_REPORT_FILE_BYTES
+                (out / file.name).write_bytes(data)
+        if crash.is_file() and display_lost_at_shutdown(crash, closing_since):
+            (out / "harness.txt").write_text(f"{DISPLAY_LOST_AT_SHUTDOWN}: the harness was closing the editor; not a crash\n")
+            print(f"[harness] display lost at shutdown (not a crash), saved: {out}", file=sys.stderr)
+            saved.append(out)
+            continue
+        print(f"[harness] crash report saved: {out}", file=sys.stderr)
+        saved.append(out)
+    return saved
+
 
 def launch_spec(scratch: Scratch, *, create: bool = False, name: str = "Scratch",
                 command: list[str] | None = None, display: str | None = None,
@@ -420,12 +644,16 @@ def launch_spec(scratch: Scratch, *, create: bool = False, name: str = "Scratch"
     # a created project keeps the flat layout (assets and scripts at its root) the tests are written
     # against; a new project's real layout (assets/, scripts/) is tested with env {"...": "0"}
     env.setdefault("JASPER_TEST_FLAT_NEW_PROJECT", "1")
+    # no test editor asks GitHub for a newer nightly (editor/util/UpdateCheck.h); test_update_notice.py
+    # turns it on with a recorded answer
+    env.setdefault("JASPER_NO_UPDATE_CHECK", "1")
     # test-only widget locator (editor/util/UIProbe.h): the editor writes the rectangles of the
     # widgets it names there (Editor.ui_rect)
     if ui_probe:
         env["JASPER_UI_PROBE"] = str(scratch.root / "ui-probe.json")
     else:
         env.pop("JASPER_UI_PROBE", None)
+    env.update(heap_check_env(env))
     env.update(extra_env or {})
     _empty_compile_home(env)
     return cmd + args, env, scratch.root
@@ -596,6 +824,76 @@ def mesa_shader_cache() -> Path:
     return Path(shared) / "mesa-shader-cache" if shared else REPO / "build" / ".cache" / "mesa-shader-cache"
 
 
+# JASPER_MCP_HEAP_CHECK=1 (the nightly's MCP shards): glibc's heap checks in each editor, for heap damage
+# ASan cannot see (Mesa's llvmpipe is no sanitizer build). check=3 aborts at the first bad free or
+# overrun past an allocation's end instead of a later "corrupted double-linked list"; perturb fills
+# freed memory with 0xa5 and new memory with 0x5a, so a use after free reads garbage at once. Since
+# glibc 2.34 the check lives in libc_malloc_debug.so, which must be preloaded for it to act.
+HEAP_CHECK_TUNABLES = "glibc.malloc.check=3:glibc.malloc.perturb=165"
+HEAP_CHECK_PRELOAD = "libc_malloc_debug.so.0"
+
+
+def heap_check_env(env: dict[str, str]) -> dict[str, str]:
+    """GLIBC_TUNABLES and LD_PRELOAD of an editor with glibc's heap checks on (JASPER_MCP_HEAP_CHECK=1),
+    added to what `env` already has; empty when the variable is off."""
+    if not _env_flag("JASPER_MCP_HEAP_CHECK"):
+        return {}
+    return {"GLIBC_TUNABLES": ":".join(t for t in (env.get("GLIBC_TUNABLES", ""), HEAP_CHECK_TUNABLES) if t),
+            "LD_PRELOAD": " ".join(p for p in (HEAP_CHECK_PRELOAD, env.get("LD_PRELOAD", "")) if p)}
+
+
+# what the llvmpipe guard writes to stderr each time it waits (tools/llvmpipe-guard.sh loads it)
+LLVMPIPE_GUARD_LINE = "[llvmpipe guard] waited"
+
+
+def graphics_record() -> list[str]:
+    """What the editors render with, as "key: value" lines (tools/ci/mcp_shard.sh appends them to the
+    shard's mcp-build-ids.txt, through JASPER_MCP_GRAPHICS_RECORD): the Mesa package, glxinfo's renderer
+    and OpenGL version on a private Xvfb with the editors' LP_NUM_THREADS, GALLIUM_DRIVER when set, the
+    machine's CPUs and the share of them this run may use, and the heap checks when on. What cannot be
+    read says why; nothing here raises."""
+    lines = []
+    try:
+        version = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "libgl1-mesa-dri"],
+                                 capture_output=True, text=True, timeout=20).stdout.strip()
+        lines.append(f"mesa: libgl1-mesa-dri {version or 'not installed'}")
+    except (OSError, subprocess.SubprocessError) as error:
+        lines.append(f"mesa: unknown ({error})")
+    threads = os.environ.get("LP_NUM_THREADS") or str(render_threads() or "")
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    if threads:
+        env["LP_NUM_THREADS"] = threads
+    xvfb = Xvfb("64x64x24")
+    found = {}
+    try:
+        env["DISPLAY"] = xvfb.start()
+        out = subprocess.run(["glxinfo", "-B"], env=env, capture_output=True, text=True, timeout=60).stdout
+        for line in out.splitlines():
+            key, _, value = line.strip().partition(": ")
+            if key in ("OpenGL renderer string", "OpenGL core profile version string", "OpenGL version string"):
+                found.setdefault("renderer" if "renderer" in key else "gl", value.strip())
+    except (HarnessError, OSError, subprocess.SubprocessError) as error:
+        found.setdefault("renderer", f"unknown ({error})")
+    finally:
+        xvfb.stop()
+    lines.append(f"renderer: {found.get('renderer', 'unknown (glxinfo named none)')}")
+    if "gl" in found:
+        lines.append(f"gl: {found['gl']}")
+    lines.append(f"LP_NUM_THREADS: {threads or 'unset (Mesa: a thread per CPU)'}")
+    if os.environ.get("GALLIUM_DRIVER"):
+        lines.append(f"GALLIUM_DRIVER: {os.environ['GALLIUM_DRIVER']}")
+    lines.append(f"cpus: {os.cpu_count()} (this run may use {cpu_allowance()})")
+    heap = heap_check_env({})
+    if heap:
+        lines.append("heap check: " + " ".join(f"{k}={v}" for k, v in heap.items()))
+    guard = os.environ.get("JASPER_LLVMPIPE_GUARD")
+    if guard:   # (tools/mcp/run-tests.sh preloads it, the harness itself does not)
+        loaded = guard in os.environ.get("LD_PRELOAD", "").replace(":", " ").split()
+        lines.append(f"llvmpipe guard: {guard if loaded else 'not loaded'}")
+    return lines
+
+
 def perf_slack() -> float:
     """The factor wall-clock budgets are enforced with: JASPER_MCP_PERF_SLACK, 0 (not enforced)
     unless set. A shared build server's load alone misses them, so a functional run asserts the
@@ -676,6 +974,7 @@ class Editor:
     ui_probe  the editor writes the rectangles of the widgets it names (editor/util/UIProbe.h), read
               by ui_items() / ui_rect(): UI tests click widgets wherever the layout puts them
     open_last start without --project: the editor opens the copy as settings.yaml's last project
+    stderr_events  observe lines from the local editor without waking it
     """
 
     def __init__(self, project: str | Path | None = None, *, create: bool = False, name: str = "Scratch",
@@ -684,7 +983,8 @@ class Editor:
                  extra_args: list[str] | None = None, env: dict[str, str] | None = None,
                  settings: dict[str, Any] | None = None, startup_timeout: float = 180.0,
                  call_timeout: float = 300.0, keep: bool | None = None, label: str = "",
-                 scratch_prefix: str | None = None, ui_probe: bool = False, open_last: bool = False):
+                 scratch_prefix: str | None = None, ui_probe: bool = False, open_last: bool = False,
+                 stderr_events: bool = False):
         if url is None and project is None and not create and os.environ.get("JASPER_MCP_URL"):
             url = os.environ["JASPER_MCP_URL"]
         if fake is None:
@@ -708,6 +1008,7 @@ class Editor:
         self.scratch_prefix = scratch_prefix
         self.ui_probe = ui_probe
         self.open_last = open_last
+        self.stderr_events = asyncio.Event() if stderr_events else None
 
         self.scratch: Scratch | None = None
         self.session: ClientSession | None = None
@@ -720,8 +1021,17 @@ class Editor:
         self.last_activity = time.monotonic()
         self._stack: contextlib.AsyncExitStack | None = None
         self._xvfb: Xvfb | None = None
+        # the editor process (stdio only) and whether the harness is stopping it (lost_report)
+        self._process = None
+        # why its exit was a crash, once close() has seen it end ("" none: exit_crash)
+        self.exit_crash = ""
+        self._stopping = False
+        # when the harness began closing it (wall clock: a report's mtime is compared with it)
+        self._closing_since: float | None = None
         self._stderr_file = None
         self._console_cursor: Any = None
+        # whether a failed test's runner saved this editor's logs already (save_failed_logs)
+        self._logs_saved = False
         self.timing: dict[str, Any] | None = None
 
     # -- lifecycle ---------------------------------------------------------
@@ -744,6 +1054,9 @@ class Editor:
         if exc_type is not None and not issubclass(exc_type, Skip):
             self.failed = True
         await self.close()
+        # a test's own editor: its crash at exit fails the test (the file's editor: run_tests.py)
+        if self.exit_crash and exc_type is None:
+            raise TestFailure(self.exit_crash)
 
     async def start(self) -> None:
         started = time.monotonic()
@@ -774,7 +1087,16 @@ class Editor:
             self.argv = argv
             self._stderr_file = open(self.scratch.stderr_log, "w", buffering=1)
             params = StdioServerParameters(command=argv[0], args=argv[1:], env=env, cwd=str(cwd))
-            streams = await self._stack.enter_async_context(stdio_client(params, errlog=self._stderr_file))
+            errlog = self._stderr_file
+            if self.stderr_events is not None:
+                errlog = self._stack.enter_context(self._observe_stderr())
+            spawned: list = []
+            token = _spawn_sink.set(spawned)
+            try:
+                streams = await self._stack.enter_async_context(stdio_client(params, errlog=errlog))
+            finally:
+                _spawn_sink.reset(token)
+            self._process = spawned[0] if spawned else None
         read, write = streams[0], streams[1]
         self.session = await self._stack.enter_async_context(
             ClientSession(read, write, read_timeout_seconds=self.call_timeout))
@@ -784,7 +1106,7 @@ class Editor:
             raise HarnessError(
                 f"editor did not answer initialize within {self.startup_timeout}s\n" + self._tail_block())
         except Exception as e:  # noqa: BLE001 - the editor died or wrote garbage
-            raise HarnessError(f"initialize failed: {e!r}\n" + self._tail_block()) from e
+            raise HarnessError(f"initialize failed: {e!r}\n" + await self.lost_report("initialize")) from e
         self.instructions = self.session.instructions or ""
         await self.tools()
         if self.scratch:
@@ -814,11 +1136,27 @@ class Editor:
 
     async def close(self) -> None:
         started = time.monotonic()
+        # a call still in flight now loses its editor to the harness, not to a crash
+        self._stopping = True
+        if self._closing_since is None:
+            self._closing_since = time.time()
+        # (an editor gone before its close went during a test, which says so: lost_report)
+        process = self._process
+        running = process is not None and process.returncode is None
         if self._stack:
             stack, self._stack = self._stack, None
             with contextlib.suppress(Exception):
                 await stack.aclose()
         self.session = None
+        label = current_test or self.label
+        if running and self.scratch:
+            if process.returncode is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(process.wait(), 5.0)
+            self.exit_crash = exit_crash(process.returncode, self.scratch.root / "reports", self._closing_since)
+            if self.exit_crash:
+                self.failed = True
+                label = exit_crash_test(label)
         if self._xvfb:
             self._xvfb.stop()
             self._xvfb = None
@@ -826,6 +1164,14 @@ class Editor:
             self._stderr_file.close()
             self._stderr_file = None
         if self.scratch:
+            waits = 0
+            with contextlib.suppress(OSError):
+                waits = self.scratch.stderr_log.read_text(errors="replace").count(LLVMPIPE_GUARD_LINE)
+            if waits:
+                print(f"[harness] the llvmpipe guard waited {waits} times in {label or 'an editor'} (#1634)")
+            self.scratch.save_crash_reports(label, self.failed, self._closing_since)
+            if self.failed and (not self._logs_saved or self.exit_crash):
+                self.scratch.save_failed_logs(label)
             if self.failed or self.keep:
                 print(f"[harness] scratch kept: {self.scratch.root}", file=sys.stderr)
             else:
@@ -893,7 +1239,11 @@ class Editor:
                 tool, args or {}, read_timeout_seconds=timeout, progress_callback=progress)
             error = bool(getattr(r, "is_error", False))
         except MCPError as e:
-            raise ProtocolError(f"tools/call {tool}", e) from e
+            lost = ""
+            if getattr(e, "code", None) in (CONNECTION_CLOSED, REQUEST_TIMEOUT):
+                lost = await self.lost_report(f"tools/call {tool}", time.monotonic() - started,
+                                              timed_out=getattr(e, "code", None) == REQUEST_TIMEOUT, timeout=timeout)
+            raise ProtocolError(f"tools/call {tool}", e, lost) from e
         finally:
             self.in_flight -= 1
             self.last_activity = time.monotonic()
@@ -980,8 +1330,8 @@ class Editor:
         return {}
 
     def ui_probe_state(self) -> dict:
-        """The whole UI probe of the editor's last frame: {"frame", "items", "scroll": {name: [y, max_y]}}
-        ({} before the first frame or without ui_probe)."""
+        """The whole UI probe of the editor's last frame: {"frame", "items", "clipped": {name: [x0, y0, x1, y1,
+        visible area x0, y0, x1, y1]}, "scroll": {name: [y, max_y]}} ({} before the first frame or without ui_probe)."""
         if not self.scratch:
             return {}
         path = self.scratch.root / "ui-probe.json"
@@ -991,12 +1341,20 @@ class Editor:
 
     async def ui_rect(self, name: str, timeout: float = 10.0) -> list[float] | None:
         """A widget's rectangle once the editor draws it whole (None after timeout seconds)."""
-        deadline = time.monotonic() + timeout
-        while True:
-            rect = self.ui_items().get(name)
-            if rect or time.monotonic() > deadline:
-                return rect
-            await asyncio.sleep(0.1)
+        from ui_input import frames
+
+        async def drawn():
+            while not (rect := self.ui_items().get(name)):
+                await frames(self)
+            return rect
+
+        drawing = asyncio.create_task(drawn())
+        try:
+            return await asyncio.wait_for(drawing, timeout)
+        except asyncio.TimeoutError:
+            if not drawing.cancelled():
+                raise  # a failed editor call, not the widget's deadline
+            return self.ui_items().get(name)
 
     async def console_since(self, since: Any = "last", **args: Any) -> list[dict]:
         """Console entries newer than `since` (a cursor). "last" (default) continues from the previous
@@ -1017,6 +1375,70 @@ class Editor:
 
     # -- stderr and assertions ----------------------------------------------
 
+    def exit_state(self) -> str:
+        """What became of the editor process: running, exited with a code, killed by a signal, or
+        stopped by the harness ("" when attached over HTTP: no process of ours)."""
+        process = self._process
+        if process is None:
+            return ""
+        code = process.returncode
+        by_harness = " by the harness (Editor.close, a test's teardown or the runner's timeout)" if self._stopping else ""
+        if code is None:
+            if self._stopping:
+                return f"it was being stopped{by_harness} (pid {process.pid})"
+            return (f"it is still running (pid {process.pid}): the connection closed without the editor exiting "
+                    "(it closed its protocol stream, or the harness's pipe broke)")
+        if code >= 0:
+            return f"it exited with code {code}" + (f", stopped{by_harness}" if self._stopping else "")
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        if self._stopping:
+            return f"it was killed by {name}{by_harness}"
+        why = " (no crash handler runs: a kill -9 or the kernel's out-of-memory killer)" if -code == signal.SIGKILL else ""
+        return f"it was killed by {name}{why}"
+
+    def _redact(self, text: str) -> str:
+        # the scratch HOME and the user's home: neither belongs in a report
+        if self.scratch:
+            text = text.replace(str(self.scratch.home), "<scratch home>")
+        home = os.path.expanduser("~")
+        return text.replace(home, "~") if home not in ("", "/") else text
+
+    async def lost_report(self, what: str, seconds: float | None = None, *, timed_out: bool = False,
+                          timeout: float | None = None) -> str:
+        """Why the editor stopped answering `what` (#706): its exit code or signal (or that it still
+        runs), whether the harness was stopping it, the crash and hang lines it printed, and the last
+        lines of its stderr and editor.log. Bounded (LOST_TAIL_LINES a log)."""
+        process = self._process
+        if process is not None and process.returncode is None and not timed_out:
+            # the closed pipe comes before the event loop reaps the process
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(process.wait(), 3.0)
+        took = f" ({seconds:.1f} s in flight)" if seconds is not None else ""
+        if timed_out:
+            head = f"the editor did not answer {what} within {timeout:.0f} s"
+        else:
+            head = f"the editor connection was lost during {what}{took}"
+        state = self.exit_state()
+        lines = [head + (": " + state if state else " (attached over HTTP: no process to inspect)")]
+        stderr = self.stderr_text()
+        log_path = self.scratch.root / "editor.log" if self.scratch else None
+        log = log_path.read_text(errors="replace") if log_path and log_path.exists() else ""
+        for line in (stderr + "\n" + log).splitlines():
+            if "JASPERENGINE CRASH:" in line or "JASPERENGINE HANG:" in line:
+                entry = "  " + line.strip()[:400]
+                if entry not in lines:
+                    lines.append(entry)
+        if stderr:
+            tail = "\n".join(stderr.splitlines()[-LOST_TAIL_LINES:])
+            lines.append(f"--- editor stderr tail ({self.scratch.stderr_log}) ---\n{tail}\n--- end ---")
+        if log:
+            tail = "\n".join(log.splitlines()[-LOST_TAIL_LINES:])
+            lines.append(f"--- editor.log tail ({log_path}) ---\n{tail}\n--- end ---")
+        return self._redact("\n".join(lines))
+
     def stderr_tail(self, lines: int = 40) -> str:
         """The last lines the editor wrote to stderr ("" when attached over HTTP)."""
         if not self.scratch or not self.scratch.stderr_log.exists():
@@ -1026,6 +1448,54 @@ class Editor:
                 self._stderr_file.flush()
         text = self.scratch.stderr_log.read_text(errors="replace")
         return "\n".join(text.splitlines()[-lines:])
+
+    @contextlib.contextmanager
+    def _observe_stderr(self):
+        # Entered before the stdio client, so the editor exits before the writer closes.
+        loop = asyncio.get_running_loop()
+        reader, writer = os.pipe()
+        end = b"\0end of editor stderr\n"
+
+        def tee():
+            with os.fdopen(reader, "rb") as stream:
+                for line in stream:
+                    if line.endswith(end):
+                        self._stderr_file.buffer.write(line[:-len(end)])
+                        return
+                    self._stderr_file.buffer.write(line)
+                    self._stderr_file.flush()
+                    loop.call_soon_threadsafe(self.stderr_events.set)
+
+        worker = threading.Thread(target=tee)
+        worker.start()
+        try:
+            with os.fdopen(writer, "wb") as target:
+                try:
+                    yield target
+                finally:
+                    # A launched child may still hold a writer after the editor exits.
+                    target.write(end)
+        finally:
+            worker.join()
+
+    async def written_guid(self, file: Path, copy_of: str | None = None) -> str:
+        """The GUID in an asset's own file (a material, prefab, scene or clip another program wrote). The
+        editor puts it there once the file kept still for a moment. `copy_of`: the GUID a copy came with"""
+        deadline = time.monotonic() + 30
+        while True:
+            found = re.search(r'^(?:guid: *|\s*"guid"\s*:\s*")([0-9a-f]{32})', file.read_text(), re.MULTILINE)
+            if found and found[1] != copy_of:
+                return found[1]
+            self.check(time.monotonic() < deadline, f"no GUID of its own in {file} after 30 s: {file.read_text()[:200]}")
+            await self.call("wait", frames=5)
+
+    async def wait_for_stderr(self, ready):
+        """Check the whole log after each change. Arm before reading to catch a concurrent write."""
+        while True:
+            self.stderr_events.clear()
+            if ready(self.stderr_text()):
+                return
+            await self.stderr_events.wait()
 
     def stderr_text(self) -> str:
         if not self.scratch or not self.scratch.stderr_log.exists():
@@ -1040,6 +1510,17 @@ class Editor:
     def fail(self, message: str) -> None:
         self.failed = True
         raise TestFailure(message + "\n" + self._tail_block())
+
+    def save_failed_logs(self, test: str) -> None:
+        """The runner's, when `test` failed on this editor while it lives on: its logs as they are now
+        (JASPER_MCP_LOG_DIR), so its close does not save them again under a later test's name."""
+        if not self.scratch:
+            return
+        if self._stderr_file:
+            with contextlib.suppress(Exception):
+                self._stderr_file.flush()
+        self.scratch.save_failed_logs(test)
+        self._logs_saved = True
 
     def check(self, cond: Any, message: str = "check failed") -> None:
         if not cond:
@@ -1125,6 +1606,7 @@ class RawEditor:
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self._stderr,
             env=env, cwd=str(cwd), start_new_session=True, limit=64 * 1024 * 1024)
         self._reader = asyncio.create_task(self._read())
+        self._reader.add_done_callback(lambda _: self._new.set())
         return self
 
     async def _read(self) -> None:
@@ -1143,7 +1625,6 @@ class RawEditor:
             except ValueError:
                 self.bad_lines.append(text)
             self._new.set()
-        self._new.set()
 
     def send(self, msg: dict | str) -> None:
         data = msg if isinstance(msg, str) else json.dumps(msg)
@@ -1157,14 +1638,18 @@ class RawEditor:
             for m in self.messages:
                 if m.get("id") == id and ("result" in m or "error" in m):
                     return m
-            if self.proc.stdout.at_eof() and self._reader.done():
-                raise HarnessError(f"editor closed stdout before answering id {id}\n{self.stderr_tail()}")
+            if self._reader.done():
+                self._reader.result()  # propagate a read error before diagnosing a clean EOF
+                # the closed pipe comes before the exit status: give it a moment
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.proc.wait(), 3.0)
+                raise HarnessError(f"editor closed stdout before answering id {id}: {self.exit_state()}\n{self.stderr_tail()}")
             left = deadline - time.monotonic()
             if left <= 0:
-                raise HarnessError(f"no response to id {id} within {timeout}s\n{self.stderr_tail()}")
+                raise HarnessError(f"no response to id {id} within {timeout}s: {self.exit_state()}\n{self.stderr_tail()}")
             self._new.clear()
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._new.wait(), min(left, 1.0))
+                await asyncio.wait_for(self._new.wait(), left)
 
     async def initialize(self, version: str = "2025-11-25", id: Any = 1, timeout: float = 180.0) -> dict:
         self.send({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
@@ -1184,6 +1669,18 @@ class RawEditor:
         except asyncio.TimeoutError:
             return None
 
+    def exit_state(self) -> str:
+        """The editor process: still running, or its exit code or signal."""
+        code = self.proc.returncode if self.proc else None
+        if code is None:
+            return f"the editor is still running (pid {self.proc.pid})" if self.proc else "no editor process"
+        if code >= 0:
+            return f"the editor exited with code {code}"
+        try:
+            return f"the editor was killed by {signal.Signals(-code).name}"
+        except ValueError:
+            return f"the editor was killed by signal {-code}"
+
     def stderr_tail(self, lines: int = 40) -> str:
         if not self.scratch or not self.scratch.stderr_log.exists():
             return ""
@@ -1200,20 +1697,23 @@ class RawEditor:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None and not issubclass(exc_type, Skip):
             self.failed = True
+        closing_since = time.time()
         if self.proc and self.proc.returncode is None:
             with contextlib.suppress(Exception):
                 self.proc.stdin.close()
-            try:
-                await asyncio.wait_for(self.proc.wait(), 10)
-            except asyncio.TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-                try:
-                    await asyncio.wait_for(self.proc.wait(), 5)
-                except asyncio.TimeoutError:
+            # the editor first, its group (the Xvfb it forked) once it has exited: _terminate_editor_first
+            for sig, seconds in ((None, 10.0), (signal.SIGTERM, EDITOR_EXIT_SECONDS), (signal.SIGKILL, EDITOR_KILL_SECONDS)):
+                if sig is not None:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(self.proc.pid, signal.SIGKILL)
-                    await self.proc.wait()
+                        self.proc.send_signal(sig)
+                try:
+                    await asyncio.wait_for(self.proc.wait(), seconds)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            await self.proc.wait()
         if self._reader:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self._reader, 5)
@@ -1222,6 +1722,9 @@ class RawEditor:
         if self._stderr:
             self._stderr.close()
         if self.scratch:
+            self.scratch.save_crash_reports(current_test, self.failed, closing_since)
+            if self.failed:
+                self.scratch.save_failed_logs(current_test)
             if self.failed or self.keep:
                 print(f"[harness] scratch kept: {self.scratch.root}", file=sys.stderr)
             else:

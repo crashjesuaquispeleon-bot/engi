@@ -16,6 +16,7 @@
 #include "object/Primitive.h"
 #include "pool/ShaderPool.h"
 #include "render/LightingTiers.h"
+#include "render/SSAOFrameStats.h"
 #include "render/SystemRender.h"
 #include "subsystem/RenderSystem.h"
 #include "render/shadow/ShadowTypes.h"
@@ -84,15 +85,18 @@ namespace {
             return *objects.back();
         }
 
-        // the instance fast path's scene (#104): 2,000 spheres of one material over the fixture's grid
-        std::vector<Primitive*> addSpheres(){
+        // the instance fast path's scene (#104): rows x columns spheres of one material over the
+        // fixture's grid (2,000 by default), spread over the same square
+        std::vector<Primitive*> addSpheres(int rows = 40, int columns = 50){
             std::vector<Primitive*> balls;
-            for (int z = 0; z < 40; z++){
-                for (int x = 0; x < 50; x++){
+            const float dx = 13.0f / (float)columns;
+            const float dz = 12.8f / (float)rows;
+            for (int z = 0; z < rows; z++){
+                for (int x = 0; x < columns; x++){
                     Primitive& ball = add();
                     ball.createSphere(0.1f, 12, 8);
                     ball.setColor(0.3f, 0.8f, 0.4f);
-                    ball.setPosition(-6.5f + 0.26f * (float)x, 2.5f + 0.05f * (float)(x % 3), -6.5f + 0.32f * (float)z);
+                    ball.setPosition(-6.5f + dx * (float)x, 2.5f + 0.05f * (float)(x % 3), -6.5f + dz * (float)z);
                     balls.push_back(&ball);
                 }
             }
@@ -104,10 +108,29 @@ namespace {
         // mode's last frame puts the casters back where the frame before had moved them from: the
         // shadow maps, cached while nothing moves, are drawn again in that frame
         void compareFastPath(const std::string& when, uint32_t minAppended, const std::function<void(bool)>& nudge = {}){
-            auto frames = [&]() -> bool{
-                if (!render())
+            RenderSystem::setInstanceFastPathEnabled(false);
+            // A mesh still waiting for its batch variant draws alone. Changing the fast path
+            // switches how the same programs draw, so settle them once for the three modes.
+            const auto settled = [this](){
+                if (!Engine::areScenesLoaded(false))
                     return false;
-                // (render() draws no frame once the scene is loaded)
+                if (scene.isSSAOEnabled()){
+                    const auto ao = scene.getSystem<RenderSystem>()->getViewSSAOStats(SystemRender::FRAME_STATS_FRAME);
+                    if (!ao.active || !ao.receivers || std::strcmp(ao.effective, "cortao") != 0)
+                        return false;
+                }
+                auto meshes = scene.getComponentArray<MeshComponent>();
+                for (size_t i = 0; i < meshes->size(); i++){
+                    const MeshComponent& mesh = meshes->getComponentFromIndex(i);
+                    if (mesh.needReload || mesh.needVariantReload)
+                        return false;
+                }
+                return true;
+            };
+            ASSERT_TRUE(GpuEnvironment::runFrames(settled)) << when << ": the meshes never settled on their variants";
+            auto frames = [&](){
+                if (!settled() && !GpuEnvironment::runFrames(settled))
+                    return false;
                 if (nudge){
                     nudge(true);
                     GpuEnvironment::drawFrames(1);
@@ -116,22 +139,31 @@ namespace {
                 GpuEnvironment::drawFrames(1);
                 return true;
             };
-            RenderSystem::setInstanceFastPathEnabled(false);
-            ASSERT_TRUE(render()) << when << ": the scene never finished loading";
             ASSERT_TRUE(frames());
             const std::vector<uint8_t> full = readInstancingTarget();
             const DrawBatchStats fullStats = SystemRender::getDrawBatchStats();
             const RenderStats fullFrame = SystemRender::getRenderStats(SystemRender::FRAME_STATS_FRAME);
+            const uint32_t fullDraws = frameDraws();
+            auto receivers = [this](){
+                return scene.getSystem<RenderSystem>()->getViewSSAOStats(SystemRender::FRAME_STATS_FRAME).receivers;
+            };
+            const uint32_t fullReceivers = receivers();
+            if (scene.isSSAOEnabled()){
+                EXPECT_GE(fullReceivers, minAppended);
+            }
 
             RenderSystem::setInstanceFastPathEnabled(true);
             ASSERT_TRUE(frames());
             const std::vector<uint8_t> fast = readInstancingTarget();
             const DrawBatchStats fastStats = SystemRender::getDrawBatchStats();
             const RenderStats fastFrame = SystemRender::getRenderStats(SystemRender::FRAME_STATS_FRAME);
+            const uint32_t fastDraws = frameDraws();
+            EXPECT_EQ(receivers(), fullReceivers) << when;
 
             RenderSystem::setInstanceFastPathVerifying(true);
             ASSERT_TRUE(frames());
             const DrawBatchStats verifyStats = SystemRender::getDrawBatchStats();
+            EXPECT_EQ(receivers(), fullReceivers) << when;
             RenderSystem::setInstanceFastPathVerifying(false);
             const PassCounts shadow = passCounts("shadow");
             std::printf("[instancing] %s, fast path: %u of %u batched instances appended; %u instanced draws (full path %u); "
@@ -143,7 +175,9 @@ namespace {
             EXPECT_GE(fastStats.appendedInstances, minAppended) << when << ": the repeats took the fast path";
             EXPECT_EQ(fastStats.instancedDraws, fullStats.instancedDraws) << when;
             EXPECT_EQ(fastStats.batchedInstances, fullStats.batchedInstances) << when;
-            EXPECT_EQ(fastFrame.drawCalls, fullFrame.drawCalls) << when;
+            // the draws of the frame's passes (RenderStats::drawCalls also counts what a frame does
+            // outside them: it differed by thousands between equal frames, in the frame a pipeline is made)
+            EXPECT_EQ(fastDraws, fullDraws) << when;
             EXPECT_EQ(fastFrame.triangles, fullFrame.triangles) << when;
             EXPECT_EQ(verifyStats.appendedInstances, 0u) << when << ": the verify mode draws every repeat the full way";
             EXPECT_GE(verifyStats.predictedRepeats, minAppended) << when;
@@ -205,6 +239,16 @@ namespace {
             if (!render())
                 return false;
             return GpuEnvironment::runFrames([label](){ return passCounts(label).found; });
+        }
+
+        // the draws of the last frame's passes, every pass
+        static uint32_t frameDraws(){
+            uint32_t draws = 0;
+            for (const PassRecord& pass : SystemRender::getPassList(SystemRender::FRAME_STATS_FRAME, false).passes){
+                if (pass.executed)
+                    draws += pass.draws;
+            }
+            return draws;
         }
 
         // the frame's passes of a label (prefix "shadow": the shadow atlas, its static layer and
@@ -377,13 +421,32 @@ TEST_F(InstancingGoldenGpu, FastPathFrameMatchesTheFullPath){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+TEST_F(InstancingGoldenGpu, CortaoReceiversDoNotDependOnInstanceBatching){
+    JASPER_REQUIRE_GPU();
+    sun.setShadows(false);
+    scene.setSSAOEnabled(true);
+    scene.setSSAOMethod(SSAOMethod::CORTAO);
+    addSpheres(6, 8);
+    compareFastPath("CORTAO", 20);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// the least the redrawn frame appends with the shadow fast path, over 600 spheres: above what the
+// colour pass's repeats alone append, so the casters' depth draws took the fast path too (llvmpipe
+// measured 3745 with the sun, the spot and the point light, and with static casters; 462 with the
+// shadow loop's fast path off)
+constexpr uint32_t MIN_LIGHTS = 3000;
+constexpr uint32_t MIN_STATIC = 3000;
+
 // the shadow passes' repeats (the casters' depth draws): the lit frame, which samples every shadow
-// map, is the full path's under a directional light (its cascades), a spot light and a point light
-// (its faces), with the spheres still and moved (their shadows drawn again)
+// map, is the full path's under a directional light (its cascades), a spot light and a point light (its
+// faces) at once, and over static casters (the cached static layer), each in a frame that draws its
+// maps again. 600 spheres: runs of repeats in every cascade, face and slot. (The colour pass's
+// repeats, still, are FastPathFrameMatchesTheFullPath's; a map kept from its cache draws no caster.)
 TEST_F(InstancingGoldenGpu, FastPathShadowsMatchTheFullPath){
     JASPER_REQUIRE_GPU();
     buildScene();
-    std::vector<Primitive*> balls = addSpheres();
+    std::vector<Primitive*> balls = addSpheres(20, 30);
     // the casters move in the frame before the compared one and back in it (as the coins of #104
     // move every frame): its shadow maps are drawn again, with their depth repeats
     auto nudge = [&](bool away){
@@ -391,38 +454,26 @@ TEST_F(InstancingGoldenGpu, FastPathShadowsMatchTheFullPath){
         for (Primitive* ball : balls)
             ball->setPosition(ball->getPosition() + step);
     };
-    // (the least a redrawn frame appends: the colour pass's repeats and most of the casters' in
-    // the cascades, the spot's cone, the point light's faces)
-    struct Case { const char* name; LightType type; uint32_t minRedrawn; };
-    const Case cases[] = {{"directional", LightType::DIRECTIONAL, 8000}, {"spot", LightType::SPOT, 1900},
-                          {"point", LightType::POINT, 4000}};
-    for (const Case& c : cases){
-        sun.setType(c.type);
-        if (c.type != LightType::DIRECTIONAL){
-            sun.setPosition(0.0f, 7.0f, 2.0f);
-            sun.setRange(30.0f);
-            sun.setIntensity(60.0f);
-        }
-        if (c.type == LightType::SPOT){
-            sun.setDirection(0.0f, -1.0f, -0.2f);
-            sun.setConeAngle(50.0f, 70.0f);
-        }
-        // still: the cached shadow maps, the colour pass's repeats only; moving: the casters'
-        // depth draws take the fast path too
-        compareFastPath(std::string(c.name) + "_still", 1400);
-        compareFastPath(std::string(c.name) + "_moving", c.minRedrawn, nudge);
-        sun.setShadowUpdateMode(ShadowUpdateMode::EVERY_FRAME);
-        compareFastPath(std::string(c.name) + "_every_frame", c.minRedrawn);
-        sun.setShadowUpdateMode(ShadowUpdateMode::AUTO);
-    }
+    // beside the sun: a spot light and a point light, shadowed (one set of variants to build)
+    Light spot(&scene);
+    spot.setType(LightType::SPOT);
+    spot.setPosition(-3.0f, 7.0f, 2.0f);
+    spot.setDirection(0.3f, -1.0f, -0.2f);
+    spot.setConeAngle(50.0f, 70.0f);
+    spot.setRange(30.0f);
+    spot.setIntensity(60.0f);
+    spot.setShadows(true);
+    Light point(&scene);
+    point.setType(LightType::POINT);
+    point.setPosition(3.0f, 6.0f, 1.0f);
+    point.setRange(30.0f);
+    point.setIntensity(60.0f);
+    point.setShadows(true);
+    compareFastPath("lights_moving", MIN_LIGHTS, nudge);
     // static casters (the cached static layer, drawn again when they move)
-    sun.setType(LightType::DIRECTIONAL);
-    sun.setDirection(-0.4f, -1.0f, -0.5f);
-    sun.setIntensity(1.5f);
     for (Primitive* ball : balls)
         scene.getComponent<MeshComponent>(ball->getEntity()).staticShadowCaster = true;
-    compareFastPath("static_still", 1400);
-    compareFastPath("static_moving", 8000, nudge);
+    compareFastPath("static_moving", MIN_STATIC, nudge);
     EXPECT_NO_ENGINE_ERRORS();
 }
 
@@ -498,6 +549,28 @@ TEST_F(InstancingGoldenGpu, CloneOfAnInstancedMeshLeavesTheOriginalsBatches){
         writePng(getOutputDirectory() + "/instancing_after_clone.png", after, width, height);
     }
     EXPECT_EQ(different, 0u) << "pixels that differ once the clone is gone";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// A cached shadow slot is the image a redraw makes: a caster whose detail levels arrive after its first
+// shadow draw is drawn by its levels from then on, and the slot drawn at full detail is dirty (a fast
+// machine drew the shadows before the spheres' levels were built and kept them: the sphere shadows' edges
+// moved by a texel at the next invalidation, CloneOfAnInstancedMeshLeavesTheOriginalsBatches's 421 pixels)
+TEST_F(InstancingGoldenGpu, CachedShadowsAreTheImageARedrawMakes){
+    JASPER_REQUIRE_GPU();
+    buildScene();
+    ASSERT_TRUE(render()) << "the scene never finished loading";
+    const std::vector<uint8_t> cached = readInstancingTarget();
+    RenderSystem& system = *scene.getSystem<RenderSystem>();
+    RenderSystem::ShadowDebugSettings debug = system.getShadowDebug();
+    debug.forceRerender = true;
+    system.setShadowDebug(debug);
+    GpuEnvironment::drawFrames(2);
+    EXPECT_GT(system.getShadowStats().passes, 0u) << "the comparison needs a fresh shadow map";
+    debug.forceRerender = false;
+    system.setShadowDebug(debug);
+    GpuEnvironment::drawFrames(2);
+    EXPECT_EQ(differentPixels(cached, readInstancingTarget()), 0u) << "pixels the redrawn shadow slots changed";
     EXPECT_NO_ENGINE_ERRORS();
 }
 
@@ -736,7 +809,8 @@ TEST_F(InstancingGoldenGpu, FadingMeshAmongBatchesMatchesUnbatched){
     sun.setShadowUpdateMode(ShadowUpdateMode::EVERY_FRAME);
     scene.setMeshLodEnabled(true);
     scene.setMeshLodCrossFade(true);
-    scene.setMeshLodCrossFadeDuration(0.5f);
+    // 15 frames: the test holds a frame in the middle of a fade, so a short one does
+    scene.setMeshLodCrossFadeDuration(0.25f);
     Engine::setFixedDeltatime(1.0 / 60.0);
     buildScene();
     Primitive sphere(&scene);
@@ -759,16 +833,16 @@ TEST_F(InstancingGoldenGpu, FadingMeshAmongBatchesMatchesUnbatched){
     const float biasFine = budget / (0.8f * mesh.lodError[1]);
     const float biasCoarse = budget / (1.25f * mesh.lodError[1]);
 
-    // the sphere steady at level 0, its fade variant made; 15 frames into a fade
+    // the sphere steady at level 0 (any fade under way over), its fade variant made; 7 frames into a fade
     const auto midFade = [&](uint32_t* steady){
         sphere.setLodBias(biasFine);
         EXPECT_TRUE(render());
         EXPECT_TRUE(GpuEnvironment::runFrames([fading](){ return fading->lodFadeReady; }, 600)) << "the fade variant was never made";
-        GpuEnvironment::drawFrames(40);
+        GpuEnvironment::drawFrames(20);
         EXPECT_EQ(sphere.getCurrentLod(), 0);
         *steady = mesh.submeshes[0].render.getAppliedPipelineId();
         sphere.setLodBias(biasCoarse);
-        GpuEnvironment::drawFrames(15);
+        GpuEnvironment::drawFrames(7);
         return readInstancingTarget();
     };
 

@@ -11,6 +11,7 @@
 #include "settings/SettingsRegistry.h"
 #include "Project.h"
 #include "command/CommandHistory.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
@@ -122,10 +123,10 @@ TEST(DebugReflect, ConsoleCommandsKeyRoundTrips){
     EXPECT_EQ(row->values, (std::vector<std::string>{"development", "always", "never"}));
     std::string error;
     ASSERT_TRUE(row->set(settings, mcp::Json("never"), true, error)) << error;
-    EXPECT_EQ(project.getDebugSettings().consoleCommands, DebugSettings::AllowLua::Never);
+    EXPECT_EQ(project.settings().getDebugSettings().consoleCommands, DebugSettings::AllowLua::Never);
     EXPECT_EQ(row->get(settings), mcp::Json("never"));
     project.getProjectCommandHistory()->undo();
-    EXPECT_EQ(project.getDebugSettings().consoleCommands, DebugSettings::AllowLua::Development);
+    EXPECT_EQ(project.settings().getDebugSettings().consoleCommands, DebugSettings::AllowLua::Development);
 }
 
 // set_project_settings' path: each debug.* row applied is one undoable step of the project history
@@ -138,14 +139,61 @@ TEST(DebugReflect, EachRowIsOneUndoStep){
     ASSERT_TRUE(registry.find("debug.log_buffer_size")->set(ctx, mcp::Json(200), true, error)) << error;
     ASSERT_TRUE(registry.find("debug.overlay")->set(ctx, mcp::Json("always"), true, error)) << error;
     ASSERT_TRUE(registry.find("debug.overlay_allow_lua")->set(ctx, mcp::Json("always"), true, error)) << error;
-    EXPECT_EQ(project.getDebugSettings().overlay, DebugSettings::Mode::AllBuilds);
-    EXPECT_EQ(project.getDebugSettings().logBufferSize, 200u);
+    EXPECT_EQ(project.settings().getDebugSettings().overlay, DebugSettings::Mode::AllBuilds);
+    EXPECT_EQ(project.settings().getDebugSettings().logBufferSize, 200u);
     project.getProjectCommandHistory()->undo();
-    EXPECT_EQ(project.getDebugSettings().allowLua, DebugSettings::AllowLua::Development);
-    EXPECT_EQ(project.getDebugSettings().overlay, DebugSettings::Mode::AllBuilds) << "one step undone";
-    EXPECT_EQ(project.getDebugSettings().logBufferSize, 200u);
+    EXPECT_EQ(project.settings().getDebugSettings().allowLua, DebugSettings::AllowLua::Development);
+    EXPECT_EQ(project.settings().getDebugSettings().overlay, DebugSettings::Mode::AllBuilds) << "one step undone";
+    EXPECT_EQ(project.settings().getDebugSettings().logBufferSize, 200u);
     project.getProjectCommandHistory()->redo();
-    EXPECT_EQ(project.getDebugSettings().allowLua, DebugSettings::AllowLua::AllBuilds);
+    EXPECT_EQ(project.settings().getDebugSettings().allowLua, DebugSettings::AllowLua::AllBuilds);
+}
+
+// script-debugging R16, R35, R45 (AC6): debug.draw and debug.log_events, omitted at their defaults,
+// read back, undoable, resolved per build type
+TEST(DebugReflect, DebugDrawAndLogEventsRoundTrip){
+    DebugSettings defaults;
+    const YAML::Node none = reflect::encode(reflect::debugSettingsStruct(), &defaults, reflect::EncodeContext{});
+    EXPECT_FALSE(none.IsMap() && (none["draw"] || none["logEvents"])) << "omitted at their defaults";
+    EXPECT_TRUE(defaults.drawEnabled(true));
+    EXPECT_FALSE(defaults.drawEnabled(false)) << "a release build";
+
+    DebugSettings changed;
+    changed.draw = DebugSettings::Mode::AllBuilds;
+    changed.logEvents = true;
+    const YAML::Node node = reflect::encode(reflect::debugSettingsStruct(), &changed, reflect::EncodeContext{});
+    ASSERT_TRUE(node.IsMap());
+    EXPECT_EQ(node.size(), 2u) << YAML::Dump(node);
+    EXPECT_EQ(node["draw"].as<std::string>(), "always");
+    EXPECT_TRUE(node["logEvents"].as<bool>());
+    DebugSettings read;
+    reflect::DecodeContext ctx;
+    ctx.component = "debug";
+    reflect::decode(reflect::debugSettingsStruct(), YAML::Load(YAML::Dump(node)), &read, ctx);
+    EXPECT_EQ(read, changed);
+    EXPECT_TRUE(read.drawEnabled(false));
+    changed.draw = DebugSettings::Mode::Never;
+    EXPECT_FALSE(changed.drawEnabled(true));
+
+    Project project;
+    SettingsContext settings;
+    settings.projectPtr = &project;
+    const SettingRow* draw = SettingsRegistry::get().find("debug.draw");
+    const SettingRow* events = SettingsRegistry::get().find("debug.log_events");
+    ASSERT_NE(draw, nullptr);
+    ASSERT_NE(events, nullptr);
+    EXPECT_EQ(draw->label, "Debug Draw");
+    EXPECT_EQ(events->label, "Log Events");
+    EXPECT_EQ(draw->values, (std::vector<std::string>{"never", "development", "always"}));
+    std::string error;
+    ASSERT_TRUE(draw->set(settings, mcp::Json("never"), true, error)) << error;
+    ASSERT_TRUE(events->set(settings, mcp::Json(true), true, error)) << error;
+    EXPECT_EQ(project.settings().getDebugSettings().draw, DebugSettings::Mode::Never);
+    EXPECT_TRUE(project.settings().getDebugSettings().logEvents);
+    project.getProjectCommandHistory()->undo();
+    EXPECT_FALSE(project.settings().getDebugSettings().logEvents);
+    project.getProjectCommandHistory()->undo();
+    EXPECT_EQ(project.settings().getDebugSettings().draw, DebugSettings::Mode::Development);
 }
 
 }  // namespace DebugReflectTest_cpp

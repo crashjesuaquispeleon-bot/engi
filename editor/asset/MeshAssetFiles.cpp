@@ -18,6 +18,8 @@
 #include "subsystem/MeshSystem.h"
 #include "util/FileUtils.h"
 #include "util/Util.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectPrefabs.h"
 
 #include <fstream>
 #include <iterator>
@@ -192,7 +194,7 @@ void MeshAssetFiles::extractScene(Project& project, SceneProject& sceneProject, 
     std::vector<std::pair<Entity, std::string>> shown;
     for (Entity entity : sceneProject.entities) {
         MeshComponent* mesh = scene->findComponent<MeshComponent>(entity);
-        if (!mesh || !mesh->meshAsset.empty() || project.isEntityInPrefab(sceneProject.id, entity)) continue;
+        if (!mesh || !mesh->meshAsset.empty() || project.prefabs().isEntityInPrefab(sceneProject.id, entity)) continue;
         if (!ownsGeometry(scene, entity) || MeshAsset::geometryBytes(*mesh) <= EXTRACT_ABOVE_BYTES) continue;
 
         const std::vector<uint8_t> bytes = MeshAsset::encode(*mesh);

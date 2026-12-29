@@ -14,7 +14,6 @@ from harness import Editor
 
 CI = True
 EDITOR = {"project": harness.REPO / "tools" / "fixtures" / "particles-legacy"}
-TIMEOUT = 600
 
 SCENE = "Legacy Particles.scene"
 
@@ -66,7 +65,7 @@ async def test_migrate_save_reload(ed: Editor):
 
     await ed.call("save_scene", scene=sid)
     saved = (ed.project / SCENE).read_text()
-    ed.check("formatVersion: 11" in saved, "saved in the current format (11)")
+    ed.check("formatVersion: 13" in saved, "saved in the current format (13)")
     ed.check("inlineEffect" in saved, "the inline effects are saved")
     # another scene stays open: the last open one cannot close
     await ed.call("create_scene", name="Holder", type="3D", path="Holder")

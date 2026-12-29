@@ -13,6 +13,7 @@
 #include "Out.h"
 #include "vat/VatAssetFiles.h"
 #include "vat/VatDocument.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <fstream>
@@ -208,6 +209,7 @@ void editor::CopyFileCmd::beginReport(){
     if (report) *report = Report();
     for (FileCopyData& fdata : files) {
         fdata.went = false;
+        fdata.made.clear();
     }
 }
 
@@ -265,15 +267,21 @@ bool editor::CopyFileCmd::executeFiles(){
                 const FileCopyData& earlier = files[back];
                 if (!earlier.went) continue;
                 std::error_code ignored;
-                if (copy) FileUtils::removeAll(earlier.destination, ignored);
+                if (copy) earlier.made.remove();
                 else FileUtils::renamePath(earlier.destination, earlier.sourceDirectory / earlier.filename, ignored);
             }
             return fail("Couldn't " + std::string(copy ? "copy " : "move ") + FileUtils::pathToUtf8(fdata.filename) + ": " + why);
         }
         fdata.went = true;
+        if (copy) fdata.made.add(fdata.destination);
         if (report) report->landed.push_back(fdata.destination);
     }
     return true;
+}
+
+void editor::CopyFileCmd::notUndone(const FileCopyData& fdata, const std::string& why){
+    const std::string problem = std::string("Couldn't undo the ") + (copy ? "copy" : "move") + " of \"" + FileUtils::pathToUtf8(fdata.filename) + "\": " + why;
+    undoProblem += (undoProblem.empty() ? "" : "; ") + problem;
 }
 
 void editor::CopyFileCmd::undoFiles(){
@@ -283,11 +291,10 @@ void editor::CopyFileCmd::undoFiles(){
         if (!fdata.went || fdata.destination.empty() || !fs::exists(fdata.destination, ec)) {
             continue;
         }
-        const bool done = copy ? FileUtils::removeAll(fdata.destination, ec)
-                               : FileUtils::renamePath(fdata.destination, fdata.sourceDirectory / fdata.filename, ec);
-        if (!done) {
-            Out::error("Couldn't undo the %s of \"%s\": %s", copy ? "copy" : "move", fdata.filename.string().c_str(),
-                       safewrite::lastScopedError().empty() ? ec.message().c_str() : safewrite::lastScopedError().c_str());
+        if (copy) {
+            if (const std::string stays = fdata.made.remove(); !stays.empty()) notUndone(fdata, stays);
+        } else if (!FileUtils::renamePath(fdata.destination, fdata.sourceDirectory / fdata.filename, ec)) {
+            notUndone(fdata, safewrite::lastScopedError().empty() ? ec.message() : safewrite::lastScopedError());
         }
     }
 }
@@ -378,7 +385,7 @@ bool editor::CopyFileCmd::execute(){
                 const FileCopyData& done = files[back];
                 if (!done.went) continue;
                 if (copy) {
-                    AssetOps::removeCopy(*project, done.destination);
+                    AssetOps::removeCopy(*project, done.destination, AssetOps::copiedFiles(done.destination));
                 } else {
                     AssetOps::move(*project, done.destination, done.sourceDirectory / done.filename);
                 }
@@ -386,7 +393,11 @@ bool editor::CopyFileCmd::execute(){
             return fail("Couldn't " + std::string(copy ? "copy " : "move ") + FileUtils::pathToUtf8(fdata.filename) + ": " + result.error);
         }
         fdata.went = true;
-        if (report) report->landed.push_back(fdata.destination);
+        if (report) {
+            report->landed.push_back(fdata.destination);
+            report->metasSkipped.insert(report->metasSkipped.end(), result.metasSkipped.begin(), result.metasSkipped.end());
+            report->unityMetas += result.unityMetas;
+        }
         went.emplace_back(source, fdata.destination);
     }
 
@@ -411,8 +422,8 @@ bool editor::CopyFileCmd::execute(){
         std::string text = original;
         if (vat::setMeshField(text, vat::pairPathOf(fdata.destination).filename().generic_string()) &&
             FileUtils::writeFileReplacing(fdata.destination, text)) {
-            if (!copy) vatMeshFieldEdits.emplace_back(fdata.destination, original);
-            project->importPrefabFiles(fdata.destination);
+            if (!copy) vatMeshFieldEdits.push_back({fdata.destination, original, text});
+            project->prefabs().importPrefabFiles(fdata.destination);
             VatDocument::filesChanged({fdata.destination}, project);
         }
     }
@@ -427,8 +438,30 @@ bool editor::CopyFileCmd::execute(){
             std::vector<ClipHintEdit> edits = remapClipHints(project, fdata.sourceDirectory / fdata.filename, fdata.destination);
             clipHintEdits.insert(clipHintEdits.end(), edits.begin(), edits.end());
         }
+        return true;
+    }
+    for (FileCopyData& fdata : files) {
+        if (fdata.went) fdata.made = AssetOps::copiedFiles(fdata.destination);
     }
     return true;
+}
+
+std::vector<editor::StepFile> editor::CopyFileCmd::stepFiles(bool undo) const{
+    // (a redo copies over no file, but the one it replaced, whose content it keeps first)
+    std::vector<StepFile> out;
+    if (!undo || !copy) return out;
+    for (const FileCopyData& fdata : files) {
+        if (!fdata.went) continue;
+        std::vector<StepFile> some = fdata.made.stepFiles(fdata.backup.empty());
+        out.insert(out.end(), std::make_move_iterator(some.begin()), std::make_move_iterator(some.end()));
+    }
+    return out;
+}
+
+size_t editor::CopyFileCmd::memoryBytes() const{
+    size_t bytes = sizeof(*this) + files.capacity() * sizeof(FileCopyData);
+    for (const FileCopyData& fdata : files) bytes += fdata.made.memoryBytes();
+    return bytes;
 }
 
 void editor::CopyFileCmd::undo(){
@@ -439,9 +472,11 @@ void editor::CopyFileCmd::undo(){
     restoreClipHints(project, clipHintEdits);
     clipHintEdits.clear();
     // a moved .vat that took a free name names its old mesh again before it goes back
-    for (const auto& [path, original] : vatMeshFieldEdits) {
-        if (FileUtils::writeFileReplacing(path, original)) {
-            VatDocument::filesChanged({path}, project);
+    // (while the file is as the move left it: another program's version of it goes back as it is)
+    for (const VatMeshFieldEdit& edit : vatMeshFieldEdits) {
+        std::string now;
+        if (assetio::readFile(edit.path, now) && now == edit.after && FileUtils::writeFileReplacing(edit.path, edit.before)) {
+            VatDocument::filesChanged({edit.path}, project);
         }
     }
     vatMeshFieldEdits.clear();
@@ -465,11 +500,9 @@ void editor::CopyFileCmd::undo(){
             continue;
         }
         // instances of a copied prefab made since become Missing Prefabs
-        const AssetOps::Result result = copy ? AssetOps::removeCopy(*project, fdata.destination)
+        const AssetOps::Result result = copy ? AssetOps::removeCopy(*project, fdata.destination, fdata.made)
                                              : AssetOps::move(*project, fdata.destination, fdata.sourceDirectory / fdata.filename);
-        if (!result.ok) {
-            Out::error("Couldn't undo the %s of \"%s\": %s", copy ? "copy" : "move", fdata.filename.string().c_str(), result.error.c_str());
-        }
+        if (!result.ok) notUndone(fdata, result.error);
     }
 
     // the moved meshes back where they were name their textures as before (copies are gone)

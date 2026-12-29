@@ -59,9 +59,14 @@ namespace jasperengine::editor{
         static void filesMoved(const std::filesystem::path& oldPath, const std::filesystem::path& newPath);
         // every open document whose file differs from what it read reloads (outside edits)
         static void checkDiskChanges();
-        // clips and masks moved outside the editor (GUID -> new absolute path): the controllers
-        // and montages that name them by GUID get the new path hint; returns the files rewritten
-        static std::vector<std::filesystem::path> relinkGuids(Project* project, const std::map<std::string, std::filesystem::path>& moved);
+        // the file's text, a model's clips with their model's GUID of now: what the editor writes
+        static std::string textOf(anim::ControllerDef data);
+        static std::string textOf(anim::MontageDef data);
+        // clips, masks and models moved outside the editor (GUID -> new absolute path): the controllers
+        // and montages that name them by GUID get the new path hint; returns the files rewritten.
+        // movedModels (old -> new path, assets-relative): the models whose clips they name ("<model>#<clip>")
+        static std::vector<std::filesystem::path> relinkGuids(Project* project, const std::map<std::string, std::filesystem::path>& moved,
+                                                              const std::map<std::string, std::string>& movedModels = {});
         // called with the files a commit (or its undo / redo) wrote: the MCP file sync
         // (AnimationClipDocument::setFilesWrittenHook sets it for every animation document)
         static void setFilesWrittenHook(std::function<void(const std::vector<std::filesystem::path>&)> hook);

@@ -4,13 +4,15 @@ the Shader Creation settings rows (AC16), a lobe toggle that never leaves an emp
 on the exact variant (AC6), the scene ready state waiting for creations (AC8), recording the
 warm-up list in Play and exporting it (AC9), and the Lua API (AC17). The GPU quirks of those
 decisions forced on draw the same image (docs/specs/release-performance-and-gpu-quirks.md AC21; on the
-NVIDIA lane, where no rule applies them)."""
+NVIDIA lane, where no rule applies them). A Scene or Game view screenshot whose own frames start a
+creation waits for it (#1386)."""
 
 from __future__ import annotations
 
 import json
 
 import pngdiff
+import ui_input
 from harness import Editor
 
 ALL_QUIRKS_ON = "gl_no_worker_context:on,gl_no_compile_threads:on,gl_no_warm_draws:on"
@@ -27,6 +29,7 @@ SETTINGS = {
     "shader_creation.record_during_play": (False, True),
     "shader_creation.include_in_builds": (True, False),
     "shader_creation.hold_first_scene": (True, False),
+    "shader_creation.cache_compiled_shaders": (True, False),
 }
 
 S: dict = {}
@@ -35,18 +38,18 @@ S: dict = {}
 async def idle(ed: Editor, frames: int = 3000) -> dict:
     """get_render_stats.shader_creation once nothing is pending."""
     stats: dict = {}
-    for _ in range(frames // 10):
+    for _ in range(frames // 2):
         stats = (await ed.call("get_render_stats"))["shader_creation"]
         if stats["pending_shaders"] == 0 and stats["pending_pipelines"] == 0 and stats["pending_warm_draws"] == 0:
             return stats
-        await ed.call("wait", frames=10, timeout_seconds=900)
+        await ui_input.frames(ed)
     raise AssertionError(f"shader creation never went idle: {stats!r}")
 
 
 async def ball_scene(ed: Editor) -> int:
     if "scene" in S:
         return S["scene"]
-    made = await ed.call("create_scene", name="AsyncBalls", type="3D", path="async_balls")
+    made = await ed.call("create_scene", name="AsyncBalls", type="3D", path="async_balls", in_build=True)
     scene = made["scene"]["id"]
     await ed.call("select_scene", scene=scene)
     await ed.call("set_scene_settings", scene=scene, settings={"lit_quality": "standard"})
@@ -82,6 +85,34 @@ async def test_render_stats_shader_creation(ed: Editor):
     ed.check_eq(warmup["recording"], False, "not recording in edit mode")
 
 
+async def test_compiled_shader_cache(ed: Editor):
+    """The compiled-shader cache (spec S32 deviation 10) in get_render_stats.shader_creation.cache: on llvmpipe with
+    Mesa's cache it is on, its directory under the editor's cache path, the scene's programs counted; Clear Compiled
+    Shader Cache (run_command) empties it; Cache Compiled Shaders off says why it is off."""
+    await ball_scene(ed)
+    stats = await idle(ed)
+    cache = stats["cache"]
+    for key in ("enabled", "hits", "misses", "rejected", "entries", "bytes", "path"):
+        ed.check(key in cache, f"cache.{key}: {cache!r}")
+    ed.check(cache["enabled"], f"on with llvmpipe and Mesa's shader cache: {cache!r}")
+    ed.check("shadercache" in cache["path"], f"its directory: {cache['path']!r}")
+    ed.check(cache["hits"] + cache["misses"] > 0, f"the scene's programs went through it: {cache!r}")
+    await ed.call("run_command", id="assets.clearCompiledShaderCache")
+    for _ in range(100):
+        cache = (await ed.call("get_render_stats"))["shader_creation"]["cache"]
+        if cache["entries"] == 0:
+            break
+        await ed.call("wait", frames=5, timeout_seconds=60)
+    ed.check_eq(cache["entries"], 0, f"the clear emptied it: {cache!r}")
+    await ed.call("set_project_settings", values={"shader_creation.cache_compiled_shaders": False})
+    try:
+        cache = (await idle(ed))["cache"]
+        ed.check_eq(cache["enabled"], False, f"off: {cache!r}")
+        ed.check_eq(cache.get("reason"), "Cache Compiled Shaders is off", f"says why: {cache!r}")
+    finally:
+        await ed.call("set_project_settings", values={"shader_creation.cache_compiled_shaders": True})
+
+
 async def test_settings_rows(ed: Editor):
     listed = await ed.call("get_project_settings")
     text = json.dumps(listed)
@@ -104,7 +135,6 @@ async def test_lobe_toggle_never_empty(ed: Editor):
     variant), and the last one differs from before (the coat's highlight)."""
     scene = await ball_scene(ed)
     await ed.call("set_entity_state", scene=scene, entity="Ball", active=False)
-    await ed.call("wait", frames=5)
     background = await scene_shot(ed)
     await ed.call("set_entity_state", scene=scene, entity="Ball", active=True)
     await idle(ed)
@@ -121,7 +151,6 @@ async def test_lobe_toggle_never_empty(ed: Editor):
         stats = (await ed.call("get_render_stats"))["shader_creation"]
         if stats["pending_shaders"] == 0 and stats["pending_pipelines"] == 0 and stats["pending_warm_draws"] == 0:
             break
-        await ed.call("wait", frames=5, timeout_seconds=900)
     ed.check_eq(empty_frames, 0, "no frame lost the ball while its variant was created")
     await idle(ed)
     after = await scene_shot(ed)
@@ -140,7 +169,7 @@ async def test_record_and_export(ed: Editor):
         await ed.call("save_scene", scene=scene)
         await ed.call("play", action="start", scene=scene)
         try:
-            await ed.call("wait", frames=30, timeout_seconds=900)
+            await ed.call("wait", frames=30)
             stats = (await ed.call("get_render_stats"))["shader_creation"]
             ed.check_eq(stats["warmup"]["recording"], True, "Play records")
             await idle(ed)
@@ -177,7 +206,7 @@ async def test_lua_api(ed: Editor):
     scene = await ball_scene(ed)
     await ed.call("play", action="start", scene=scene)
     try:
-        await ed.call("wait", frames=10, timeout_seconds=900)
+        await ed.call("wait", frames=10)
         values = (await ed.call("eval_lua", code="""
             return ShaderPool.getPendingShaderCount() >= 0, ShaderPool.getPendingPipelineCount() >= 0,
                    type(ShaderPool.isGpuCreationIdle()), ShaderWarmup.isDone(), ShaderWarmup.getProgress(),
@@ -205,7 +234,7 @@ async def test_forced_gpu_quirks_draw_the_same_image(ed: Editor):
             await other.call("set_scene_camera", scene=sid, position=[0, 0.5, 3.0], target=[0, 0, 0],
                              display={"show_grid_3d": False, "hide_light_icons": True, "hide_selection_outline": True})
             await idle(other)
-            await other.call("wait", frames=5)
+            await ui_input.frames(other)
             await idle(other)
             shots.append(await scene_shot(other))
             info = await other.call("get_device_info")
@@ -225,3 +254,68 @@ async def test_forced_gpu_quirks_draw_the_same_image(ed: Editor):
     same_path = {"gl_no_worker_context", "gl_no_compile_threads"} <= rule_quirks
     ed.check(largest <= (1 if same_path else 0),
              f"the forced quirks draw the same pixels: max channel difference {largest} (rules applied {sorted(rule_quirks)})")
+
+
+async def test_scene_shot_waits_for_creations_its_frames_start(ed: Editor):
+    """set_scene_camera's draw mode and its screenshot in one call, with every creation held 1.5 s
+    (JASPER_ASYNC_SHADERS_DELAY_MS): the Albedo variants are asked for by the frames the shot draws,
+    after its wait for idle creation began, and those frames draw Shaded until they are in. The
+    attached image is the Albedo frame drawn once they are (#1386: a shot read from frames drawn
+    while something was still being created)."""
+    await ball_scene(ed)
+    async with Editor(project=ed.project, label="held-creations", env={"JASPER_ASYNC_SHADERS_DELAY_MS": "1500"}) as other:
+        opened = await other.call("open_scene", scene="async_balls.scene")
+        sid = opened["scene"]["id"]
+        await other.call("select_scene", scene=sid)
+        display = {"show_grid_3d": False, "hide_light_icons": True, "hide_selection_outline": True, "draw_mode": "shaded"}
+        await other.call("set_scene_camera", scene=sid, position=[0, 0.5, 3.0], target=[0, 0, 0], display=display)
+        await idle(other)
+        shaded = await scene_shot(other)
+        r = await other.call_raw("set_scene_camera", {"scene": sid, "display": {**display, "draw_mode": "albedo"},
+                                                      "screenshot": True, "max_width": 256}, timeout=300)
+        other.check(not r.is_error and r.images, f"no screenshot attached: {r.text[:300]}")
+        attached = pngdiff.decode(r.images[0][0])
+        await idle(other)
+        albedo = await scene_shot(other)
+        same, _, _ = pngdiff.compare(albedo, shaded, 8, 0.01)
+        other.check(not same, "Albedo draws the ball otherwise than Shaded")
+        same, fraction, _ = pngdiff.compare(attached, albedo, 2, 0.001)
+        other.check(same, f"the attached screenshot is the Albedo frame, not the Shaded one drawn while its variants were "
+                          f"made: {fraction * 100:.2f}% of the pixels differ")
+
+async def test_game_shot_waits_for_creations_its_frames_start(ed: Editor):
+    """A Game view preview shot of an open scene that is not selected selects it itself, after its
+    wait for idle creation: its first frames ask for the uber pass's variant of the Pixelate it was
+    given meanwhile, every creation held 1.5 s (JASPER_ASYNC_SHADERS_DELAY_MS), and draw it without
+    the pass until that is in. The image is the pixelated frame drawn once it is (#1386: a shot read
+    from frames drawn while something was still being created)."""
+    await ball_scene(ed)
+    async with Editor(project=ed.project, label="held-creations-game", env={"JASPER_ASYNC_SHADERS_DELAY_MS": "1500"}) as other:
+        sid = (await other.call("create_scene", name="GameShot", type="3D"))["scene"]["id"]
+        await other.call("set_scene_settings", scene=sid, settings={"lit_quality": "standard"})
+        await other.call("create_entity", scene=sid, type="sphere", name="Ball", select=False)
+        await other.call("create_entity", scene=sid, type="camera", name="Main Camera", position=[0, 0.5, 3.0], select=False)
+        await idle(other)
+        # another scene selected: GameShot is not drawn until the shot selects it again
+        other_sid = (await other.call("create_scene", name="Elsewhere", type="3D"))["scene"]["id"]
+        await other.call("select_scene", scene=other_sid)
+        await idle(other)
+        await other.call("set_scene_settings", scene=sid, settings={"post_processing.pixelate_enabled": True,
+                                                                    "post_processing.pixelate_size": 16})
+
+        async def game_shot():
+            shot = await other.call_raw("screenshot", {"view": "game", "scene": sid, "max_width": 256}, timeout=300)
+            other.check(not shot.is_error and shot.images, f"no game screenshot: {shot.text[:300]}")
+            return pngdiff.decode(shot.images[0][0])
+
+        attached = await game_shot()
+        await idle(other)
+        pixelated = await game_shot()
+        await other.call("set_scene_settings", scene=sid, settings={"post_processing.pixelate_enabled": False})
+        await idle(other)
+        plain = await game_shot()
+        same, _, _ = pngdiff.compare(pixelated, plain, 8, 0.01)
+        other.check(not same, "Pixelate changes the Game view")
+        same, fraction, _ = pngdiff.compare(attached, pixelated, 2, 0.001)
+        other.check(same, f"the first shot is the pixelated frame, not one drawn while the uber pass's variant was made: "
+                          f"{fraction * 100:.2f}% of the pixels differ")

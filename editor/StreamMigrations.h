@@ -85,12 +85,24 @@ namespace jasperengine::editor {
 
         // Runs every migration from the root's version up to the current one and stamps the
         // current version. A newer file is left untouched. Prefabs older than the first entry
-        // of their table are upgraded by the prefab loader itself (Prefab::loadRegistry).
+        // of their table are upgraded by the prefab loader itself (Prefab::loadRegistry). A scene
+        // read at 13 / a prefab at 12 has the rotation tracks a shipped step left [w, x, y, z]
+        // named: a repair at that version, listed in applied like a step.
         static MigrationResult migrate(DocumentKind kind, YAML::Node& root);
 
         // Sets the version key to `version` as the first key of the root map
         static void stampVersion(DocumentKind kind, YAML::Node& root, int version);
         static void stampCurrentVersion(DocumentKind kind, YAML::Node& root);
+
+        // The rotations of scene format 12 / prefab version 11 ([w, x, y, z]) by name, in every
+        // component map below node, or in one component's value: what the 12 -> 13 and 11 -> 12
+        // migrations do, for the clipboard text of an older editor
+        static void nameRotations(YAML::Node node);
+        static void nameRotations(const std::string& component, YAML::Node value);
+        // The On-Screen Sticks of a scene's entities or a prefab's members, saved before their
+        // Background and Handle ignored the scissor, get it (scene 12 -> 13, prefab 11 -> 12): how
+        // many were set
+        static int unclipStickKnobs(const YAML::Node& list);
 
         // "Written by a newer JasperEngine (scene format 2; this editor writes 1)."
         static std::string newerFormatMessage(DocumentKind kind, int versionRead);

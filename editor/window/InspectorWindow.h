@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <memory>
 #include <set>
 #include "render/preview/MaterialRender.h"
@@ -46,11 +47,13 @@
 #include "component/TextComponent.h"
 #include "io/watch/FileIdentity.h"
 #include "render/ShaderRender.h"
+#include "command/Command.h"
 
 namespace jasperengine{
     struct ImageComponent;
     struct MeshComponent;
     class MeshSystem;
+    class RenderSystem;
     enum class FogField : uint8_t;
 }
 
@@ -66,6 +69,7 @@ namespace jasperengine::anim {
 namespace jasperengine::editor{
 
     class BitmapFontInspector;
+    struct PrefabOverrideEntry;   // editor/project/PrefabRecords.h
 
     namespace reflect {
         struct EnumDesc;
@@ -94,6 +98,8 @@ namespace jasperengine::editor{
 
     // the Fog and Fog Zone inspectors' profile state (InspectorFogProfiles.cpp)
     struct InspectorFogState;
+    // the Post-processing Volume inspectors' state (InspectorPostProcessingVolumes.cpp)
+    struct InspectorPostVolumeState;
 
     struct InspectorVatState;
     struct InspectorVatStateDeleter{
@@ -188,6 +194,9 @@ namespace jasperengine::editor{
         // Entities hidden from the LocalEntity picker and rejected on drag-drop
         // (e.g. to prevent self-references)
         std::vector<Entity> excludeEntities;
+        // LocalEntity rows: why a GameObject cannot be the value for one of the edited GameObjects
+        // ("" when it can): a refused pick or drop changes nothing and the reason is shown
+        std::function<std::string(Entity edited, Entity value)> entityRefusal = nullptr;
         // Texture rows: one more square button after the row's own (the Normal Texture's
         // Sprite Normal Map wand), drawn with the rows' button size
         std::function<void(const ImVec2&)> extraButton = nullptr;
@@ -228,6 +237,7 @@ namespace jasperengine::editor{
 
     class InspectorWindow{
     private:
+        friend struct ChangedOnDiskTestAccess;
         // the Project window's texture files: their import settings (S14)
         std::unique_ptr<TextureImporterView> textureImporter;
         // and its model files (S53)
@@ -255,6 +265,75 @@ namespace jasperengine::editor{
         std::vector<std::function<void()>> deferredCommands;
         void runDeferredCommands();
 
+        // ---- how it shows them: InspectorWindowView.cpp ----
+        // what it keeps showing while the selection changes (none: the scene's settings)
+        struct ViewLock{
+            bool on = false;
+            uint32_t sceneId = 0;
+            std::vector<Entity> entities;
+        };
+        ViewLock viewLock;
+        // the locked scene while there is something of the lock left, else null (and it unlocks)
+        SceneProject* lockedScene();
+        void drawLockBanner(SceneProject* sceneProject);
+        void drawViewButtons();
+        float viewButtonsWidth() const;
+
+        char rowSearch[96] = "";
+        bool rowSearchOpen = false;
+        bool rowSearchFocus = false;
+        bool rowSearchFound = false;
+        // the component being drawn shows only its rows the search finds
+        bool rowSearchFilters = false;
+        float rowSearchScroll = -1.0f;      // the scroll to come back to (-1: none)
+        bool rowSearchRestoring = false;
+        // the labels each component and scene section drew: what the search finds them by
+        std::map<std::string, std::set<std::string>> drawnRowLabels;
+        bool searching() const;
+        void closeSearch();
+        void drawSearchField();
+        void drawSearchResult();
+        bool componentTitleFound(ComponentType cpType) const;
+        bool componentRowFound(SceneProject* sceneProject, const std::vector<Entity>& entities, ComponentType cpType) const;
+        bool searchHidesRow(const std::string& label) const;
+        // The heading of a section of the scene's settings; false when the search finds neither it
+        // nor a row of it: the section is left out
+        bool sceneSection(const char* heading);
+
+        struct FoldRequest{
+            int frame = -1;
+            bool open = true;
+            std::optional<ComponentType> except;
+        };
+        FoldRequest foldRequest;
+        std::optional<std::pair<ComponentType, Entity>> presetsRequested;      // the component menu's Presets..., opened by its header
+        void applyFoldRequest(ComponentType cpType) const;
+        // the last height of each component shown, its header included
+        std::map<std::string, float> componentBodyHeights;
+        bool beginStickyHeader(const std::string& key, float headerTop, float headerHeight) const;
+        void endStickyHeader(bool shown, const std::string& key, ComponentType cpType, float headerTop, float headerHeight);
+        // Copy, Paste and Copy Property Path of the row's property (prefabRow's component)
+        void drawRowValueItems(const std::string& property);
+        // The row being drawn as its Paste needs it (none: a row that takes no pasted value). A
+        // pasted value goes the way of a typed one: the row's range, choices and refusals, Record,
+        // what else the edit changes, one undo step
+        struct RowPaste{
+            RowPropertyType type = RowPropertyType::Custom;
+            const RowSettings* settings = nullptr;
+            const std::vector<Entity>* entities = nullptr;
+        };
+        RowPaste rowPaste;
+        struct RowPasteScope{
+            InspectorWindow& window;
+            RowPaste outer;
+            RowPasteScope(InspectorWindow& window, RowPropertyType type, const RowSettings& settings, const std::vector<Entity>& entities)
+                : window(window), outer(window.rowPaste) { window.rowPaste = {type, &settings, &entities}; }
+            ~RowPasteScope(){ window.rowPaste = outer; }
+            RowPasteScope(const RowPasteScope&) = delete;
+            RowPasteScope& operator=(const RowPasteScope&) = delete;
+        };
+        bool pasteRowValue(const std::string& property, const std::string& text, std::string& error);
+
         bool windowOpen;
         bool focusRequested;
         int nameFocusFrames = 0;   // visible frames left for focusNameInput() to take
@@ -275,6 +354,7 @@ namespace jasperengine::editor{
             std::filesystem::path path;
             std::filesystem::file_time_type time;
             std::uintmax_t size = 0;
+            std::string fileSha1;
             std::string error;
             Material inFile;        // as the file holds it
             Material inLinked;      // as the linked submeshes hold it
@@ -368,6 +448,7 @@ namespace jasperengine::editor{
             int submeshIndex;
             std::string relativePath;
             float timer;
+            std::string fileSha1;   // the version of the file the edit was made on
         };
 
         static std::vector<DirtyMaterialEntry> dirtyMaterials;
@@ -526,11 +607,15 @@ namespace jasperengine::editor{
         // submesh's material, on a mesh of a scene of its own. An edit reaches the linked submeshes
         // as it is made and the file once its gesture ends, as one project undo step
         void drawMaterialAsset(const std::filesystem::path& asset);
+        void createMaterialAsset();
         void readMaterialAsset(const std::filesystem::path& asset);
         void writeMaterialAsset();
         // the view stops: an edit still held goes to the file, nothing is held for later
         void leaveMaterialAsset();
         // a .physicsmaterial path field (drop from the Project window, pick, clear) with undo
+        // the material field of physicsMaterialRow over any value: drop, pick, clear call `set` (one undo step each)
+        bool physicsMaterialField(const std::string& id, const std::string& label, const std::string& help, const std::string& current, bool mixed,
+                                  const std::function<void(const std::string&)>& set);
         bool physicsMaterialRow(ComponentType cpType, const std::string& property, const std::string& label,
                                 SceneProject* sceneProject, const std::vector<Entity>& entities, const std::string& help = "");
         void drawCreateCrowdDialog();
@@ -547,13 +632,27 @@ namespace jasperengine::editor{
         void flushDirtyMaterials(float deltaTime);
         void writeDirtyMaterial(const DirtyMaterialEntry& entry);
         template<typename T>
+        static float scenePropertyNeed(ScenePropertyInputType type);
+        template<typename T>
         void drawScenePropertyRow(SceneProject* sceneProject, const std::string& propertyName, const char* label, ScenePropertyInputType inputType, float inputWidth = -1.0f, float minValue = 0.0f, float maxValue = 1.0f, const std::string& help = "");
         // the Planar Reflections section of the scene settings (water-reflections)
-        void drawScenePlanarReflections(SceneProject* sceneProject, ImGuiTableFlags tableFlags);
+        void drawScenePlanarReflections(SceneProject* sceneProject);
         // the scene's Water Wakes map: resolution, area, fade
-        void drawSceneWaterWakes(SceneProject* sceneProject, ImGuiTableFlags tableFlags);
+        void drawSceneWaterWakes(SceneProject* sceneProject);
+        void drawSceneSSAO(SceneProject* sceneProject);
+        void drawSceneSSAOPreview(SceneProject& host, const SceneProject& rendered);
+        void stopSSAOCompare();
+        bool ssaoSecondary = false;
+        struct SSAOCompare {
+            std::weak_ptr<RenderSystem> renderer;
+            uint32_t sceneId = NULL_PROJECT_SCENE;
+            uint32_t tag = 0;
+            Entity camera = NULL_ENTITY;
+            bool game = false;
+            int frame = -1;
+        } ssaoCompare;
         // S92: Render Mode and Anti-aliasing (MSAA) of the scene's screen HTML UI documents
-        void drawSceneHtmlUi(SceneProject* sceneProject, ImGuiTableFlags tableFlags);
+        void drawSceneHtmlUi(SceneProject* sceneProject);
     public:
         // Unity's mask field label: Nothing, Everything, the one layer's name, or Mixed...
         static std::string sceneLayerMaskLabel(uint32_t mask);
@@ -640,7 +739,7 @@ namespace jasperengine::editor{
             bool active = false;                // some of them are GameObjects of prefab instances
             bool readOnly = false;
             // their overrides, read once per component drawn
-            std::map<Entity, Prefab::ObjectOverrides> overrides;
+            std::map<Entity, PrefabObjectOverrides> overrides;
         };
         PrefabRowContext prefabRow;
         // The property the next propertyHeader draws (propertyRow sets it), cleared by it
@@ -655,6 +754,18 @@ namespace jasperengine::editor{
         // The overridden names matching a property row (exact, "*", or nested in it), per entity:
         // as stored (a script property by class), for the row's name (by index)
         std::vector<std::string> prefabOverridesOf(SceneProject* sceneProject, Entity entity, ComponentType type, const std::string& property) const;
+        // whether the Mesh rows offer Add Submesh for these GameObjects: not when a component sets
+        // one's submesh count at every build (Stream::generatorSetsSubmeshes: what was added would be
+        // dropped), at any count, nor when a counted submesh is generated (a Terrain's half resolution one)
+        static bool offersAddSubmesh(Scene* scene, const std::vector<Entity>& entities);
+        // a component drawn inside another's section instead of under a header of its own: the
+        // renderer of GameObjects that are all Text Meshes
+        static bool isFoldedIntoTextMesh(Scene* scene, const std::vector<Entity>& entities, ComponentType cpType);
+        // the Audio Source's warning about its UI triggers (Click, Press, Hover) on this GameObject,
+        // empty when they can play
+        static std::string uiTriggerWarning(Scene* scene, Entity entity, uint32_t playOn);
+        // Create Primitive > Apply: every selected Mesh gets the primitive's geometry, one undo step
+        void applyPrimitive(SceneProject* sceneProject, const std::vector<Entity>& entities, const PrimitiveParameters& shapeParams);
         // The overridden property names a row's Apply/Revert covers: the row's property, the
         // ones inside it ("clips[0]" covers "clips[0].clip" and its "clips[0].guid") and the one it
         // is part of
@@ -740,8 +851,36 @@ namespace jasperengine::editor{
         // the rows it was made for (a hash of a uniform table's member names; 0 for none)
         void beginTable(ComponentType cpType, float firstColSize, std::string nameAddon = "", uint64_t widthKey = 0);
         void endTable();
-        bool propertyHeader(std::string label, float secondColSize = -1, bool defChanged = false, bool child = false, bool indent = false);
+        // need: the width its value cannot do without (InspectorRows.h); a narrower column stacks the row
+        bool propertyHeader(std::string label, float secondColSize = -1, bool defChanged = false, bool child = false, bool indent = false,
+                            float need = 0.0f, const char* help = nullptr);
         bool propertyRow(RowPropertyType type, ComponentType cpType, std::string id, std::string label, SceneProject* sceneProject, std::vector<Entity> entities, RowSettings settings = RowSettings());
+        // propertyRow keeps the edit and undo scope around the fields drawn in InspectorWindowPropertyRow.cpp.
+        void propertyRowVector2(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold);
+        void propertyRowVector3(RowPropertyType type, ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold);
+        void propertyRowVector4(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold);
+        void propertyRowQuat(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold, float zeroThreshold);
+        void propertyRowAsset(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowString(RowPropertyType type, ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowStringSet(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowBool(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowFloat(RowPropertyType type, ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowDouble(RowPropertyType type, ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowLayerMask(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowUInt(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowInt(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowColor3L(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold);
+        void propertyRowCurve(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowColor4L(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings, float compThreshold);
+        void propertyRowIntSlider(RowPropertyType type, ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowEnum(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowEase(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowGradient(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowFont(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowTexture(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowTextureCube(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowLocalEntity(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
+        void propertyRowExternalEntity(ComponentType cpType, const std::string& id, const std::string& label, SceneProject* sceneProject, std::vector<Entity>& entities, RowSettings& settings);
         // Play mode, under a Rigidbody (2D): the pairs it touches and the contact callbacks its
         // scripts define (physics-contacts 6.3)
         void drawPhysicsContacts(SceneProject* sceneProject, Entity entity, bool is2D);
@@ -990,6 +1129,8 @@ namespace jasperengine::editor{
                               const reflect::FieldDesc& field, const std::string& path, const RowSettings& base);
         // what a component drawn by default shows after its rows (a warning)
         void drawDefaultComponentNotes(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities);
+        // Launch Pads and effectors (InspectorPhysicsVolumes.cpp, docs/specs/physics-gameplay-volumes.md R27)
+        void drawPhysicsVolumeNotes(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities);
 
         void drawTransform(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         void drawMeshComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
@@ -1001,6 +1142,9 @@ namespace jasperengine::editor{
         // Avatar..., human scale (InspectorModelRig.cpp)
         void drawModelRig(ComponentType cpType, SceneProject* sceneProject, Entity entity);
         void drawUIComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
+        // the Text Mesh section (S107 R19): its box and scale, the world size in metres, and the rows of
+        // its renderer, which has no Canvas Renderer header of its own on a Text Mesh (D1a T14)
+        void drawTextMeshComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         void drawInputFieldComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         void drawOnScreenStickComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         void drawOnScreenButtonComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
@@ -1013,6 +1157,7 @@ namespace jasperengine::editor{
         void drawTitleArtRendererComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         // S94 F49: InspectorSpriteSkin.cpp
         void drawSpriteSkinComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
+        void drawSpringBonesNotes(SceneProject* sceneProject, Entity entity);
         void drawLayoutGroupComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         void drawCanvasGroupComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         // the Pixel Perfect Camera (InspectorPixelArt.cpp, S41)
@@ -1043,7 +1188,7 @@ namespace jasperengine::editor{
         // S45 (InspectorSpriteSheet.cpp): the frame picker, Native Size, the Slicer writing a
         // texture's Sprite Mode, the legacy frames' Convert to Sprite Sheet
         void drawSheetFramePicker(ComponentType cpType, SceneProject* sceneProject, Entity entity, const SpriteSheetData& sheet);
-        void drawSpriteNativeSize(ComponentType cpType, SceneProject* sceneProject, Entity entity);
+        void drawSpriteNativeSize(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities);
         void openSpriteSlicer(ComponentType cpType, SceneProject* sceneProject, Entity entity, const std::string& texture);
         void drawLegacyFramesHeader(ComponentType cpType, SceneProject* sceneProject, Entity entity);
         SheetPreviewTextures sheetThumbnails;
@@ -1078,6 +1223,8 @@ namespace jasperengine::editor{
         // contributor's lightmap UV help box with its Fix (R67)
         void drawLightBakeStatus(SceneProject* sceneProject, Entity entity);
         void drawMeshLightmapHelp(SceneProject* sceneProject, Entity entity);
+        // docs/specs/baked-probes-and-indirect.md R50: a Baked Reflection Probe's status and its Bake
+        void drawBakedReflectionProbeStatus(SceneProject* sceneProject, Entity entity);
         void drawShadowSplitBar(SceneProject* sceneProject, std::vector<Entity> entities, const LightComponent& light);
         // the scene's Shadows settings (Quality, distance, fade, blend, the effective tier)
         void drawSceneShadows(SceneProject* sceneProject);
@@ -1107,9 +1254,30 @@ namespace jasperengine::editor{
         void drawFogZoneComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         // a .fogprofile picked in the Project window (R26)
         void drawFogProfileAsset(const std::filesystem::path& asset);
+        // ---- Presets (InspectorPresets.cpp, docs/specs/scene-check-presets-build-content.md R24)
+        // the component header's Presets popup: the type's presets (a click applies one, one undo
+        // step), Save Current To..., Add to Default
+        void drawComponentPresetsPopup(const char* popupId, SceneProject* sceneProject, const std::vector<Entity>& entities,
+                                       ComponentType cpType, bool readOnly);
+        // a .preset picked in the Project window: its component, an Include box per property (one
+        // undo step each), Apply to Selection, Update From Selection, Set as Default
+        void drawPresetAsset(const std::filesystem::path& asset);
+        char presetSaveName[128] = {};
+        std::string presetNotice;
         // a profile edit's undo step, merging until the edit ends
         void pushFogProfileCommand(CommandHistory* history, Command* command, bool commit);
         Command* fogProfileEditCmd = nullptr;
+        // ---- Post-processing Volumes (InspectorPostProcessingVolumes.cpp, docs/specs/scene-rendering-controls.md R9, R10)
+        std::shared_ptr<InspectorPostVolumeState> postState;
+        InspectorPostVolumeState& postVolumeState();
+        // Mode, Size, Blend Distance, Priority, Weight, the Profile row, the profile's ticked
+        // fields and Add Field, the R3 / R6 warnings and the weight now (R9)
+        void drawPostProcessingVolumeComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
+        // the asset field and its menu (presets, Looks, the project's profiles, None), Used by N,
+        // New, Clone and Unlink (LinkPostProcessingProfileCmd)
+        void drawPostProcessingProfileRow(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities);
+        // a .postprofile picked in the Project window (R10); edits through pushFogProfileCommand
+        void drawPostProcessingProfileAsset(const std::filesystem::path& asset);
         // drawn by the next propertyHeader before the row's label (the Fog's Set by profile box)
         std::function<void()> propertyLabelPrefix;
         // shown by the next propertyHeader while its label is hovered (a script property's `tooltip`, S106 R115)
@@ -1160,6 +1328,9 @@ namespace jasperengine::editor{
         void drawParticleExposedValues(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities,
                                        const particles::ParticleEffectDocument& document);
         void drawParticleCollisionPlanes(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities);
+        // the Path and the Skinned Mesh Renderer the effect reads (docs/specs/particle-limits-paths-skinned-shape.md R22, R23)
+        void drawParticleBindings(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities,
+                                  const particles::ParticleEffectDocument& document);
         void drawForceFieldComponent(ComponentType cpType, SceneProject* sceneProject, std::vector<Entity> entities);
         // a particle edit's undo step, merging until the edit ends (InspectorParticles.cpp)
         void pushParticleCommand(CommandHistory* history, Command* command, bool commit);
@@ -1287,6 +1458,13 @@ namespace jasperengine::editor{
         void resetMaterialAsset();
         // Component > Add... (main menu): opens the Add Component dialog for the selection
         void requestAddComponent();
+        // Keeps showing what it shows now while the selection changes
+        void setLocked(bool locked);
+        bool isLocked() const;
+        // Opens the search over components and rows and puts the caret in it
+        void focusSearch();
+        // Folds or unfolds every component shown (except: that one the other way)
+        void foldComponents(bool open, std::optional<ComponentType> except = std::nullopt);
         // Add Component's own path (the Search palette's components): one undo step per
         // GameObject of the selection; false with *why when it cannot be added to all of them
         bool canAddComponentToSelection(ComponentType type);
@@ -1317,6 +1495,8 @@ namespace jasperengine::editor{
         // and previewed, no scene step) when Record claims it for some entities, which deletes it
         // (cmd is cleared); else added to the scene's history
         void submitRowCommand(SceneProject* sceneProject, ComponentType cpType, const std::string& id);
+        // `cmd`, with what an edit of this property changes besides it, as one command
+        Command* withRowConsequences(SceneProject* sceneProject, ComponentType cpType, const std::string& id, Command* cmd) const;
         bool recordPropertyCommand(SceneProject* sceneProject, ComponentType cpType, const std::string& id, Command* command);
         // a checkbox of a property (GameObject active, a component's enabled) set to `value`:
         // recorded for the claimed entities when Record claims it, false when it does not
@@ -1336,6 +1516,8 @@ namespace jasperengine::editor{
         static bool propertyValuesDiffer(SceneProject* sceneProject, ComponentType cpType, const std::string& id, const std::vector<Entity>& entities);
     private:
         bool addComponentRequested = false;
+        int addComponentWait = 0;     // frames it has waited for the window to be in front
+        int addComponentInFront = 0;  // and those it has been there, in a row
     };
 
 }

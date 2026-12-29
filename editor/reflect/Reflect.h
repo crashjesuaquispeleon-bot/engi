@@ -63,7 +63,11 @@ namespace jasperengine::editor::reflect {
         LightBake,      // a .lightbake (docs/specs/S105-baked-dynamic-lighting.md R84)
         TileRules,      // a .tilerules (docs/specs/S106-level-design.md R10: a Tilemap Layer's Tile Rules)
         MapSource,      // a Tiled or LDtk map (.tmj, .tmx, .ldtk; S106 R143: a Map Import's source)
-        VisualEffect    // a .vfx (docs/specs/VFX-visual-effects.md R24)
+        VisualEffect,   // a .vfx (docs/specs/VFX-visual-effects.md R24)
+        PostProcessingProfile,  // a .postprofile (docs/specs/scene-rendering-controls.md R2)
+        Video,          // a video file
+        PhysicsMaterial,    // a .physicsmaterial
+        ShakePreset     // a .shake
     };
 
     // How a field holds an asset reference (editor/asset/AssetRefSchema generates its table from the
@@ -74,7 +78,10 @@ namespace jasperengine::editor::reflect {
         ClipEntry,      // an element's path string: an .anim by the "guid" beside it, or a "<model>#<clip>" sub-clip
         PrefabRoot,     // the component's own map {path, guid}
         ScriptEntries,  // a component's scripts: their paths and their Asset and Prefab properties
-        InlineEffect    // an inline .particles document: what its modules name
+        InlineEffect,   // an inline .particles document: what its modules name
+        PathOnly,       // a path string with no GUID member (a video, "<model>#<clip>"): its YAML has "<key>Guid"
+                        // (asset/PathOnlyGuids.h); a URL names no asset
+        TypedPath       // PathOnly when the "type" beside it is "image" or "font", else plain text
     };
 
     enum class Unit : uint8_t {

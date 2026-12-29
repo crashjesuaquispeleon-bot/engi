@@ -31,6 +31,8 @@ namespace jasperengine::editor{
         std::string after;
         Guid guid;              // a created file's identity
         bool createdFolder = false;
+        bool executed = false;
+        std::string problem;    // why the edit was not made
 
         bool apply(const std::string& text, bool undoing);
         std::filesystem::path file() const;
@@ -51,6 +53,8 @@ namespace jasperengine::editor{
         void undo() override;
         bool mergeWith(Command* olderCommand) override;
         std::vector<Touched> touchedPaths(bool undo) const override;
+        std::vector<StepFile> stepFiles(bool undo) const override;
+        bool writesOnlyFiles() const override { return true; }
 
         const std::string& getPath() const { return path; }
         const std::string& getBefore() const { return before; }
@@ -60,6 +64,7 @@ namespace jasperengine::editor{
 
         bool affectsStructure() const override { return before.empty(); }
         std::string describe() const override;
+        std::string failure() const override { return problem; }
         const char* typeName() const override { return "FogProfileAssetCmd"; }
         bool isNoOp() const override { return before == after; }
         size_t memoryBytes() const override { return sizeof(*this) + before.capacity() + after.capacity() + path.capacity(); }

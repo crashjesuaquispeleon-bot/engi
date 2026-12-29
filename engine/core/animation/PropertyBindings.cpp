@@ -9,6 +9,7 @@
 #include "component/AudioSourceComponent.h"
 #include "component/AudioListenerComponent.h"
 #include "component/AudioReverbZoneComponent.h"
+#include "component/AmbienceZoneComponent.h"
 #include "component/AnimatorComponent.h"
 #include "component/BuoyancyComponent.h"
 #include "component/CharacterController2DComponent.h"
@@ -24,6 +25,8 @@
 #include "component/SortingGroupComponent.h"
 #include "component/OutlineComponent.h"
 #include "component/DecalProjectorComponent.h"
+#include "component/LaunchPadComponent.h"
+#include "component/EffectorComponents.h"
 #include "component/SpriteBatchComponent.h"
 #include "component/SpriteSkinComponent.h"
 #include "component/HitStopExemptComponent.h"
@@ -34,6 +37,7 @@
 #include "component/SplineComponent.h"
 #include "component/SplineExtrudeComponent.h"
 #include "component/SplineInstantiateComponent.h"
+#include "component/SpringBonesComponent.h"
 #include "component/WaterExcluderComponent.h"
 #include "component/WaterVolumeComponent.h"
 #include "component/WaterWakeComponent.h"
@@ -60,6 +64,7 @@
 #include "component/ParticleSystemComponent.h"
 #include "component/PointsComponent.h"
 #include "component/ProgressbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/RagdollComponent.h"
 #include "component/RectTransformComponent.h"
 #include "component/Rigidbody2DComponent.h"
@@ -74,8 +79,10 @@
 #include "component/TerrainComponent.h"
 #include "component/TerrainWorldComponent.h"
 #include "component/TextEffectComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/TitleArtRendererComponent.h"
 #include "component/VisualEffectComponent.h"
+#include "component/WorldMarkerComponent.h"
 #include "subsystem/TitleArtSystem.h"
 #include "component/TilemapComponent.h"
 #include "component/TrailRendererComponent.h"
@@ -210,6 +217,8 @@ namespace {
     void audioDirty(Scene*, Entity, AudioSourceComponent& audio){ audio.needUpdate = true; }
     void buttonDirty(Scene*, Entity, ButtonComponent& button){ button.needUpdateButton = true; }
     void progressbarDirty(Scene*, Entity, ProgressbarComponent& bar){ bar.needUpdateProgressbar = true; }
+    // an animated value is clamped by the update, no onValueChanged (Unity's animated m_Value)
+    void sliderDirty(Scene*, Entity, SliderComponent& slider){ slider.needUpdateSlider = true; }
 
     // the anchor preset and usingAnchors an anchor write changes (put back when a preview ends)
     bool snapshotLayoutAnchors(Scene* scene, Entity entity, const PropertyParams&, float* out){
@@ -234,6 +243,14 @@ namespace {
         if (!light) return false;
         if (in[0] > 0.0f && light->intensity == 0.0f) light->needUpdateShadowCamera = true;
         light->intensity = in[0];
+        return true;
+    }
+
+    // TextMesh:setSortPriority: the queue takes -100 to 100, as the Inspector and Lua clamp it
+    bool writeTextMeshSortPriority(Scene* scene, Entity entity, const PropertyParams&, const float* in){
+        TextMeshComponent* textMesh = scene ? scene->findComponent<TextMeshComponent>(entity) : nullptr;
+        if (!textMesh) return false;
+        textMesh->sortPriority = std::clamp((int)std::lround(in[0]), -100, 100);
         return true;
     }
 
@@ -458,6 +475,12 @@ namespace {
             // before the sheet loads any index is kept (the sprite clamps it once it knows the count)
             if (id < 0 || (sprite->sheetData && id >= (long)sprite->sheetData->frames.size())) return false;
             sprite->frame = (int)id;
+            // (it replaces a frame a script chose before the sheet loaded, or one it lacks: #1016)
+            if (sprite->frameRequested || sprite->frameUnresolved){
+                sprite->frameRequested = false;
+                sprite->frameUnresolved = false;
+                sprite->frameName.clear();
+            }
             return true;
         }
         if (id < 0 || (unsigned long)id >= sprite->numFramesRect) return false;
@@ -646,6 +669,7 @@ namespace {
         }
 
         rows.push_back(fieldRow<ProgressbarComponent, float, &ProgressbarComponent::value, &progressbarDirty>("progressbar", "value", "Value", "m_Value", F));
+        rows.push_back(fieldRow<SliderComponent, float, &SliderComponent::value, &sliderDirty>("slider", "value", "Value", "m_Value", F));
 
         // meshes, sprites, models' mesh nodes, tilemaps: per submesh material values (Sprite.color
         // is submeshes[0].material.baseColorFactor)
@@ -698,6 +722,7 @@ namespace {
         // S104: the Audio Listener's and Audio Reverb Zone's checkboxes
         rows.push_back(enabledRow<AudioListenerComponent>("audiolistener"));
         rows.push_back(enabledRow<AudioReverbZoneComponent>("audioreverbzone"));
+        rows.push_back(enabledRow<AmbienceZoneComponent>("ambiencezone"));
 
         rows.push_back(fogRow<FogField::Color>("color", "Color", "m_FogColor", C3, SRGB));
         rows.push_back(fogRow<FogField::Density>("density", "Density", "m_FogDensity", F));
@@ -747,6 +772,7 @@ namespace {
         rows.push_back(enabledRow<TextEffectComponent>("texteffect"));
         rows.push_back(enabledRow<VideoPlayerComponent>("videoplayer"));
         rows.push_back(enabledRow<SafeAreaComponent>("safearea"));
+        rows.push_back(enabledRow<WorldMarkerComponent>("worldmarker"));
         rows.push_back(enabledRow<CapsuleShadowCasterComponent>("capsuleshadowcaster"));
         rows.push_back(enabledRow<PixelPerfectCameraComponent>("pixelperfectcamera"));
         rows.push_back(enabledRow<SortingGroupComponent>("sortinggroup"));
@@ -756,6 +782,20 @@ namespace {
         rows.push_back(fieldRow<OutlineComponent, float, &OutlineComponent::width>("outline", "width", "Outline Width", "OutlineWidth", F));
         // the Decal Projector (docs/specs/decal-projector.md): its switch, as every component with one
         rows.push_back(enabledRow<DecalProjectorComponent>("decalprojector"));
+        // the Text Mesh (S107 R23): UISystem lays out again and rescales the bounds, and RenderSystem
+        // picks the fog variant, when they see a new value on the main thread; the writes only
+        // store it. Receive Fog still waits for the main thread: what it changes is a shader variant
+        using TM = TextMeshComponent;
+        rows.push_back(enabledRow<TM>("textmesh"));
+        rows.push_back(fieldRow<TM, float, &TM::pixelsPerUnit>("textmesh", "pixelsPerUnit", "Pixels Per Unit", "", F));
+        rows.push_back(fieldRow<TM, unsigned int, &TM::width>("textmesh", "width", "Width", "m_SizeDelta.x", I, ID, true));
+        rows.push_back(fieldRow<TM, unsigned int, &TM::height>("textmesh", "height", "Height", "m_SizeDelta.y", I, ID, true));
+        Row textMeshSortPriority = fieldRow<TM, int, &TM::sortPriority>("textmesh", "sortPriority", "Sort Priority", "", I);
+        textMeshSortPriority.write = &writeTextMeshSortPriority;
+        rows.push_back(textMeshSortPriority);
+        Row textMeshReceiveFog = fieldRow<TM, bool, &TM::receiveFog>("textmesh", "receiveFog", "Receive Fog", "", B);
+        textMeshReceiveFog.workerSafe = false;
+        rows.push_back(textMeshReceiveFog);
         // the Sprite Skin (S94 F49): its Inspector checkbox, as every component's with one
         rows.push_back(enabledRow<SpriteSkinComponent>("spriteskin"));
         rows.push_back(enabledRow<SpriteBatchComponent>("spritebatch"));
@@ -771,6 +811,13 @@ namespace {
         rows.push_back(enabledRow<WaterExcluderComponent>("waterexcluder"));
         rows.push_back(enabledRow<WaterWakeComponent>("waterwake"));
         rows.push_back(enabledRow<BuoyancyComponent>("buoyancy"));
+        // docs/specs/physics-gameplay-volumes.md: their switches, as every component's with one
+        rows.push_back(enabledRow<LaunchPadComponent>("launchpad"));
+        rows.push_back(enabledRow<LaunchPad2DComponent>("launchpad2d"));
+        rows.push_back(enabledRow<AreaEffectorComponent>("areaeffector"));
+        rows.push_back(enabledRow<AreaEffector2DComponent>("areaeffector2d"));
+        rows.push_back(enabledRow<SurfaceEffectorComponent>("surfaceeffector"));
+        rows.push_back(enabledRow<SurfaceEffector2DComponent>("surfaceeffector2d"));
         rows.push_back(enabledRow<NavMeshSurfaceComponent>("navmeshsurface"));
         rows.push_back(enabledRow<NavMeshAgentComponent>("navmeshagent"));
         rows.push_back(enabledRow<NavMeshObstacleComponent>("navmeshobstacle"));
@@ -783,6 +830,7 @@ namespace {
         rows.push_back(enabledRow<SplineAnimateComponent>("splineanimate"));
         rows.push_back(enabledRow<AnimatorComponent>("animator"));
         rows.push_back(enabledRow<SimulationCullingComponent>("simulationculling"));
+        rows.push_back(enabledRow<SpringBonesComponent>("springbones"));
 
         // the Title Art Renderer (S81 R40): its live layers' values and its numeric Exposed
         // parameters; S85's titleart.animationTime and animationSpeed

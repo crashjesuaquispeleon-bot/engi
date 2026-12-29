@@ -10,14 +10,20 @@
 #include "System.h"
 #include "TestSystem.h"
 #include "command/CommandHandle.h"
+#include "shader/ShaderManifest.h"
+#include "util/BackgroundRelease.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectShaders.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -32,14 +38,52 @@ void editor::test::ensureEngine() {
 
 namespace {
 
-    // a test's project paths end with it: the next test runs on the test System's own
+    // the projects finishAssetWorkAtTestEnd was given since the test started (they live as long as
+    // the binary)
+    std::vector<Project*>& projectsOfTheTest() {
+        static std::vector<Project*> projects;
+        return projects;
+    }
+
+    // whose files useProjectPaths last had the manifests of shader forks read from
+    Project* forkReaderProject = nullptr;
+
+    // a test's project paths end with it: the next test runs on the test System's own. So does the
+    // work its edits left on its projects' asset databases (a cache save, content hashes): the
+    // next test does not find it writing the project's files
     class ProjectPathsReset : public ::testing::EmptyTestEventListener {
     public:
-        void OnTestEnd(const ::testing::TestInfo&) override { jasperengine::test::TestSystem::get().clearPathProvider(); }
+        // A test's files are whole when they are looked at: their GUIDs go in at once. The tests of
+        // files that are still being written set a time, and a clock to wait it with
+        void OnTestProgramStart(const ::testing::UnitTest&) override {
+            AssetDatabase::setSettling(std::chrono::milliseconds(0));
+        }
+        void OnTestEnd(const ::testing::TestInfo&) override {
+            jasperengine::test::TestSystem::get().clearPathProvider();
+            for (Project* project : projectsOfTheTest()) project->getAssetDatabase().waitForBackgroundWork();
+            projectsOfTheTest().clear();
+        }
     };
 
     const bool projectPathsResetInstalled = []() {
         ::testing::UnitTest::GetInstance()->listeners().Append(new ProjectPathsReset());
+        return true;
+    }();
+
+    // what a test's undo steps and pastes handed to BackgroundRelease is freed before the next test
+    class BackgroundReleaseWait : public ::testing::EmptyTestEventListener {
+    public:
+        void OnTestEnd(const ::testing::TestInfo&) override {
+            // (OnTestEnd runs before googletest stops counting results as this test's)
+            constexpr double timeoutSeconds = 10.0;
+            if (!editor::test::waitForBackgroundReleases(timeoutSeconds))
+                ADD_FAILURE() << "what this test handed to BackgroundRelease was not freed within " << timeoutSeconds
+                              << " s: a value's destructor waits, or the Background workers are held";
+        }
+    };
+
+    [[maybe_unused]] const bool backgroundReleaseWaitInstalled = []() {
+        ::testing::UnitTest::GetInstance()->listeners().Append(new BackgroundReleaseWait());
         return true;
     }();
 
@@ -69,17 +113,49 @@ void editor::test::releaseAtExit(Project* project) {
 void editor::test::useProjectPaths(Project* project) {
     (void)projectPathsResetInstalled;
     releaseAtExit(project);
+    finishAssetWorkAtTestEnd(project);
     jasperengine::test::TestSystem::PathProvider provider;
     provider.assets = [project]() { return project->getAssetsPath().string(); };
     provider.lua = [project]() { return project->getLuaPath().string(); };
     provider.userData = [project]() { return project->getUserDataPath().string(); };
     jasperengine::test::TestSystem::get().setPathProvider(std::move(provider));
+    // a project's load installs the reader of its forks' manifests: another file's project, loaded since,
+    // would read this one's forks from its own folder
+    ShaderManifests::setForkReader([project](const std::string& relativePath, std::string& content) {
+        return project->shaders().readShaderFile(relativePath, content);
+    });
+    forkReaderProject = project;
+}
+
+void editor::test::finishAssetWorkAtTestEnd(Project* project) {
+    (void)projectPathsResetInstalled;
+    std::vector<Project*>& used = projectsOfTheTest();
+    if (project && std::find(used.begin(), used.end(), project) == used.end()) used.push_back(project);
+}
+
+bool editor::test::waitForBackgroundReleases(double timeoutSeconds) {
+    // the workers free them: a wait that helped would leave the strand's drain queued
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeoutSeconds);
+    while (BackgroundRelease::pendingForTesting() > 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 void editor::test::closeProject(Project& project) {
     for (SceneProject& scene : project.getScenes())
         CommandHandle::remove(scene.id);
     project.releaseScenes();
+    // it is destroyed next: nothing is left for the test's end or the binary's
+    project.getAssetDatabase().waitForBackgroundWork();
+    std::erase(projectsToRelease(), &project);
+    std::erase(projectsOfTheTest(), &project);
+    // (~Project takes back only the reader its own load installed)
+    if (forkReaderProject == &project) {
+        ShaderManifests::setForkReader(nullptr);
+        forkReaderProject = nullptr;
+    }
 }
 
 double editor::test::perfSlack() {

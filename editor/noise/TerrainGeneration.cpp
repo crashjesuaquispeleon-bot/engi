@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "TerrainGeneration.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../tests/noise/TerrainJobFault.h"
+#endif
 
 #include "EditorHost.h"
 #include "Project.h"
@@ -9,6 +12,7 @@
 #include "command/CommandHistory.h"
 #include "command/type/TerrainMapDeltaCmd.h"
 #include "component/TerrainComponent.h"
+#include "component/TerrainWorldComponent.h"
 #include "graph/GraphRegistry.h"
 #include "noise/NoiseKernels.h"
 #include "object/TerrainEdit.h"
@@ -16,6 +20,10 @@
 #include "terrain/OverlayMapStore.h"
 #include "terrain/TerrainOpsUndo.h"
 #include "terrain/TerrainLayers.h"
+#include "util/Scheduler.h"
+#include "util/TestJobHold.h"
+#include "project/ProjectSettingsTypes.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -552,15 +560,13 @@ namespace {
         std::atomic<bool> done{false};
         std::atomic<float> done01{0.0f};
         jobs::CancelToken token;
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        const editor::test::TerrainJobFault fault = editor::test::terrainJobFault;
+#endif
         void cancel() override { token.cancel(); }
         bool finished() const override { return done.load(std::memory_order_acquire); }
         float progress() const override { return done01.load(std::memory_order_relaxed); }
     };
-
-    std::function<void()>& jobFault() {
-        static std::function<void()> fault;
-        return fault;
-    }
 
     SceneProject* terrainSceneOf(Project* project, uint32_t sceneId) {
         SceneProject* scene = project ? project->getScene(sceneId) : nullptr;
@@ -596,10 +602,6 @@ namespace {
 
 }
 
-void TerrainGeneration::setJobFaultForTests(std::function<void()> fault) {
-    jobFault() = std::move(fault);
-}
-
 std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* project, uint32_t sceneId, Entity entity, GenerationRequest request, Done done) {
     GenerationResult refused;
     SceneProject* sceneProject = terrainSceneOf(project, sceneId);
@@ -614,10 +616,18 @@ std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* projec
         done(refused);
         return nullptr;
     }
+    if (sceneProject->scene->findComponent<TerrainWorldComponent>(entity)) {
+        // a run makes or replaces the one map of a Terrain; a World's heights are its tiles
+        addIssue(refused, "terrain-world", "This is a Terrain World, and generation writes the maps of a Terrain: nothing was written. "
+                                           "Generate on a Terrain, then make the World from it with Convert to Terrain World "
+                                           "(edit_terrain_world create.from_terrain).");
+        done(refused);
+        return nullptr;
+    }
     request.terrainSize = component->terrainSize;
     request.layerCount = static_cast<int>(component->surfaceLayers.size());
     if (component->heightMap.empty() && request.resolution <= 0) {
-        request.resolution = project->getTerrainEditorSettings().heightMapResolution;
+        request.resolution = project->settings().getTerrainEditorSettings().heightMapResolution;
     }
 
     TerrainComponentStore store(sceneProject->scene, entity, *component);
@@ -648,12 +658,15 @@ std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* projec
         run->done.store(true, std::memory_order_release);
         done(final);
     };
-    jobs::submit([run, prepared, result, project, sceneId, entity, finish, fault = jobFault()]() {
+    const bool held = testJobHeld(project->getProjectPath());
+    jobs::submit([run, prepared, result, project, sceneId, entity, finish, held]() {
         // done always runs, once: a job that threw would otherwise leave its caller's progress bar up forever
         std::string failure;
         bool finished = false;
         try {
-            if (fault) fault();
+#ifdef JASPERENGINE_TEST_RECEIPTS
+            if (run->fault) run->fault();
+#endif
             finished = evaluate(*prepared, &run->token, true, *result);
         } catch (const std::exception& e) {
             failure = e.what();
@@ -663,7 +676,7 @@ std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* projec
         run->done01 = 0.9f;
         // The editor's own queue, not jobs::postToMain: that one drains only in a frame that draws a scene, and
         // an idle editor draws none, so a Preview's result would wait for the next unrelated redraw
-        getEditorHost().enqueueMainThreadTask([run, prepared, result, project, sceneId, entity, finish, finished, failure]() {
+        auto commit = [run, prepared, result, project, sceneId, entity, finish, finished, failure]() {
             // the same on the main thread: an exception here would skip done and keep the run up forever
             const auto onMain = [&]() {
                 if (!failure.empty()) {
@@ -712,7 +725,7 @@ std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* projec
                 };
                 std::vector<TerrainMadeMap> made;
                 std::vector<MapId> madeIds;
-                for (const auto& [map, format] : mapsToMake(*prepared, storeNow, project->getTerrainEditorSettings().densityMapResolution)) {
+                for (const auto& [map, format] : mapsToMake(*prepared, storeNow, project->settings().getTerrainEditorSettings().densityMapResolution)) {
                     made.emplace_back();
                     if (!makeTerrainBlankMap(project, scene, entity, map, format, made.back())) {
                         made.pop_back();
@@ -756,7 +769,19 @@ std::shared_ptr<TerrainGeneration::Run> TerrainGeneration::start(Project* projec
                 addIssue(*result, "apply-failed", std::string("The generation failed: ") + e.what());
                 finish(*result);
             }
-        });
+        };
+        if (held && finished) {
+            // JASPER_TEST_JOB_HOLD leaves the evaluated maps pending until Cancel or release.
+            // Keep the worker free and check the same token in the normal commit path.
+            editor::scheduler().every(1.0, [project, run, commit = std::move(commit)]() {
+                if (!run->token.isCancelled() && testJobHeld(project->getProjectPath())) return;
+                auto& timers = editor::scheduler();
+                timers.cancel(timers.current());
+                commit();
+            }, TimeDomain::Frames);
+        } else {
+            getEditorHost().enqueueMainThreadTask(std::move(commit));
+        }
     }, options);
     return run;
 }

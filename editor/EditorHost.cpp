@@ -51,6 +51,14 @@ bool EditorHost::recordsRecentProjects() const {
     return false;
 }
 
+bool EditorHost::drawsScenes() const {
+    return false;
+}
+
+bool EditorHost::appliesOpenAssetChanges() const {
+    return false;
+}
+
 void EditorHost::updateResourcesPath() {
 }
 
@@ -72,6 +80,9 @@ void EditorHost::requestScenePlayFocus(uint32_t) {
 void EditorHost::playStarting(uint32_t) {
 }
 
+void EditorHost::applyPlayViewSize() {
+}
+
 std::string EditorHost::backgroundWorkConflict(const std::string&) const {
     return {};
 }
@@ -90,6 +101,12 @@ void EditorHost::registerAlert(std::string title, std::string message) {
 void EditorHost::registerConfirmAlert(std::string, std::string, std::function<void()> onYes, std::function<void()>) {
     if (onYes) {
         onYes();
+    }
+}
+
+void EditorHost::registerCheckboxConfirmAlert(std::string, std::string, ConfirmCheckbox checkbox, std::function<void(bool)> onYes, std::function<void()>) {
+    if (onYes) {
+        onYes(checkbox.value);
     }
 }
 

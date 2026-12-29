@@ -9,6 +9,7 @@
 #include "util/PrefabPlacement.h"
 #include "util/WorldTransforms.h"
 #include "util/YamlNumbers.h"
+#include "util/Prefab.h"
 
 #include <unordered_set>
 
@@ -191,6 +192,18 @@ Prefab::FileHeader Prefab::readHeader(const YAML::Node& node) {
 
 namespace {
 
+    // A version 1 file of one GameObject is that GameObject: without the lines that identify the file, which
+    // its next save would write into the GameObject as keys nobody knows (or not, if the file had none yet)
+    YAML::Node prefabObjectsOf(const YAML::Node& node) {
+        if (!node || !node.IsMap() || node["members"]) return node;
+        YAML::Node objects(YAML::NodeType::Map);
+        for (const auto& entry : node) {
+            const std::string key = entry.first.IsScalar() ? entry.first.Scalar() : std::string();
+            if (key != "guid" && key != "formerGuids" && key != "labels") objects[entry.first] = entry.second;
+        }
+        return objects;
+    }
+
     // Every entity node of a prefab file: the members and their children
     template<typename Fn>
     void forEachPrefabNode(const YAML::Node& node, Fn&& fn) {
@@ -214,6 +227,7 @@ namespace {
 }
 
 Prefab::FileHeader Prefab::loadRegistry(const YAML::Node& node, const std::string& legacyRootName) {
+    contentVersion++;
     Entity counter = NULL_ENTITY;
     if (registry) {
         counter = registry->getLastEntity();
@@ -229,7 +243,7 @@ Prefab::FileHeader Prefab::loadRegistry(const YAML::Node& node, const std::strin
 
     // the file holds no world values: computed once the registry is complete
     WorldTransformScope worldTransforms(registry.get());
-    Stream::decodeEntitySelection(node, registry.get(), &registryEntities);
+    Stream::decodeEntitySelection(prefabObjectsOf(node), registry.get(), &registryEntities);
     // the header keys this editor does not know go back into the file on save
     StreamLoad::preserveRootKeys(registry.get(), NULL_ENTITY, node, RootKind::PrefabHeader);
 
@@ -372,6 +386,12 @@ Prefab::FileHeader Prefab::loadRegistry(const YAML::Node& node, const std::strin
         return header;
     }
 
+    // No GameObject and not even their list: not an old prefab but one that is not written yet (a
+    // non-atomic writer truncates, then writes). It has no root, so nobody takes it for a prefab
+    if (registryEntities.empty() && !(node && node.IsMap() && node["members"] && node["members"].IsSequence())) {
+        return header;
+    }
+
     // Upgrade: the old per-instance wrapper becomes the prefab's root GameObject. It takes
     // the next id, which no scene can have used for anything of this prefab, the same on
     // every load until the upgraded file is written.
@@ -455,7 +475,9 @@ std::vector<Entity> Prefab::getAddedObjectTops(Entity nestedRoot) const {
 }
 
 void Prefab::takeAssetData(Prefab&& loaded) {
+    contentVersion++;
     const Entity counter = registry ? registry->getLastEntity() : NULL_ENTITY;
+    WorldTransformScope::forget(registry.get());
     registry = std::move(loaded.registry);
     if (registry && registry->getLastEntity() < counter) {
         registry->setLastEntity(counter);
@@ -470,14 +492,14 @@ void Prefab::takeAssetData(Prefab&& loaded) {
     diskSha1 = std::move(loaded.diskSha1);
 }
 
-Entity Prefab::Instance::getRegistryEntity(Entity localEntity) const {
+Entity PrefabInstance::getRegistryEntity(Entity localEntity) const {
     if (localEntity == NULL_ENTITY) {
         return NULL_ENTITY;
     }
     if (localEntity == rootEntity) {
         return rootRegistryEntity;
     }
-    for (const EntityMember& member : members) {
+    for (const PrefabEntityMember& member : members) {
         if (member.localEntity == localEntity) {
             return member.registryEntity;
         }
@@ -485,14 +507,14 @@ Entity Prefab::Instance::getRegistryEntity(Entity localEntity) const {
     return NULL_ENTITY;
 }
 
-Entity Prefab::Instance::getLocalEntity(Entity registryEntity) const {
+Entity PrefabInstance::getLocalEntity(Entity registryEntity) const {
     if (registryEntity == NULL_ENTITY) {
         return NULL_ENTITY;
     }
     if (registryEntity == rootRegistryEntity) {
         return rootEntity;
     }
-    for (const EntityMember& member : members) {
+    for (const PrefabEntityMember& member : members) {
         if (member.registryEntity == registryEntity) {
             return member.localEntity;
         }
@@ -500,7 +522,7 @@ Entity Prefab::Instance::getLocalEntity(Entity registryEntity) const {
     return NULL_ENTITY;
 }
 
-const Prefab::ObjectOverrides* Prefab::Instance::findOverrides(Entity localEntity) const {
+const PrefabObjectOverrides* PrefabInstance::findOverrides(Entity localEntity) const {
     auto it = overrides.find(localEntity);
     return it != overrides.end() ? &it->second : nullptr;
 }

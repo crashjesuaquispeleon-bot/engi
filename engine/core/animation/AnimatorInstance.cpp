@@ -13,9 +13,11 @@
 #include "animation/ModelSubClips.h"
 #include "component/Transform.h"
 #include "pose/HumanBones.h"
+#include "util/NearestName.h"
 #include "subsystem/MeshSystem.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 using namespace jasperengine;
@@ -155,6 +157,34 @@ void anim::AnimatorInstance::setController(const std::shared_ptr<const CompiledC
     controllerClipCount = clips.size();
     montages.clear();
 
+    // Variations: each state's last pick (nothing when no state has variations); a state the new
+    // controller keeps keeps its last pick (Avoid Repeat holds over a reload)
+    std::vector<int16_t> oldLastVariations = std::move(lastVariations);
+    lastVariations.clear();
+    if (!controller->variations.empty()) lastVariations.assign(controller->states.size(), (int16_t)-1);
+    if (randomState == 0) setRandomSeed(randomSeed, randomSeedSet);
+    if (previous && !oldLastVariations.empty()){
+        for (size_t i = 0; i < lastVariations.size(); i++){
+            const int old = previous->findState(controller->states[i].fullPath, controller->states[i].layer);
+            if (old < 0 || (size_t)old >= oldLastVariations.size()) continue;
+            const int16_t last = oldLastVariations[(size_t)old];
+            if (last >= 0 && (uint32_t)last < controller->states[i].variationCount) lastVariations[i] = last;
+        }
+    }
+    // the same clips in the same order, so a kept state's pick still names its clip
+    auto sameVariations = [&](int oldState, int newState){
+        const CompiledState& before = previous->states[(size_t)oldState];
+        const CompiledState& after = controller->states[(size_t)newState];
+        if (before.variationCount != after.variationCount) return false;
+        for (uint32_t v = 0; v < after.variationCount; v++){
+            const int a = previous->variations[before.variationBegin + v].clip;
+            const int b = controller->variations[after.variationBegin + v].clip;
+            if ((a < 0) != (b < 0)) return false;
+            if (a >= 0 && previous->clips[(size_t)a] != controller->clips[(size_t)b]) return false;
+        }
+        return true;
+    };
+
     // layers: a state whose full path still exists keeps its time
     std::vector<AnimatorLayerRun> oldLayers = std::move(layers);
     layers.clear();
@@ -188,6 +218,13 @@ void anim::AnimatorInstance::setController(const std::shared_ptr<const CompiledC
             }
         }
         if (kept){
+            // a kept state whose variations changed picks again
+            AnimatorStateRun& current = layers[l].current;
+            const int before = previous ? previous->findState(controller->states[(size_t)current.state].fullPath, (int)l) : -1;
+            if (before < 0 || !sameVariations(before, current.state)){
+                current.variation = -1;
+                pickVariation(current);
+            }
             // the layer goes on as it was: its weight and a fade in flight too
             layers[l].weight = oldLayers[l].weight;
             layers[l].targetWeight = oldLayers[l].targetWeight;
@@ -309,6 +346,65 @@ int anim::AnimatorInstance::resolveBoneOrName(const std::string& bone) const{
     return named;
 }
 
+std::vector<std::string> anim::AnimatorInstance::nearestBoneNames(const std::string& bone, size_t count) const{
+    // what a script can name: the mapped humanoid slots, then each bone name no other bone has
+    std::vector<std::string> names;
+    if (humanoid.valid){
+        for (int s = 0; s < pose::HUMAN_BONE_COUNT; s++){
+            if (humanoid.slotBones[(size_t)s] >= 0) names.push_back(pose::humanBoneName(pose::boneAt(s)));
+        }
+    }
+    for (size_t i = 0; i < rig.bones.size(); i++){
+        const std::string& name = rig.bones[i].name;
+        if (!name.empty() && resolveBoneOrName(name) == (int)i) names.push_back(name);
+    }
+    // the words of the name asked ("hand.R": "hand")
+    const std::string folded = FoldedName(bone);
+    std::vector<std::string> words;
+    std::string word;
+    for (size_t i = 0; i <= bone.size(); i++){
+        const unsigned char c = i < bone.size() ? (unsigned char)bone[i] : ' ';
+        if (std::isalnum(c)){
+            word.push_back((char)std::tolower(c));
+        }else{
+            if (word.size() >= 3) words.push_back(word);
+            word.clear();
+        }
+    }
+    const size_t cap = std::max<size_t>(2, folded.size() / 3);
+    std::vector<std::pair<size_t, size_t>> ranked;   // (score, index in names): lower is nearer
+    for (size_t i = 0; i < names.size(); i++){
+        const std::string candidate = FoldedName(names[i]);
+        size_t score = 0;
+        if (candidate == folded){
+            score = 1;
+        }else if (!folded.empty() && (candidate.find(folded) != std::string::npos || folded.find(candidate) != std::string::npos)){
+            score = 2;
+        }else{
+            const size_t distance = LevenshteinCapped(folded, candidate, cap);
+            if (distance <= cap){
+                score = 3 + distance;
+            }else{
+                for (const std::string& w : words){
+                    if (candidate.find(w) != std::string::npos){
+                        score = 4 + cap;
+                        break;
+                    }
+                }
+            }
+        }
+        if (score > 0) ranked.push_back({score, i});
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const std::pair<size_t, size_t>& x, const std::pair<size_t, size_t>& y){
+        return x.first < y.first;
+    });
+    std::vector<std::string> out;
+    for (size_t r = 0; r < ranked.size() && out.size() < count; r++) out.push_back(names[ranked[r].second]);
+    // nothing near: what this rig has, from the top
+    for (size_t i = 0; ranked.empty() && i < names.size() && out.size() < count; i++) out.push_back(names[i]);
+    return out;
+}
+
 bool anim::AnimatorInstance::humanoidSource(const AnimatorClipSlot& slot, const AnimatorComponent& component,
                                             std::shared_ptr<const RetargetSource>& source, std::string* error) const{
     source.reset();
@@ -340,11 +436,14 @@ void anim::AnimatorInstance::bind(Scene* scene, Entity root, const AnimatorCompo
     std::vector<std::pair<std::string, std::pair<ClipChannel, int>>> channelPaths;
     std::vector<RigPropertyRequest> propertyPaths;
     rigRequests(component, paths, channelPaths, &propertyPaths);
+    binds++;
     rig.build(scene, root, paths, channelPaths, rest, propertyPaths);
     humanoid.build(rig, modelPath);
     hierarchyRevision = scene->hierarchyRevision();
     rootMotionTotal = Vector3(0, 0, 0);
     rootMotionTotalYaw = 0.0f;
+    rateRootMotion = false;
+    rateDeltaTime = 0.0f;
 
     const size_t boneCount = rig.bones.size();
     const size_t channelCount = rig.channels.size();
@@ -417,6 +516,7 @@ void anim::AnimatorInstance::bind(Scene* scene, Entity root, const AnimatorCompo
 
     // bones written to their entities
     writeMask.assign(boneCount, component.writeBones == AnimatorWriteBones::All);
+    for (int bone : rig.forcedWrites) if (bone >= 0 && (size_t)bone < boneCount) writeMask[(size_t)bone] = true;
     if (component.writeBones == AnimatorWriteBones::Exposed){
         for (const std::string& path : component.exposedBones){
             const int bone = resolveBone(path);
@@ -631,8 +731,8 @@ bool anim::AnimatorInstance::setTrigger(const std::string& name){
 bool anim::AnimatorInstance::setTrigger(const std::string& name, float maxAge){
     if (!setFloat(name, 1.0f)) return false;
     const size_t index = (size_t)findParameter(name);
-    if (controller->parameters[index].type == AnimatorParameterType::Trigger && maxAge > 0.0f && std::isfinite(maxAge)){
-        triggerAges[index] = maxAge;
+    if (controller->parameters[index].type == AnimatorParameterType::Trigger && maxAge >= 0.0f && std::isfinite(maxAge)){
+        triggerAges[index] = maxAge > 0.0f ? maxAge : TRIGGER_NEXT_UPDATE;
     }
     return true;
 }
@@ -659,10 +759,14 @@ bool anim::AnimatorInstance::play(const std::string& stateName, int layer, float
         output.states.push_back({true, (int)l, state});
     }
     const double time = normalizedTime >= 0.0f ? (double)normalizedTime : (same ? run.current.time : 0.0);
+    const int variation = same ? run.current.variation : -1;
     run.current = AnimatorStateRun();
     run.current.state = state;
     run.current.time = run.current.previous = time;
     run.current.entered = false;    // a seek fires nothing
+    // a seek in the state keeps its clip; an entry picks one
+    if (same) run.current.variation = variation;
+    else pickVariation(run.current);
     run.next = AnimatorStateRun();
     run.transition = -1;
     run.snapshot = false;
@@ -692,6 +796,7 @@ bool anim::AnimatorInstance::crossFade(const std::string& stateName, float durat
     run.next.entered = true;
     run.next.startPending = true;
     run.next.start = run.next.time;
+    pickVariation(run.next);
     output.states.push_back({true, (int)l, state});
     run.transition = -2;
     run.elapsed = 0.0f;
@@ -972,10 +1077,8 @@ bool anim::AnimatorInstance::warnOnce(const std::string& message){
 
 // ---------------------------------------------------------------- queries
 
-anim::AnimatorInstance::StateInfo anim::AnimatorInstance::currentState(int layer) const{
+anim::AnimatorInstance::StateInfo anim::AnimatorInstance::stateInfo(const AnimatorStateRun& run) const{
     StateInfo info;
-    if (!controller || layer < 0 || (size_t)layer >= layers.size()) return info;
-    const AnimatorStateRun& run = layers[(size_t)layer].current;
     if (run.state < 0) return info;
     const CompiledState& state = controller->states[(size_t)run.state];
     info.state = run.state;
@@ -984,30 +1087,27 @@ anim::AnimatorInstance::StateInfo anim::AnimatorInstance::currentState(int layer
     info.tag = state.tag;
     info.normalizedTime = (float)run.time;
     info.length = run.length;
-    info.loop = stateLoops(run.state, -1);
+    info.loop = stateLoops(run.state, runClipSlot(run));
     info.speed = stateSpeed(run.state);
-    info.mirror = controller->states[(size_t)run.state].mirror;
-    info.footIK = controller->states[(size_t)run.state].footIK;
+    info.mirror = state.mirror;
+    info.footIK = state.footIK;
+    info.variationCount = (int)state.variationCount;
+    if (run.variation >= 0 && (uint32_t)run.variation < state.variationCount){
+        info.variation = run.variation;
+        const int slot = controller->variations[state.variationBegin + (uint32_t)run.variation].clip;
+        if (slot >= 0 && (size_t)slot < clips.size()) info.variationClip = clips[(size_t)slot].path;
+    }
     return info;
 }
 
+anim::AnimatorInstance::StateInfo anim::AnimatorInstance::currentState(int layer) const{
+    if (!controller || layer < 0 || (size_t)layer >= layers.size()) return StateInfo();
+    return stateInfo(layers[(size_t)layer].current);
+}
+
 anim::AnimatorInstance::StateInfo anim::AnimatorInstance::nextState(int layer) const{
-    StateInfo info;
-    if (!controller || layer < 0 || (size_t)layer >= layers.size() || layers[(size_t)layer].transition == -1) return info;
-    const AnimatorStateRun& run = layers[(size_t)layer].next;
-    if (run.state < 0) return info;
-    const CompiledState& state = controller->states[(size_t)run.state];
-    info.state = run.state;
-    info.name = state.name;
-    info.fullPath = state.fullPath;
-    info.tag = state.tag;
-    info.normalizedTime = (float)run.time;
-    info.length = run.length;
-    info.loop = stateLoops(run.state, -1);
-    info.speed = stateSpeed(run.state);
-    info.mirror = controller->states[(size_t)run.state].mirror;
-    info.footIK = controller->states[(size_t)run.state].footIK;
-    return info;
+    if (!controller || layer < 0 || (size_t)layer >= layers.size() || layers[(size_t)layer].transition == -1) return StateInfo();
+    return stateInfo(layers[(size_t)layer].next);
 }
 
 bool anim::AnimatorInstance::isInTransition(int layer) const{
@@ -1032,6 +1132,7 @@ void anim::AnimatorInstance::enterNode(size_t layer, TransitionTargetKind kind, 
             run.entered = true;
             run.startPending = true;
             run.start = offset;
+            pickVariation(run);
             return;
         case TransitionTargetKind::Machine: {
             const CompiledMachine& machine = controller->machines[(size_t)target];
@@ -1191,6 +1292,71 @@ float anim::AnimatorInstance::stateSpeed(int state) const{
     return std::isfinite(speed) ? speed : 0.0f;
 }
 
+anim::CompiledMotion anim::AnimatorInstance::runMotion(const AnimatorStateRun& run) const{
+    const CompiledState& s = controller->states[(size_t)run.state];
+    if (run.variation >= 0 && (uint32_t)run.variation < s.variationCount){
+        const CompiledVariation& variation = controller->variations[s.variationBegin + (uint32_t)run.variation];
+        if (variation.clip >= 0) return CompiledMotion{CompiledMotion::Kind::Clip, variation.clip};
+    }
+    return s.motion;
+}
+
+int anim::AnimatorInstance::runClipSlot(const AnimatorStateRun& run) const{
+    const CompiledMotion motion = runMotion(run);
+    return motion.kind == CompiledMotion::Kind::Clip ? motion.index : -1;
+}
+
+void anim::AnimatorInstance::setRandomSeed(uint64_t seed, bool user){
+    randomSeed = seed;
+    randomSeedSet = randomSeedSet || user;
+    // splitmix64 of the seed (never 0: xorshift would stay at 0)
+    uint64_t z = seed + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = z ^ (z >> 31);
+    randomState = z != 0 ? z : 0x9E3779B97F4A7C15ull;
+    std::fill(lastVariations.begin(), lastVariations.end(), (int16_t)-1);
+}
+
+double anim::AnimatorInstance::randomUniform(){
+    // xorshift64*, the top 53 bits (Sound Events' draw)
+    randomState ^= randomState >> 12;
+    randomState ^= randomState << 25;
+    randomState ^= randomState >> 27;
+    const uint64_t value = randomState * 0x2545F4914F6CDD1Dull;
+    return (double)(value >> 11) * (1.0 / 9007199254740992.0);
+}
+
+void anim::AnimatorInstance::pickVariation(AnimatorStateRun& run){
+    run.variation = -1;
+    if (run.state < 0) return;
+    const CompiledState& s = controller->states[(size_t)run.state];
+    if (s.variationCount == 0) return;
+    const CompiledVariation* list = controller->variations.data() + s.variationBegin;
+    int16_t* last = (size_t)run.state < lastVariations.size() ? &lastVariations[(size_t)run.state] : nullptr;
+    // Avoid Repeat leaves the last pick out while another clip can play (Sound Events' rule)
+    int playable = 0;
+    for (uint32_t v = 0; v < s.variationCount; v++) if (list[v].weight > 0.0f && list[v].clip >= 0) playable++;
+    const int exclude = (s.avoidRepeat && playable > 1 && last) ? *last : -1;
+    double total = 0.0;
+    for (uint32_t v = 0; v < s.variationCount; v++){
+        if ((int)v != exclude && list[v].weight > 0.0f && list[v].clip >= 0) total += list[v].weight;
+    }
+    if (!(total > 0.0)) return;
+    const double target = randomUniform() * total;
+    double walked = 0.0;
+    int picked = -1;
+    for (uint32_t v = 0; v < s.variationCount; v++){
+        if ((int)v == exclude || !(list[v].weight > 0.0f) || list[v].clip < 0) continue;
+        picked = (int)v;
+        walked += list[v].weight;
+        if (target < walked) break;
+    }
+    run.variation = picked;
+    if (last) *last = (int16_t)picked;
+    if (s.variationParameter >= 0 && (size_t)s.variationParameter < parameters.size()) parameters[(size_t)s.variationParameter] = (float)picked;
+}
+
 float anim::AnimatorInstance::motionLength(const CompiledMotion& motion){
     const size_t count = motionLeaves(*controller, motion, parameters.data(), 1.0f, leaves.data(), 0, leaves.size());
     float length = 0.0f;
@@ -1239,12 +1405,28 @@ void anim::AnimatorInstance::advanceLayer(size_t layer, float dt){
         if (!state || state->state < 0) continue;
         const CompiledState& s = controller->states[(size_t)state->state];
         state->previous = state->time;
-        state->length = motionLength(s.motion);
+        state->tailVariation = -1;
+        state->length = motionLength(runMotion(*state));
         if (s.timeParameter >= 0){
             state->time = parameters[(size_t)s.timeParameter];
         }else{
             const float length = state->length > 0.0f ? state->length : 1.0f;
             state->time += (double)(dt * stateSpeed(state->state) / length);
+            // Each Loop: a looping state picks again as it crosses a whole cycle; the seconds
+            // past the loop carry over into the new clip
+            if (s.variationCount > 0 && s.pickOn == VariationPickOn::EachLoop &&
+                    std::floor(state->time) != std::floor(state->previous) && stateLoops(state->state, runClipSlot(*state))){
+                const double cycle = std::floor(std::max(state->time, state->previous));
+                const double past = state->time >= state->previous ? state->time - cycle : cycle - state->time;
+                const double seconds = past * (double)length;
+                state->tailVariation = state->variation;
+                state->tailTo = cycle;
+                pickVariation(*state);
+                state->length = motionLength(runMotion(*state));
+                const double newLength = state->length > 0.0f ? (double)state->length : 1.0;
+                const double fraction = std::min(seconds / newLength, 0.999999);
+                state->time = state->time >= state->previous ? cycle + fraction : cycle - fraction;
+            }
         }
     }
     if (run.snapshot && run.current.state >= 0) run.current.previous = run.current.time;
@@ -1304,8 +1486,28 @@ void anim::AnimatorInstance::advanceLayer(size_t layer, float dt){
 
 void anim::AnimatorInstance::collectLeaves(const AnimatorStateRun& run, bool next, float weight, bool leaderOnly, float& leaderWeight, int& leaderIndex){
     if (run.state < 0 || !(weight > 0.0f)) return;
+    if (run.tailVariation >= 0){
+        // an Each Loop pick split the step: the old clip up to the loop, then the new one from it
+        AnimatorStateRun tail = run;
+        tail.variation = run.tailVariation;
+        tail.tailVariation = -1;
+        tail.time = run.tailTo;
+        const size_t first = leafRuns.size();
+        collectLeaves(tail, next, weight, leaderOnly, leaderWeight, leaderIndex);
+        const size_t tails = leafRuns.size();
+        AnimatorStateRun head = run;
+        head.tailVariation = -1;
+        head.previous = run.tailTo;
+        head.entered = true;            // the new clip's start fires
+        head.startPending = false;
+        float headLeader = -1.0f;
+        int headIndex = -1;
+        collectLeaves(head, next, weight, false, headLeader, headIndex);
+        for (size_t i = tails; i < leafRuns.size(); i++) leafRuns[i].continues = tails > first ? (int)first : -1;
+        return;
+    }
     const CompiledState& s = controller->states[(size_t)run.state];
-    const size_t count = motionLeaves(*controller, s.motion, parameters.data(), weight, leaves.data(), 0, leaves.size());
+    const size_t count = motionLeaves(*controller, runMotion(run), parameters.data(), weight, leaves.data(), 0, leaves.size());
     float offset = s.cycleOffset;
     if (s.cycleOffsetParameter >= 0) offset = parameters[(size_t)s.cycleOffsetParameter];
     for (size_t i = 0; i < count; i++){
@@ -1362,7 +1564,7 @@ void anim::AnimatorInstance::collectLayer(size_t layer, const AnimatorComponent&
     const bool additive = controller->layers[layer].blending == AnimatorLayerBlending::Additive && layer > 0;
     for (size_t i = 0; i < leafRuns.size(); i++){
         const LeafRun& leaf = leafRuns[i];
-        if (!leaderOnly || (int)i == leader){
+        if (!leaderOnly || (int)i == leader || (leaf.continues >= 0 && leaf.continues == leader)){
             const ClipWrapMode wrap = leaf.loops ? (leaf.pingPong ? ClipWrapMode::PingPong : ClipWrapMode::Loop) : ClipWrapMode::Once;
             if (leaf.pendingStart >= 0.0) fireEvents(leaf.slot, wrap, leaf.pendingStart, leaf.pendingStart + 1e-6, true, leaf.state, (int)layer);
             fireEvents(leaf.slot, wrap, leaf.from, leaf.to, leaf.includeStart, leaf.state, (int)layer);
@@ -1378,7 +1580,8 @@ void anim::AnimatorInstance::collectLayer(size_t layer, const AnimatorComponent&
                 rootDelta(slot, leaf.from, leaf.to, leaf.loops, leaf.pingPong, delta, yaw);
                 run.rootDelta = run.rootDelta + delta * leaf.weight;
                 run.rootYaw += yaw * leaf.weight;
-                run.rootWeight += leaf.weight;
+                // the new clip's part of a split step adds to the old clip's, not averaged with it
+                if (leaf.continues < 0) run.rootWeight += leaf.weight;
             }
         }
     }
@@ -1809,7 +2012,7 @@ void anim::AnimatorInstance::evaluateMotion(size_t layer, const AnimatorStateRun
         return;
     }
     const CompiledState& s = controller->states[(size_t)run.state];
-    const size_t count = motionLeaves(*controller, s.motion, parameters.data(), 1.0f, leaves.data(), 0, leaves.size());
+    const size_t count = motionLeaves(*controller, runMotion(run), parameters.data(), 1.0f, leaves.data(), 0, leaves.size());
     float offset = s.cycleOffset;
     if (s.cycleOffsetParameter >= 0) offset = parameters[(size_t)s.cycleOffsetParameter];
     const double normalized = run.time + offset;
@@ -1923,11 +2126,15 @@ void anim::AnimatorInstance::update(const AnimatorComponent& component, const An
         advanceLayer(l, dt);
     }
     // the triggers this update's transitions consumed, and the ones whose max age ran out
-    // untaken (set with an age, they could fire in the update that set them)
+    // untaken (set with an age, they could fire in the update that set them; set for the next
+    // update only, this was it)
     for (size_t i = 0; i < consumedTriggers.size() && i < parameters.size(); i++){
         if (consumedTriggers[i]){
             parameters[i] = 0.0f;
             consumedTriggers[i] = 0;
+            triggerAges[i] = 0.0f;
+        }else if (triggerAges[i] == TRIGGER_NEXT_UPDATE){
+            parameters[i] = 0.0f;
             triggerAges[i] = 0.0f;
         }else if (triggerAges[i] > 0.0f){
             triggerAges[i] -= std::fabs(dt);
@@ -2007,16 +2214,23 @@ void anim::AnimatorInstance::update(const AnimatorComponent& component, const An
             rootMotionTotalYaw += yaw;
         }
     }
+    if (output.deltaTime > 0.0f){
+        rateRootMotion = output.hasRootMotion;
+        rateRootDelta = output.rootDeltaPosition;
+        rateRootYaw = output.rootDeltaYaw;
+        rateDeltaTime = output.deltaTime;
+    }
 }
 
 void anim::AnimatorInstance::runIK(const AnimatorComponent& component, const AnimatorUpdateContext& context){
     RigSpace space{spaceWorld.data(), spacePosition.data(), spaceRotation.data(), spaceScale.data()};
     poseToRigSpace(finalPose, rig.parents.data(), space);
-    clearIKResults();
+    const float frameTime = std::fabs(context.dt);     // the debug velocities are per real second
+    // a zero step (a paused or held Play frame) measures no velocity: the last one stays
+    clearIKResults(frameTime > 0.0f);
     if (component.ik.empty() || ik.size() != component.ik.size()) return;
     IKContext ctx{&finalPose, rig.parents.data(), space, &context.rootWorld};
     const float dt = std::fabs(context.dt * component.speed);
-    const float frameTime = std::fabs(context.dt);     // the debug velocities are per real second
     const Quaternion rootRotationInverse = context.rootWorldRotation.inverse();
     auto toRig = [&](const Vector3& world){ return context.rootWorldInverse * world; };
     auto toWorld = [&](const Vector3& rigPosition){ return context.rootWorld * rigPosition; };
@@ -2083,7 +2297,7 @@ void anim::AnimatorInstance::runIK(const AnimatorComponent& component, const Ani
                     if (f.type != AnimatorIKType::FootIK || foot.boneCount < 3 || foot.bones[2] < 0) continue;
                     const Vector3 footPosition = spacePosition[(size_t)foot.bones[2]];
                     const Vector3 footWorld = toWorld(footPosition);
-                    foot.footVelocity = foot.hasFoot && frameTime > 0.0f ? (footWorld - foot.footWorld) * (1.0f / frameTime) : Vector3(0, 0, 0);
+                    if (frameTime > 0.0f) foot.footVelocity = foot.hasFoot ? (footWorld - foot.footWorld) * (1.0f / frameTime) : Vector3(0, 0, 0);
                     foot.footWorld = footWorld;
                     foot.hasFoot = true;
                     foot.contact = foot.hit && footPosition.y - f.footHeight <= kFootContactLift;
@@ -2133,7 +2347,7 @@ void anim::AnimatorInstance::runIK(const AnimatorComponent& component, const Ani
                     const float speed = run.hadPrevious && dt > 0.0f ? (world - run.previousWorld).length() / dt : 1e9f;
                     contact = speed < c.speedThreshold;
                 }
-                run.footVelocity = run.hadPrevious && frameTime > 0.0f ? (world - run.previousWorld) * (1.0f / frameTime) : Vector3(0, 0, 0);
+                if (frameTime > 0.0f) run.footVelocity = run.hadPrevious ? (world - run.previousWorld) * (1.0f / frameTime) : Vector3(0, 0, 0);
                 run.contact = contact;
                 run.previousWorld = world;
                 run.hadPrevious = true;
@@ -2160,13 +2374,13 @@ void anim::AnimatorInstance::runIK(const AnimatorComponent& component, const Ani
     }
 }
 
-void anim::AnimatorInstance::clearIKResults(){
+void anim::AnimatorInstance::clearIKResults(bool velocities){
     for (AnimatorIKRun& run : ik){
         run.reached = false;
         run.reachError = 0.0f;
         run.solvedWeight = 0.0f;
         run.contact = false;
-        run.footVelocity = Vector3(0, 0, 0);
+        if (velocities) run.footVelocity = Vector3(0, 0, 0);
     }
 }
 
@@ -2176,6 +2390,7 @@ size_t anim::AnimatorInstance::runtimeStateBytes() const{
     bytes += parameters.capacity() * sizeof(float) + velocities.capacity() * sizeof(float);
     bytes += dampTargets.capacity() * sizeof(float) + dampTimes.capacity() * sizeof(float);
     bytes += triggerAges.capacity() * sizeof(float);
+    bytes += lastVariations.capacity() * sizeof(int16_t);
     bytes += pendingLayerWeights.capacity() * sizeof(PendingLayerWeight);
     bytes += layers.capacity() * sizeof(AnimatorLayerRun);
     bytes += montages.capacity() * sizeof(AnimatorMontageRun);

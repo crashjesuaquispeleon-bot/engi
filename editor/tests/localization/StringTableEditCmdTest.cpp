@@ -5,13 +5,16 @@
 // edit over the table and its translations, a rename that moves the translations and lists the
 // references it did not rewrite, and an owner moved with its translations.
 
+#include "Project.h"
 #include "asset/AssetOps.h"
+#include "command/CommandHistory.h"
 #include "localization/StringTableDocument.h"
 #include "localization/StringTableEditCmd.h"
 #include "localization/StringTableInterchange.h"
 #include "util/ProjectChecks.h"
 
 #include "TempDir.h"
+#include "support/TestTempDir.h"
 
 #include <gtest/gtest.h>
 
@@ -67,16 +70,88 @@ TEST(StringTableEditCmd, EachWindowEditIsOneUndoStep) {
     EXPECT_EQ(fileText(created.owner), tableBefore);
     EXPECT_EQ(fileText(de), deBefore);
 
-    // a typing session folds into the first step: its befores, the last afters
+    // a typing session is one step: the first befores, the last afters (the history merges the newer
+    // command with the one before it)
     StringTableEditCmd first({{created.owner, tableBefore, std::string("A")}}, "Edit Cell", "cell:ui:menu.play:en");
     StringTableEditCmd second({{created.owner, std::string("A"), std::string("AB")}}, "Edit Cell", "cell:ui:menu.play:en");
     ASSERT_TRUE(first.execute());
     ASSERT_TRUE(second.execute());
-    ASSERT_TRUE(first.mergeWith(&second));
-    first.undo();
+    ASSERT_TRUE(second.mergeWith(&first));
+    second.undo();
     EXPECT_EQ(fileText(created.owner), tableBefore);
+    EXPECT_TRUE(second.execute());
+    EXPECT_EQ(fileText(created.owner), "AB");
     StringTableEditCmd other({{created.owner, tableBefore, std::string("C")}}, "Edit Cell", "cell:ui:menu.quit:en");
     EXPECT_FALSE(first.mergeWith(&other));
+}
+
+// The window writes at every key: a source text's first key changes the translations too (they need a
+// review), a translation's only its own file
+TEST(StringTableEditCmd, TypingInACellKeepsEveryKey) {
+    for (const std::string language : {"", "de"}) {
+        SCOPED_TRACE(language.empty() ? "source text" : "translation");
+        jasperengine::test::TempDir dir;
+        st::StringTableSet table = makeTable(dir);
+        const fs::path file = language.empty() ? table.owner : st::translationPathFor(table.owner, language);
+        Project project;
+        CommandHistory* history = project.getProjectCommandHistory();
+        const std::string original = fileText(file);
+        std::string error, typed;
+        for (const char* text : {"S", "St", "Sta", "Star"}) {
+            st::Json op = {{"op", "set"}, {"key", "menu.play"}, {"text", text}};
+            if (!language.empty()) op["language"] = language;
+            st::StringTableSet after = table;
+            ASSERT_TRUE(st::applyOps(after, st::Json::array({op}), error)) << error;
+            ASSERT_TRUE(st::commitSet(&project, &table, after, "Edit ui.menu.play", &error, "cell:ui:menu.play:1")) << error;
+            table = after;
+            typed = after.files().at(file);
+            EXPECT_EQ(fileText(file), typed) << "after typing " << text;
+        }
+        ASSERT_TRUE(history->undo());
+        EXPECT_EQ(fileText(file), original);
+        EXPECT_FALSE(history->canUndo()) << "the typing is one step";
+        ASSERT_TRUE(history->redo());
+        EXPECT_EQ(fileText(file), typed);
+    }
+}
+
+// #1639: the window's copy of a table is as old as its last read; another program changes the files meanwhile
+TEST(StringTableEditCmd, AnEditKeepsWhatAnotherProgramChanged) {
+    jasperengine::test::TempDir dir;
+    st::StringTableSet shown = makeTable(dir);
+    const fs::path de = st::translationPathFor(shown.owner, "de");
+    const auto setText = [](const std::string& key, const std::string& language, const std::string& text) {
+        return [=](st::StringTableSet& set, std::string& why) {
+            st::Json op = {{"op", "set"}, {"key", key}, {"text", text}};
+            if (!language.empty()) op["language"] = language;
+            return st::applyOps(set, st::Json::array({op}), why);
+        };
+    };
+    // a pull: an entry more, the translation done again and a language more
+    std::string error;
+    st::StringTableSet pulled = shown;
+    ASSERT_TRUE(st::applyOps(pulled, st::Json::parse(R"([{"op": "set", "key": "menu.quit", "text": "Quit"},
+        {"op": "set", "key": "menu.play", "language": "de", "text": "Los"}, {"op": "add_language", "language": "fr"},
+        {"op": "set", "key": "menu.play", "language": "fr", "text": "Jouer"}])"), error)) << error;
+    for (const auto& [path, text] : pulled.files()) jasperengine::test::TestTempDir::write(path, text);
+    const std::string pulledDe = fileText(de), pulledFr = fileText(st::translationPathFor(shown.owner, "fr"));
+
+    ASSERT_TRUE(st::editSet(nullptr, shown, setText("menu.back", "", "Back"), "Edit", &error)) << error;
+    EXPECT_NE(shown.table.find("menu.back"), nullptr);
+    EXPECT_NE(shown.table.find("menu.quit"), nullptr) << "the pulled entry went";
+    EXPECT_EQ(fileText(de), pulledDe) << "the pulled translation went";
+    EXPECT_EQ(fileText(st::translationPathFor(shown.owner, "fr")), pulledFr) << "the pulled language went";
+
+    // a deleted table is not brought back
+    fs::remove(shown.owner);
+    EXPECT_FALSE(st::editSet(nullptr, shown, setText("menu.back", "", "Return"), "Edit", &error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(fs::exists(shown.owner));
+
+    // one undo of a typing session must not take a change from between its steps along
+    StringTableEditCmd first({{de, std::string("A"), std::string("B")}}, "Edit Cell", "cell:ui:menu.play:de");
+    StringTableEditCmd second({{de, std::string("theirs"), std::string("BC")}}, "Edit Cell", "cell:ui:menu.play:de");
+    EXPECT_FALSE(second.mergeWith(&first));
 }
 
 TEST(StringTableEditCmd, RenameMovesTranslationsAndListsReferences) {

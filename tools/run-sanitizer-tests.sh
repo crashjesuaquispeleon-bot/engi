@@ -6,7 +6,8 @@
 #
 # The build goes to build/asan: RelWithDebInfo, ccache, -fsanitize=address,undefined
 # -fno-omit-frame-pointer -fno-sanitize-recover=undefined (undefined behaviour aborts like an ASan
-# error). The CMake has no sanitizer option of its own: these are the standard CMAKE_*_FLAGS, so
+# error) -fno-sanitize=pointer-overflow (as engine/cmake/JasperSanitizers.cmake: with it the binary's
+# data passes the 2 GB x86-64 reaches and it does not link). The CMake has no sanitizer option of its own: these are the standard CMAKE_*_FLAGS, so
 # every target, the vendored libraries included, is instrumented.
 #
 # By default every test suite runs in its own process, SAN_JOBS at a time, so one report (which
@@ -35,7 +36,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 build=${SAN_BUILD:-build/asan}
 jobs=${SAN_JOBS:-5}
-san='-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined'
+san='-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -fno-sanitize=pointer-overflow'
 
 if [ "${SAN_NO_BUILD:-0}" != 1 ]; then
     cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DJASPERENGINE_TESTS=ON \
@@ -47,6 +48,8 @@ fi
 
 tests=$root/$build/jasperengine-editor-tests
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+# (the sanitizer's runtime must load first: no preloaded llvmpipe guard, tools/with-xvfb.sh)
+export JASPER_LLVMPIPE_GUARD=
 if [ "${SAN_LEAKS:-0}" = 1 ]; then
     export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
     export LSAN_OPTIONS=suppressions=$root/tools/sanitizers/lsan.supp:print_suppressions=0

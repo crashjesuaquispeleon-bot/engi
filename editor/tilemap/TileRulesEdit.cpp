@@ -15,6 +15,8 @@
 #include "tilemap/TilemapComposite.h"
 #include "util/FileUtils.h"
 #include "util/ProjectFileWrites.h"
+#include "util/AssetDatabase.h"
+#include "asset/AssetTypes.h"
 
 #include <algorithm>
 #include <cctype>

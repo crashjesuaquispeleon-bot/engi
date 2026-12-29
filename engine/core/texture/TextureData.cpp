@@ -12,6 +12,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <stdexcept>
 #include "stb_image.h"
 #include "util/LunaSVGRuntime.h"
 #include "Log.h"
@@ -47,7 +48,31 @@ bool TextureData::hasSvgExtension(const char* filename) {
 
 static const std::string SVG_SCALE_MARKER = "?svgScale=";
 
+static const std::string FILE_VALUES_MARKER = "?fileValues";
+
+bool TextureData::isFloatImagePath(const std::string& path) {
+    const size_t dot = path.find_last_of("./\\");
+    if (dot == std::string::npos || path[dot] != '.') {
+        return false;
+    }
+    std::string extension = path.substr(dot);
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return extension == ".hdr" || extension == ".exr";
+}
+
+std::string TextureData::buildFileValuesPath(const std::string& cleanPath) {
+    return cleanPath + FILE_VALUES_MARKER;
+}
+
+bool TextureData::isFileValuesPath(const std::string& path) {
+    return path.ends_with(FILE_VALUES_MARKER);
+}
+
 std::string TextureData::parseSvgScalePath(const std::string& path, float* outScale) {
+    if (isFileValuesPath(path)) {
+        return path.substr(0, path.size() - FILE_VALUES_MARKER.size());
+    }
     const size_t pos = path.find(SVG_SCALE_MARKER);
     if (pos == std::string::npos) {
         return path;
@@ -130,6 +155,7 @@ TextureData::TextureData() {
     this->flags = 0;
     this->droppedLevels = 0;
     this->fullLevelCount = 1;
+    this->pixelRevision = 0;
 }
 
 TextureData::TextureData(int width, int height, unsigned int size, ColorFormat color_format, int channels, void* data){
@@ -155,6 +181,7 @@ TextureData::TextureData(int width, int height, unsigned int size, ColorFormat c
     this->flags = 0;
     this->droppedLevels = 0;
     this->fullLevelCount = 1;
+    this->pixelRevision = 0;
 }
 
 TextureData::TextureData(const char* filename) : TextureData(){
@@ -336,6 +363,7 @@ namespace {
         if (TextureFallback::hasFlag(info, "cpu")) flags |= TEXTURE_FLAG_CPU_READABLE;
         if (TextureFallback::hasFlag(info, "streamable")) flags |= TEXTURE_FLAG_STREAMABLE;
         if (info.faces == 6) flags |= TEXTURE_FLAG_CUBE;
+        if (TextureFallback::hasFlag(info, "ggx")) flags |= TEXTURE_FLAG_GGX;
         return flags;
     }
 
@@ -852,6 +880,7 @@ void TextureData::copy ( const TextureData& v ){
     this->droppedLevels = v.droppedLevels;
     this->fullLevelCount = v.fullLevelCount;
     this->cpuCopy = v.cpuCopy;
+    this->pixelRevision = v.pixelRevision;
 }
 
 TextureData::~TextureData() {
@@ -1168,6 +1197,14 @@ unsigned char TextureData::getColorComponent(int x, int y, int color){
         return 0;
     }
     return ((unsigned char*)data)[((x + y*width)*channels)+color];
+}
+
+void TextureData::notePixelsWritten(){
+    pixelRevision++;
+}
+
+uint32_t TextureData::getPixelRevision() const{
+    return pixelRevision;
 }
 
 void TextureData::setDataOwned(bool dataOwned){

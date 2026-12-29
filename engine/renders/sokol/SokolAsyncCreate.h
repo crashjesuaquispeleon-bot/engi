@@ -21,7 +21,8 @@ namespace jasperengine {
     //
     //   GL family  a worker context from the platform (GpuWorkerContextFactory) compiles and links
     //              and runs the warm draws; without one, KHR_parallel_shader_compile on the render
-    //              context, else a status read two frames after the compile was issued
+    //              context, else a status read two frames after the compile was issued; those
+    //              compiles are issued within a frame's budget, the rest in the frames after
     //   Vulkan     pipelines on the worker, through a pipeline cache saved per device
     //   D3D11      shaders on the worker (pipelines are state objects: created at once)
     //   Metal      the completion-handler APIs
@@ -70,8 +71,13 @@ namespace jasperengine {
         // warm draws can be asked for (GL worker mode with them on): false costs a draw nothing
         static bool warmDrawsActive();
 
-        // once a frame, before the scenes draw: finishes and publishes within the budget
+        // once a frame, before the scenes draw: issues the GL programs that wait, finishes and
+        // publishes, within the budget
         static void update();
+        // the frames from now are hidden (a screen transition's held cover, spec S32 deviation):
+        // update() publishes within this budget instead of the Main Thread Budget, and in GL's
+        // deferred mode takes every program due instead of one a frame; 0: visible again
+        static void setCoveredBudgetMs(double ms);
         static bool isIdle();
         // update() until idle or the timeout (tests, the benchmark's start); true when idle
         static bool waitIdle(double timeoutMs);
@@ -82,6 +88,14 @@ namespace jasperengine {
         // parallel mode turned the driver's compile threads on at the last setup (gl_no_compile_threads)
         static bool compileThreadsEnabled();
         static GpuCreationStats getStats();
+        // the compiled-shader cache (Cache Compiled Shaders): GL program binaries, or the Vulkan
+        // pipeline cache; why it is off
+        static ShaderCacheInfo getCacheInfo();
+        // removes the cache's entries (on the IO thread of its writes: none lands after it); the
+        // Vulkan pipeline cache's file goes and this run does not save it again
+        static void clearCache();
+        // the cache's file work done (tests)
+        static void waitCacheIdle();
         static void resetMaxMainMs();
 
         // the Vulkan pipeline cache is saved now (and at shutdown, and at most once a minute

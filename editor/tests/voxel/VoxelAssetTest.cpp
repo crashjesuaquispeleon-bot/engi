@@ -10,20 +10,24 @@
 #include "SceneBackup.h"
 #include "asset/AssetIndex.h"
 #include "asset/AssetTypes.h"
+#include "asset/EditedAssetFiles.h"
 #include "command/type/VoxelEditCmd.h"
 #include "io/AtomicFile.h"
+#include "jobs/JobSystem.h"
 #include "reload/HotReloadService.h"
 #include "reload/handlers/ReloadHandlers.h"
+#include "support/QueuedEditorHost.h"
 #include "texture/TerrainDetailBuilder.h"
 #include "texture/TerrainSliceCook.h"
 #include "util/PngWriter.h"
 #include "voxel/VoxelFile.h"
 
 #include "json.hpp"
+#include "asset/AssetRefSchema.h"
+#include "project/ProjectSettings.h"
 
-#include <chrono>
 #include <fstream>
-#include <thread>
+#include <set>
 
 #if !defined(_WIN32)
     #include <sys/wait.h>
@@ -224,6 +228,208 @@ TEST_F(VoxelAssetTest, ExternalChangeReloads) {
     EXPECT_EQ(voxel::contentHash(*reloaded->store), voxel::contentHash(expected));
 }
 
+// #1632: another program changed the file under unsaved edits (the watcher has not said so yet)
+TEST_F(VoxelAssetTest, SceneSaveLeavesAFileAnotherProgramChanged) {
+    addVolume();
+    ASSERT_FALSE(edit(1).empty());
+    ASSERT_TRUE(asset->dirty);
+    const std::string external = otherContent(3);
+    TestTempDir::write(assetFile(), external);
+    saveSceneVoxelAssets(*project, *sceneProject);
+    EXPECT_TRUE(TestTempDir::read(assetFile()) == external) << "the other program's file is left";
+    EXPECT_TRUE(asset->dirty) << "the edits stay unsaved";
+
+    // the scene's save waits for the answer, and writes nothing
+    const fs::path sceneFile = project->getProjectPath() / sceneProject->filepath;
+    const std::string sceneText = TestTempDir::read(sceneFile);
+    sceneProject->isModified = true;
+    EXPECT_FALSE(project->saveSceneNow(sceneProject->id));
+    EXPECT_TRUE(sceneProject->isModified);
+    EXPECT_EQ(TestTempDir::read(sceneFile), sceneText);
+    EditedAssetFiles& files = EditedAssetFiles::get();
+    EXPECT_EQ(files.waiting(*project, *sceneProject), std::set<fs::path>{assetFile().lexically_normal()});
+
+    // Keep Mine: the next save writes over it. A write of the editor's own asks nothing
+    files.keepMine(*project, assetFile());
+    EXPECT_TRUE(files.waiting().empty());
+    EXPECT_TRUE(project->saveSceneNow(sceneProject->id));
+    EXPECT_FALSE(asset->dirty);
+    EXPECT_TRUE(TestTempDir::read(assetFile()) != external);
+    ASSERT_FALSE(edit(2).empty());
+    EXPECT_TRUE(project->saveSceneNow(sceneProject->id));
+
+    // Reload takes the file
+    ASSERT_FALSE(edit(4).empty());
+    TestTempDir::write(assetFile(), external);
+    EXPECT_FALSE(project->saveSceneNow(sceneProject->id));
+    asset.reset();
+    files.reload(*project, assetFile());
+    EXPECT_TRUE(files.waiting().empty());
+    system->update(0.0);
+    asset = system->getAsset(owner);
+    ASSERT_NE(asset, nullptr);
+    EXPECT_FALSE(asset->dirty);
+    EXPECT_TRUE(project->saveSceneNow(sceneProject->id));
+    EXPECT_TRUE(TestTempDir::read(assetFile()) == external);
+}
+
+// #1638: the watcher's report of another program's write asks about a volume with unsaved edits
+TEST_F(VoxelAssetTest, ExternalChangeAsksWhenThereAreUnsavedEdits) {
+    addVolume();
+    ASSERT_TRUE(project->saveSceneNow(sceneProject->id));
+    CommandHistory* history = CommandHandle::get(sceneProject->id);
+    history->clear();
+    const std::string asRead = TestTempDir::read(assetFile());
+    ASSERT_TRUE(history->addCommandNoMerge(new VoxelEditCmd(project.get(), sceneProject->id, owner, "Dig Sphere", edit(1))));
+    ASSERT_TRUE(asset->dirty);
+    const uint64_t edited = hash();
+    EditedAssetFiles& files = EditedAssetFiles::get();
+    files.clear();
+    const std::set<fs::path> waits{assetFile().lexically_normal()};
+    HotReloadService& service = HotReloadService::get();
+    service.attach(*project);
+    const auto reported = [&](const std::string& content) {
+        TestTempDir::write(assetFile(), content);
+        ApplyOptions options;
+        options.force = true;
+        service.apply(ChangeSet::fromPaths({assetFile()}), options);
+    };
+    const auto untouched = [&]() {
+        EXPECT_EQ(system->getAsset(owner), asset);
+        EXPECT_TRUE(asset->dirty);
+        EXPECT_EQ(hash(), edited);
+        EXPECT_EQ(history->entries().size(), 1u);
+    };
+
+    // the bytes the edits were made on, written again: nothing to choose
+    reported(asRead);
+    EXPECT_TRUE(files.waiting().empty());
+    untouched();
+
+    const std::string external = otherContent(3);
+    reported(external);
+    EXPECT_EQ(files.waiting(*project, *sceneProject), waits);
+    untouched();
+    EXPECT_FALSE(project->saveSceneNow(sceneProject->id));
+    EXPECT_TRUE(TestTempDir::read(assetFile()) == external);
+
+    // Keep Mine answers for that version alone: the next one is asked about
+    files.keepMine(*project, assetFile());
+    EXPECT_TRUE(files.waiting().empty());
+    untouched();
+    const std::string later = otherContent(4);
+    reported(later);
+    EXPECT_EQ(files.waiting(), waits);
+    untouched();
+
+    // Reload takes the file, and with the edits their steps go
+    asset.reset();
+    files.reload(*project, assetFile());
+    EXPECT_TRUE(files.waiting().empty());
+    EXPECT_TRUE(history->entries().empty());
+    system->update(0.0);
+    asset = system->getAsset(owner);
+    ASSERT_NE(asset, nullptr);
+    EXPECT_FALSE(asset->dirty);
+    EXPECT_NE(hash(), edited);
+
+    // without unsaved edits it is read at once
+    reported(external);
+    service.detach();
+    EXPECT_TRUE(files.waiting().empty());
+    system->update(0.0);
+    EXPECT_NE(system->getAsset(owner), asset);
+}
+
+// #1632: Save Anyway answers for the values the scene's file lost alone, not for the volume's file
+TEST_F(VoxelAssetTest, SaveAnywayAsksAboutAFileAnotherProgramChangedFirst) {
+    addVolume();
+    ASSERT_TRUE(project->saveSceneNow(sceneProject->id));
+    ASSERT_FALSE(edit(1).empty());
+    LoadIssue lost;
+    lost.fate = LoadIssueFate::Dropped;
+    sceneProject->loadReport.issues.push_back(lost);
+    sceneProject->isModified = true;
+    const std::string external = otherContent(3);
+    TestTempDir::write(assetFile(), external);
+
+    jasperengine::editor::test::DegradedSaveHost host;
+    jasperengine::editor::test::HostScope scope(host);
+    const auto save = [&]() {
+        auto result = std::make_shared<std::pair<bool, bool>>(false, false);
+        project->saveScene(sceneProject->id, [result](bool success) { *result = {true, success}; });
+        EXPECT_TRUE(host.runUntil(result->first));
+        return result->second;
+    };
+    EditedAssetFiles& files = EditedAssetFiles::get();
+    const std::set<fs::path> waits{assetFile().lexically_normal()};
+    EXPECT_FALSE(save());
+    EXPECT_EQ(host.asked, 0) << "no dialog before the answer about the file";
+    EXPECT_EQ(files.waiting(), waits);
+    EXPECT_TRUE(TestTempDir::read(assetFile()) == external);
+
+    // Keep Mine, then the dialog. The file changes again while that is open
+    files.keepMine(*project, assetFile());
+    host.answer = DegradedSavePolicy::Refuse;
+    EXPECT_FALSE(save());
+    EXPECT_EQ(host.asked, 1);
+    const std::string later = otherContent(4);
+    TestTempDir::write(assetFile(), later);
+    host.saveAnyway();
+    EXPECT_EQ(files.waiting(), waits);
+    EXPECT_TRUE(TestTempDir::read(assetFile()) == later);
+    EXPECT_TRUE(sceneProject->isModified);
+
+    files.keepMine(*project, assetFile());
+    host.answer = DegradedSavePolicy::SaveAnyway;
+    EXPECT_TRUE(save());
+    EXPECT_EQ(host.asked, 2);
+    EXPECT_TRUE(TestTempDir::read(assetFile()) != later);
+    EXPECT_FALSE(asset->dirty);
+}
+
+// An agent's allow_data_loss answers for every file at once: the save refused before it names each
+TEST_F(VoxelAssetTest, ARefusedSaveNamesEveryFileAnotherProgramChanged) {
+    addVolume();
+    ASSERT_TRUE(project->saveSceneNow(sceneProject->id));
+    ASSERT_FALSE(edit(1).empty());
+    sceneProject->isModified = true;
+    const std::string external = otherContent(3);
+    TestTempDir::write(assetFile(), external);
+    const fs::path sceneFile = project->getProjectPath() / sceneProject->filepath;
+    const std::string sceneText = TestTempDir::read(sceneFile) + "# theirs\n";
+    EditedAssetFiles& files = EditedAssetFiles::get();
+    const std::set<fs::path> waits{assetFile().lexically_normal()};
+    const auto save = [&]() {
+        SaveResult outcome = SaveResult::Saved;
+        EXPECT_FALSE(project->saveSceneNow(sceneProject->id, {}, nullptr, DegradedSavePolicy::Refuse, &outcome));
+        EXPECT_TRUE(TestTempDir::read(assetFile()) == external);
+        return outcome;
+    };
+
+    // the scene's file changed too
+    TestTempDir::write(sceneFile, sceneText);
+    const uint64_t refusals = project->getRefusedChangedSaves();
+    EXPECT_EQ(save(), SaveResult::Failed);
+    EXPECT_EQ(project->getRefusedChangedSaves(), refusals + 1);
+    EXPECT_EQ(files.waiting(), waits);
+    EXPECT_EQ(TestTempDir::read(sceneFile), sceneText);
+
+    // the scene did not load completely
+    files.clear();
+    LoadIssue lost;
+    lost.fate = LoadIssueFate::Dropped;
+    sceneProject->loadReport.issues.push_back(lost);
+    EXPECT_EQ(save(), SaveResult::RefusedDegraded);
+    EXPECT_EQ(project->getRefusedChangedSaves(), refusals + 2);
+    EXPECT_EQ(files.waiting(), waits);
+    EXPECT_EQ(TestTempDir::read(sceneFile), sceneText);
+
+    EXPECT_TRUE(project->saveSceneNow(sceneProject->id, {}, nullptr, DegradedSavePolicy::SaveAnyway));
+    EXPECT_TRUE(TestTempDir::read(assetFile()) != external);
+    EXPECT_NE(TestTempDir::read(sceneFile), sceneText);
+}
+
 // A step that came before the reload, folded into a bigger step, acts on nothing
 TEST_F(VoxelAssetTest, StepOfTheOldContentDoesNothing) {
     addVolume();
@@ -263,10 +469,8 @@ TEST_F(VoxelAssetTest, AutoSaveRecovery) {
     AppSettings::setAutosaveEnabled(autosave);
     const fs::path sceneBackup = SceneBackups::backupPath(project->getProjectPath(), BackupKind::Scene, scenePath);
     const fs::path volumeBackup = SceneBackups::backupPath(project->getProjectPath(), BackupKind::Voxel, volumeSource);
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (!fs::exists(SceneBackups::sidecarPath(sceneBackup)) && std::chrono::steady_clock::now() < limit) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    // Auto Save writes the volume and the scene in order on the serial io-write channel.
+    jobs::system().ioWriteChannel().submit([] {}).wait();
     ASSERT_TRUE(fs::exists(SceneBackups::sidecarPath(sceneBackup)));
     ASSERT_TRUE(fs::exists(SceneBackups::sidecarPath(volumeBackup)));
     // nothing of it reached the user's files, and no listing offers the volume on its own
@@ -350,7 +554,7 @@ TEST_F(VoxelSceneTest, ExportCooksSlotSlices) {
     VoxelVolumeComponent& component = sceneProject->scene->getComponent<VoxelVolumeComponent>(owner);
     component.materialSlots.resize(1);
     component.materialSlots[0].layer.colorTexture.setPath("voxels/rock.png");
-    project->setCompressTerrainLayers(true);
+    project->settings().setCompressTerrainLayers(true);
 
     std::map<std::string, TextureCookInputs> inputs;
     std::set<std::string> dropped;

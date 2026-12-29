@@ -10,7 +10,12 @@
 #if (defined(__linux__) || defined(__FreeBSD__)) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
 
 #include "net/HttpBackend.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
 #include "net/CurlApi.h"
+
+namespace jasperengine::sockets { void initCurlStreams(void*, const curlapi::Api&); }
 
 #include <dlfcn.h>
 #include <ifaddrs.h>
@@ -29,10 +34,9 @@
 
 using namespace jasperengine;
 
-void jasperengineHttpResetBackend();
-
 namespace {
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
     std::mutex& namesMutex(){
         static std::mutex* m = new std::mutex();
         return *m;
@@ -42,6 +46,7 @@ namespace {
         static std::vector<std::string>* names = new std::vector<std::string>();
         return *names;
     }
+#endif
 
     std::vector<std::string> defaultLibraryNames(){
         return {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"};
@@ -67,6 +72,7 @@ namespace {
         std::vector<uint8_t> body;
         char errorBuffer[curlapi::CURL_ERROR_SIZE] = {0};
         std::string rawHeaders;      // of the current hop
+        bool directHeaders = false;  // no CONNECT headers from a proxy
         bool headDone = false;       // begin() or redirect() decided for this hop
         bool following = false;      // the current hop is a redirect we follow
         bool failed = false;         // begin/write/redirect refused: finish() with the transfer's reason
@@ -76,11 +82,13 @@ namespace {
     class CurlBackend : public HttpBackend {
     public:
         CurlBackend(){
-            std::vector<std::string> names;
+            auto names = defaultLibraryNames();
+#ifdef JASPERENGINE_TEST_RECEIPTS
             {
                 std::lock_guard<std::mutex> lock(namesMutex());
-                names = libraryNamesOverride().empty() ? defaultLibraryNames() : libraryNamesOverride();
+                if (!libraryNamesOverride().empty()) names = libraryNamesOverride();
             }
+#endif
             for (const std::string& name : names){
                 library = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
                 if (library){
@@ -130,6 +138,7 @@ namespace {
                 whyNot = "curl_global_init failed (" + libraryName + ")";
                 return;
             }
+            sockets::initCurlStreams(library, api);
             usable = true;
         }
 
@@ -202,12 +211,20 @@ namespace {
         static size_t onHeader(char* data, size_t size, size_t count, void* user){
             Job* job = static_cast<Job*>(user);
             const size_t n = size * count;
+            if (job->headDone) return n; // trailers
             const std::string line(data, n);
             if (line.compare(0, 5, "HTTP/") == 0){
                 // a new response (an interim 100 Continue, then the real one)
                 job->rawHeaders.clear();
             }
             job->rawHeaders += line;
+            // Event streams can stay quiet indefinitely. Publish the final headers
+            // immediately, before the first body byte. Ignore interim 1xx blocks.
+            if (job->directHeaders && currentBackend && (line == "\r\n" || line == "\n")){
+                long status = 0;
+                currentBackend->api.easy_getinfo(job->easy, curlapi::CURLINFO_RESPONSE_CODE, &status);
+                if (status >= 200 && !currentBackend->decideHead(*job)) return curlapi::CURL_WRITEFUNC_ERROR;
+            }
             return n;
         }
 
@@ -228,8 +245,8 @@ namespace {
         // the worker's backend, for the static callbacks (one worker per backend)
         static thread_local CurlBackend* currentBackend;
 
-        // The current hop's head arrived (at its first body byte or at its end): a redirect to
-        // follow, or the response
+        // On older libcurl without SUPPRESS_CONNECT_HEADERS, wait for the first
+        // body byte or completion to distinguish proxy and origin responses.
         bool decideHead(Job& job){
             job.headDone = true;
             long status = 0;
@@ -247,7 +264,7 @@ namespace {
                     if (api.easy_getinfo(job.easy, curlapi::CURLINFO_REDIRECT_URL, &redirectUrl) == curlapi::CURLE_OK && redirectUrl && *redirectUrl){
                         location = redirectUrl;
                     }
-                    switch (job.transfer->redirect((int)status, location)){
+                    switch (job.transfer->redirect((int)status, location, headers)){
                         case HttpRedirect::Action::Follow:
                             job.following = true;
                             return true;
@@ -304,6 +321,7 @@ namespace {
             api.easy_setopt(e, curlapi::CURLOPT_NOSIGNAL, 1L);
             api.easy_setopt(e, curlapi::CURLOPT_ERRORBUFFER, job.errorBuffer);
             api.easy_setopt(e, curlapi::CURLOPT_FOLLOWLOCATION, 0L);
+            job.directHeaders = api.easy_setopt(e, curlapi::CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) == curlapi::CURLE_OK;
             // every encoding curl decodes, unless the transfer asks for one (identity, resuming)
             bool namedEncoding = false;
             for (const auto& header : t.headers){
@@ -523,17 +541,14 @@ HttpBackend* jasperengine::createPlatformHttpBackend(){
     return new CurlBackend();
 }
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
 void HttpTesting::setCurlLibraryNames(const std::vector<std::string>& names){
     {
         std::lock_guard<std::mutex> lock(namesMutex());
         libraryNamesOverride() = names;
     }
-    jasperengineHttpResetBackend();
+    Http::terminate();
 }
-
-std::vector<std::string> HttpTesting::curlLibraryNames(){
-    std::lock_guard<std::mutex> lock(namesMutex());
-    return libraryNamesOverride().empty() ? defaultLibraryNames() : libraryNamesOverride();
-}
+#endif
 
 #endif

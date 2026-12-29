@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "command/Command.h"
 #include "command/CommandNames.h"
 #include "command/PlayChangeReview.h"
@@ -12,6 +15,11 @@
 #include <unordered_map>
 #include <any>
 #include <functional>
+
+namespace jasperengine{
+    // component/SliderComponent.h
+    enum class SliderDirection;
+}
 
 namespace jasperengine::editor{
 
@@ -119,6 +127,9 @@ namespace jasperengine::editor{
         RAGDOLL_WIZARD,
         // a full-stretch RectTransform the Safe Area component drives (GameObject > UI > Safe Area)
         SAFE_AREA,
+        // an Image pinned over a world target with an Arrow child (GameObject > UI > World Marker;
+        // indicators-camera-avoidance-stick-response R8)
+        WORLD_MARKER,
         // the legacy action timeline's sound (S40 R17, R18): an action with an AudioSource that plays
         // a clip or a Sound Event, and a Mixer Snapshot action
         AUDIO_ACTION,
@@ -152,6 +163,8 @@ namespace jasperengine::editor{
         // GameObject > Light > Presets > <preset> (docs/specs/S105-baked-dynamic-lighting.md R71): the
         // preset's Point light; the Hierarchy makes it (LightPresetCmd::create, a POINT_LIGHT)
         LIGHT_PRESET,
+        // a Light Probe Group box (docs/specs/baked-probes-and-indirect.md R11, R53)
+        LIGHT_PROBE_GROUP,
         // GameObject > 2D Object > Level, Level World, Object Layer (S106 R117): a Transform and the
         // component (a Level in the scene's least used palette colour, R108)
         LEVEL,
@@ -159,10 +172,26 @@ namespace jasperengine::editor{
         OBJECT_LAYER,
         // GameObject > Effects > Visual Effect, or a .vfx dropped in the Scene view or the Hierarchy
         // (VFX R24): a Transform and a Visual Effect (setVisualEffect: the effect it plays)
-        VISUAL_EFFECT
+        VISUAL_EFFECT,
+        // GameObject > Effects > Post-processing Volume (docs/specs/scene-rendering-controls.md R9): a
+        // Transform and a Global Post-processing Volume
+        POST_PROCESSING_VOLUME,
+        // GameObject > UI > Slider (docs/specs/ui-slider.md): a Slider and the children Unity's makes
+        SLIDER,
+        // GameObject > 3D Object > Text (docs/specs/S107-text-mesh.md R13, R18): a Text Mesh, its Text
+        // and renderer, no RectTransform; "Text", anchored and aligned on the centre
+        TEXT_3D,
+        // not a kind: the number of them, kept last so a loop over every kind reaches a new one
+        // (CreateEntityCmdTest holds each kind's Mesh to the submesh count it loads with)
+        COUNT
     };
 
     class CreateEntityCmd: public Command{
+
+    public:
+        // the placeholder size of a Sprite created without an image (pixels each way): what
+        // pixelart::firstSpriteImage reads as "never sized"
+        static constexpr unsigned int NEW_SPRITE_SIZE = 100;
 
     private:
         struct ChildEntityData{
@@ -188,7 +217,15 @@ namespace jasperengine::editor{
         std::string titleArtPath;
         // VISUAL_EFFECT: the .vfx it plays (assets-relative), "" for none
         std::string visualEffectPath;
+        // SLIDER: its direction, which lays its children out (a vertical one is turned)
+        SliderDirection sliderDirection{};
         std::string description;
+
+        // the Preset Manager's default presets of the components it makes (scene-check-presets-build-
+        // content R11): resolved at the first execute, applied before the type's own settings
+        bool applyDefaultPresets = false;
+        bool presetsResolved = false;
+        std::vector<std::unique_ptr<Command>> presetApplies;
 
         // Component type -> property name -> property setter function
         std::unordered_map<ComponentType, std::unordered_map<std::string, std::function<void(Entity)>>> propertySetters;
@@ -215,6 +252,10 @@ namespace jasperengine::editor{
 
 
         Entity getEntity();
+        // GameObject > Create and create_entity: the components it makes get their default presets
+        void setApplyDefaultPresets(bool apply) { applyDefaultPresets = apply; }
+        size_t appliedPresetCount() const { return presetApplies.size(); }
+
         // Before the first execute: the id the GameObject gets (MCP create_entity id), as a redo
         // gets its first one; a taken id gives a new one
         void setEntity(Entity id) { entity = id; }
@@ -226,6 +267,8 @@ namespace jasperengine::editor{
         void setDescription(const std::string& text) { description = text; }
         // VISUAL_EFFECT: the effect it plays; the step is "Create Visual Effect (<stem>)"
         void setVisualEffect(const std::string& assetsRelativePath);
+        // SLIDER: made along this direction (Left To Right by default)
+        void setSliderDirection(SliderDirection direction) { sliderDirection = direction; }
 
         template<typename T>
         void addProperty(ComponentType componentType, const std::string& propertyName, T value) {
@@ -238,7 +281,8 @@ namespace jasperengine::editor{
             }
 
             propertySetters[componentType][propertyName] = [value, scene, propertyName, componentType](Entity entity) {
-                T* valueRef = Catalog::getPropertyRef<T>(scene, entity, componentType, propertyName);
+                // (a write: a new Sprite stores no submeshes[0] before its first build)
+                T* valueRef = Catalog::getPropertyRef<T>(scene, entity, componentType, propertyName, true);
                 if (valueRef != nullptr) {
                     *valueRef = value;
                 }

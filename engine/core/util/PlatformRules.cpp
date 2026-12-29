@@ -360,6 +360,31 @@ int PlatformRules::androidRequestedOrientation(ScreenOrientation requested, uint
     return ANDROID_FULL_USER;
 }
 
+std::string PlatformRules::androidOrientationWarning(ScreenOrientation requested, uint8_t allowedMask){
+    bool unsupported = false;
+    androidRequestedOrientation(requested, allowedMask, &unsupported);
+    if (!unsupported) return std::string();
+    return "Android cannot auto-rotate within exactly " + orientationSetText(effectiveMask(requested, allowedMask)) +
+           " (Screen.autorotateTo*): it allows all four orientations (fullUser)";
+}
+
+std::string PlatformRules::orientationSetText(uint8_t mask){
+    static const std::pair<ScreenOrientation, const char*> names[] = {
+        {ScreenOrientation::Portrait, "Portrait"}, {ScreenOrientation::PortraitUpsideDown, "PortraitUpsideDown"},
+        {ScreenOrientation::LandscapeLeft, "LandscapeLeft"}, {ScreenOrientation::LandscapeRight, "LandscapeRight"}};
+    std::vector<const char*> listed;
+    for (const auto& entry : names){
+        if (mask & orientationBit(entry.first)) listed.push_back(entry.second);
+    }
+    if (listed.empty()) return "no orientation";
+    std::string text = listed[0];
+    for (size_t i = 1; i < listed.size(); i++){
+        text += (i + 1 == listed.size()) ? " and " : ", ";
+        text += listed[i];
+    }
+    return text;
+}
+
 const char* PlatformRules::androidManifestOrientation(int activityInfoOrientation){
     switch (activityInfoOrientation){
         case ANDROID_LANDSCAPE: return "landscape";
@@ -530,4 +555,29 @@ double PlatformRules::hiddenUpdateFps(int targetFrameRate, int vSyncCount, doubl
     else if (targetFrameRate > 0)
         fps = (double)targetFrameRate;
     return std::clamp(fps, 1.0, MAX_HIDDEN_FPS);
+}
+
+Vector3 PlatformRules::accelerationFromReaction(const Vector3& metersPerSecond2){
+    return metersPerSecond2 * (-1.0f / STANDARD_GRAVITY);
+}
+
+int PlatformRules::rotationOf(ScreenOrientation orientation){
+    switch (orientation){
+        case ScreenOrientation::LandscapeLeft: return 90;
+        case ScreenOrientation::PortraitUpsideDown: return 180;
+        case ScreenOrientation::LandscapeRight: return 270;
+        default: return 0;
+    }
+}
+
+Vector3 PlatformRules::compensateAcceleration(const Vector3& device, int rotationDegrees, bool compensate){
+    if (!compensate) return device;
+    const int r = ((rotationDegrees % 360) + 360) % 360;
+    // the interface turned counterclockwise by a quarter: its right is the device's up
+    switch ((r + 45) / 90 % 4){
+        case 1: return Vector3(-device.y, device.x, device.z);
+        case 2: return Vector3(-device.x, -device.y, device.z);
+        case 3: return Vector3(device.y, -device.x, device.z);
+        default: return device;
+    }
 }

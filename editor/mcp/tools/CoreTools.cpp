@@ -8,6 +8,7 @@
 #include "pixelart/aseprite/AsepriteImporter.h"
 #include "window/StatusBar.h"
 #include "window/PixelArtCleanupWindow.h"
+#include "window/SceneCheckWindow.h"
 
 #include "mcp/McpAutoSync.h"
 #include "reload/HotReloadService.h"
@@ -39,15 +40,21 @@
 #include "jobs/JobSystem.h"
 #include "memory/MemoryStats.h"
 #include "physics/PlacementSession.h"
+#include "texture/TextureCookQueue.h"
 #include "util/FileUtils.h"
 #include "util/NearestName.h"
 #include "util/SystemFonts.h"
+#include "util/UpdateCheck.h"
 #include "AppSettings.h"
 #include "window/CodeEditor.h"
 #include "window/ParticleEffectWindow.h"
 #include "window/VisualEffectDesignerWindow.h"
 #include "window/ProjectWindow.h"
 #include "window/AssetPanels.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
 
 #include <algorithm>
 #include <cmath>
@@ -579,10 +586,10 @@ void getJobSystemStatsTool(const CallPtr& call) {
 void setJobSystemConfigTool(const CallPtr& call) {
     const Json& args = call->args();
     Project* project = call->ctx().project();
-    ThreadingProjectSettings settings = project->getThreadingSettings();
+    ThreadingProjectSettings settings = project->settings().getThreadingSettings();
     if (args.contains("reserved_frame_workers")) settings.reservedFrameWorkers = args["reserved_frame_workers"].get<int>();
     if (args.contains("web_pump_budget_ms")) settings.webPumpBudgetMs = args["web_pump_budget_ms"].get<float>();
-    if (settings == project->getThreadingSettings()) {
+    if (settings == project->settings().getThreadingSettings()) {
         call->ok("Nothing changed.", jobSystemStatsJson(1));
         return;
     }
@@ -674,7 +681,7 @@ void reportEditorStatus(const CallPtr& call) {
         Json item = McpRefs::sceneJson(project, *scene);
         item["selected"] = scene->id == project->getSelectedSceneId();
         item["start_scene"] = scene->id == project->getStartSceneId();
-        if (project->isPrefabStage(scene->id)) item["prefab_stage"] = true;
+        if (project->prefabs().isPrefabStage(scene->id)) item["prefab_stage"] = true;
         item["entity_count"] = scene->entities.size();
         scenes.push_back(item);
         if (scene->isModified) unsavedScenes.push_back(scene->id);
@@ -685,9 +692,9 @@ void reportEditorStatus(const CallPtr& call) {
 
     // the FBX imports (S98 REQ-33): models still converting, with done/total
     const JobPtr importJob = syncModelImportJob(ctx);
-    const Project::ModelImportProgress imports = project->getModelImportProgress();
+    const ProjectModels::ModelImportProgress imports = project->models().getModelImportProgress();
     const JobPtr cookJob = syncCookScenesJob(ctx);
-    const Project::CookProgress cooks = project->getCookProgress();
+    const ProjectCook::CookProgress cooks = project->cook().getCookProgress();
     Json jobs = Json::array();
     for (const JobPtr& job : ctx.jobs().list()) {
         if (job->finished()) continue;
@@ -747,6 +754,22 @@ void reportEditorStatus(const CallPtr& call) {
     }
     if (MissingAssetsWindow* missing = app.getMissingAssetsWindow()) {
         ui["missing_assets"] = {{"open", missing->isOpen()}};
+    }
+    // the Scene Check window (scene-check-presets-build-content R23, R24): its scope and findings
+    if (SceneCheckWindow* sceneCheck = app.getSceneCheckWindow()) {
+        Json checked = {{"open", sceneCheck->isOpen()}, {"only", levelcheck::onlyName(sceneCheck->getOnly())}};
+        SceneProject* checkedScene = project->getScene(sceneCheck->getSceneId() != 0 ? sceneCheck->getSceneId() : project->getSelectedSceneId());
+        if (checkedScene && sceneCheck->getScope() != NULL_ENTITY) checked["scope"] = McpRefs::entityPath(checkedScene, sceneCheck->getScope());
+        if (const levelcheck::Result* result = sceneCheck->result()) {
+            Json ids = Json::array();
+            for (const levelcheck::Finding& finding : result->findings) ids.push_back(finding.id);
+            checked["verdict"] = levelcheck::statusName(result->verdict);
+            checked["findings"] = ids;
+        }
+        Json fixed = Json::array();
+        for (const levelcheck::Finding& finding : sceneCheck->getFixed()) fixed.push_back(finding.id);
+        checked["fixed"] = fixed;
+        ui["scene_check"] = checked;
     }
     if (PixelArtCleanupWindow* cleanup = app.getPixelArtCleanupWindow()) {
         const PixelArtCleanupWindow::UiState state = cleanup->uiState();
@@ -857,6 +880,30 @@ void reportEditorStatus(const CallPtr& call) {
         text += " Dropped fixed steps: " + std::to_string(Engine::getDroppedFixedSteps()) +
                 " (frames needed more than the cap: Time.maximumDeltaTime's, or Time.maximumFixedStepsPerFrame when lower).";
     }
+    // metas the texture queue wrote this session (inferred settings, once per texture): an agent
+    // keeping a clean change-set commits them instead of reverting them
+    std::string next;
+    const TextureCookQueue& textureQueue = TextureCookQueue::get();
+    if (textureQueue.getProject() == project) {
+        const TextureCookQueue::InferredWrites inferred = textureQueue.getInferredWrites();
+        if (inferred.count > 0) {
+            data["texture_metas_written"] = inferred.count;
+            next = TextureCookQueue::inferredWritesMessage(inferred.count, inferred.folders);
+        }
+        if (!inferred.corrections.empty()) {
+            data["texture_metas_corrected"] = inferred.corrections;
+            next += std::string(next.empty() ? "" : " ") + TextureCookQueue::inferredCorrectionsMessage(inferred.corrections);
+        }
+    }
+    // a newer published nightly than this one (util/UpdateCheck.h): until the user dismisses it
+    if (const std::optional<updates::Notice> update = updates::Checker::get().notice()) {
+        data["update"] = {{"current", update->current}, {"latest", update->latest}, {"url", updates::DOWNLOAD_PAGE},
+                          {"release_notes", update->pageUrl}};
+        next += std::string(next.empty() ? "" : " ") + "JasperEngine " + update->latest + " is available (this editor is " + update->current +
+                "): tell the user, who can download it from " + updates::DOWNLOAD_PAGE;
+        text += " JasperEngine " + update->latest + " is available (this editor is " + update->current + ").";
+    }
+    if (!next.empty()) data["next"] = next;
     call->ok(text, data);
 }
 

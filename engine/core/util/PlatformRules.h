@@ -10,6 +10,7 @@
 
 #include "Export.h"
 #include "System.h"
+#include "math/Vector3.h"
 
 #include <cstdint>
 #include <string>
@@ -111,6 +112,11 @@ namespace jasperengine {
         // the "user" constant of the mask (the user's rotation lock is kept, as Unity's Auto Rotation
         // Behavior: User). A set Android cannot express gives FULL_USER and sets *unsupported.
         JASPERENGINE_API int androidRequestedOrientation(ScreenOrientation requested, uint8_t allowedMask, bool* unsupported = nullptr);
+        // The warning for a request Android cannot express (it names the set and what is used
+        // instead), "" when it can
+        JASPERENGINE_API std::string androidOrientationWarning(ScreenOrientation requested, uint8_t allowedMask);
+        // The orientations of a mask with Unity's names: "Portrait, PortraitUpsideDown and LandscapeRight"
+        JASPERENGINE_API std::string orientationSetText(uint8_t mask);
         // android:screenOrientation of a constant ("portrait", "userLandscape", "fullUser" ...)
         JASPERENGINE_API const char* androidManifestOrientation(int activityInfoOrientation);
         // The interface orientation of a display rotation (Display.getRotation in degrees):
@@ -151,6 +157,23 @@ namespace jasperengine {
         // updates without drawing at its own rate, vSyncCount first (refreshRate / vSyncCount), then
         // targetFrameRate, at most 60 and at least 1. refreshRate <= 0 counts as 60.
         JASPERENGINE_API double hiddenUpdateFps(int targetFrameRate, int vSyncCount, double refreshRate);
+
+        // Input.acceleration (docs/specs/input-device-awareness.md, "Device motion") is in g in
+        // Unity's convention: x right, y up, z out of the screen toward the viewer, and a device at
+        // rest reads along gravity (face up (0, 0, -1), upright in portrait (0, -1, 0)).
+        constexpr float STANDARD_GRAVITY = 9.80665f;
+        // Android's TYPE_ACCELEROMETER and the web's accelerationIncludingGravity (m/s^2 of the
+        // force that holds the device against gravity: face up +9.81 on z) in that convention.
+        // iOS's CMAcceleration is in it already.
+        JASPERENGINE_API Vector3 accelerationFromReaction(const Vector3& metersPerSecond2);
+        // The degrees a natural-portrait device is turned counterclockwise to show `orientation`
+        // (Portrait 0, LandscapeLeft 90, PortraitUpsideDown 180, LandscapeRight 270; 0 otherwise)
+        JASPERENGINE_API int rotationOf(ScreenOrientation orientation);
+        // Input.compensateSensors: the device-frame reading turned into the frame of the interface,
+        // shown `rotationDegrees` counterclockwise from the device's natural orientation (rounded to
+        // a quarter turn; Android's display rotation, so natural-landscape tablets are right too).
+        // compensate false: the device frame as it is.
+        JASPERENGINE_API Vector3 compensateAcceleration(const Vector3& device, int rotationDegrees, bool compensate);
 
     }
 

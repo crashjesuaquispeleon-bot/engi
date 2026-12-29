@@ -5,6 +5,7 @@
 
 #include "Project.h"
 #include "util/YamlFootprint.h"
+#include "project/PrefabRecords.h"
 
 #include <cstddef>
 
@@ -18,8 +19,8 @@ namespace jasperengine::editor{
             size_t bytes = 0;
             for (const auto& [key, entry] : recovery){
                 bytes += sizeof(entry) + key.size() + yamlFootprint(entry.node) +
-                    entry.members.size() * sizeof(Prefab::EntityMember) +
-                    entry.overrides.size() * sizeof(Prefab::ObjectOverrides);
+                    entry.members.size() * sizeof(PrefabEntityMember) +
+                    entry.overrides.size() * sizeof(PrefabObjectOverrides);
             }
             return bytes;
         }
@@ -37,8 +38,8 @@ namespace jasperengine::editor{
 
         inline size_t of(const PrefabBranchRecovery& recovery){
             return sizeof(recovery) + yamlFootprint(recovery.node) +
-                recovery.members.size() * sizeof(Prefab::EntityMember) +
-                recovery.overrides.size() * sizeof(Prefab::ObjectOverrides);
+                recovery.members.size() * sizeof(PrefabEntityMember) +
+                recovery.overrides.size() * sizeof(PrefabObjectOverrides);
         }
 
     }

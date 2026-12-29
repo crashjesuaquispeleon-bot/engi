@@ -21,6 +21,8 @@
 #include "component/ImageComponent.h"
 #include "component/RectTransformComponent.h"
 #include "component/Transform.h"
+#include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/UIComponent.h"
 #include "math/Curve.h"
 #include "math/Noise.h"
@@ -598,6 +600,34 @@ TEST_F(Shake, TransformModeShakesAnAnchoredImageAdditively){
     EXPECT_EQ(scene.getComponent<Transform>(image).rotation, Quaternion());
 }
 
+// S107 D1a T8: a Text Mesh is a renderer in the world, not a flat UI element: its shake moves it
+// along z too (3D), in world units; a UI element on the same preset stays in its plane
+TEST_F(Shake, TransformModeShakesATextMeshInDepth){
+    auto shakeDepth = [this](bool textMesh){
+        Entity entity = scene.createEntity();
+        scene.addComponent<Transform>(entity, {});
+        scene.addComponent<UIComponent>(entity, {});
+        scene.addComponent<TextComponent>(entity, {});
+        if (textMesh)
+            scene.addComponent<TextMeshComponent>(entity, {});
+        scene.addComponent<CameraShakerComponent>(entity, {});
+        ShakeOptions options;
+        options.hasSeed = true;
+        options.seed = 37;
+        CameraShaker(&scene, entity).shake(ShakeSource(cameraShakePreset(ShakeType::Sustained, 1.0f, 13.0f, 0.0f, 0.2f,
+                                                                         Vector3(1, 1, 1), Vector3(0, 0, 0))), options);
+        float depth = 0.0f;
+        for (int i = 0; i < 60; i++){
+            step();
+            depth = std::max(depth, std::fabs(shaker(entity).runtime->offsetPosition.z));
+        }
+        scene.destroyEntity(entity);
+        return depth;
+    };
+    EXPECT_GT(shakeDepth(true), 0.01f) << "a Text Mesh shakes in 3D";
+    EXPECT_EQ(shakeDepth(false), 0.0f) << "a UI element shakes flat";
+}
+
 TEST_F(Shake, TransformModeRestoresAPlainTransformExactly){
     Entity prop = scene.createEntity();
     Transform transform;
@@ -634,8 +664,10 @@ TEST_F(Shake, RemovingTheShakerClearsItsOffset){
 TEST_F(Shake, EditModePreviewUsesItsOwnRuntime){
     Entity cam = camera();
     system().setPaused(true);
-    ASSERT_TRUE(system().previewShake(cam, *findBuiltinShakePreset("drunk"), "drunk"));
-    for (int i = 0; i < 5; i++) system().update(SHAKE_DT);
+    // A kick starts at full strength even when the editor clock is stopped.
+    ASSERT_TRUE(system().previewShake(cam, cameraShakePreset(ShakeType::Kick, 1.0f, 0.0f, 0.0f, 1.0f), "kick"));
+    system().update(SHAKE_DT);
+    ASSERT_TRUE(cameraOf(cam).hasViewOffset);
     EXPECT_FALSE(shaker(cam).runtime && !shaker(cam).runtime->instances.empty());
     EXPECT_TRUE(system().isPreviewing());
     system().stopPreview();
@@ -901,6 +933,35 @@ TEST_F(Shake, StaticCallsInAPausedSceneAreDroppedWithTheirOwnWarning){
     }
     system().setPaused(false);
     EXPECT_TRUE(CameraShake::shake(ShakeSource("explosion")).isValid());
+}
+
+// #586, owner decision 2026-12-08: a call that reaches no global shaker warns each time, naming
+// itself and what to add (it warned once per Play, so a later call looked like it worked)
+TEST_F(Shake, EveryCallWithNoGlobalShakerWarnsAndNamesItself){
+    cameratest::takeWarnings();
+    for (int i = 0; i < 3; i++) EXPECT_FALSE(CameraShake::shake(ShakeSource("explosion")).isValid());
+    EXPECT_FALSE(CameraShake::shakeAt(Vector3(0, 0, 0), 10.0f, ShakeSource("explosion")).isValid());
+    EXPECT_FALSE(CameraShake::kick(3.0f, 0.5f).isValid());
+    CameraShake::addTrauma(0.5f);
+    CameraShake::stopAll();
+    const std::vector<std::string> warnings = cameratest::takeWarnings();
+    const std::vector<std::string> calls = {"CameraShake.shake:", "CameraShake.shake:", "CameraShake.shake:",
+                                            "CameraShake.shakeAt:", "CameraShake.kick:", "CameraShake.addTrauma:"};
+    ASSERT_EQ(warnings.size(), calls.size()) << "one per call that shook nothing; stopAll has nothing to lose";
+    for (size_t i = 0; i < calls.size(); i++){
+        EXPECT_EQ(warnings[i].rfind(calls[i], 0), 0u) << warnings[i];
+        EXPECT_NE(warnings[i].find("no global Camera Shaker (add a Camera Shaker component to the camera that should shake"),
+                  std::string::npos) << warnings[i];
+    }
+    // a shaker with Global off is not reached either; once one is global, nothing warns
+    const Entity cam = camera();
+    shaker(cam).global = false;
+    EXPECT_FALSE(CameraShake::shake(ShakeSource("explosion")).isValid());
+    EXPECT_EQ(cameratest::takeWarnings().size(), 1u);
+    shaker(cam).global = true;
+    EXPECT_TRUE(CameraShake::shake(ShakeSource("explosion")).isValid());
+    CameraShake::addTrauma(0.5f);
+    EXPECT_TRUE(cameratest::takeWarnings().empty());
 }
 
 // ---- 13. the budget

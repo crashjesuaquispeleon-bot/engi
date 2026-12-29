@@ -8,6 +8,7 @@
 
 #include "util/EntityPath.h"
 #include "util/FileUtils.h"
+#include "util/AssetDatabase.h"
 
 #include <algorithm>
 #include <cctype>
@@ -395,7 +396,7 @@ Json McpRefs::sceneJson(Project* project, const SceneProject& scene) {
         {"name", scene.name},
         {"type", sceneTypeName(scene.sceneType)},
         {"opened", scene.opened},
-        {"modified", scene.isModified},
+        {"modified", static_cast<bool>(scene.isModified)},
         {"play_state", playStateName(scene.playState)}
     };
     out["path"] = scene.filepath.empty() || !project

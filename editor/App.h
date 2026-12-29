@@ -11,7 +11,9 @@
 #include "EditorHost.h"
 #include "PlatformMenu.h"
 #include "Project.h"
+#include "command/CommandHistory.h"
 #include "command/UndoTimeline.h"
+#include "layout/DockArrangement.h"
 #include "layout/LayoutManager.h"
 #include "shortcuts/CommandCatalog.h"
 #include "shortcuts/ShortcutDispatcher.h"
@@ -89,6 +91,7 @@ namespace jasperengine::editor{
     class ApplyPaletteDialog;
     class PaletteWindow;
     class PixelArtCheckWindow;
+    class SceneCheckWindow;
     class PixelArtCleanupWindow;
     namespace tilemap {
         class TilePaletteWindow;
@@ -146,6 +149,14 @@ namespace jasperengine::editor{
         // ThreeButton labels (Unity's Save / Discard Changes / Cancel dialog renames them)
         std::string yesLabel = "Yes";
         std::string noLabel = "No";
+        // ThreeButton: Enter answers Cancel, not the first button
+        bool defaultCancel = false;
+        // an optional checkbox under the message (empty label: none), its tooltip, and what MCP's
+        // view of the alert adds for an agent, which answers with the value shown
+        std::string checkboxLabel;
+        std::string checkboxTooltip;
+        std::string checkboxAgentNote;
+        bool checkboxValue = true;
         std::function<void()> onYes = nullptr;
         std::function<void()> onNo = nullptr;
         std::function<void()> onCancel = nullptr;
@@ -192,7 +203,7 @@ namespace jasperengine::editor{
         std::string loadingStatus = "Starting...";
         std::function<void(bool)> loadingPump;
         std::function<void()> pendingProjectChange;
-        std::chrono::steady_clock::time_point lastLoadingFrame{};
+        std::chrono::nanoseconds lastLoadingFrame{};
 
         // Footer stats, sampled only from consecutive drawn frames (see engineRender).
         bool renderedScenePrevFrame = false;
@@ -202,6 +213,8 @@ namespace jasperengine::editor{
         bool benchmarkEnabled = false;
         // quitWithoutPrompts by a stop signal left unsaved changes: their backups outlive the session
         bool keepSessionBackups = false;
+        // whoever sent the signal waits for the end: no cook that can take long (endProjectSession)
+        bool stoppedBySignal = false;
         std::vector<float> frameTimes;
         bool benchmarkExit = false;
         bool benchmarkFailed = false;
@@ -265,6 +278,19 @@ namespace jasperengine::editor{
         uint64_t benchmarkLastFrame = 0;
         uint64_t benchmarkGpuCollected = 0;
         int benchmarkDrainFrames = 0;
+        // --input <recording> (replay-transport-and-benchmark.md R12-R14): the recording replayed unpaced
+        // at its fixed delta after the warm-up, each replay frame timed; --compare <result.json>
+        std::string benchmarkInputArg;
+        std::filesystem::path benchmarkInputPath;
+        std::string benchmarkInputText;
+        bool benchmarkFramesGiven = false;
+        bool benchmarkReplayGate = false;           // the warm-up drew: the replay may start
+        int64_t benchmarkTimedFrames = 0;           // replay frames timed so far
+        std::chrono::steady_clock::time_point benchmarkTimedAt{};
+        std::vector<std::pair<uint32_t, double>> benchmarkReplayMs;   // replay frame, ms
+        std::filesystem::path benchmarkCompare;
+        std::string benchmarkCompareText;
+        bool startBenchmarkReplay();
         std::chrono::steady_clock::time_point continuousFramesUntil{};
         void collectBenchmarkGpuFrame();
 
@@ -300,6 +326,7 @@ namespace jasperengine::editor{
         // S43: Window > 2D > Palette and the Apply Palette / Reduce Colours dialog
         PaletteWindow* paletteWindow = nullptr;
         PixelArtCheckWindow* pixelArtCheckWindow = nullptr;
+        SceneCheckWindow* sceneCheckWindow = nullptr;
         PixelArtCleanupWindow* pixelArtCleanupWindow = nullptr;
         tilemap::TilePaletteWindow* tilePaletteWindow = nullptr;
         tilemap::TilesetEditorWindow* tilesetEditorWindow = nullptr;
@@ -346,7 +373,7 @@ namespace jasperengine::editor{
         MainToolbar* mainToolbar;
         StatusBar* statusBar;
         // S29: version control (Commit, History, Scene Diff, Conflicts, the banners and menus)
-        vcs::VcsUi* vcsUi;
+        vcs::VcsUi* vcsUi = nullptr;
 
         LoadingWindow* loadingWindow;
 
@@ -370,11 +397,18 @@ namespace jasperengine::editor{
         bool layoutScaleApplied = false;
 
         // Sizes scaleDockChildren() capped, so scaling back down restores them.
-        struct CappedDockSize {
-            float capped;
-            float uncapped;
-        };
-        std::map<ImGuiID, CappedDockSize> cappedDockSizes;
+        dockarrange::CappedSizes cappedDockSizes;
+        // The work area the docked panels' sizes belong to (saved with the layout), the one they were
+        // last fitted to, and the sizes that gave
+        ImVec2 layoutWork = ImVec2(0.0f, 0.0f);
+        ImVec2 fittedWork = ImVec2(0.0f, 0.0f);
+        dockarrange::SideSizes fittedSides;
+        std::vector<ImGuiID> fittedVisible;     // the panels that were open then
+        // Dock nodes when homeNewWindows() last looked (-1: look now)
+        int homedNodes = -1;
+        int cascadedWindows = 0;
+        // The built-in layout buildDefaultLayout() makes ("Default", "Tall"...)
+        std::string builtinLayout = LayoutPresets::DEFAULT_NAME;
 
         AlertData alert;
         // Bumped by every registered alert, so MCP can tell a tool raised one
@@ -501,8 +535,9 @@ namespace jasperengine::editor{
         LayoutManager layouts;
         std::vector<PlatformMenuItem> layoutMenuItems();
         void setupLayouts();
-        // Default: Unity's layout, its panels open (what Reset Layout always did)
-        void applyDefaultLayout();
+        // Default (Unity's layout, or the one a portrait, small or ultrawide window gets) or another
+        // built-in layout, its panels open (what Reset Layout always did)
+        void applyBuiltinLayout(const std::string& name);
         std::map<std::string, bool> panelStates() const;
         void applyPanelStates(const std::map<std::string, bool>& panels);
 
@@ -526,10 +561,14 @@ namespace jasperengine::editor{
         void showImGuiMenu(const PlatformMenuModel& menu);
         void showMenu();
         void showAlert();
+        // "Unsaved Changes": Save / Don't Save / Cancel, naming the changed scenes. `when`: "before exiting"
+        void askToSave(const std::string& when, std::function<void()> onSave, std::function<void()> onDontSave);
         void showFooter();
         // "JasperEngine closed unexpectedly last time" under the menu bar, after the S03
         // recovery modal (Preferences > Diagnostics > Show Crash Notice On Startup)
         void showCrashNotice();
+        // "JasperEngine nightly-YYYYMMDD is available" under the menu bar (util/UpdateCheck.h)
+        void showUpdateNotice();
         // "The editor was not responding for 7.4 s (...)" above the footer for 8 s
         void showHangToast();
         void buildDockspace(bool resetLayout = false);
@@ -537,6 +576,11 @@ namespace jasperengine::editor{
         // Matches a layout restored from the ini to the current UI scale.
         void rescaleRestoredLayout();
         void scaleDockChildren(ImGuiDockNode* node, float ratio);
+        void fitLayoutToWindow();
+        ImVec2 sizedWork() const;
+        void rescaleFittedWork(const ImVec2& work, float ratio);
+        void homeNewWindows();
+        void cascadeNewWindows();
         // The layout scale and capped panel sizes, in their own section of the layout ini
         void registerLayoutSettings();
         // Follows Editor Settings > UI Scale, resizing the docked panels with it
@@ -562,6 +606,8 @@ namespace jasperengine::editor{
         void pollExternalChanges();
         // main-thread time for the file watcher's batches per loop iteration (S05 R22)
         static constexpr double PUMP_BUDGET_MS = 1.0;
+        // the main thread's share of a frame for the assets added while the editor was closed
+        static constexpr double OPEN_IMPORT_FRAME_MS = 30.0;
         bool wantsHtmlUIRedraw(const SceneProject& sceneProject);
         void renderSceneBesideGame(SceneProject& sceneProject);
 
@@ -588,6 +634,8 @@ namespace jasperengine::editor{
         // The catalog's menu items of Window > Layouts, in an open ImGui menu (MainToolbar)
         void drawLayoutsMenu();
         LayoutManager& getLayouts() { return layouts; }
+        // Edit > Search All... (the toolbar's search button)
+        void openSearch();
         ShortcutDispatcher& getShortcutDispatcher() { return shortcutDispatcher; }
         SearchPalette* getSearchPalette() const { return searchPalette; }
         ShortcutsWindow* getShortcutsWindow() const { return shortcutsWindow; }
@@ -617,6 +665,7 @@ namespace jasperengine::editor{
         int getExitCode() const { return startupExitCode != 0 ? startupExitCode : (benchmarkFailed ? 1 : 0); }
 
         bool isProjectLoading() const { return projectLoading; }
+        bool hasPendingProjectChange() const { return static_cast<bool>(pendingProjectChange); }
         // S27: the Recorder (its window, F10, the toolbar's record button, MCP record_game)
         bool isRecording() const;
         void toggleRecording();
@@ -652,6 +701,7 @@ namespace jasperengine::editor{
         // Runs a project switch between frames, with the loading screen (EditorHost)
         void requestProjectChange(std::function<void()> change) override;
         void playStarting(uint32_t sceneId) override;
+        void applyPlayViewSize() override;
 
         void handleExternalDrop(const std::vector<std::string>& paths);
         void handleExternalDragEnter();
@@ -660,6 +710,8 @@ namespace jasperengine::editor{
         void resetLastActivatedScene() override;
         bool shouldSyncEngineApi() const override;
         bool recordsRecentProjects() const override;
+        bool drawsScenes() const override;
+        bool appliesOpenAssetChanges() const override { return true; }
         void updateResourcesPath() override;
         void updateWindowTitle(const std::string& projectName) override;
         void stopTransientPreviews() override;
@@ -680,6 +732,8 @@ namespace jasperengine::editor{
         // A file is only referenceable from inside the assets root
         void registerOutsideAssetsAlert(const std::string& path);
         void registerConfirmAlert(std::string title, std::string message, std::function<void()> onYes, std::function<void()> onNo = nullptr) override;
+        void registerCheckboxConfirmAlert(std::string title, std::string message, ConfirmCheckbox checkbox, std::function<void(bool)> onYes,
+                                  std::function<void()> onNo = nullptr) override;
         void registerThreeButtonAlert(std::string title, std::string message, std::function<void()> onYes, std::function<void()> onNo = nullptr, std::function<void()> onCancel = nullptr) override;
         void registerSaveDiscardAlert(std::string title, std::string message, std::function<void()> onSave, std::function<void()> onDiscard = nullptr, std::function<void()> onCancel = nullptr) override;
         void openPrefabAsset(const std::filesystem::path& path, uint32_t contextSceneId = 0, uint32_t contextRoot = 0, bool inContext = true) override;
@@ -812,6 +866,7 @@ namespace jasperengine::editor{
         void openPaletteWindow(const std::string& palettePath, const std::string& texturePath) override;
         PaletteWindow* getPaletteWindow() const { return paletteWindow; }
         PixelArtCheckWindow* getPixelArtCheckWindow() const { return pixelArtCheckWindow; }
+        SceneCheckWindow* getSceneCheckWindow() const { return sceneCheckWindow; }
         PixelArtCleanupWindow* getPixelArtCleanupWindow() const { return pixelArtCleanupWindow; }
         tilemap::TilePaletteWindow* getTilePaletteWindow() const { return tilePaletteWindow; }
         tilemap::TilesetEditorWindow* getTilesetEditorWindow() const { return tilesetEditorWindow; }

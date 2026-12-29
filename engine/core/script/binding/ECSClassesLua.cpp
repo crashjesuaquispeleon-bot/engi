@@ -35,10 +35,15 @@
 #include "component/AudioSnapshotComponent.h"
 #include "component/AudioListenerComponent.h"
 #include "component/AudioReverbZoneComponent.h"
+#include "component/LightProbeGroupComponent.h"
+#include "component/AmbienceZoneComponent.h"
+#include "asset/AssetMap.h"
 #include "component/ButtonComponent.h"
 #include "component/InputFieldComponent.h"
 #include "component/OnScreenControlComponents.h"
 #include "object/GameObject.h"
+// complete where a binding takes it (LuaBridge change 12)
+#include "component/Transform.h"
 #include "PointerEventData.h"
 #include "UIEventData.h"
 #include "component/ParticleSystemComponent.h"
@@ -55,6 +60,7 @@
 #include "component/FluidSimulationComponent.h"
 #include "component/LocalVolumetricFogComponent.h"
 #include "component/FogZoneComponent.h"
+#include "component/PostProcessingVolumeComponent.h"
 #include "component/VolumetricCloudsComponent.h"
 #include "component/VideoPlayerComponent.h"
 #include "component/TilemapComponent.h"
@@ -131,6 +137,8 @@ namespace {
     int luaMixerTransitionToSnapshots(lua_State* L){
         luaL_checktype(L, 1, LUA_TTABLE);
         luaL_checktype(L, 2, LUA_TTABLE);
+        // (before the vectors: luaL_optnumber raises, and luaL_error longjmps over their destructors)
+        const float seconds = (float)luaL_optnumber(L, 3, 0.0);
         std::vector<std::string> names;
         std::vector<float> weights;
         const int count = (int)lua_rawlen(L, 1);
@@ -142,7 +150,6 @@ namespace {
             weights.push_back(lua_isnumber(L, -1) ? (float)lua_tonumber(L, -1) : 0.0f);
             lua_pop(L, 1);
         }
-        const float seconds = (float)luaL_optnumber(L, 3, 0.0);
         lua_pushboolean(L, AudioMixer::transitionToSnapshots(names, weights, seconds, luaOptUnscaled(L, 4)));
         return 1;
     }
@@ -409,6 +416,14 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .endNamespace();
 
     luabridge::getGlobalNamespace(L)
+        .beginNamespace("SliderDirection")
+        .addVariable("LEFT_TO_RIGHT", SliderDirection::LEFT_TO_RIGHT)
+        .addVariable("RIGHT_TO_LEFT", SliderDirection::RIGHT_TO_LEFT)
+        .addVariable("BOTTOM_TO_TOP", SliderDirection::BOTTOM_TO_TOP)
+        .addVariable("TOP_TO_BOTTOM", SliderDirection::TOP_TO_BOTTOM)
+        .endNamespace();
+
+    luabridge::getGlobalNamespace(L)
         .beginNamespace("OnScreenStickMode")
         .addVariable("FIXED", OnScreenStickMode::FIXED)
         .addVariable("FLOATING", OnScreenStickMode::FLOATING)
@@ -466,6 +481,13 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .beginNamespace("FogZoneShape")
         .addVariable("BOX", FogZoneShape::BOX)
         .addVariable("SPHERE", FogZoneShape::SPHERE)
+        .endNamespace();
+
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("PostProcessingVolumeShape")
+        .addVariable("GLOBAL", PostProcessingVolumeShape::GLOBAL)
+        .addVariable("BOX", PostProcessingVolumeShape::BOX)
+        .addVariable("SPHERE", PostProcessingVolumeShape::SPHERE)
         .endNamespace();
 
     luabridge::getGlobalNamespace(L)
@@ -890,19 +912,84 @@ void LuaBinding::registerECSClasses(lua_State *L){
         .addProperty("damp", &AudioReverbZoneComponent::damp, &AudioReverbZoneComponent::damp)
         .addProperty("width", &AudioReverbZoneComponent::width, &AudioReverbZoneComponent::width)
         .endClass();
+    // docs/specs/baked-probes-and-indirect.md R11 (bake data: read where the bake places probes)
+    luabridge::getGlobalNamespace(L)
+        .beginClass<LightProbeGroupComponent>("LightProbeGroupComponent")
+        .addProperty("size", &LightProbeGroupComponent::size, &LightProbeGroupComponent::size)
+        .addProperty("spacing", &LightProbeGroupComponent::spacing, &LightProbeGroupComponent::spacing)
+        .endClass();
+
+#if JASPERENGINE_SOUND_LAYER
+    // the Ambience Zone (docs/specs/ambience-zones.md R25): events as paths; assigning takes paths or GUIDs
+    luabridge::getGlobalNamespace(L)
+        .beginNamespace("AmbienceZoneShape")
+        .addVariable("SPHERE", AmbienceZoneShape::SPHERE)
+        .addVariable("BOX", AmbienceZoneShape::BOX)
+        .endNamespace();
+    luabridge::getGlobalNamespace(L)
+        .beginClass<AmbienceZoneComponent>("AmbienceZoneComponent")
+        .addProperty("enabled", &AmbienceZoneComponent::enabled, &AmbienceZoneComponent::enabled)
+        .addProperty("shape", &AmbienceZoneComponent::shape, &AmbienceZoneComponent::shape)
+        .addProperty("radius", &AmbienceZoneComponent::radius, &AmbienceZoneComponent::radius)
+        .addProperty("size", [] (const AmbienceZoneComponent* self) { return self->size; },
+                     [] (AmbienceZoneComponent* self, Vector3 size) { self->size = size; })
+        .addProperty("priority", &AmbienceZoneComponent::priority, &AmbienceZoneComponent::priority)
+        .addProperty("requireLineOfSight", &AmbienceZoneComponent::requireLineOfSight, &AmbienceZoneComponent::requireLineOfSight)
+        .addProperty("events", [] (const AmbienceZoneComponent* self) {
+                std::vector<std::string> names;
+                for (const AssetRef& ref : self->events) names.push_back(ref.path.empty() ? ref.guid.str() : ref.path);
+                return names;
+            },
+            [] (AmbienceZoneComponent* self, std::vector<std::string> names) {
+                self->events.clear();
+                for (const std::string& name : names) {
+                    AssetRef ref;
+                    if (Guid::isValidText(name)) {
+                        ref.guid = Guid::parse(name);
+                        AssetMap::findPath(ref.guid, ref.path);
+                    } else {
+                        ref.path = name;
+                        ref.guid = AssetMap::findGuid(name);
+                    }
+                    self->events.push_back(ref);
+                }
+            })
+        .addProperty("snapshot", &AmbienceZoneComponent::snapshot, &AmbienceZoneComponent::snapshot)
+        .addProperty("fadeTime", &AmbienceZoneComponent::fadeTime, &AmbienceZoneComponent::fadeTime)
+        .endClass();
+#endif
 
     luabridge::getGlobalNamespace(L)
+        // whole UI units: a Lua number is rounded to the nearest (luaRoundedValue)
         .beginClass<RectTransformComponent>("RectTransformComponent")
-        .addProperty("width", &RectTransformComponent::width, &setTrackedMember<&RectTransformComponent::width>)
-        .addProperty("height", &RectTransformComponent::height, &setTrackedMember<&RectTransformComponent::height>)
+        .addProperty("width", &RectTransformComponent::width, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->width = luaRoundedValue<unsigned int>(L, value, "width");
+            EntityRegistry::markChangedComponent(self);
+        })
+        .addProperty("height", &RectTransformComponent::height, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->height = luaRoundedValue<unsigned int>(L, value, "height");
+            EntityRegistry::markChangedComponent(self);
+        })
         .addProperty("anchorPointLeft", &RectTransformComponent::anchorPointLeft, &setTrackedMember<&RectTransformComponent::anchorPointLeft>)
         .addProperty("anchorPointTop", &RectTransformComponent::anchorPointTop, &setTrackedMember<&RectTransformComponent::anchorPointTop>)
         .addProperty("anchorPointRight", &RectTransformComponent::anchorPointRight, &setTrackedMember<&RectTransformComponent::anchorPointRight>)
         .addProperty("anchorPointBottom", &RectTransformComponent::anchorPointBottom, &setTrackedMember<&RectTransformComponent::anchorPointBottom>)
-        .addProperty("anchorOffsetLeft", &RectTransformComponent::anchorOffsetLeft, &setTrackedMember<&RectTransformComponent::anchorOffsetLeft>)
-        .addProperty("anchorOffsetTop", &RectTransformComponent::anchorOffsetTop, &setTrackedMember<&RectTransformComponent::anchorOffsetTop>)
-        .addProperty("anchorOffsetRight", &RectTransformComponent::anchorOffsetRight, &setTrackedMember<&RectTransformComponent::anchorOffsetRight>)
-        .addProperty("anchorOffsetBottom", &RectTransformComponent::anchorOffsetBottom, &setTrackedMember<&RectTransformComponent::anchorOffsetBottom>)
+        .addProperty("anchorOffsetLeft", &RectTransformComponent::anchorOffsetLeft, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->anchorOffsetLeft = luaRoundedValue<int>(L, value, "anchorOffsetLeft");
+            EntityRegistry::markChangedComponent(self);
+        })
+        .addProperty("anchorOffsetTop", &RectTransformComponent::anchorOffsetTop, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->anchorOffsetTop = luaRoundedValue<int>(L, value, "anchorOffsetTop");
+            EntityRegistry::markChangedComponent(self);
+        })
+        .addProperty("anchorOffsetRight", &RectTransformComponent::anchorOffsetRight, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->anchorOffsetRight = luaRoundedValue<int>(L, value, "anchorOffsetRight");
+            EntityRegistry::markChangedComponent(self);
+        })
+        .addProperty("anchorOffsetBottom", &RectTransformComponent::anchorOffsetBottom, +[](RectTransformComponent* self, double value, lua_State* L) {
+            self->anchorOffsetBottom = luaRoundedValue<int>(L, value, "anchorOffsetBottom");
+            EntityRegistry::markChangedComponent(self);
+        })
         .addProperty("positionOffset", &RectTransformComponent::positionOffset, &setTrackedMember<&RectTransformComponent::positionOffset>)
         .addProperty("pivot", &RectTransformComponent::pivot, &setTrackedMember<&RectTransformComponent::pivot>)
         .addProperty("anchorPreset", &RectTransformComponent::anchorPreset, &setTrackedMember<&RectTransformComponent::anchorPreset>)
@@ -1119,28 +1206,45 @@ void LuaBinding::registerECSClasses(lua_State *L){
     luabridge::getGlobalNamespace(L)
         .beginClass<ScrollbarComponent>("ScrollbarComponent")
         .addProperty("bar", &ScrollbarComponent::bar)
-        .addProperty("type", &ScrollbarComponent::type, &setTrackedMember<&ScrollbarComponent::type>)
+        .addProperty("type", &ScrollbarComponent::type, &setTrackedMemberAndFlag<&ScrollbarComponent::type, &ScrollbarComponent::needUpdateScrollbar>)
         .addProperty("onChange", [] (ScrollbarComponent* self, lua_State* L) { return &self->onChange; }, [] (ScrollbarComponent* self, lua_State* L) { self->onChange = L; })
-        .addProperty("barSize", &ScrollbarComponent::barSize, &setTrackedMember<&ScrollbarComponent::barSize>)
-        .addProperty("step", &ScrollbarComponent::step, &setTrackedMember<&ScrollbarComponent::step>)
-        .addProperty("barMarginLeft", &ScrollbarComponent::barMarginLeft, &setTrackedMember<&ScrollbarComponent::barMarginLeft>)
-        .addProperty("barMarginRight", &ScrollbarComponent::barMarginRight, &setTrackedMember<&ScrollbarComponent::barMarginRight>)
-        .addProperty("barMarginTop", &ScrollbarComponent::barMarginTop, &setTrackedMember<&ScrollbarComponent::barMarginTop>)
-        .addProperty("barMarginBottom", &ScrollbarComponent::barMarginBottom, &setTrackedMember<&ScrollbarComponent::barMarginBottom>)
+        .addProperty("barSize", &ScrollbarComponent::barSize, &setTrackedMemberAndFlag<&ScrollbarComponent::barSize, &ScrollbarComponent::needUpdateScrollbar>)
+        .addProperty("step", &ScrollbarComponent::step, &setTrackedMemberAndFlag<&ScrollbarComponent::step, &ScrollbarComponent::needUpdateScrollbar>)
+        .addProperty("barMarginLeft", &ScrollbarComponent::barMarginLeft, &setTrackedMemberAndFlag<&ScrollbarComponent::barMarginLeft, &ScrollbarComponent::needUpdateScrollbar>)
+        .addProperty("barMarginRight", &ScrollbarComponent::barMarginRight, &setTrackedMemberAndFlag<&ScrollbarComponent::barMarginRight, &ScrollbarComponent::needUpdateScrollbar>)
+        .addProperty("barMarginTop", &ScrollbarComponent::barMarginTop, &setTrackedMemberAndFlag<&ScrollbarComponent::barMarginTop, &ScrollbarComponent::needUpdateScrollbar>)
+        .addProperty("barMarginBottom", &ScrollbarComponent::barMarginBottom, &setTrackedMemberAndFlag<&ScrollbarComponent::barMarginBottom, &ScrollbarComponent::needUpdateScrollbar>)
         .addProperty("barPointerDown", &ScrollbarComponent::barPointerDown)
         .addProperty("barPointerPos", &ScrollbarComponent::barPointerPos)
         .addProperty("needUpdateScrollbar", &ScrollbarComponent::needUpdateScrollbar, &setTrackedMember<&ScrollbarComponent::needUpdateScrollbar>)
         .endClass();
 
     luabridge::getGlobalNamespace(L)
+        // the value raw (no clamp, no onValueChanged until the update clamps it): Slider.value
+        // and setValueWithoutNotify are the setters with Unity's rules
+        .beginClass<SliderComponent>("SliderComponent")
+        .addProperty("fillRect", &SliderComponent::fillRect, &setTrackedMemberAndFlag<&SliderComponent::fillRect, &SliderComponent::needUpdateSlider>)
+        .addProperty("handleRect", &SliderComponent::handleRect, &setTrackedMemberAndFlag<&SliderComponent::handleRect, &SliderComponent::needUpdateSlider>)
+        .addProperty("direction", &SliderComponent::direction, &setTrackedMemberAndFlag<&SliderComponent::direction, &SliderComponent::needUpdateSlider>)
+        .addProperty("minValue", &SliderComponent::minValue, &setTrackedMemberAndFlag<&SliderComponent::minValue, &SliderComponent::needUpdateSlider>)
+        .addProperty("maxValue", &SliderComponent::maxValue, &setTrackedMemberAndFlag<&SliderComponent::maxValue, &SliderComponent::needUpdateSlider>)
+        .addProperty("wholeNumbers", &SliderComponent::wholeNumbers, &setTrackedMemberAndFlag<&SliderComponent::wholeNumbers, &SliderComponent::needUpdateSlider>)
+        .addProperty("value", &SliderComponent::value, &setTrackedMemberAndFlag<&SliderComponent::value, &SliderComponent::needUpdateSlider>)
+        .addProperty("interactable", &SliderComponent::interactable, &setTrackedMember<&SliderComponent::interactable>)
+        .addProperty("onValueChanged", [] (SliderComponent* self, lua_State* L) { return &self->onValueChanged; }, [] (SliderComponent* self, lua_State* L) { self->onValueChanged = L; })
+        .addProperty("pointerDown", &SliderComponent::pointerDown)
+        .addProperty("needUpdateSlider", &SliderComponent::needUpdateSlider, &setTrackedMember<&SliderComponent::needUpdateSlider>)
+        .endClass();
+
+    luabridge::getGlobalNamespace(L)
         .beginClass<ProgressbarComponent>("ProgressbarComponent")
         .addProperty("fill", &ProgressbarComponent::fill)
-        .addProperty("type", &ProgressbarComponent::type, &setTrackedMember<&ProgressbarComponent::type>)
-        .addProperty("value", &ProgressbarComponent::value, &setTrackedMember<&ProgressbarComponent::value>)
-        .addProperty("fillMarginLeft", &ProgressbarComponent::fillMarginLeft, &setTrackedMember<&ProgressbarComponent::fillMarginLeft>)
-        .addProperty("fillMarginRight", &ProgressbarComponent::fillMarginRight, &setTrackedMember<&ProgressbarComponent::fillMarginRight>)
-        .addProperty("fillMarginTop", &ProgressbarComponent::fillMarginTop, &setTrackedMember<&ProgressbarComponent::fillMarginTop>)
-        .addProperty("fillMarginBottom", &ProgressbarComponent::fillMarginBottom, &setTrackedMember<&ProgressbarComponent::fillMarginBottom>)
+        .addProperty("type", &ProgressbarComponent::type, &setTrackedMemberAndFlag<&ProgressbarComponent::type, &ProgressbarComponent::needUpdateProgressbar>)
+        .addProperty("value", &ProgressbarComponent::value, &setTrackedMemberAndFlag<&ProgressbarComponent::value, &ProgressbarComponent::needUpdateProgressbar>)
+        .addProperty("fillMarginLeft", &ProgressbarComponent::fillMarginLeft, &setTrackedMemberAndFlag<&ProgressbarComponent::fillMarginLeft, &ProgressbarComponent::needUpdateProgressbar>)
+        .addProperty("fillMarginRight", &ProgressbarComponent::fillMarginRight, &setTrackedMemberAndFlag<&ProgressbarComponent::fillMarginRight, &ProgressbarComponent::needUpdateProgressbar>)
+        .addProperty("fillMarginTop", &ProgressbarComponent::fillMarginTop, &setTrackedMemberAndFlag<&ProgressbarComponent::fillMarginTop, &ProgressbarComponent::needUpdateProgressbar>)
+        .addProperty("fillMarginBottom", &ProgressbarComponent::fillMarginBottom, &setTrackedMemberAndFlag<&ProgressbarComponent::fillMarginBottom, &ProgressbarComponent::needUpdateProgressbar>)
         .addProperty("needUpdateProgressbar", &ProgressbarComponent::needUpdateProgressbar, &setTrackedMember<&ProgressbarComponent::needUpdateProgressbar>)
         .endClass();
 

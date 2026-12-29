@@ -27,6 +27,7 @@
 #include "terrain/TerrainMapStore.h"
 #include "texture/CookedTextures.h"
 #include "texture/TextureData.h"
+#include "util/ContentHash.h"
 #include "util/Fnv.h"
 
 #include "zstd.h"
@@ -300,6 +301,8 @@ namespace {
         std::string storePath;
         jobs::Task<std::shared_ptr<terraincore::TreeStore>> storeTask;
         std::shared_ptr<std::string> storeTaskError;
+        uint64_t storeFileHash = 0;
+        std::shared_ptr<uint64_t> storeTaskHash;
 
         TreeCellMap cells;
         bool cellsReady = false;
@@ -1110,8 +1113,12 @@ struct FoliageSystem::Impl {
         state.storeError.clear();
         auto error = std::make_shared<std::string>();
         state.storeTaskError = error;
+        auto hash = std::make_shared<uint64_t>(0);
+        state.storeTaskHash = hash;
+        state.storeFileHash = 0;
 
-        const auto decode = [error](std::vector<uint8_t>&& bytes) -> std::shared_ptr<terraincore::TreeStore> {
+        const auto decode = [error, hash](std::vector<uint8_t>&& bytes) -> std::shared_ptr<terraincore::TreeStore> {
+            *hash = hashContent64(bytes.data(), bytes.size());
             auto store = std::make_shared<terraincore::TreeStore>();
             std::string message;
             if (!store->decode(bytes, &message, treeFileDecompress)) {
@@ -1131,6 +1138,7 @@ struct FoliageSystem::Impl {
     void pollStoreLoad(RegionState& state) {
         if (!state.storeLoading || !state.storeTask.isReady()) return;
         state.storeLoading = false;
+        if (state.storeTaskHash) state.storeFileHash = *state.storeTaskHash;
         std::shared_ptr<terraincore::TreeStore> loaded;
         if (state.storeTask.status() == jobs::TaskStatus::Completed) loaded = state.storeTask.get();
         state.storeTask = jobs::Task<std::shared_ptr<terraincore::TreeStore>>();
@@ -1898,6 +1906,8 @@ struct FoliageSystem::Impl {
                 if (!state.store && !state.storeRefused) {
                     state.store = state.region->trees();
                     state.storeShared = state.store != nullptr;
+                    // cells made while the file loaded hold only the trees added at runtime
+                    if (state.store) state.cellsReady = false;
                 }
                 if (frame.treesLoading) state.stats.pendingCells++;
             } else if (path != state.storePath && !state.storeShared) {
@@ -1915,7 +1925,8 @@ struct FoliageSystem::Impl {
             }
             pollStoreLoad(state);
             if (state.store && !state.cellsReady && !state.indexTask.isValid()) startIndex(state);
-            if (!state.store && !state.storeLoading && !state.cellsReady && !state.runtime.added.empty()) startIndex(state);
+            // one index at a time: started again each update, one that ends after its update is never seen
+            if (!state.store && !state.storeLoading && !state.cellsReady && !state.indexTask.isValid() && !state.runtime.added.empty()) startIndex(state);
             pollIndex(state);
             if (state.storeLoading || (state.store && !state.cellsReady)) state.stats.pendingCells++;
 
@@ -2479,8 +2490,9 @@ FoliageSystem::~FoliageSystem() {
 // to them.
 void FoliageSystem::reportMemory(uint64_t cpuBytes, uint64_t gpuBytes) {
     if (cpuBytes == reportedCpuBytes && gpuBytes == reportedGpuBytes) return;
-    static memory::TrackedBytes cpuRecord("foliage-cpu", memory::Residency::Cpu);
-    static memory::TrackedBytes gpuRecord("foliage-gpu", memory::Residency::Gpu);
+    // leaked (#1072): ~FoliageSystem of a game's static Scene reports in the exit handlers
+    static memory::TrackedBytes& cpuRecord = *new memory::TrackedBytes("foliage-cpu", memory::Residency::Cpu);
+    static memory::TrackedBytes& gpuRecord = *new memory::TrackedBytes("foliage-gpu", memory::Residency::Gpu);
     cpuRecord.add(cpuBytes, 0);
     cpuRecord.subtract(reportedCpuBytes, 0);
     gpuRecord.add(gpuBytes, 0);
@@ -2848,9 +2860,30 @@ void FoliageSystem::clearTreeStoreDirty(Entity terrainEntity) {
     if (RegionState* state = impl->loneRegion(terrainEntity)) state->storeDirty = false;
 }
 
-void FoliageSystem::treeFileWritten(Entity terrainEntity, const std::string& path) {
+void FoliageSystem::treeFileWritten(Entity terrainEntity, const std::string& path, uint64_t hash) {
     if (RegionState* state = impl->loneRegion(terrainEntity)) {
         state->storePath = path;
+        state->storeFileHash = hash;
+        state->storeDirty = false;
+        state->storeRefused = false;
+    }
+}
+
+uint64_t FoliageSystem::treeFileHash(Entity terrainEntity) const {
+    RegionState* state = impl->loneRegion(terrainEntity);
+    return state ? state->storeFileHash : 0;
+}
+
+void FoliageSystem::noteTreeFile(Entity terrainEntity, uint64_t hash) {
+    if (RegionState* state = impl->loneRegion(terrainEntity)) state->storeFileHash = hash;
+}
+
+void FoliageSystem::rereadTreeFile(Entity terrainEntity) {
+    if (impl->isWorld(terrainEntity)) return;
+    if (RegionState* state = impl->loneRegion(terrainEntity)) {
+        // (the next update finds the Terrain's path is another one and loads it)
+        state->storePath.clear();
+        state->storeShared = false;
         state->storeDirty = false;
         state->storeRefused = false;
     }

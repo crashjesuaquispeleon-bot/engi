@@ -46,6 +46,11 @@ HERE = Path(__file__).resolve().parent
 TESTS = HERE / "tests"
 GPU_LANE = HERE / "gpu_lane.json"
 DEFAULT_SECONDS = 30.0
+# a test's time on a Namespace 8x16 runner, x its time on GitHub's ubuntu-latest, both at 2 editors: 0.39 over
+# the 1,100 tests both pools ran in 14 PR and merge-queue runs of 2026-12-25/26 (per file: 0.32 to 0.44 for the
+# middle half). The committed timings are ubuntu-latest seconds (tools/ci/mcp_timings.py scales a Namespace
+# shard's by this), and tools/ci/plan_lanes.py gives the Namespace shards this speed
+NAMESPACE_SPEED = 0.4
 # what a chunk costs besides its tests' own times: its worker's start and its editor's close (about 2 s
 # measured, 2*wall - test seconds over 100 shards of 20 CI runs), and the editor's start a split
 # chunk adds (a file's first test, which pays it, takes 2.4 s more than the median of the others)
@@ -382,7 +387,8 @@ def main(argv: list[str]) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / "plan.json").write_text(json.dumps(data, indent=1))
         for name, s in data["shards"].items():
-            (args.out / f"plan-{name}.json").write_text(json.dumps({"shard": name, "chunks": s["chunks"]}, indent=1))
+            (args.out / f"plan-{name}.json").write_text(json.dumps({"shard": name, "workers": s["workers"], "chunks": s["chunks"]},
+                                                                     indent=1))
             print(f"shard {name}: {s['workers']} workers, {len(s['chunks'])} chunks, "
                   f"{sum(len(c['tests']) for c in s['chunks'])} tests, {s['test_seconds'] / 3600:.2f} test-hours, "
                   f"estimate {s['estimate_seconds'] / 60:.1f} min")

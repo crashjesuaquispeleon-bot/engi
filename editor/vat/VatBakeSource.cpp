@@ -36,6 +36,8 @@
 
 #include "json.hpp"
 #include "tiny_gltf.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -349,7 +351,7 @@ namespace{
         target.sceneId = 0;
         const std::string extension = extensionOf(relative);
         if (extension == ".prefab"){
-            target.root = project->instantiatePrefabPreview(ownedScene, absolute);
+            target.root = project->prefabs().instantiatePrefabPreview(ownedScene, absolute);
             if (target.root == NULL_ENTITY){
                 issues.push_back(makeIssue("invalid_source", true, "the prefab '" + relative + "' could not be instantiated", "check that it opens"));
                 return false;
@@ -363,14 +365,14 @@ namespace{
                 return false;
             }
             const std::string asset = vatModelFilePath(project, absolute);
-            const Project::ModelImport import = project->prepareModelFile(asset);
-            if (import == Project::ModelImport::Pending){
+            const ProjectModels::ModelImport import = project->models().prepareModelFile(asset);
+            if (import == ProjectModels::ModelImport::Pending){
                 // the import runs on its job (S98 REQ-32): nothing waits for it here
                 issues.push_back(makeIssue("invalid_source", true, "the model '" + relative + "' is still importing",
                                            "bake again once editor_status lists no model_import job"));
                 return false;
             }
-            if (import == Project::ModelImport::Failed){
+            if (import == ProjectModels::ModelImport::Failed){
                 issues.push_back(makeIssue("invalid_source", true, "the model '" + relative + "' could not be imported", "check the file"));
                 return false;
             }

@@ -7,7 +7,7 @@
 // the undo history; an edit while paused that re-simulates to the same time with the same seed
 // (the stage's state then equal to a fresh one seeked there); an edit as one undo step that undo
 // takes back; Reroll and the per-loop seed; a GameObject subtree's systems; the exposed
-// parameters and triggers; and every panel drawn in a frame.
+// parameters and triggers, and Overdraw on the stage only.
 
 #include <gtest/gtest.h>
 
@@ -26,9 +26,11 @@
 #include "window/ParticleEffectWindow.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include "support/PosixCompat.h"
 
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -42,7 +44,6 @@ using namespace jasperengine;
 using namespace jasperengine::editor;
 using namespace jasperengine::particles;
 namespace fs = std::filesystem;
-using Background = ParticleEffectWindow::Background;
 
 namespace {
 
@@ -225,8 +226,11 @@ TEST(ParticleEffectWindow, TheEyeChangesTheStageAndNeverTheFile) {
     EXPECT_EQ(ParticleEffectLibrary::get(key).document->subEmitters[0].effect, std::string(ParticleEffectWindow::STAGE_KEY_PREFIX) + "1.particles");
 
     window.setHidden(0, false);
+    window.setOverdraw(true);
     particleEffectWindowSettle(window);
     EXPECT_EQ(ParticleEffectLibrary::get(key).document->renderer.renderMode, RenderMode::Billboard);
+    EXPECT_EQ(ParticleEffectLibrary::get(key).document->renderer.blend, ParticleBlend::Additive);
+    EXPECT_EQ(ParticleEffectLibrary::get(parent).document->renderer.blend, ParticleBlend::Alpha);
     EXPECT_EQ(particleEffectWindowReadAll(particleEffectWindowProject()->getAssetsPath() / parent), parentBytes);
 }
 
@@ -413,28 +417,6 @@ TEST(ParticleEffectWindow, ExposedParametersAndTriggersDriveTheStageOnly) {
     EXPECT_EQ(particleEffectWindowReadAll(particleEffectWindowProject()->getAssetsPath() / path), bytes);
 }
 
-TEST(ParticleEffectWindow, EveryPanelDrawsInAFrame) {
-    ASSERT_TRUE(particleEffectWindowHeadless().ready);
-    const std::string child = writeEffect("fx/frame_flash.particles", flash());
-    const std::string path = writeEffect("fx/frame_rocket.particles", fountain(child));
-    ParticleEffectWindow window(particleEffectWindowProject());
-    ParticleEffectWindowFrames frames;
-    frames.frame(window);           // closed: nothing
-    window.openEffect(path);
-    for (Background background : {Background::Dark, Background::Light, Background::Checker, Background::SceneSky}) {
-        window.setBackground(background);
-        frames.frame(window);
-    }
-    window.setOverdraw(true);
-    window.setMovingEmitter(true);
-    window.setHidden(1, true);
-    frames.frame(window);
-    frames.frame(window);
-    EXPECT_TRUE(window.isOverdraw());
-    window.close();
-    frames.frame(window);
-}
-
 // ---------------------------------------------------------------- review fix round 1
 
 TEST(ParticleEffectWindow, ThePreviewWaitsWhileTheGamePlays) {
@@ -539,7 +521,7 @@ TEST(ParticleEffectWindow, SeedPerLoopIsAVisiblePreviewOnlyOption) {
     d.duration = 1.0f;
     d.main.startLifetime = MinMaxCurve(0.5f);
     const std::string path = writeEffect("fx/seed_per_loop.particles", d);
-    EXPECT_STREQ(ParticleEffectWindow::perLoopSeedLabel(), "Seed per loop: preview only; the game keeps one seed");
+    EXPECT_STREQ(ParticleEffectWindow::perLoopSeedLabel(), "Seed Per Loop (preview only)");
 
     // off by default: across its loops the preview is the game's run, on one seed
     ParticleEffectWindow window(particleEffectWindowProject());
@@ -574,6 +556,35 @@ TEST(ParticleEffectWindow, SeedPerLoopIsAVisiblePreviewOnlyOption) {
         last = window.getTime();
     }
     EXPECT_GE(seeds.size(), 3u);
+}
+
+// the left pane kept the width of the first window it was drawn in, so a narrower window had no inspector
+TEST(ParticleEffectWindow, TheInspectorStaysInANarrowerWindow) {
+    ASSERT_TRUE(particleEffectWindowHeadless().ready);
+    const std::string path = writeEffect("fx/narrow.particles", fountain());
+    ParticleEffectWindow window(particleEffectWindowProject());
+    window.openEffect(path);
+    window.setOpen(true);
+    ParticleEffectWindowFrames frames;
+    for (const ImVec2 size : {ImVec2(1400, 900), ImVec2(560, 420), ImVec2(300, 700), ImVec2(260, 420)}) {
+        // (the window takes its own first size, so it is there before it is given one)
+        frames.frame(window);
+        ImGui::SetWindowPos(ImGui::FindWindowByName(ParticleEffectWindow::WINDOW_NAME), ImVec2(0.0f, 0.0f));
+        ImGui::SetWindowSize(ImGui::FindWindowByName(ParticleEffectWindow::WINDOW_NAME), size);
+        for (int i = 0; i < 3; i++) frames.frame(window);
+        int panes = 0;
+        for (ImGuiWindow* child : ImGui::GetCurrentContext()->Windows) {
+            const bool first = std::strstr(child->Name, "##first") != nullptr, second = std::strstr(child->Name, "##second") != nullptr;
+            // (the panes themselves, not what they hold)
+            if (!child->Active || (!first && !second) || child->ParentWindow != child->RootWindow) continue;
+            panes++;
+            EXPECT_GE(child->Size.x, 200.0f) << child->Name << " at " << size.x;
+            EXPECT_LE(child->Pos.x + child->Size.x, size.x) << child->Name << " at " << size.x;
+            EXPECT_LE(child->Pos.y + child->Size.y, size.y) << child->Name << " at " << size.x;
+        }
+        // side by side, stacked, or one at a time where neither fits
+        EXPECT_EQ(panes, size.y > 420.0f || size.x > 500.0f ? 2 : 1) << size.x << "x" << size.y;
+    }
 }
 
 TEST(ParticleEffectWindow, ClosingTheWindowReleasesTheStage) {

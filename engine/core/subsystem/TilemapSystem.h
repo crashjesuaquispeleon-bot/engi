@@ -56,6 +56,7 @@ namespace jasperengine{
         // and its entries' (S106: generated or baked tiles)
         uint64_t seenEntriesRevision = 0;
         float unseenSeconds = 0.0f;
+        uint64_t seenDrawn = 0;   // the chunk's lastDrawn at the layer's last update
         size_t listIndex = 0;
     };
 
@@ -157,6 +158,10 @@ namespace jasperengine{
         // the layout a layer uses: its Grid's, or a Rectangle of the tileset's tile size over the
         // project's Pixels Per Unit (R2)
         TileGridSpec layerSpec(Entity entity, const TilemapLayerComponent& layer) const;
+        // every Tilemap Collider 2D's chunks whose cells changed rebuild (TilemapColliders.h): at
+        // each fixed step before Physics, each frame, and before a 2D query
+        // (PhysicsSystem::prepareQueries2D)
+        void updateColliders();
         // the chunks rebuilt on the last update of this layer (tests, R33)
         uint32_t getRebuiltChunks(const TilemapLayerComponent& layer) const { return layer.state ? layer.state->rebuilt : 0; }
 
@@ -190,7 +195,6 @@ namespace jasperengine{
         void refuseRuleLayer(Entity entity, TilemapLayerComponent& layer, const std::string& why);
         void solveRuleRects(Entity entity, TilemapLayerComponent& layer, const TileCells& values, const tilerules::SolveContext& context, std::vector<CellRect> rects);
         void queueFullSolve(Entity entity, TilemapLayerComponent& layer, const CellRect& region);
-        void updateColliders();
         void releaseLayer(Entity entity, TilemapLayerComponent& layer);
         void buildChunk(TilemapLayerComponent& layer, TilemapChunkRuntime& chunk) const;
         TilemapChunkParams chunkParams(const TilemapLayerComponent& layer) const;

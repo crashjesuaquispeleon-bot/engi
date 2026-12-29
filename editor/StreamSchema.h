@@ -19,6 +19,7 @@
 #include "reflect/Reflect.h"
 #include "Project.h"
 #include "Generator.h"
+#include "lighting/LightingTypes.h"
 #include "terrain/TerrainBrush.h"
 #include "render/shadow/ShadowTiers.h"
 #include "render/shadow/ShadowTypes.h"
@@ -261,6 +262,9 @@ namespace jasperengine::editor {
         static const EnumTable<LightUnit>& lightUnit();
         static const EnumTable<LitQuality>& litQuality();
         static const EnumTable<AmbientMode>& ambientMode();
+        static const EnumTable<SSAOMethod>& ssaoMethod();
+        static const EnumTable<SSAOQuality>& ssaoQuality();
+        static const EnumTable<SSAOCombine>& ssaoCombine();
         static const EnumTable<PbrTier>& pbrTier();
         static const EnumTable<MaterialAlphaMode>& materialAlphaMode();
         static const EnumTable<MaterialBlendMode>& materialBlendMode();
@@ -270,6 +274,8 @@ namespace jasperengine::editor {
         static const EnumTable<MaterialDepthTest>& materialDepthTest();
         static const EnumTable<MaterialDepthWrite>& materialDepthWrite();
         static const EnumTable<MaterialLighting>& materialLighting();
+        static const EnumTable<MaterialEmissionGI>& materialEmissionGI();
+        static const EnumTable<LightProbeUsage>& lightProbeUsage();
         static const EnumTable<TerrainQualitySetting>& terrainQualitySetting();
         static const EnumTable<TerrainOffscreenShadows>& terrainOffscreenShadows();
         static const EnumTable<TerrainMacroMode>& terrainMacroMode();

@@ -6,6 +6,19 @@ drawn. The full reference, written for coding agents but useful to anyone, is
 [docs/mcp/guide/camera.md](mcp/guide/camera.md). The Lua API is in
 [lua-api.md](mcp/guide/lua-api.md), section 4.9.1.
 
+## A scene without a camera
+
+As in Unity, a 2D or 3D scene draws its world only through a Camera of its own. Without one (or
+with its main camera deleted) the game draws its Background Color and its UI, and the Game view,
+in edit mode and in Play, shows the same with the notice "Display 1 / No cameras rendering". Add a
+camera with GameObject > Camera: the scene's first camera becomes its main camera. A UI scene needs
+none. New scenes made with File > New Scene, and the 3D, 2D and Empty templates, start with a
+"Main Camera". A 2D scene saved by an earlier version without a camera gets its "Main Camera" when
+it opens, with the values of the default camera it used to draw through, so it looks the same.
+
+A camera whose checkbox is off, or whose GameObject is inactive, renders nothing either: the Game view
+shows the notice until it is on again (Lua: `camera.enabled = true`; `camera.rendering` reads whether it renders).
+
 ## Orthographic bounds
 
 An orthographic camera's **Auto Resize** (on by default) gives it the canvas's pixels as bounds.
@@ -132,3 +145,13 @@ A level's camera can follow a player that survives scene loads (`DontDestroyOnLo
 While it is enabled, Camera Follow owns the camera's Transform. If a script also moves the
 camera, Camera Follow wins and the Inspector warns you. A Camera Shaker on the same camera shakes
 on top of the followed position.
+
+### Obstacle Avoidance
+
+Open **Obstacle Avoidance** and turn on **Avoid Obstacles** (3D cameras) so the camera never ends up
+inside a wall: a sphere of **Radius** is cast from the target (plus Look At's Offset) to where the
+camera would be, against **Layers**. When something blocks it, the camera moves in front of it at
+once, never closer than **Min Distance**; when the view is clear again it goes back out over
+**Recover Time**. The target's own GameObjects (its whole hierarchy) never count, and a low ceiling
+lowers a camera that sits above the target. In Play the foldout shows what blocks the view and how
+far the camera is. Off, nothing is cast and the camera behaves as before.

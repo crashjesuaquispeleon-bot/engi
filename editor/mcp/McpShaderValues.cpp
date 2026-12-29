@@ -11,18 +11,21 @@
 
 #include "McpRefs.h"
 #include "Project.h"
+#include "pool/ShaderPool.h"
 #include "pixelart/PixelArtAssign.h"
 #include "subsystem/RenderSystem.h"
 #include "shader/ShaderVariantCompiler.h"
 #include "util/CameraTextureLink.h"
 #include "util/Color.h"
 #include "util/Util.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <sstream>
 #include <type_traits>
 
 using namespace jasperengine;
@@ -165,7 +168,7 @@ bool mcp::McpValues::checkShaderReference(Project* project, const std::string& r
         error = "\"library:\" is reserved for library shaders.";
         return false;
     }
-    Util::CustomShaderPaths paths = project ? project->resolveCustomShaderFiles(reference) : Util::resolveCustomShaderPaths(reference);
+    Util::CustomShaderPaths paths = project ? project->shaders().resolveCustomShaderFiles(reference) : Util::resolveCustomShaderPaths(reference);
     std::error_code ec;
     if (!project || !fs::exists(project->getProjectPath() / paths.vert, ec) || !fs::exists(project->getProjectPath() / paths.frag, ec)) {
         error = "references missing files (" + paths.vert + ", " + paths.frag + "): use a library shader (list_shaders) "
@@ -516,12 +519,13 @@ bool mcp::McpValues::shaderTexturesFromJson(Project* project, SceneProject* scen
         // for these slots (a camera's texture goes in a material's baseColorTexture, ...)
         if (camera != NULL_ENTITY || CameraTextureLink::isCameraTexture(texture) || texture.isFramebuffer()) {
             error = uniform + ": a shader texture is an image path; a camera's render texture goes in a built-in "
-                    "material texture (baseColorTexture, emissiveTexture) or a UI image's texture.";
+                    "material texture (baseColorTexture, emissiveTexture) or a UI image's texture; a video goes here by its Video "
+                    "Player's renderMode material_override with targetMaterialProperty \"" + uniform + "\".";
             return false;
         }
         if (texture.empty()) continue; // null: the manifest default
         if (declared && declared->cube != texture.isCubeMap()) {
-            error = uniform + (declared->cube ? " is a cube map: {\"cube\": \"image\" | [front, back, left, right, up, down]}."
+            error = uniform + (declared->cube ? " is a cube map: " + std::string(cubeFacesHint)
                                               : " is a 2D texture: an image path, not a cube map.");
             return false;
         }
@@ -956,4 +960,52 @@ bool mcp::McpValues::materialShaderLibraryFromJson(Project* project, SceneProjec
         return false;
     }
     return true;
+}
+
+bool mcp::McpValues::shaderBackendsFromJson(const Json& value, std::set<ShaderBackend>& out, std::string& error) {
+    std::vector<std::string> tokens;
+    if (value.is_string()) {
+        std::stringstream ss(value.get<std::string>());
+        std::string token;
+        while (std::getline(ss, token, ',')) tokens.push_back(token);
+    } else if (value.is_array()) {
+        for (const Json& item : value) {
+            if (!item.is_string()) {
+                error = "backends must be strings";
+                return false;
+            }
+            tokens.push_back(item.get<std::string>());
+        }
+    } else {
+        error = "backends must be a list of graphics API names";
+        return false;
+    }
+    for (std::string token : tokens) {
+        token.erase(0, token.find_first_not_of(" \t"));
+        token.erase(token.find_last_not_of(" \t") + 1);
+        if (token.empty()) continue;
+        std::string lower = token;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "all") {
+            for (ShaderBackend b : ShaderPool::getShaderBackends()) out.insert(b);
+            continue;
+        }
+        ShaderBackend backend;
+        if (!ShaderPool::parseShaderBackend(token, backend)) {
+            error = "unknown graphics API \"" + token + "\"; use " + shaderBackendTokensText() + " or all";
+            return false;
+        }
+        out.insert(backend);
+    }
+    if (out.empty()) {
+        error = "no graphics API given; use " + shaderBackendTokensText() + " or all";
+        return false;
+    }
+    return true;
+}
+
+std::string mcp::McpValues::shaderBackendTokensText() {
+    std::string text;
+    for (ShaderBackend b : ShaderPool::getShaderBackends()) text += (text.empty() ? "" : ", ") + ShaderPool::getShaderBackendCliToken(b);
+    return text;
 }

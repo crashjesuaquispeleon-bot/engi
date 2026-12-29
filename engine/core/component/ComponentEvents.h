@@ -17,6 +17,7 @@
 #include "component/ButtonComponent.h"
 #include "component/DialogueRunnerComponent.h"
 #include "component/InputFieldComponent.h"
+#include "component/LaunchPadComponent.h"
 #include "component/LevelWorldComponent.h"
 #include "component/NavMeshAgentComponent.h"
 #include "component/NavMeshSurfaceComponent.h"
@@ -25,6 +26,7 @@
 #include "component/ParticleSystemComponent.h"
 #include "component/PoseAnimatorComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/SplineAnimateComponent.h"
 #include "component/TextEffectComponent.h"
 #include "component/TweenComponent.h"
@@ -49,6 +51,8 @@ namespace jasperengine {
         ButtonComponent,
         DialogueRunnerComponent,
         InputFieldComponent,
+        LaunchPadComponent,
+        LaunchPad2DComponent,
         LevelWorldComponent,
         NavMeshAgentComponent,
         NavMeshSurfaceComponent,
@@ -59,6 +63,7 @@ namespace jasperengine {
         ParticleSystemComponent,
         PoseAnimatorComponent,
         ScrollbarComponent,
+        SliderComponent,
         SplineAnimateComponent,
         TextEffectComponent,
         TweenComponent,

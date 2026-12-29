@@ -12,6 +12,7 @@
 #include "titleart/runtime/TitleArtScheduler.h"
 #include "texsynth/SynthImage.h"
 #include "titleart/TitleArtBake.h"
+#include "titleart/TitleArtBuiltinChecks.h"
 #include "titleart/TitleArtIO.h"
 #include "titleart/TitleArtRefs.h"
 #include "titleart/TitleArtRenderHost.h"
@@ -25,6 +26,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 
 namespace TitleArtBakeTest_cpp {
 
@@ -218,6 +221,33 @@ TEST(TitleArtBakeTest, PixelGridIsWholePixelateCells) {
     EXPECT_NE(why.find("Align: Layer"), std::string::npos) << why;
 }
 
+// #646: a missing asset names its layer and field, also for a layer inside a group. The layer's id
+// was read through a pointer into a copy of the document's layers that was gone by then (a
+// heap-use-after-free under ASan: get_title and check_title on a title with a missing font)
+TEST(TitleArtBakeTest, MissingAssetsNameTheirLayer) {
+    const fs::path dir = titleArtBakeScratch("missing");
+    FolderAssets assets(dir);
+    titleart::TitleArtDoc doc = titleart::makeNewTitleArt();
+    doc.root["layers"][0]["font"] = TJson{{"path", "fonts/missing.ttf"}, {"guid", ""}};
+    TJson child = doc.root["layers"][0];
+    child.erase("id");
+    child["name"] = "Inner";
+    child["font"] = TJson{{"path", "fonts/also-missing.ttf"}, {"guid", ""}};
+    doc.root["layers"].push_back(TJson{{"type", "group"}, {"name", "Group"}, {"children", TJson::array({child})}});
+    titleart::normalizeTitleArt(doc, nullptr);
+    const std::string top = doc.root["layers"][0].value("id", std::string());
+    const std::string inner = doc.root["layers"][1]["children"][0].value("id", std::string());
+    ASSERT_FALSE(top.empty());
+    ASSERT_FALSE(inner.empty());
+    const std::vector<titleart::TitleProblem> problems = titleArtMissingAssets(doc, assets);
+    std::map<std::string, std::string> byLayer;
+    for (const titleart::TitleProblem& p : problems) {
+        if (p.code == "asset_missing") byLayer[p.layer] = p.path;
+    }
+    EXPECT_EQ(byLayer[top], "font") << "the top-level layer's missing font";
+    EXPECT_EQ(byLayer[inner], "font") << "the grouped layer's missing font";
+}
+
 TEST(TitleArtBakeTest, BleedReach) {
     for (int reach : {8, 64}) {
         texsynth::Image image = rgba(160, 160);
@@ -381,6 +411,47 @@ TEST(TitleArtBakeTest, RefsVisitEveryAssetKind) {
     EXPECT_EQ(seen["layers[0].font"], titleart::TitleAssetKind::Font);
     EXPECT_EQ(seen["layers[0].fallback_fonts[0]"], titleart::TitleAssetKind::Font);
     EXPECT_EQ(seen["layers[0].style.face.reflection.map"], titleart::TitleAssetKind::Environment);
+}
+
+// A committed bake is fresh for the editor of this tree: a change of what the source hash reads (a
+// field the writer adds, as S87's language members did) makes every committed bake stale, and an
+// export then bakes it again, stamping its editor's version (export parity, nightly of 12-08). It
+// fails in the change that makes it. The fix is a re-bake of the document alone, not its fixture's
+// generator: title3d-fixed's generator rewrites the scene and project that the reflection goldens
+// pin (tools/fixtures/reflection-parity/golden), which only an editor from before S08 may re-capture.
+// Only source_hash is compared: the recipe's editor_version is whichever editor baked it
+TEST(TitleArtBakeTest, CommittedBakesAreFresh) {
+    const fs::path repo = JASPER_TEST_REPO_DIR;
+    size_t checked = 0;
+    for (const char* tree : {"tools/fixtures", "tools/test-projects", "editor/resources/templates"}) {
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(repo / tree, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path sidecar = it->path();
+            const std::string name = sidecar.filename().string();
+            const std::string suffix = ".titleart.bake.json";
+            if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+            const fs::path document = sidecar.parent_path() / name.substr(0, name.size() - std::string(".bake.json").size());
+            std::ifstream docIn(document, std::ios::binary), sideIn(sidecar, std::ios::binary);
+            const std::string docText((std::istreambuf_iterator<char>(docIn)), std::istreambuf_iterator<char>());
+            const std::string sideText((std::istreambuf_iterator<char>(sideIn)), std::istreambuf_iterator<char>());
+            const titleart::TitleArtParseResult parsed = titleart::parseTitleArt(docText);
+            ASSERT_TRUE(parsed.ok) << document.string() << ": " << parsed.error.message;
+            TitleBakeInfo info;
+            std::string error;
+            ASSERT_TRUE(TitleBakeInfo::parse(sideText, info, error)) << sidecar.string() << ": " << error;
+            // the project folder holding it: the nearest project.yaml above the document
+            fs::path project = document.parent_path();
+            while (!project.empty() && project != repo && !fs::is_regular_file(project / "project.yaml")) project = project.parent_path();
+            const std::string inProject = document.lexically_relative(project).generic_string();
+            EXPECT_EQ(info.sourceHash, titleArtSourceHash(parsed.doc))
+                << sidecar.lexically_relative(repo).generic_string() << " is stale for this editor (an export bakes it again). Re-bake it on a "
+                << "scratch copy of " << project.lexically_relative(repo).generic_string() << ": jasperengine-editor call --project <copy> "
+                << "export_title --path " << inProject << ", then copy back only " << inProject << ".png and " << inProject
+                << ".bake.json (not the fixture's generator: it rewrites the scene and project the reflection goldens pin)";
+            checked++;
+        }
+    }
+    EXPECT_GE(checked, 1u) << "tools/fixtures/title3d-fixed holds a committed bake";
 }
 
 TEST(ImageDiffTest, PremultipliedIgnoresColourUnderZeroAlpha) {

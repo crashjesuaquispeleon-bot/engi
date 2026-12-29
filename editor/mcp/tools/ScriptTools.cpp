@@ -69,6 +69,10 @@
 #include "graph/GraphRegistry.h"
 #include "lua.hpp"
 #include "util/FileUtils.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectScripts.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <atomic>
@@ -165,7 +169,7 @@ bool isTextFile(const fs::path& path) {
         ".material", ".scene", ".prefab", ".yaml", ".yml", ".json", ".txt", ".md", ".csv", ".ini", ".cfg", ".bitmapfont",
         ".glsl", ".vert", ".frag", ".hlsl", ".cmake", ".xml", ".gltf", ".obj", ".mtl", ".svg", ".tsx", ".tmx",
         ".html", ".htm", ".css", ".rml", ".rcss", ".anim", ".poseanim", ".vat", ".mask", ".controller", ".shake", ".titleart", ".soundevent", ".particles", ".dataasset",
-        ".fogprofile", ".tilerules", ".vfx"
+        ".fogprofile", ".tilerules", ".vfx", ".postprofile"
     };
     if (path.filename() == "CMakeLists.txt" || path.filename() == "AGENTS.md") return true;
     return text.count(extensionOf(path)) > 0 || graph::GraphRegistry::get().kindForFile(FileUtils::pathToUtf8(path));
@@ -203,6 +207,8 @@ bool writeFilesUndoable(McpContext& ctx, std::vector<WriteFilesCmd::Item> items,
     auto* cmd = new WriteFilesCmd(std::move(items), [context, alsoSync](const std::vector<fs::path>& changed) {
         std::vector<fs::path> files = changed;
         files.insert(files.end(), alsoSync.begin(), alsoSync.end());
+        // a new file is in the asset database before the tool returns, not when the sync's walk lands
+        ProjectFileWrites::identifyNewFiles(context->project(), changed);
         syncFiles(*context, files, false);
     });
     cmd->setNoMerge();
@@ -413,7 +419,7 @@ Json syncFiles(McpContext& ctx, const std::vector<fs::path>& changedIn, bool ful
         updateSnapshotEntries(project, changedIn, &added, &modified, &removed);
     }
     const bool firstFull = full && !notes.empty();
-    if (firstFull) project->invalidateCustomShaders();
+    if (firstFull) project->shaders().invalidateCustomShaders();
 
     // the one reload funnel (S05 D3): the watcher, Ctrl+R and McpAutoSync come here too
     ApplyOptions options;
@@ -810,12 +816,6 @@ void createScriptTool(const CallPtr& call) {
         call->fail(error);
         return;
     }
-    // the asset database knows the new files now, not at its next Background walk: a save before
-    // that walk wrote the reference without the GUID every later save writes
-    for (const fs::path& file : {header, source}) {
-        if (!file.empty()) project->resolveAsset(projectRelative(project, file), std::string(), AssetType::Unknown);
-    }
-
     Json data = {
         {"kind", kind},
         {"class_name", name},
@@ -1041,7 +1041,7 @@ void updateScriptEntryTool(const CallPtr& call) {
         call->fail("Nothing to change: pass enabled, move_to, path or class_name.");
         return;
     }
-    project->updateScriptProperties(target.scene, target.entity, scripts);
+    project->scripts().updateScriptProperties(target.scene, target.entity, scripts);
     if (!addSceneCommand(target.scene->id, new PropertyCmd<std::vector<ScriptEntry>>(
             project, target.scene->id, target.entity, ComponentType::ScriptComponent, "scripts", scripts))) {
         call->fail("The editor refused the change.");
@@ -1079,7 +1079,7 @@ void setScriptPropertiesTool(const CallPtr& call) {
     }
     // the fields the scripts declare now: a GameObject made from a prefab saved before a field was
     // added holds the older list (the refresh is not an edit, as the hot reload's)
-    if (project->updateScriptProperties(target.scene, target.entity, scripts)) {
+    if (project->scripts().updateScriptProperties(target.scene, target.entity, scripts)) {
         PropertyCmd<std::vector<ScriptEntry>> refresh(project, target.scene->id, target.entity, ComponentType::ScriptComponent, "scripts", scripts);
         refresh.execute();
     }
@@ -1199,7 +1199,7 @@ void listScriptsTool(const CallPtr& call) {
         data["files"] = files;
         data["lua_dir"] = luaRootRelative(project);
         Json dirs = Json::array();
-        for (const fs::path& dir : project->getScriptDirs()) dirs.push_back(FileUtils::pathToGenericUtf8(dir));
+        for (const fs::path& dir : project->settings().getScriptDirs()) dirs.push_back(FileUtils::pathToGenericUtf8(dir));
         data["script_dirs"] = dirs;
         text += " " + std::to_string(files.size()) + " script file(s) in the project.";
     }
@@ -1291,7 +1291,10 @@ void checkScriptTool(const CallPtr& call) {
         // Syntax, then the properties the Inspector will show: like the Inspector and the CLI, this
         // runs the chunk's top level in an isolated Lua state, not the game's
         lua_State* L = ProjectChecks::newIsolatedLuaState(project->getLuaPath(), ProjectChecks::engineLuaGlobals());
-        const ProjectChecks::LuaScriptCheck check = ProjectChecks::checkLuaScript(code, name, L);
+        // a game test file declares its cases with the Test API run_tests binds (#972)
+        const fs::path testRoot = file.empty() ? fs::path() : ProjectChecks::gameTestRootOf(project->getProjectPath(), file);
+        const ProjectChecks::LuaScriptCheck check = testRoot.empty() ? ProjectChecks::checkLuaScript(code, name, L)
+                                                                     : ProjectChecks::checkGameTestScript(code, name, L, testRoot);
         ProjectChecks::closeIsolatedLuaState(L);
         data["ok"] = check.findings.empty();
         data["findings"] = ProjectChecks::toJson(check.findings);
@@ -1386,6 +1389,11 @@ void syncFilesTool(const CallPtr& call) {
     sync.rebuildModels = rebuildModels;
     sync.external = true;
     auto result = std::make_shared<Json>(syncFiles(call->ctx(), paths, full, sync));
+    // an explicit sync writes the metas deleted alone back, as the disk is now (no automatic refresh does)
+    if (project) {
+        project->refreshAssetDatabase(true);
+        project->getAssetDatabase().writeMissingMetas();
+    }
 
     auto finish = [call, result, serial](bool timedOut) {
         HotReloadService& reloads = HotReloadService::get();
@@ -1656,6 +1664,11 @@ void codeEditorTool(const CallPtr& call) {
         done = true;
     } else {
         call->fail("action must be status, open, save, reload, close or revert_change.");
+        return;
+    }
+    if (!done && action == "save" && editor->isFileChangedOnDisk(file.string())) {
+        call->fail("Another program changed " + rel + " since the code editor read it: not saved. "
+                   "reload takes the disk version, save again keeps the buffer.");
         return;
     }
     if (!done) {

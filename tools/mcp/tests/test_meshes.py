@@ -2,12 +2,16 @@
 
 Detail levels (docs/specs/S54-lod-crossfade.md R14, R15, AC7): capture_model_lods on a model file
 (levels built on the CPU, a contact sheet) and on a GameObject (the renderer, a forced level per
-tile), its group hidden until tool_groups enables it, and the LOD numbers of get_render_stats.
+tile) and the LOD numbers of get_render_stats.
 
 Vertex colors (docs/specs/V1-vertex-colors.md R120-R124, AC6, AC7): edit_mesh_colors' result and
 next, dry runs and failed batches that write nothing, undo and redo by hash, sample_mesh_colors'
 element cap and the editor selection, from_texture on a 4-colour checker with hard edges, the
-Vertex Color draw mode, get_model_info's facts, bake_mesh_colors' model and the CLI's schema.
+Vertex Color draw mode, get_model_info's facts, bake_mesh_colors' model and direct texture AO,
+and the CLI's schema.
+
+Material channel draw modes (docs/specs/scene-rendering-controls.md R25-R31, AC14): every key accepted and
+drawn unlike Shaded, kept in the workspace by name, a hook-less library shader named in next.
 
 .mesh assets (docs/specs/S98-editor-tooling-gaps.md F1, ledger E1: scene files embedded mesh buffers):
 - test_scene_save_moves_large_meshes_into_mesh_assets: a scene save writes a sphere's geometry to
@@ -32,6 +36,7 @@ from pathlib import Path
 import harness
 import pngdiff
 from harness import Editor
+from job_result import job_reply
 
 CI = True
 EDITOR = {"create": True, "name": "Meshes CI"}
@@ -117,19 +122,6 @@ def check_levels(ed: Editor, data: dict, what: str) -> None:
         ed.check(entry["psnr_db"] is None or entry["psnr_db"] > 10.0, f"{what}: a level looks like LOD 0 ({entry})")
 
 
-MESH_COLOR_TOOLS = {"edit_mesh_colors", "sample_mesh_colors", "bake_mesh_colors"}
-
-
-async def test_meshes_group_is_hidden_until_enabled(ed: Editor):
-    default = {t.name for t in await ed.tools(groups=None)}
-    ed.check("capture_model_lods" not in default, "capture_model_lods is hidden until the meshes group is enabled")
-    ed.check(not (MESH_COLOR_TOOLS & default), f"the vertex color tools are hidden too: {MESH_COLOR_TOOLS & default}")
-    await ed.call("tool_groups", enable=["meshes"])
-    listed = {t.name for t in await ed.tools(groups=None)}
-    ed.check("capture_model_lods" in listed, "listed once meshes is enabled")
-    ed.check(MESH_COLOR_TOOLS <= listed, f"and the vertex color tools: {MESH_COLOR_TOOLS - listed}")
-
-
 async def test_capture_model_lods_of_a_model_file(ed: Editor):
     ed.require_tools("capture_model_lods")
     await setup(ed)
@@ -165,9 +157,9 @@ async def test_capture_model_lods_of_a_gameobject(ed: Editor):
     ed.check_eq(data["source"], "renderer")
     check_levels(ed, data, "entity")
     ed.check(r.images and r.images[0][0].startswith(b"\x89PNG"), "the tiles come back as one PNG")
-    # the forced levels are given back: the mesh selects its level again
-    got = await ed.call("get_entity", scene=s["scene"], entity=s["sphere"], components=["mesh"])
-    ed.check("mesh" in got["components"], got)
+    got = await ed.call("eval_lua", scene=s["scene"], allow_edit_mode=True,
+                        code=f"return object({s['sphere']}, 'Mesh').forcedLod")
+    ed.check_eq(got["values"], [-1], "the sphere selects its own level again after capture")
 
 
 async def test_render_stats_count_levels(ed: Editor):
@@ -508,9 +500,85 @@ async def test_mesh_colors_vertex_color_view(ed: Editor):
         await ed.call("set_scene_camera", scene=s["scene"], display={"draw_mode": "shaded"})
 
 
+MATERIAL_DRAW_MODES = ["unlit", "albedo", "normals", "roughness", "metallic", "ambient_occlusion", "emission", "mipmaps", "validate_albedo"]
+
+
+def box_difference(a: list, b: list) -> float:
+    """the mean channel difference of two central boxes"""
+    total = sum(abs(x - y) for pa, pb in zip(a, b) for x, y in zip(pa, pb))
+    return total / max(1, 3 * min(len(a), len(b)))
+
+
+async def test_material_draw_modes(ed: Editor):
+    """scene-rendering-controls AC14 (R25, R30, R31): each material channel key is accepted and draws something else
+    than Shaded; the workspace keeps the mode by name; a library shader without the hook is named in next as drawn
+    slate; a bad key's error lists the new keys"""
+    ed.require_tools("set_scene_camera", "frame_entity", "select_entities", "set_properties", "delete_entities")
+    s = await setup(ed)
+    ball = (await ed.call("create_entity", scene=s["scene"], type="sphere", name="MaterialBall", position=[40, 0, 0]))["entity_id"]
+    # a mid grey dielectric: inside Validate Albedo's default range (sRGB luminance about 128)
+    await ed.call("set_properties", scene=s["scene"], entity=ball, values={"mesh": {"submeshes[0].material.baseColorFactor": [0.22, 0.22, 0.22, 1],
+                                                                                   "submeshes[0].material.metallicFactor": 0.0}})
+    await ed.call("select_entities", scene=s["scene"], entities=[])
+    await ed.call("frame_entity", scene=s["scene"], entity=ball)
+    toon = None
+    try:
+        await ed.call("set_scene_camera", scene=s["scene"], display={"draw_mode": "shaded"})
+        shaded = central_box(await ed.screenshot("scene", scene=s["scene"]))
+        for key in MATERIAL_DRAW_MODES:
+            r = await ed.call("set_scene_camera", scene=s["scene"], display={"draw_mode": key})
+            ed.check_eq(r["display"]["draw_mode"], key, f"{key} is accepted")
+            # (the view variants build off the main thread: wait until next stops saying so)
+            for _ in range(40):
+                if "still compiling" not in r.get("next", ""):
+                    break
+                await ed.call("wait", frames=1)
+                r = await ed.call("set_scene_camera", scene=s["scene"])
+            shot = central_box(await ed.screenshot("scene", scene=s["scene"]))
+            ed.check(box_difference(shaded, shot) > 3.0, f"{key} draws something else than Shaded ({shot[:2]} vs {shaded[:2]})")
+        workspace = (ed.project / ".jasperengine" / "user" / "workspace.yaml").read_text()
+        ed.check("drawMode: validate_albedo" in workspace, "the workspace keeps the mode by its key")
+        # R28, R31: the range is a project setting, shown on the next frame
+        inside = central_box(await ed.screenshot("scene", scene=s["scene"]))
+        grey = sum(1 for p in inside if abs(p[0] - p[2]) < 12)
+        ed.check(grey >= 0.9 * len(inside), f"mid grey inside the default range draws grey: {inside[:4]}")
+        await ed.call("set_project_settings", values={"materials.qa.validate_albedo_min_luminance": 200})
+        try:
+            dark = central_box(await ed.screenshot("scene", scene=s["scene"]))
+            red = sum(1 for p in dark if p[0] > p[1] + 80 and p[0] > p[2] + 80)
+            ed.check(red >= 0.9 * len(dark), f"below a minimum of 200 it draws red: {dark[:4]}")
+        finally:
+            await ed.call("set_project_settings", values={"materials.qa.validate_albedo_min_luminance": 30})
+        # an empty range is refused, with how to get there
+        await ed.check_error("set_project_settings", values={"materials.qa.validate_albedo_min_luminance": 250}, contains="Validate Albedo")
+
+        toon = (await ed.call("create_entity", scene=s["scene"], type="sphere", name="ToonBall", position=[42, 0, 0]))["entity_id"]
+        await ed.call("set_properties", scene=s["scene"], entity=toon, values={"mesh": {"submeshes[0].material.shader": "library:toon"}})
+        # (the mesh loads again on its new shader in the next frames: a software GL compiles its
+        # programs one a frame, within the Main Thread Budget)
+        r = await ed.call("set_scene_camera", scene=s["scene"], display={"draw_mode": "albedo"})
+        for _ in range(60):
+            if "library:toon" in r.get("next", ""):
+                break
+            await ed.call("wait", frames=1)
+            r = await ed.call("set_scene_camera", scene=s["scene"])
+        ed.check("library:toon" in r.get("next", "") and "drawn slate" in r.get("next", ""), f"next names the stand-in: {r.get('next')}")
+
+        bad = await ed.call_raw("set_scene_camera", {"scene": s["scene"], "display": {"draw_mode": "albedo_view"}})
+        ed.check(bad.is_error and "validate_albedo" in bad.text and "ambient_occlusion" in bad.text, f"the error lists the keys: {bad.text}")
+    finally:
+        await ed.call("set_scene_camera", scene=s["scene"], display={"draw_mode": "shaded"})
+        await ed.call("delete_entities", scene=s["scene"], entities=[e for e in (ball, toon) if e is not None])
+
+
 async def test_bake_mesh_colors_model_has_color0(ed: Editor):
-    ed.require_tools("bake_mesh_colors", "get_model_info")
+    ed.require_tools("edit_mesh_colors", "bake_mesh_colors", "get_model_info")
     s = await colors_setup(ed)
+    # A filtered bake run starts with an unpainted quad. Give the model export
+    # its own seam-split colors even when the import tests did not run first.
+    painted = await ed.call("edit_mesh_colors", scene=s["scene"], entity=s["quad"],
+                            ops=[{"op": "from_texture", "texture": "textures/checker.png", "keep_seams": True}])
+    ed.check(painted["targets"][0]["split_vertices"] > 0, "the exported mesh has color seams")
     r = await ed.call("bake_mesh_colors", scene=s["scene"], entity=s["quad"], output="model", path="models/checker_painted.glb")
     ed.check(r["status"] == "succeeded" and "set_model" in r["next"], f"{r}")
     glb = (ed.project / "models" / "checker_painted.glb").read_bytes()
@@ -521,7 +589,9 @@ async def test_bake_mesh_colors_model_has_color0(ed: Editor):
     ed.check(prims and all("COLOR_0" in p["attributes"] for p in prims), f"every primitive has COLOR_0: {[p['attributes'] for p in prims]}")
     made = await ed.call("set_model", scene=s["scene"], create={"name": "Baked", "position": [3, 0, 0]}, path="models/checker_painted.glb")
     info = await ed.call("get_model_info", scene=s["scene"], entity=made["model"]["id"])
-    ed.check(all(t["has_vertex_colors"] and not t["painted"] for t in info["vertex_colors"]), f"its own colors, nothing painted: {info['vertex_colors']}")
+    colors = info["vertex_colors"]
+    ed.check_eq(len(colors), len(prims), "one imported color target per baked primitive")
+    ed.check(all(t["has_vertex_colors"] and not t["painted"] for t in colors), f"its own colors, nothing painted: {colors}")
 
 
 async def test_mesh_colors_cli_schema_offline(ed: Editor):
@@ -682,7 +752,7 @@ async def test_scene_save_moves_large_meshes_into_mesh_assets(ed: Editor):
     ed.check("meshAsset:" in mesh_of(text, "Twin"), "its twin names the same file")
     crate = mesh_of(text, "Crate")
     ed.check("buffer:" in crate and "meshAsset:" not in crate, "a box (under 4 KB) stays in the scene")
-    ed.check(text.startswith("formatVersion: 11\n"), f"scene format 11: {text[:40]}")
+    ed.check(text.startswith("formatVersion: 13\n"), f"scene format 13: {text[:40]}")
 
     info = await ed.call("get_asset_info", path=asset)
     ed.check_eq(info["type"], "mesh", f"{info}")
@@ -753,3 +823,123 @@ async def test_a_script_assigns_a_mesh_asset(ed: Editor):
     value = r["values"][0]
     ed.check_eq(value["asset"], "meshes/ring.mesh", f"{r}")
     ed.check(abs(value["width"] - 3.0) < 0.01, f"the torus (radius 1, ring 0.5) at once: {r}")
+
+
+async def test_baked_ao_jobs_snapshot_the_target_before_a_rename(ed: Editor):
+    """The batch renames the receiver before the main thread handles either job's completion."""
+    sid = (await ed.call("create_scene", name="AOJobSnapshot", type="3D"))["scene"]["id"]
+    await ed.call("select_scene", scene=sid)
+    floor = (await ed.call("create_entity", scene=sid, type="plane", name="Before"))["entity_id"]
+    target = {"scene": sid, "entity": floor, "dry_run": True, "wait": False}
+    batch = await ed.batch([
+        ("edit_mesh_colors", {**target, "ops": [{"op": "bake_ao", "channels": "a", "rays": 4}]}),
+        ("bake_mesh_colors", {**target, "output": "ambient_occlusion", "size": 16, "rays": 4}),
+        ("rename_entity", {"scene": sid, "entity": floor, "name": "After"}),
+    ])
+    ed.check_eq(batch["succeeded"], 3, f"{batch}")
+    for started in batch["results"][:2]:
+        job = await job_reply(ed, started["structured"]["job_id"])
+        ed.check_eq(job.value["status"], "succeeded", job.text)
+        entity = job.value["result"]["entity"]
+        ed.check_eq(entity["name"], "Before", f"{started['tool']} identifies its original input")
+        ed.check_eq(entity["id"], floor, "the submitted receiver")
+    current = await ed.call("get_entity", scene=sid, entity=floor, detail="summary")
+    ed.check_eq(current["name"], "After", "the rename took effect")
+
+
+async def test_baked_ao_reads_lit_mask_before_baking(ed: Editor):
+    """The channel the material reads is independent of whether the mesh has been painted."""
+    sid = (await ed.call("create_scene", name="VertexAO", type="3D"))["scene"]["id"]
+    await ed.call("select_scene", scene=sid)
+    floor = (await ed.call("create_entity", scene=sid, type="plane", name="Receiver", scale=[0.1, 1, 0.1]))["entity_id"]
+    roof = (await ed.call("create_entity", scene=sid, type="cube", name="Roof",
+                          position=[0, 0.75, 0], scale=[5, 1, 5]))["entity_id"]
+    await ed.call("set_properties", scene=sid, entity=roof, values={"mesh": {"contributeBakedLighting": True}})
+
+    async def target():
+        return (await ed.call("get_entity", scene=sid, entity=floor))["vertex_colors"][0]
+
+    fresh = await target()
+    ed.check(fresh.get("can_use_alpha_for_occlusion"), f"a fresh local Lit material offers alpha: {fresh}")
+    ed.check_eq(fresh["occlusion_channels"], "", "a fresh material has no mapped mask")
+    prefix = f"submeshes[{fresh['mesh_submesh']}].material.pbr.vertexColor."
+    await ed.call("set_properties", scene=sid, entity=fresh["mesh"], values={"mesh": {prefix + "use": "masks", prefix + "g": "occlusion"}})
+    info = await target()
+    ed.check_eq(info.get("occlusion_channels"), "g", f"the active Lit mask before baking: {info}")
+    ed.check(not info["can_use_alpha_for_occlusion"], "leave custom mask assignments alone")
+    ed.check(not info["painted"], "mapping a mask writes no colors")
+    op = {"op": "bake_ao", "scope": "scene", "channels": info["occlusion_channels"], "distance": 1, "rays": 64, "seed": 7}
+    preview = await ed.call("edit_mesh_colors", scene=sid, entity=floor, ops=[op], dry_run=True, hash=True)
+    ed.check(not (await target())["painted"], "the preview writes no colors")
+    result = await ed.call("edit_mesh_colors", scene=sid, entity=floor, ops=[op], hash=True)
+    ed.check_eq(result["targets"][0]["hash"], preview["targets"][0]["hash"], "preview and bake agree")
+    stats = (await ed.call("sample_mesh_colors", scene=sid, entity=floor))["targets"][0]["stats"]
+    ed.check(stats["max"][1] < 0.5, f"the roof covers the receiver: {stats}")
+    ed.check_eq([stats["min"][i] for i in (0, 2, 3)], [1, 1, 1], "the other channels are untouched")
+    await ed.call("undo", scene=sid, expect_top_id=result["undo"]["id"])
+    ed.check_eq(await target(), info, "one undo restores the unpainted mesh and keeps the material")
+
+
+async def test_baked_ao_texture_preview_guard_and_assignment(ed: Editor):
+    """Direct UV-space AO sees a small blocker between the four vertices of an unpainted plane."""
+    ed.require_tools("bake_mesh_colors")
+    sid = (await ed.call("create_scene", name="TextureAO", type="3D"))["scene"]["id"]
+    await ed.call("select_scene", scene=sid)
+    floor = (await ed.call("create_entity", scene=sid, type="plane", name="Floor", scale=[0.1, 1, 0.1]))["entity_id"]
+    block = (await ed.call("create_entity", scene=sid, type="cube", name="Block",
+                           position=[0, 0.25, 0], scale=[0.36, 0.4, 0.36]))["entity_id"]
+    await ed.call("set_properties", scene=sid, entity=block, values={"mesh": {"contributeBakedLighting": True}})
+
+    async def occlusion_texture():
+        prop = "submeshes[0].material.occlusionTexture"
+        got = await ed.call("get_entity", scene=sid, entity=floor, components=["mesh"], properties=[prop], detail="values")
+        return got["components"]["mesh"][prop]
+
+    tool = "bake_mesh_colors"
+    args = {"scene": sid, "entity": floor, "output": "ambient_occlusion", "size": 32, "rays": 32, "seed": 7}
+    path = "textures/FloorAO.png"
+    file = ed.project / path
+    before = await occlusion_texture()
+    queued = await ed.call(tool, args, dry_run=True, size=257, rays=1, wait=False)
+    job = await job_reply(ed, queued["job_id"])
+    ed.check_eq(job.value["status"], "succeeded", job.text)
+    isolated = job.value["result"]
+    ed.check_eq(isolated["stats"]["min"], 1, "self scope ignores the block")
+    ed.check(job.images and pngdiff.decode(job.images[0][0])[:2] == (256, 256), "get_job returns a bounded preview")
+    args.update(scope="scene", distance=1, uv_set=0, padding=2, target=0)
+    preview = await ed.call_raw(tool, {**args, "dry_run": True, "path": path})
+    ed.check(not preview.is_error and preview.images, preview.text)
+    data = preview.value
+    ed.check(data["dry_run"] and not data["assigned"] and len(data["hash"]) == 16, f"{data}")
+    ed.check_eq((data["covered"], data["padded"]), (32 * 32, 0), "the plane fills UV0")
+    stats = data["stats"]
+    ed.check(0 <= stats["min"] < stats["mean"] < stats["max"] <= 1, f"scene visibility: {stats}")
+    width, height, rgba = pngdiff.decode(preview.images[0][0])
+    ed.check_eq((width, height), (32, 32), "a small preview is full resolution")
+    ed.check(rgba[4 * (16 * width + 16)] < rgba[0], "the block darkens the center")
+    await ed.check_error(tool, args, path=path, expected_hash=isolated["hash"], contains="hash")
+    await ed.check_error(tool, args, contains="path")
+    await ed.check_error(tool, args, path="../FloorAO.png", contains="path")
+    for field, invalid in (("seed", -1), ("distance", 0), ("size", 4097), ("rays", 0), ("uv_set", 2),
+                           ("target", {"index": 0, "submesh": 1}), ("dry_run", "false"), ("assign", "false"),
+                           ("scope", "world"), ("expected_hash", "")):
+        await ed.check_error(tool, args, path=path, contains=field, **{field: invalid})
+    await ed.check_error(tool, args, path=path, output="texture", dry_run=True, contains="dry_run")
+    ed.check(not file.exists() and await occlusion_texture() == before, "previews and rejected writes leave no changes")
+
+    result = await ed.call(tool, args, path=path, expected_hash=data["hash"])
+    ed.check(result["assigned"] and result["hash"] == data["hash"], f"the approved map: {result}")
+    ed.check(pngdiff.decode(file.read_bytes())[2] == rgba, "the preview matches every exported pixel")
+    ed.check(path in str(await occlusion_texture()), "the material uses the new texture")
+    ed.check(not (await ed.call("get_entity", scene=sid, entity=floor))["vertex_colors"][0]["painted"], "still unpainted")
+    await ed.call("undo", scene=sid, expect_top_id=result["undo"]["id"])
+    ed.check_eq(await occlusion_texture(), before, "one undo restores the material")
+    ed.check(file.is_file(), "undo leaves the exported asset in place")
+    await ed.call("redo", scene=sid)
+    ed.check(path in str(await occlusion_texture()), "redo reassigns it")
+    await ed.check_error(tool, args, path=path, assign=False)
+    other = "textures/OtherAO.png"
+    await ed.check_error(tool, args, path=other)
+    exported = await ed.call(tool, args, path=other, assign=False)
+    ed.check(not exported["assigned"] and (ed.project / other).is_file(), "file-only export with an occupied map")
+    ed.check(path in str(await occlusion_texture()), "the existing assignment stays in place")

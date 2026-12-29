@@ -9,9 +9,14 @@
 # fails with a reason (HeadlessContextNone.cpp: the GPU suites link, and never get a device).
 
 set(JASPER_TEST_SUPPORT_SOURCES
+    CrashStack.cpp
     GpuEnvironment.cpp
+    HeapTrimWait.cpp
     ImageCompare.cpp
     LogCapture.cpp
+    LuaStackCheck.cpp
+    PhysicsJobsWait.cpp
+    PoolLeftovers.cpp
     TempDir.cpp
     TestPaths.cpp
     TestSystem.cpp
@@ -52,6 +57,8 @@ target_include_directories(jasperengine-test-support PUBLIC ${CMAKE_CURRENT_SOUR
 # gtest privately: the editor tests link this library by file (JasperTesting.cmake)
 target_link_libraries(jasperengine-test-support PRIVATE jasperengine gtest)
 target_compile_definitions(jasperengine-test-support PUBLIC $<$<BOOL:${JASPER_TEST_SUPPORT_GPU}>:JASPER_TEST_HAS_GPU>)
+# the engine's test seams (JASPERENGINE_TEST_RECEIPTS on its sources) exist in the unit-test trees
+target_compile_definitions(jasperengine-test-support PRIVATE $<$<BOOL:${JASPERENGINE_TESTS}>:JASPER_TEST_ENGINE_RECEIPTS>)
 
 if(JASPER_TEST_SUPPORT_GPU AND APPLE)
     target_link_libraries(jasperengine-test-support PUBLIC "-framework Metal" "-framework Foundation")

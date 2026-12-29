@@ -31,7 +31,8 @@
 #
 # JASPERENGINE_EDITOR_VERSION (or JASPERENGINE_VERSION) stamps the build with that version instead of git describe.
 # BUILD_TYPE overrides the CMake build type (default Release; Debug for web; RelWithDebInfo for
-# unit-tests; Debug for every sanitizer build). SKIP_ENGINE=1 builds only the editor for linux.
+# unit-tests; Debug for every sanitizer build). SKIP_ENGINE=1 builds only the editor for linux,
+# SKIP_EDITOR=1 only the engine sample project.
 # JASPERENGINE_DEBUG_INFO=lines (CI) gives every tree line tables only where it has debug information.
 # JOBS caps build parallelism (default: as many compiles as the memory holds, tools/ci/build_jobs.py)
 # and, with CPUS (default: DOCKER_CPUS, else JOBS), the CPUs the container may use (docker --cpus),
@@ -49,11 +50,18 @@
 # <image-tag> and passes it, .github/actions/image).
 # unit-tests: UNIT_TEST_ARGS goes to both test binaries (e.g. --gtest_filter=Vector3.*), RUN=0
 # builds only, UNIT_SUITE=core or editor builds and runs one of the two; UNIT_SHARD=K/N runs shard K
-# of N of the tests UNIT_TEST_ARGS selects (whole suites, tools/ci/unit_split.py args); UNIT_PROCESSES=N
-# runs each binary's tests in N processes one after another, each a shard of them with its own
-# <result>-<k>.xml (the TSan lane: its runtime keeps the memory of everything a process ran);
-# UNIT_BUILD_PART=K/N compiles only part K of N of the test binary's objects and stops (CI's unit
-# jobs share their parts through ccache, tools/ci/unit_split.py objects); JASPER_TEST_UPDATE_GOLDEN=1
+# of N of the tests UNIT_TEST_ARGS selects (whole suites balanced by tools/ci/unit-timings.json,
+# tools/ci/unit_split.py args); UNIT_PROCESSES=N
+# runs each binary's tests in N processes (each a shard with its own <result>-<k>.xml, for the memory
+# a sanitizer run keeps; with SANITIZE each process's is recorded, tools/ci/memory_watch.py);
+# UNIT_PARALLEL=P runs up to P shards concurrently in one container (each under its
+# own Xvfb and LP_NUM_THREADS=2, tools/ci/unit_split.py run); with either, UNIT_TIMEOUT=<s> stops a
+# process still running after that long (default 3600, 7200 with SANITIZE; 0: no limit) and fails it,
+# naming the test it was in and printing its thread stacks; UNIT_BUILD_PART=K/N compiles only part K
+# of N of the test binary's objects and stops (CI's unit jobs share their parts through ccache,
+# tools/ci/unit_split.py objects); UNIT_CTEST=<label> also runs
+# the core tree's CTest tests of that label after its gtests, into <result>-ctest.xml through the same
+# gate (crash: the crash diagnostics' child-process tests, CI's unit (core) job); JASPER_TEST_UPDATE_GOLDEN=1
 # rewrites the core goldens (glcore only) and the reflection snapshot; JASPER_REFLECT_WRITE_FIXTURE=1
 # regenerates tools/fixtures/reflection-parity/AllComponents.scene (docs/specs/S08-reflection.md);
 # JASPER_BENCH_ENTITIES sets the reflection codec benchmark's scene size (ReflectCodecBench).
@@ -62,7 +70,11 @@
 # build/web/cxx<n>, ...). linux first checks engine/ and editor/ with tools/check-cxx-subset.py,
 # tools/check-pollers.py and tools/check_event_clears.py.
 # htmlui-tests: HTMLUI_BACKEND=glcore|vulkan (default glcore), RUN=0 builds only,
-# HTMLUI_TEST_ARGS goes to the test binary (e.g. --gtest_filter=Golden*),
+# HTMLUI_TEST_ARGS goes to the test binary (e.g. --gtest_filter=Golden*), HTMLUI_SHARD=K/N runs shard K
+# of N of the tests it selects (as UNIT_SHARD), tests all of them but the performance tests, perf-K/N
+# shard K of N of those, HTMLUI_PARALLEL=P runs up to P shards concurrently
+# (with perf suites isolated sequentially afterwards, tools/ci/unit_split.py run), each stopped after
+# HTMLUI_TIMEOUT seconds (as UNIT_TIMEOUT),
 # JASPER_HTMLUI_UPDATE_GOLDEN=1 rewrites the golden images (glcore only).
 # JASPER_HTMLUI_WRITE_ACTUAL=1 keeps every compared image in the test output directory (both backends).
 # JASPER_HTMLUI_S16_OFF=1 runs the HTML UI tests with S16's batching, SDF primitives and transform-aware
@@ -81,7 +93,8 @@
 # tools/test-projects/<name>/ instead of engine/project, into build/web-<name> or
 # build/android-<name> (core-utilities: the logger and Lua Timer, S09).
 # android: ANDROID_ABIS="x86_64" (comma separated) builds only those ABIs (the emulator's is
-# x86_64); the default is every ABI an export ships.
+# x86_64); the default is every ABI an export ships. ANDROID_END_PROCESS_ON_QUIT=false builds the
+# APK with Player > Android > End Process On Quit off (default true).
 # web, web-gate: WASM_SIMD=0 builds (and gates) the scalar particle kernels instead of simd128
 # (-DJASPERENGINE_WASM_SIMD=OFF), next to the default build (build/web*-scalar).
 # web-gate: GATE=sample-project (default, build/web), sample-project-threads (build/web-threads)
@@ -102,10 +115,9 @@ ENGINE_TARGET=jasperengine-project
 # AC7 of docs/specs/S02-build-ci-tests.md: what an unfiltered run must at least execute
 CORE_MIN_TESTS=300
 EDITOR_MIN_TESTS=150
-# jasperengine-htmlui-tests skips 9 on purpose (CI runs 45037289790 OpenGL, 45017712750 Vulkan): the 8
-# VatEndToEndTest.* without tools/vat_e2e.sh's bundle and HtmlUIRenderPerf.ProfileTarget without
-# JASPER_HTMLUI_PROFILE=1; one more for headroom, so a run whose GPU tests skip ("no GPU") fails.
-HTMLUI_MAX_SKIPPED=10
+# jasperengine-htmlui-tests skips 8 on purpose: the VatEndToEndTest.* without tools/vat_e2e.sh's
+# bundle; one more for headroom, so a run whose GPU tests skip ("no GPU") fails.
+HTMLUI_MAX_SKIPPED=9
 # A Debug build (every sanitizer build) has no performance targets: the Release-only perf gates
 # (CompatCssPerf.*, CompatFocusTest.PerFrameCost) skip with this reason and are listed, not counted
 HTMLUI_ALLOWED_SKIP='performance targets are measured in Release builds'
@@ -190,6 +202,8 @@ MAIN="$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/
 BUILD_JOBS="${JOBS:-$(python3 -I "$ROOT/tools/ci/build_jobs.py" || true)}"
 JOBS_FLAG=""
 [[ -n "$BUILD_JOBS" ]] && JOBS_FLAG="-j $BUILD_JOBS"
+# say it: an exit 137 mid build reads against this number
+[[ -n "$BUILD_JOBS" && -z "${JOBS:-}" ]] && echo "build.sh: $BUILD_JOBS compiles at once (tools/ci/build_jobs.py)" >&2
 # KEEP_GOING=1: Ninja builds every target it can after a failure (all the errors of one run)
 [[ "${KEEP_GOING:-0}" == 1 ]] && JOBS_FLAG="$JOBS_FLAG -- -k 0"
 
@@ -258,6 +272,12 @@ if [[ -n "${SANITIZE:-}" ]]; then
     SANITIZE_LIST="$(IFS=';'; echo "${sanitizers[*]}")"
     SANITIZE_SUFFIX="-$(IFS='-'; echo "${sanitizers[*]}")"
 fi
+# UNIT_TIMEOUT and HTMLUI_TIMEOUT's default, a test process's limit (tools/ci/unit_split.py run --timeout):
+# over three times the longest process CI ran (run 50087631252 on Namespace 8x16, 4 at a time: a core part
+# 901 s, an HTML UI part 950 s, its perf phase 1115 s), as Windows' TEST_TIMEOUT; twice that with
+# sanitizers (the nightly's TSan processes took up to 1662 s, run 49708683653)
+PROCESS_TIMEOUT=3600
+[[ -n "$SANITIZE_LIST" ]] && PROCESS_TIMEOUT=7200
 # TSan's shadow memory needs the low-entropy layout: kernels with vm.mmap_rnd_bits=32 (Ubuntu 22.04+
 # hosts, GitHub runners) make a GCC 11 TSan binary die with "unexpected memory mapping". The test
 # binaries start without ASLR (setarch -R), and Docker's default seccomp profile refuses that
@@ -267,6 +287,12 @@ SECURITY_FLAGS=()
 if [[ ",${SANITIZE:-}," == *,thread,* ]]; then
     TEST_WRAP="setarch x86_64 -R"
     SECURITY_FLAGS=(--security-opt seccomp=unconfined)
+fi
+# When CI runs tools/ci/ccache_remote_proxy.py on host loopback (127.0.0.1), the build container
+# needs host networking to reach the local HTTP->HTTPS keep-alive proxy.
+NETWORK_FLAGS=()
+if [[ "${CCACHE_REMOTE_STORAGE:-}" == *http://127.0.0.1:* ]]; then
+    NETWORK_FLAGS=(--network=host)
 fi
 UNITY_SUFFIX=""
 [[ "${UNITY:-0}" == 1 ]] && UNITY_SUFFIX="-unity"
@@ -322,14 +348,17 @@ if [[ "${DOCKER_GPU:-0}" == 1 ]]; then
     ENV_FLAGS+=(-e DOCKER_GPU=1)
     [[ -n "${JE_GPU_DISPLAY:-}" ]] && ENV_FLAGS+=(-e "JE_GPU_DISPLAY=$JE_GPU_DISPLAY")
 fi
+# no editor in the image asks GitHub for a newer nightly (editor/util/UpdateCheck.h): a test, a CI job
+# or a release's launch check never reaches the network; JASPER_NO_UPDATE_CHECK=0 lets one through
+ENV_FLAGS+=(-e "JASPER_NO_UPDATE_CHECK=${JASPER_NO_UPDATE_CHECK:-1}")
 for name in JASPER_HTMLUI_UPDATE_GOLDEN JASPER_HTMLUI_WRITE_ACTUAL JASPER_TEST_UPDATE_GOLDEN JASPER_TITLE_UPDATE_GOLDEN JASPER_TITLE_LIBRARY_KINDS JASPER_TITLE_LIBRARY_ONLY JASPER_TEST_WRITE_ACTUAL \
             JASPER_TEST_KEEP_TEMP JASPER_REFLECT_WRITE_FIXTURE JASPER_BENCH_ENTITIES JASPER_BENCH_OFF_ENV JASPER_BENCH_OBJECTS JASPER_BENCH_FRAMES JASPER_BENCH_WARMUP JASPER_HTMLUI_PERF_SLACK JASPER_TEST_PERF_SLACK \
             HTMLUI_LIVE_NETWORK JASPER_CHROME JASPER_ZERO_COST_UPDATE JASPER_PICK_SIMD \
-            JASPER_HTMLUI_S16_OFF JASPER_HTMLUI_BATCHING JASPER_HTMLUI_SDF_PRIMITIVES JASPER_HTMLUI_VERIFY_KEPT JASPERENGINE_GPU_TIMER JASPER_HTMLUI_PROFILE \
+            JASPER_HTMLUI_S16_OFF JASPER_HTMLUI_BATCHING JASPER_HTMLUI_SDF_PRIMITIVES JASPER_HTMLUI_VERIFY_KEPT JASPERENGINE_GPU_TIMER \
             JASPER_TEST_UPDATE_FIXTURES JASPER_SLOW_BUILD JASPER_SLOW_TESTS JASPER_BUILD_TIMEOUT JASPER_MCP_PERF_SLACK \
             JASPER_UPDATE_GOLDEN JASPER_PARTICLES_UPDATE_GOLDEN JASPER_POST_FX_UPDATE_GOLDEN JASPER_REFLECTION_UPDATE_GOLDEN \
             JASPER_RENDER_UPDATE_GOLDEN JASPER_SCENE_VIEW_UPDATE_GOLDEN JASPER_SHADOW_UPDATE_GOLDEN \
-            JASPERENGINE_VERSION JASPERENGINE_EDITOR_VERSION JASPERENGINE_DEBUG_INFO \
+            JASPERENGINE_VERSION JASPERENGINE_EDITOR_VERSION JASPERENGINE_DEBUG_INFO JASPERENGINE_DRAW_RANGE_CHECK \
             JASPER_ENGINE_LIBS_DIR JASPER_ENGINE_LIBS_ANY_VERSION JASPER_ENGINE_LIBRARY JASPER_LINUX_TOOLCHAIN_DIR; do
     # (JASPER_HTMLUI_PERF_SLACK: the HTML UI performance tests' tolerance on a loaded host, compat_perf_test.cpp;
     # JASPER_TEST_PERF_SLACK: the core tests' wall-clock budgets are enforced only when it is set;
@@ -341,6 +370,7 @@ for name in JASPER_HTMLUI_UPDATE_GOLDEN JASPER_HTMLUI_WRITE_ACTUAL JASPER_TEST_U
     # JASPER_*_UPDATE_GOLDEN: the MCP tests' golden update modes, so mcp-tests can rewrite them in the image;
     # JASPERENGINE_VERSION / JASPERENGINE_EDITOR_VERSION: a release's stamp, which package_player.py names archives by;
     # JASPERENGINE_DEBUG_INFO: for the games the editor and the scripts configure in the image, below;
+    # JASPERENGINE_DRAW_RANGE_CHECK: the draw range diagnostic's configure value (engine/CMakeLists.txt);
     # JASPER_ENGINE_LIBS_DIR, JASPER_ENGINE_LIBS_ANY_VERSION, JASPER_ENGINE_LIBRARY: the engine library archives a
     # compiled game links, S102 R4, R17, AC8, a path the image sees;
     # JASPER_LINUX_TOOLCHAIN_DIR: the pinned Linux toolchain the players build with, when not the image's)
@@ -354,6 +384,9 @@ ENV_FLAGS+=(
     -e "LSAN_OPTIONS=suppressions=$SUPP/lsan.supp"
     -e "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1:suppressions=$SUPP/tsan.supp"
 )
+# A sanitizer's runtime must be the first library loaded: no llvmpipe guard before it (#1634,
+# tools/llvmpipe-guard.sh)
+[[ -n "$SANITIZE_LIST" ]] && ENV_FLAGS+=(-e "JASPER_LLVMPIPE_GUARD=")
 # ccache with precompiled headers (JASPERENGINE_PCH, docs/testing.md "Build speed"): it can only
 # cache a unit that uses one when told not to look for #defines and time macros it cannot see
 # through the header; no unit of a Linux build uses __DATE__ or __TIME__ (the web image's build
@@ -411,6 +444,7 @@ run() {
     fi
     # (the ${a[@]+...} form: an empty array under set -u fails on bash before 4.4, e.g. macOS)
     docker run --rm ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} ${CPU_FLAGS[@]+"${CPU_FLAGS[@]}"} \
+        ${NETWORK_FLAGS[@]+"${NETWORK_FLAGS[@]}"} \
         --user "$(id -u):$(id -g)" \
         -v "$ROOT:/src" -w /src \
         -v "$MAIN/.git:$MAIN/.git:ro" \
@@ -473,6 +507,13 @@ fi
 DEBUG_INFO="${JASPERENGINE_DEBUG_INFO:-full}"
 [[ "$DEBUG_INFO" =~ ^(full|lines)$ ]] || { echo "build.sh: JASPERENGINE_DEBUG_INFO is full or lines, got '$DEBUG_INFO'" >&2; exit 2; }
 OPTION_FLAGS="$OPTION_FLAGS -DJASPERENGINE_DEBUG_INFO=$DEBUG_INFO"
+# Optional linker override (engine/cmake/JasperLinker.cmake): only for non-shipped linux targets
+# (Emscripten/Android reject it, and shipped Linux GCC Release builds use -flto=auto which ld.lld cannot link).
+LINKER_FLAGS=""
+if [[ "$IMAGE_TARGET" == linux && -n "${JASPERENGINE_LINKER:-}" ]]; then
+    [[ "$JASPERENGINE_LINKER" =~ ^(AUTO|DEFAULT|LLD|MOLD|GOLD)$ ]] || { echo "build.sh: JASPERENGINE_LINKER is AUTO|DEFAULT|LLD|MOLD|GOLD, got '$JASPERENGINE_LINKER'" >&2; exit 2; }
+    LINKER_FLAGS="-DJASPERENGINE_LINKER=$JASPERENGINE_LINKER"
+fi
 VARIANT="$CXX_SUFFIX$VARIANT"
 
 case "$TARGET" in
@@ -491,11 +532,12 @@ linux)
     # (a sanitizer's reports need the symbols)
     INSTALL_STRIP="--strip"
     [[ -n "$SANITIZE_LIST" ]] && INSTALL_STRIP=""
-    run bash -euo pipefail -c "
+    [[ "${SKIP_ENGINE:-0}" == 1 && "${SKIP_EDITOR:-0}" == 1 ]] && { echo "SKIP_ENGINE and SKIP_EDITOR leave nothing to build" >&2; exit 1; }
+    if [[ "${SKIP_EDITOR:-0}" != 1 ]]; then run bash -euo pipefail -c "
         python3 tools/check-cxx-subset.py
         python3 tools/check-pollers.py
         python3 tools/check_event_clears.py
-        cmake --preset $PRESET -B $OUT/$EDITOR_DIR -DCMAKE_BUILD_TYPE=$BT $OPTION_FLAGS \
+        cmake --preset $PRESET -B $OUT/$EDITOR_DIR -DCMAKE_BUILD_TYPE=$BT $OPTION_FLAGS $LINKER_FLAGS \
             -DJASPERENGINE_WERROR=$WERROR_VALUE \
             -DCMAKE_INSTALL_PREFIX=$OUT/$EDITOR_DIR-install $CCACHE_FLAGS
         cmake --build $OUT/$EDITOR_DIR --target $EDITOR_TARGET $JOBS_FLAG
@@ -524,12 +566,13 @@ linux)
             exit 1
         fi
         fi
-        [[ '${SKIP_ENGINE:-0}' == 1 ]] && exit 0
+    "; fi
+    if [[ "${SKIP_ENGINE:-0}" != 1 ]]; then run bash -euo pipefail -c "
         cmake --preset engine-linux-release -S engine -B $OUT/$ENGINE_DIR -DCMAKE_BUILD_TYPE=$BT $OPTION_FLAGS \
             $ENGINE_WARNING_FLAGS $DEV_ENGINE_FLAGS $CCACHE_FLAGS
         cmake --build $OUT/$ENGINE_DIR --target $ENGINE_TARGET $JOBS_FLAG
         ccache --show-stats --verbose | grep -E 'Hits|Misses' || true
-    "
+    "; fi
     ;;
 web)
     BT="${BUILD_TYPE:-Debug}"
@@ -728,7 +771,15 @@ unit-tests)
     UNIT_SHARD="${UNIT_SHARD:-}"
     UNIT_PROCESSES="${UNIT_PROCESSES:-1}"
     [[ "$UNIT_PROCESSES" =~ ^[1-9][0-9]*$ ]] || { echo "UNIT_PROCESSES is a positive number" >&2; exit 1; }
+    UNIT_PARALLEL="${UNIT_PARALLEL:-1}"
+    [[ "$UNIT_PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo "UNIT_PARALLEL is a positive number" >&2; exit 1; }
+    UNIT_LP_THREADS="${UNIT_LP_THREADS:-2}"
+    [[ "$UNIT_LP_THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "UNIT_LP_THREADS is a positive number" >&2; exit 1; }
+    UNIT_TIMEOUT="${UNIT_TIMEOUT:-$PROCESS_TIMEOUT}"
+    [[ "$UNIT_TIMEOUT" =~ ^[0-9]+$ ]] || { echo "UNIT_TIMEOUT is a number of seconds (0: no limit)" >&2; exit 1; }
     UNIT_BUILD_PART="${UNIT_BUILD_PART:-}"
+    UNIT_CTEST="${UNIT_CTEST:-}"
+    [[ "$UNIT_CTEST" =~ ^[a-z0-9_-]*$ ]] || { echo "UNIT_CTEST is a CTest label (e.g. crash)" >&2; exit 1; }
     for part in "$UNIT_SHARD" "$UNIT_BUILD_PART"; do
         [[ -z "$part" || "$part" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || { echo "UNIT_SHARD and UNIT_BUILD_PART are K/N, e.g. 1/2" >&2; exit 1; }
     done
@@ -761,46 +812,60 @@ unit-tests)
         # <binary>: the test arguments, with UNIT_SHARD narrowed to that shard's suites
         test_args() {
             if [[ -n '$UNIT_SHARD' ]]; then
-                $TEST_WRAP python3 -I tools/ci/unit_split.py args --binary \"\$1\" --shard '$UNIT_SHARD' -- ${UNIT_TEST_ARGS:-}
+                $TEST_WRAP python3 -I tools/ci/unit_split.py args --binary \"\$1\" --shard '$UNIT_SHARD' \
+                    --timings tools/ci/unit-timings.json -- ${UNIT_TEST_ARGS:-}
             else
                 echo '${UNIT_TEST_ARGS:-}'
             fi
         }
         if [[ $CORE == 1 ]]; then
             cmake --preset $CORE_PRESET -S engine -B $CORE_DIR -DCMAKE_BUILD_TYPE=$BT -DGRAPHIC_BACKEND=$LINUX_BACKEND \
-                $OPTION_FLAGS -DJASPERENGINE_WARNINGS=ON -DJASPERENGINE_WERROR=$WERROR_VALUE $DEV_ENGINE_FLAGS $CCACHE_FLAGS
+                $OPTION_FLAGS $LINKER_FLAGS -DJASPERENGINE_WARNINGS=ON -DJASPERENGINE_WERROR=$WERROR_VALUE $DEV_ENGINE_FLAGS $CCACHE_FLAGS
             build_tests $CORE_DIR jasperengine-core-tests
         fi
         if [[ $EDITOR == 1 ]]; then
-            cmake --preset $EDITOR_PRESET -B $EDITOR_DIR -DCMAKE_BUILD_TYPE=$BT $OPTION_FLAGS \
+            cmake --preset $EDITOR_PRESET -B $EDITOR_DIR -DCMAKE_BUILD_TYPE=$BT $OPTION_FLAGS $LINKER_FLAGS \
                 -DJASPERENGINE_WERROR=$WERROR_VALUE $CCACHE_FLAGS
             build_tests $EDITOR_DIR jasperengine-editor-tests
         fi
         [[ '${RUN:-1}' == 0 || -n '$UNIT_BUILD_PART' ]] && exit 0
         set -f  # a --gtest_filter pattern is not a glob
         status=0
-        # <binary> <result> <min tests> [env...]: its tests, gated; with UNIT_PROCESSES=N in N processes,
-        # each shard k of them in <result>-k.xml with its share of the minimum (the listing runs under
-        # TEST_WRAP too: a TSan binary needs it to start)
+        # <binary> <result> <min tests> [env...]: its tests, gated; with UNIT_PARALLEL>1 or UNIT_PROCESSES>1
+        # runs balanced shards through unit_split.py run (each under its own Xvfb and LP_NUM_THREADS cap
+        # when parallel), writing <result>-<k>.xml and gating all XMLs together
         run_binary() {
-            local binary=\$1 result=\$2 min=\$3 base args out k rc=0
+            local binary=\$1 result=\$2 min=\$3 base out shards rc=0
             shift 3
             base=\$(test_args \$binary) || return 1
-            for ((k = 1; k <= $UNIT_PROCESSES; k++)); do
-                out=$RESULTS/\$result.xml
-                args=\$base
-                if [[ $UNIT_PROCESSES -gt 1 ]]; then
-                    out=$RESULTS/\$result-\$k.xml
-                    args=\$($TEST_WRAP python3 -I tools/ci/unit_split.py args --binary \$binary --shard \$k/$UNIT_PROCESSES -- \$base) || { rc=1; continue; }
-                fi
-                rm -f \$out
-                env \"\$@\" tools/with-xvfb.sh $TEST_WRAP \$binary --gtest_output=xml:\$out \$args || rc=1
-                $GTEST_GATE --xml \$out --min-tests \$(( (min + $UNIT_PROCESSES - 1) / $UNIT_PROCESSES )) --max-skipped 0 || rc=1
-            done
+            if [[ $UNIT_PARALLEL -gt 1 || $UNIT_PROCESSES -gt 1 ]]; then
+                shards=$UNIT_PROCESSES
+                [[ $UNIT_PARALLEL -gt \$shards ]] && shards=$UNIT_PARALLEL
+                env \"\$@\" python3 -I tools/ci/unit_split.py run \
+                    --binary \$binary --result-prefix $RESULTS/\$result \
+                    --parallel $UNIT_PARALLEL --shards \$shards \
+                    --timings tools/ci/unit-timings.json \
+                    --min-tests \$min --max-skipped 0 \
+                    --xvfb --lp-threads $UNIT_LP_THREADS --timeout $UNIT_TIMEOUT ${SANITIZE_LIST:+--memory} \
+                    --wrapper '$TEST_WRAP' -- \$base || rc=1
+                return \$rc
+            fi
+            out=$RESULTS/\$result.xml
+            rm -f \$out
+            env \"\$@\" tools/with-xvfb.sh ${SANITIZE_LIST:+python3 -I tools/ci/memory_watch.py --log $RESULTS/\$result-memory.tsv --} \
+                $TEST_WRAP \$binary --gtest_output=xml:\$out \$base || rc=1
+            $GTEST_GATE --xml \$out --min-tests \$min --max-skipped 0 || rc=1
             return \$rc
         }
         if [[ $CORE == 1 ]]; then
             run_binary $CORE_DIR/tests/core/jasperengine-core-tests $CORE_RESULT $CORE_MIN $VK_ENV || status=1
+            # the CTest tests of the label (CTest's JUnit XML, which the gate reads too)
+            if [[ -n '$UNIT_CTEST' ]]; then
+                rm -f $RESULTS/$CORE_RESULT-ctest.xml
+                ctest --test-dir $CORE_DIR -L '^$UNIT_CTEST\$' --output-on-failure \
+                    --output-junit \$PWD/$RESULTS/$CORE_RESULT-ctest.xml || status=1
+                $GTEST_GATE --xml $RESULTS/$CORE_RESULT-ctest.xml --max-skipped 0 || status=1
+            fi
         fi
         if [[ $EDITOR == 1 ]]; then
             run_binary $EDITOR_DIR/jasperengine-editor-tests $EDITOR_RESULT $EDITOR_MIN || status=1
@@ -815,17 +880,44 @@ htmlui-tests)
     RESULT="htmlui-$HTMLUI_BACKEND$VARIANT"
     VK_ENV=""
     [[ "$HTMLUI_BACKEND" == vulkan ]] && VK_ENV="VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    HTMLUI_SHARD="${HTMLUI_SHARD:-}"
+    [[ -z "$HTMLUI_SHARD" || "$HTMLUI_SHARD" =~ ^(tests|(perf-)?[1-9][0-9]*/[1-9][0-9]*)$ ]] || { echo "HTMLUI_SHARD is K/N, tests or perf-K/N, e.g. 1/2" >&2; exit 1; }
+    # (a part's own skips, the 8 VatEndToEndTest.* or none, and one for headroom)
+    case "$HTMLUI_SHARD" in tests) HTMLUI_MAX_SKIPPED=9 ;; perf-*) HTMLUI_MAX_SKIPPED=1 ;; esac
+    HTMLUI_PARALLEL="${HTMLUI_PARALLEL:-1}"
+    [[ "$HTMLUI_PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo "HTMLUI_PARALLEL is a positive number" >&2; exit 1; }
+    HTMLUI_PERF_FILTER='*Perf*.*:CompatFocusTest.PerFrameCost'
+    HTMLUI_TIMEOUT="${HTMLUI_TIMEOUT:-$PROCESS_TIMEOUT}"
+    [[ "$HTMLUI_TIMEOUT" =~ ^[0-9]+$ ]] || { echo "HTMLUI_TIMEOUT is a number of seconds (0: no limit)" >&2; exit 1; }
     run bash -euo pipefail -c "
         cmake --preset engine-linux-release -S engine -B $TESTS_DIR -DCMAKE_BUILD_TYPE=$BT \
-            -DJASPERENGINE_HTMLUI_TESTS=ON -DGRAPHIC_BACKEND=$HTMLUI_BACKEND $OPTION_FLAGS $ENGINE_WARNING_FLAGS $DEV_ENGINE_FLAGS $CCACHE_FLAGS
+            -DJASPERENGINE_HTMLUI_TESTS=ON -DGRAPHIC_BACKEND=$HTMLUI_BACKEND $OPTION_FLAGS $LINKER_FLAGS $ENGINE_WARNING_FLAGS $DEV_ENGINE_FLAGS $CCACHE_FLAGS
         cmake --build $TESTS_DIR --target jasperengine-htmlui-tests $JOBS_FLAG
         [[ '${RUN:-1}' == 0 ]] && exit 0
         set -f  # a --gtest_filter pattern is not a glob
-        rm -f $RESULTS/$RESULT.xml
+        binary=$TESTS_DIR/tests/htmlui/jasperengine-htmlui-tests
+        args='${HTMLUI_TEST_ARGS:-}'
+        if [[ -n '$HTMLUI_SHARD' ]]; then
+            args=\$($TEST_WRAP python3 -I tools/ci/unit_split.py args --binary \$binary --shard '$HTMLUI_SHARD' \
+                --perf '$HTMLUI_PERF_FILTER' \
+                --timings tools/ci/unit-timings.json -- \$args)
+        fi
         status=0
-        env $VK_ENV tools/with-xvfb.sh $TEST_WRAP \
-            $TESTS_DIR/tests/htmlui/jasperengine-htmlui-tests --gtest_output=xml:$RESULTS/$RESULT.xml ${HTMLUI_TEST_ARGS:-} || status=1
-        $GTEST_GATE --xml $RESULTS/$RESULT.xml --max-skipped $HTMLUI_MAX_SKIPPED --allow-skip-reason '$HTMLUI_ALLOWED_SKIP' || status=1
+        if [[ $HTMLUI_PARALLEL -gt 1 ]]; then
+            env $VK_ENV python3 -I tools/ci/unit_split.py run \
+                --binary \$binary --result-prefix $RESULTS/$RESULT \
+                --parallel $HTMLUI_PARALLEL \
+                --timings tools/ci/unit-timings.json \
+                --min-tests 1 --max-skipped $HTMLUI_MAX_SKIPPED \
+                --allow-skip-reason '$HTMLUI_ALLOWED_SKIP' \
+                --xvfb --lp-threads 2 \
+                --isolate-perf '$HTMLUI_PERF_FILTER' --timeout $HTMLUI_TIMEOUT \
+                --wrapper '$TEST_WRAP' -- \$args || status=1
+        else
+            rm -f $RESULTS/$RESULT.xml
+            env $VK_ENV tools/with-xvfb.sh $TEST_WRAP \$binary --gtest_output=xml:$RESULTS/$RESULT.xml \$args || status=1
+            $GTEST_GATE --xml $RESULTS/$RESULT.xml --max-skipped $HTMLUI_MAX_SKIPPED --allow-skip-reason '$HTMLUI_ALLOWED_SKIP' || status=1
+        fi
         exit \$status
     "
     ;;
@@ -833,7 +925,7 @@ htmlui-editor-tests)
     BT="${BUILD_TYPE:-Release}"
     run bash -euo pipefail -c "
         cmake --preset linux-release -B $OUT/editor -DCMAKE_BUILD_TYPE=$BT -DJASPERENGINE_HTMLUI_EDITOR_TESTS=ON \
-            $OPTION_FLAGS -DJASPERENGINE_WERROR=$WERROR_VALUE -DCMAKE_INSTALL_PREFIX=$OUT/editor-install $CCACHE_FLAGS
+            $OPTION_FLAGS $LINKER_FLAGS -DJASPERENGINE_WERROR=$WERROR_VALUE -DCMAKE_INSTALL_PREFIX=$OUT/editor-install $CCACHE_FLAGS
         cmake --build $OUT/editor --target jasperengine-editor jasperengine-htmlui-editor-tests $JOBS_FLAG
         [[ '${RUN:-1}' == 0 ]] && exit 0
         set -f  # a --gtest_filter pattern is not a glob
@@ -916,6 +1008,12 @@ android)
             || { echo "ANDROID_ABIS must list arm64-v8a, armeabi-v7a, x86_64 (got $ANDROID_ABIS)" >&2; exit 1; }
         # app/build.gradle builds only these
         PROJECT_ENV="$PROJECT_ENV JASPERENGINE_ANDROID_ABIS=$ANDROID_ABIS"
+    fi
+    if [[ -n "${ANDROID_END_PROCESS_ON_QUIT:-}" ]]; then
+        [[ "$ANDROID_END_PROCESS_ON_QUIT" == true || "$ANDROID_END_PROCESS_ON_QUIT" == false ]] \
+            || { echo "ANDROID_END_PROCESS_ON_QUIT must be true or false (got $ANDROID_END_PROCESS_ON_QUIT)" >&2; exit 1; }
+        # the manifest's jasperengine.endProcessOnQuit (Player > Android > End Process On Quit)
+        PROJECT_ENV="$PROJECT_ENV JASPERENGINE_ANDROID_END_PROCESS_ON_QUIT=$ANDROID_END_PROCESS_ON_QUIT"
     fi
     mkdir -p "$ROOT/$APK_DIR"
     # Gradle's output also goes to gradle.log: a deprecation in our Gradle files fails the build

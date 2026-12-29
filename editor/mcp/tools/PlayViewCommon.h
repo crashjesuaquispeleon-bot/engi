@@ -83,6 +83,9 @@ namespace jasperengine::editor::mcp::w3 {
         std::string savePath;            // also write the PNG here (project-relative or absolute)
         bool focus = true;               // bring the view's tab to the front when it must render
         int timeoutMs = 20000;
+        // false: the screenshot's default, which waits on past it for a few frames on a slow
+        // renderer (CaptureDeadline); a given one is a wall-clock cap
+        bool timeoutExplicit = true;
         bool deviceOverlay = true;       // game view with a simulated device: its screen drawn over the image
         // game or scene: the frame checks (S99 R6) in info.findings, their first fix in info.next
         bool findings = false;
@@ -134,6 +137,10 @@ namespace jasperengine::editor::mcp::w3 {
 
     // {state, scene, ...} of the play session (or "stopped")
     Json playStateJson(McpContext& ctx);
+    // The first Game view screenshot after a send_input while playing: what ran since the input
+    // ended when the game ran on (no auto_pause), with how to hold the game the first time in a
+    // session; "" otherwise and on every later call until the next send_input
+    std::string takeInputDriftNext(McpContext& ctx);
     // The scene the Game view shows: the playing scene, else the selected one (behind a prefab stage)
     SceneProject* gameViewScene(Project* project);
     // The scene play start runs by default: the start scene if open, else gameViewScene

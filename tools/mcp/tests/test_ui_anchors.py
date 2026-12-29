@@ -14,7 +14,7 @@ the stopped game view and finds every color's box in the image. Runs on an
 owned empty project (canvas 1280 x 720).
 """
 
-from harness import Editor, ToolError
+from harness import REPO, Editor, ToolError
 from htmlui_pixels import decode_png
 
 EDITOR = {"create": True, "name": "Coordinate Contracts"}
@@ -90,6 +90,9 @@ async def new_scene(ed: Editor, kind: str, name: str):
         made = await ed.call("create_scene", name=name, type=kind)
         scene = made["scene"]
         SCENES[name] = scene["id"]
+        # a 2D scene draws through a camera of its own (no-camera spec): its y-up view is what these test
+        if kind == "2d":
+            await ed.call("create_entity", scene=scene["id"], type="camera", name="Main Camera", select=False)
     return SCENES[name]
 
 
@@ -155,6 +158,98 @@ async def test_2d_scene_placement_matches_ui_scene(ed: Editor):
     sid = await new_scene(ed, "2d", "Anchors2D")
     await build_board(ed, sid)
     await check_board(ed, sid, "2d")
+
+
+# -- World Marker ------------------------------------------------------------------------------
+
+
+async def test_world_marker_follows_and_clamps(ed: Editor):
+    """indicators-camera-avoidance-stick-response R8, R11 (AC7): create_ui type world_marker over a
+    GameObject of a 2D scene; in Play get_runtime_entity's worldmarker.runtime has it on screen at the
+    target's canvas point, and on the right edge less its padding with the arrow at 90 degrees once the
+    target moves far to the right (set_runtime_property)."""
+    sid = await new_scene(ed, "2d", "Marker2D")
+    await ed.call("create_entity", scene=sid, type="empty", name="Beacon", position=[640, 360, 0], select=False)
+    made = await ed.call("create_ui", scene=sid, root={"type": "world_marker", "name": "Marker", "color": [1, 0.8, 0, 1],
+                                                       "marker": {"target": "Beacon", "offscreen": "clamp_to_edge", "padding": 40}})
+    ed.check("arrow" in made["root"], f"the marker's Arrow child: {made}")
+    plate = await ed.call("create_ui", scene=sid, root={"type": "world_marker", "name": "Plate",
+                                                        "marker": {"target": "Beacon", "offscreen": "hide", "arrow": False}})
+    ed.check("arrow" not in plate["root"], f"arrow: false makes no Arrow: {plate}")
+    bad = await ed.call_raw("create_ui", {"scene": sid, "root": {"type": "world_marker", "name": "Bad", "marker": {"offscreen": "edge"}}})
+    ed.check(bad.is_error and "clamp_to_edge" in bad.text, f"a bad mode names the choices: {bad.text}")
+    bad = await ed.call_raw("create_ui", {"scene": sid, "root": {"type": "image", "name": "Bad", "marker": {"padding": 4}}})
+    ed.check(bad.is_error and "world_marker" in bad.text, f"marker is a world_marker's: {bad.text}")
+    await ed.call("save_scene", scene=sid, path="scenes/Marker2D")
+    await ed.call("play", action="start", scene=sid, fixed_fps=60, auto_pause=True)
+    try:
+        await ed.call("wait", frames=2)
+        runtime = (await ed.call("get_runtime_entity", entity="Marker", components=["worldmarker"]))["components"]["worldmarker"]["runtime"]
+        ed.check(runtime["on_screen"] and not runtime["clamped"] and abs(runtime["screen_position"][0] - 640) < 2
+                 and abs(runtime["screen_position"][1] - 360) < 2, f"over the Beacon: {runtime}")
+        await ed.call("set_runtime_property", entity="Beacon", component="transform", property="position", value=[100000, 360, 0])
+        await ed.call("wait", frames=2)
+        runtime = (await ed.call("get_runtime_entity", entity="Marker", components=["worldmarker"]))["components"]["worldmarker"]["runtime"]
+        ed.check(not runtime["on_screen"] and runtime["clamped"] and abs(runtime["screen_position"][0] - (1280 - 40)) < 2
+                 and abs(runtime["arrow_angle"] - 90) < 1, f"on the right edge, the arrow pointing right: {runtime}")
+        # the Arrow (a child above the marker's centre, turning about it) sits on the target's side
+        arrow = made["root"]["arrow"]["id"]
+        marker = await ed.call("get_runtime_entity", entity="Marker", components=["transform"])
+        tip = await ed.call("get_runtime_entity", entity=arrow, components=["transform"])
+        ed.check(tip["components"]["transform"]["worldPosition"][0] > marker["components"]["transform"]["worldPosition"][0],
+                 f"the Arrow is right of the marker: {tip['components']['transform']} vs {marker['components']['transform']}")
+        # above the view (the 2D camera's y is up): the Arrow above the marker on the screen
+        await ed.call("set_runtime_property", entity="Beacon", component="transform", property="position", value=[640, 100000, 0])
+        await ed.call("wait", frames=2)
+        runtime = (await ed.call("get_runtime_entity", entity="Marker", components=["worldmarker"]))["components"]["worldmarker"]["runtime"]
+        ed.check(abs(runtime["arrow_angle"]) < 1 or abs(runtime["arrow_angle"] - 360) < 1, f"up: {runtime}")
+        marker = await ed.call("get_runtime_entity", entity="Marker", components=["transform"])
+        tip = await ed.call("get_runtime_entity", entity=arrow, components=["transform"])
+        ed.check(tip["components"]["transform"]["worldPosition"][1] > marker["components"]["transform"]["worldPosition"][1] + 10,
+                 f"the Arrow is above the marker (y up): {tip['components']['transform']} vs {marker['components']['transform']}")
+        await ed.call("set_runtime_property", entity="Beacon", component="transform", property="position", value=[100000, 360, 0])
+        await ed.call("wait", frames=2)
+        # evidence: the Game view with the marker on the right edge
+        shots = REPO / "build" / "test-results" / "screenshots"
+        shots.mkdir(parents=True, exist_ok=True)
+        (shots / "world-marker-clamped.png").write_bytes(await ed.screenshot("game", max_width=1280))
+        await ed.call("select_entities", scene=sid, entities=["Marker"])
+        await ed.call("focus_window", window="inspector")
+        await ed.call("wait", frames=3)
+        (shots / "world-marker-inspector.png").write_bytes(await ed.screenshot("editor", max_width=1600))
+    finally:
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)
+
+
+async def test_hud_objective_marker(ed: Editor):
+    """indicators-camera-avoidance-stick-response R6, R7 (AC5): the hud template's objective marker over a
+    GameObject far to the right of the view waits on the right edge with data-offscreen; inspect_ui reports
+    the anchor's state; clearObjective lets it go."""
+    sid = await new_scene(ed, "2d", "HudMarker2D")
+    await ed.call("create_ui_document", scene=sid, name="Hud", html="assets/ui/hud/hud.html", template="hud", script=True,
+                  overwrite=True)
+    await ed.call("save_scene", scene=sid, path="scenes/HudMarker2D")
+    await ed.call("play", action="start", scene=sid, fixed_fps=60, auto_pause=True)
+    try:
+        await ed.call("wait", frames=5)
+        target = (await ed.call("eval_lua", code="local hud = script('Hud'); local go = GameObject(hud.scene); go.entityOwned = false; "
+                                                  "go.position = Vector3(100000, 360, 0); hud:setObjective(go); return go.entity"))["values"][0]
+        await ed.call("wait", frames=3)
+        tree = await ed.call("inspect_ui", entity="Hud", selector="#objective-marker", depth=0)
+        anchors = tree.get("anchors", [])
+        ed.check(len(anchors) == 1 and anchors[0]["ref"] == "#objective-marker" and anchors[0]["offscreen"] == "clamp"
+                 and anchors[0]["clamped"] and not anchors[0]["onscreen"] and abs(anchors[0]["angle"] - 90) < 1
+                 and anchors[0]["target"]["entity"] == target, f"inspect_ui reports the objective marker on the right edge: {anchors}")
+        has = (await ed.call("eval_lua", code="return UIDocument(scene, entity('Hud')):getElementById('objective-marker'):hasAttribute('data-offscreen')"))["values"]
+        ed.check(has == [True], "#objective-marker gets data-offscreen")
+        shots = REPO / "build" / "test-results" / "screenshots"
+        shots.mkdir(parents=True, exist_ok=True)
+        (shots / "hud-objective-marker.png").write_bytes(await ed.screenshot("game", max_width=1280))
+        await ed.call("eval_lua", code="script('Hud'):clearObjective()")
+        await ed.call("wait", frames=1)
+        ed.check("anchors" not in await ed.call("inspect_ui", entity="Hud", selector="#objective-marker", depth=0), "clearObjective lets it go")
+    finally:
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False)
 
 
 # -- read-back ---------------------------------------------------------------------------------
@@ -225,6 +320,52 @@ async def test_anchor_fields_over_a_preset(ed: Editor):
     await ed.call("undo", scene=sid)
     got = (await ed.call("get_entity", scene=sid, entity="Fill", components=["recttransform"]))["components"]["recttransform"]
     ed.check_eq(got["anchorPreset"], "top_left", "one undo gives the preset back")
+
+
+async def _measure(ed: Editor, sid, color) -> list:
+    """The canvas rect [x, y, w, h] of the one element drawn in `color`, from a game-view screenshot."""
+    shot = await ed.call_raw("screenshot", {"view": "game", "scene": sid, "max_width": 1280})
+    ed.check(not shot.is_error and shot.images, f"no screenshot: {shot.text[:300]}")
+    info = shot.value
+    rect, canvas = info["canvas_rect_in_image"], info["canvas"]
+    sx, sy = rect["width"] / canvas["width"], rect["height"] / canvas["height"]
+    b = color_boxes(shot.images[0][0]).get(color_key(color))
+    ed.check(b is not None, f"the {color} element is drawn")
+    return [round((b[0] - rect["x"]) / sx), round((b[1] - rect["y"]) / sy),
+            round((b[2] - b[0] + 1) / sx), round((b[3] - b[1] + 1) / sy)]
+
+
+async def test_anchor_offsets_without_using_anchors(ed: Editor):
+    """#983: an element made without anchors (usingAnchors false recomputes the offsets from its
+    position every frame) keeps anchor points and offsets written by create_ui's properties or by
+    set_properties: usingAnchors goes on with them. usingAnchors false with them, or a layout with
+    them in one node, is refused naming the fix."""
+    sid = await new_scene(ed, "ui", "AnchorOffsets")
+    stretch = {"anchorPointLeft": 0, "anchorPointTop": 0, "anchorPointRight": 1, "anchorPointBottom": 1,
+               "anchorOffsetLeft": 10, "anchorOffsetTop": 20, "anchorOffsetRight": -30, "anchorOffsetBottom": -40}
+    await ed.call("create_ui", scene=sid, root={"type": "image", "name": "Made", "color": [0, 1, 0, 1],
+                                                "properties": {"recttransform": stretch}})
+    got = (await ed.call("get_entity", scene=sid, entity="Made", components=["recttransform"]))["components"]["recttransform"]
+    ed.check_eq([got["anchorOffsetLeft"], got["anchorOffsetTop"], got["anchorOffsetRight"], got["anchorOffsetBottom"]],
+                [10, 20, -30, -40], f"create_ui's offsets hold: {got}")
+    ed.check_eq(got["usingAnchors"], True, "usingAnchors went on with them")
+    ed.check(close(await _measure(ed, sid, [0, 1, 0]), [10, 20, 1240, 660]), "stretched with its offsets on screen")
+    await ed.call("delete_entities", scene=sid, entities=["Made"])
+
+    # an absolute element (no anchors) given offsets by set_properties
+    await ed.call("create_ui", scene=sid, root=image_node("Abs", [0, 0, 1], {"position": [100, 100], "size": [80, 50]}))
+    await ed.call("set_properties", scene=sid, entity="Abs", values={"recttransform": stretch})
+    got = (await ed.call("get_entity", scene=sid, entity="Abs", components=["recttransform"]))["components"]["recttransform"]
+    ed.check_eq([got["anchorOffsetLeft"], got["anchorOffsetBottom"], got["usingAnchors"]], [10, -40, True], f"set_properties' offsets hold: {got}")
+    ed.check(close(await _measure(ed, sid, [0, 0, 1]), [10, 20, 1240, 660]), "stretched on screen")
+
+    err = await ed.check_error("set_properties", scene=sid, entity="Abs",
+                               values={"recttransform": {"usingAnchors": False, "anchorOffsetLeft": 5}}, contains="usingAnchors")
+    ed.check_in("drop usingAnchors false", err, "the error names the fix")
+    err = await ed.check_error("create_ui", scene=sid, root={
+        "type": "image", "name": "Both", "layout": {"anchor": "center", "size": [10, 10]},
+        "properties": {"recttransform": {"anchorOffsetLeft": 5}}}, contains="layout")
+    ed.check_in("margins", err, "the error names the layout that holds offsets")
 
 
 async def _exists(ed: Editor, sid, entity) -> bool:

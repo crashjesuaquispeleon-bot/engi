@@ -6,6 +6,9 @@
 // report's content, written by the crash handler (CrashHandler.cpp writeUserReport).
 
 #include "UserReport.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
 #include "Journal.h"
 #include "detail/CrashState.h"
 
@@ -45,6 +48,7 @@ namespace je_user_report {
         int maxWidth = diag::userreport::kDefaultMaxWidth;
         size_t maxBytes = diag::userreport::kDefaultMaxBytes;
         int framesTried = 0;
+        double firstTrySeconds = 0.0;   // when the first of them was drawn
         bool idleAtFrameStart = true;
         // a new capture, a cancel or a reset makes an encode still running stale
         uint64_t generation = 0;
@@ -65,12 +69,24 @@ namespace je_user_report {
     // a reset (Play stop) drops async report callbacks still in flight
     std::atomic<uint64_t> createEpoch{0};
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
     bool (*creationIdleProbe)() = nullptr;
+    double (*captureClock)() = nullptr;
+#endif
+
+    double secondsNow() {
+#ifdef JASPERENGINE_TEST_RECEIPTS
+        if (captureClock) return captureClock();
+#endif
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     // what a screenshot waits for (spec S32): no shader or pipeline being made, no texture loading
     bool creationIdle() {
+#ifdef JASPERENGINE_TEST_RECEIPTS
         if (creationIdleProbe) return creationIdleProbe();
-        return ShaderPool::isCreationIdle() && TextureDataPool::getLoadingCount() == 0;
+#endif
+        return Engine::isSettledForCapture();
     }
 
     void appendBytes(void* context, void* data, int size) {
@@ -240,7 +256,10 @@ namespace jasperengine::diag::userreport {
         if (s.phase != je_user_report::Phase::Capturing) return;
         // a stand-in or a skipped draw would be in the image: the next frame is read instead
         if (!s.idleAtFrameStart || !je_user_report::creationIdle()) {
-            if (++s.framesTried >= kMaxCaptureFrames) je_user_report::finish(s, {}, "screenshot_unavailable: shaders still building");
+            const double now = je_user_report::secondsNow();
+            if (s.framesTried++ == 0) s.firstTrySeconds = now;
+            if (s.framesTried >= kMaxCaptureFrames && now - s.firstTrySeconds >= kMaxCaptureSeconds)
+                je_user_report::finish(s, {}, "screenshot_unavailable: shaders still building");
             return;
         }
         std::vector<uint8_t> rgba;
@@ -266,13 +285,20 @@ namespace jasperengine::diag::userreport {
         const uint64_t generation = s.generation;
         const int maxWidth = s.maxWidth;
         const size_t maxBytes = s.maxBytes;
-        jobs::enqueueDetached([pixels = std::move(rgba), width, height, maxWidth, maxBytes, generation]() mutable {
+        jobs::enqueueDetached([pixels = std::move(rgba), width, height, maxWidth, maxBytes, generation
+#ifdef JASPERENGINE_TEST_RECEIPTS
+                               , posted = test::ReportEncode::submitted()
+#endif
+        ]() mutable {
             Encoded encoded = encode(std::move(pixels), width, height, maxWidth, maxBytes);
             jobs::postToMain([encoded = std::move(encoded), generation]() mutable {
                 je_user_report::UserReportState& current = je_user_report::userReportState();
                 if (current.generation != generation || current.phase != je_user_report::Phase::Encoding) return;
                 je_user_report::applyEncoded(current, std::move(encoded));
             });
+#ifdef JASPERENGINE_TEST_RECEIPTS
+            posted.set_value();
+#endif
         }, jobs::Lane::Normal, "user-report-encode");
     }
 
@@ -332,7 +358,7 @@ namespace jasperengine::diag::userreport {
                 if (je_user_report::createEpoch.load(std::memory_order_relaxed) != epoch || !done) return;
                 done(report, writeError);
             });
-        });
+        }, {jobs::Lane::Normal, jobs::GateClass::Default, "user-report-write"});
     }
 
     std::string deviceJson() {
@@ -408,8 +434,14 @@ namespace jasperengine::diag::userreport {
         return out;
     }
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
     void setCreationIdleProbeForTesting(bool (*probe)()) {
         je_user_report::creationIdleProbe = probe;
     }
+
+    void setCaptureClockForTesting(double (*seconds)()) {
+        je_user_report::captureClock = seconds;
+    }
+#endif
 
 }

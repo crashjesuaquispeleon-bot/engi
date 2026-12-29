@@ -15,17 +15,38 @@ CI = True
 KINDS = ("pipelines", "buffers", "images", "shaders")
 
 
-async def alive(ed: Editor) -> dict:
-    """The device's alive objects once loads and frees have settled (two equal reads in a row)."""
+async def only_scene(ed: Editor, name: str) -> int:
+    """Device counts include other open scenes. An undrawn scene can release its shadow atlas
+    in the middle of the comparison (RenderSystem::tickUndrawn)."""
+    # Draw the mesh with its own buffers. Unused shared batch buffers also retire mid-test.
+    await ed.call("set_project_settings", values={"graphics.dynamic_batching": False})
+    sid = (await ed.call("create_scene", name=name, type="3D", path=f"scenes/{name}"))["scene"]["id"]
+    for scene in (await ed.call("list_scenes"))["scenes"]:
+        if scene["opened"] and scene["id"] != sid:
+            await ed.call("close_scene", scene=scene["id"], unsaved="discard")
+    return sid
+
+
+async def alive(ed: Editor, sid: int) -> dict:
+    """The device's alive objects once the state is built: the Scene view drawn with its loads and
+    shaders done (what a screenshot waits for), no shader or pipeline still being created, and two
+    equal reads. A fixed number of frames is not enough: in a fresh editor the state's pipelines are
+    still being built several frames after an undo, and a loaded runner can stall them longer."""
+    shot = await ed.call("screenshot", view="scene", scene=sid, max_width=64)
+    ed.check(not shot.get("assets_loading"), f"the Scene view drew the whole state: {shot}")
     last = None
     for _ in range(30):
-        await ed.call("wait", frames=5, timeout_seconds=300)
-        counts = (await ed.call("get_render_stats"))["alive"]
-        now = {kind: counts[kind] for kind in KINDS}
+        await ed.call("wait", frames=5)
+        stats = await ed.call("get_render_stats")
+        creation = stats["shader_creation"]
+        now = {kind: stats["alive"][kind] for kind in KINDS}
+        if creation["pending_shaders"] or creation["pending_pipelines"] or creation["pending_warm_draws"]:
+            last = None
+            continue
         if now == last:
             return now
         last = now
-    return last
+    ed.fail(f"the renderer never produced two equal idle reads: {last}, pending: {creation}")
 
 
 def one_mesh_gltf(path, vertices: int) -> None:
@@ -61,13 +82,13 @@ async def settled(ed: Editor, sid: int) -> tuple[dict, dict]:
     have had yet), a depth program variant, or a model file's thumbnail (get_vram_report names them).
     A leak grows on every round after that."""
     await ed.call("undo", scene=sid)
-    await alive(ed)
+    await alive(ed, sid)
     await ed.call("redo", scene=sid)
-    await alive(ed)
+    await alive(ed, sid)
     await ed.call("undo", scene=sid)
-    before = await alive(ed)
+    before = await alive(ed, sid)
     await ed.call("redo", scene=sid)
-    return before, await alive(ed)
+    return before, await alive(ed, sid)
 
 
 async def cycle(ed: Editor, sid: int, before: dict, after: dict, what: str) -> None:
@@ -75,9 +96,9 @@ async def cycle(ed: Editor, sid: int, before: dict, after: dict, what: str) -> N
     seen = []
     for _ in range(3):
         await ed.call("undo", scene=sid)
-        undone = await alive(ed)
+        undone = await alive(ed, sid)
         await ed.call("redo", scene=sid)
-        seen.append((undone, await alive(ed)))
+        seen.append((undone, await alive(ed, sid)))
     rounds = f"before {before}, after {after}, (undo, redo) rounds {seen}"
     for round_, (undone, redone) in enumerate(seen, 1):
         ed.check_eq(undone, before, f"{what}: alive after undo {round_} (as before the change; {rounds})")
@@ -85,7 +106,7 @@ async def cycle(ed: Editor, sid: int, before: dict, after: dict, what: str) -> N
 
 
 async def test_mesh_change_undo_frees_the_replaced_mesh(ed: Editor):
-    sid = (await ed.call("create_scene", name="MeshUndo", type="3D", path="scenes/MeshUndo"))["scene"]["id"]
+    sid = await only_scene(ed, "MeshUndo")
     shape = (await ed.call("create_entity", scene=sid, type="cube", name="Shape"))["entity_id"]
     await ed.call("set_mesh_geometry", scene=sid, entity=shape, shape="sphere", radius=1)
     before, after = await settled(ed, sid)
@@ -98,7 +119,7 @@ async def test_model_load_undo_frees_the_replaced_model_mesh(ed: Editor):
     one_mesh_gltf(models / "Fan5.gltf", 5)
     one_mesh_gltf(models / "Fan9.gltf", 9)
     await ed.call("sync_files", paths=["assets/models/Fan5.gltf", "assets/models/Fan9.gltf"])
-    sid = (await ed.call("create_scene", name="ModelUndo", type="3D", path="scenes/ModelUndo"))["scene"]["id"]
+    sid = await only_scene(ed, "ModelUndo")
     loaded = await ed.call("set_model", scene=sid, path="assets/models/Fan5.gltf", create={"name": "Fan"})
     model = loaded["model"]
     entity = model.get("id", model.get("entity_id")) if isinstance(model, dict) else model

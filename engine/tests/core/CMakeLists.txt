@@ -60,16 +60,18 @@ endif()
 add_test(NAME native-crash-reports COMMAND ${Python3_EXECUTABLE} -I
     ${CMAKE_CURRENT_SOURCE_DIR}/../crash/test_crash.py $<TARGET_FILE:jasperengine-crash-test>
     --symbolicate ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/crash/symbolicate.py ${JASPER_CRASH_TEST_FLAGS})
-set_tests_properties(native-crash-reports PROPERTIES TIMEOUT 180)
+# the label `crash`: the ctests CI runs in the unit (core) job (UNIT_CTEST=crash, docs/testing.md)
+set_tests_properties(native-crash-reports PROPERTIES TIMEOUT 180 LABELS crash)
 # journal.txt beside crash.txt, from the fatal handler (docs/specs/shipped-game-diagnostics.md AC5)
 add_test(NAME native-crash-journal COMMAND ${Python3_EXECUTABLE} -I
     ${CMAKE_CURRENT_SOURCE_DIR}/../crash/test_crash.py $<TARGET_FILE:jasperengine-crash-test>
     --symbolicate ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/crash/symbolicate.py --journal)
-set_tests_properties(native-crash-journal PROPERTIES TIMEOUT 60)
+set_tests_properties(native-crash-journal PROPERTIES TIMEOUT 60 LABELS crash)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT JASPERENGINE_UNITY_BUILD)
     add_test(NAME posix-crash-signal-safety COMMAND ${Python3_EXECUTABLE} -I
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/crash/check_posix_symbols.py
         ${CMAKE_BINARY_DIR}/CMakeFiles/jasperengine.dir/core/diag/CrashHandlerPosix.cpp.o)
+    set_tests_properties(posix-crash-signal-safety PROPERTIES LABELS crash)
 endif()
 
 # The terrain goldens hash what TerrainGoldenSequences.h computes in the test's own unit: no
@@ -119,6 +121,11 @@ jasperengine_skip_unity_build(
         ${CMAKE_CURRENT_SOURCE_DIR}/vertexcolor/VertexColorSplitTest.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/vertexcolor/VertexColorTypesTest.cpp)
 
+# scene-rendering-controls' material channel Draw Modes: compiled alone for the same reason as V1's
+jasperengine_skip_unity_build(
+    REASON "the material channel Draw Modes' GPU suite: compiled alone so the batches of the core tests after it do not move"
+    SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/render/MaterialChannelViewGpuTest.cpp)
+
 # The noise suites compile kernels' arithmetic in their own units and compare it with the library's, so
 # they take the same flag. The golden cases are shared with tools/noise/golden, and the presets are
 # embedded as the tool embeds them (T2 R41).
@@ -164,7 +171,8 @@ jasperengine_add_test_target(jasperengine-core-tests
         ${CMAKE_CURRENT_SOURCE_DIR}/animation/AnimTestEnvironment.cpp
         # the vertex animation tests' asset root, and their asset and GLB fixtures
         ${CMAKE_CURRENT_SOURCE_DIR}/vat/VatTestEnvironment.cpp
-    # (platform/android: the soft keyboard's text conversions, plain C++, AndroidTextInputTest)
+    # (platform/android: the soft keyboard's text conversions, plain C++, AndroidTextInputTest,
+    # and the lifecycle waits, AndroidLifecycleWaitsTest)
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/support ${CMAKE_CURRENT_SOURCE_DIR}/noise ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../platform/android
         # WebKeyMap.h, the web platform's key map (plain C++)
@@ -191,7 +199,7 @@ if(Python3_Interpreter_FOUND AND NOT WIN32)
     add_test(NAME crash.symbolicate
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/crash/test_symbolicate.py
                      $<TARGET_FILE:jasperengine-crash-test>)
-    set_tests_properties(crash.symbolicate PROPERTIES LABELS unit)
+    set_tests_properties(crash.symbolicate PROPERTIES LABELS "unit;crash")
 endif()
 
 # HexTilingTest compiles the hex lattice block of the shader library as C++: the lines between

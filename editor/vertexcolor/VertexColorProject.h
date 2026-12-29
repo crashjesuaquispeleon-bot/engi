@@ -7,8 +7,12 @@
 // scene's save, the frame's check for stale targets, the model cook's painted set, and the export.
 // Main thread unless said.
 
+#include "asset/EditedAssetFiles.h"
+
 #include <filesystem>
+#include <functional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,6 +25,13 @@ namespace jasperengine::editor {
     // with the editor-only snapshot of each target's mesh as it is now. False (reported) when one
     // could not be written: its values stay in memory and the next save tries again.
     bool saveSceneVertexColors(Project& project, SceneProject& sceneProject);
+    // The files (absolute) that save would write
+    void eachEditedVertexColorFile(Project& project, SceneProject& sceneProject,
+                                   const std::function<void(const std::filesystem::path&, const EditedAssetFiles::AsRead&)>& visit);
+    // The paint of the file counts as made on these bytes of it (Keep Mine)
+    void noteVertexColorFile(Project& project, const std::string& assetPath, std::span<const uint8_t> bytes);
+    // Every component showing the file reads it again; its unsaved paint and its undo steps go
+    void reloadVertexColorFile(Project& project, const std::string& assetPath);
     // the file's values differ from the disk's (tests, the Inspector)
     bool vertexColorFileDirty(Project& project, const std::string& assetPath);
     // a project closing: queued writes are written, the live values forgotten
@@ -44,7 +55,7 @@ namespace jasperengine::editor {
 
     // R92: with every scene of the build loaded, a target whose topology fingerprint differs from its
     // mesh's stops the export: one problem per target, naming the GameObject and the fix. A Data file
-    // that cannot be read is one too, unless unreadable is given (Export Anyway): then it is listed
+    // that cannot be read is one too, unless unreadable is given (Allow Missing Assets): then it is listed
     // there, a missing asset like a missing texture, and the game draws the mesh's own colors
     std::vector<std::string> vertexColorExportProblems(Project& project, std::vector<std::string>* unreadable = nullptr);
     bool isVertexColorsFile(const std::filesystem::path& path);

@@ -10,6 +10,7 @@
 #include "PlatformConfig.h"
 #include "TempDir.h"
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -68,7 +69,7 @@ TEST(LaunchOptions, EveryFlag) {
                                       "--fixed-fps=60", "--screenshot", shot, "--screenshot-frame", "100",
                                       "--resolution", "1280x720", "--scene", "Main", "--silent-audio",
                                       "--content", dir.str(), "--log-level", "debug", "--verify-content",
-                                      "--fail-on-error", "--profile", "--profile-frames", "10"});
+                                      "--fail-on-error", "--profile", "--profile-frames", "10", "--allow-unsigned-bundles"});
     EXPECT_TRUE(options.headless);
     EXPECT_TRUE(options.afterReady);
     EXPECT_DOUBLE_EQ(options.readyTimeout, 30.5);
@@ -84,6 +85,7 @@ TEST(LaunchOptions, EveryFlag) {
     EXPECT_EQ(options.logLevel, "debug");
     EXPECT_TRUE(options.verifyContent);
     EXPECT_TRUE(options.failOnError);
+    EXPECT_TRUE(options.allowUnsignedBundles);
 }
 
 TEST(LaunchOptions, DoubleDashGoesToTheScripts) {
@@ -266,6 +268,24 @@ TEST(LaunchOptions, PerfSummary) {
     RunControl::reset();
 }
 
+// --screenshot-at with --screenshot-dir (#989): comma-separated and repeatable, kept in time order;
+// each needs the other, and the refusals name the fix
+TEST(LaunchOptions, TimedScreenshots) {
+    test::TempDir dir;
+    const std::string folder = dir.path().string();
+    const LaunchOptions options = ok({"--screenshot-at", "4.5,0.5", "--screenshot-at=2", "--screenshot-dir", folder});
+    EXPECT_EQ(options.screenshotsAt, (std::vector<double>{0.5, 2.0, 4.5}));
+    EXPECT_EQ(options.screenshotDir.string(), folder);
+    EXPECT_NE(refused({"--screenshot-at", "2"}).find("needs --screenshot-dir"), std::string::npos);
+    EXPECT_NE(refused({"--screenshot-dir", folder}).find("needs --screenshot-at"), std::string::npos);
+    EXPECT_NE(refused({"--screenshot-at", "2,x", "--screenshot-dir", folder}).find("--screenshot-at 2,4.5"), std::string::npos);
+    EXPECT_NE(refused({"--screenshot-at", "-1", "--screenshot-dir", folder}).find("from 0"), std::string::npos);
+    EXPECT_NE(refused({"--screenshot-at", "2,", "--screenshot-dir", folder}).find("comma-separated"), std::string::npos);
+    EXPECT_NE(refused({"--screenshot-at", "1", "--screenshot-dir", (dir.path() / "missing").string()}).find("does not exist"),
+              std::string::npos);
+    EXPECT_NE(refused({"--help"}).find("--screenshot-at S"), std::string::npos);
+}
+
 // R30: the web page fetches an --input-script given as a URL or a page path before the start
 // scene; a content path is read from the game's content as on every other target
 TEST(InputScriptRun, WebFetchesUrlsNotContentPaths) {
@@ -278,6 +298,44 @@ TEST(InputScriptRun, WebFetchesUrlsNotContentPaths) {
     EXPECT_FALSE(isFetchedUrl("tests/Input/menu.input.json"));
     EXPECT_FALSE(isFetchedUrl("asset://demo/attract.input.json"));
     EXPECT_FALSE(isFetchedUrl("data://input/menu.input.json"));
+}
+
+// console-variables-and-remote-console AC11 (R18, R33): --remote-console takes the token; without
+// it player::launch reads JASPERENGINE_REMOTE_CONSOLE, which the editor sets for a player of this
+// computer (a command line is readable by other processes)
+TEST(LaunchOptions, RemoteConsoleTokenFromOptionOrEnvironment) {
+    EXPECT_EQ(ok({"--remote-console", "0123456789abcdef0123456789abcdef"}).remoteConsoleToken, "0123456789abcdef0123456789abcdef");
+    EXPECT_EQ(ok({"--remote-console=abcdabcdabcdabcd"}).remoteConsoleToken, "abcdabcdabcdabcd");
+    EXPECT_TRUE(ok({}).remoteConsoleToken.empty());
+    EXPECT_NE(refused({"--remote-console"}).find("needs a value"), std::string::npos);
+    EXPECT_NE(refused({"--remote-console="}).find("--remote-console needs the token"), std::string::npos);
+
+    PlatformConfig saved = platformConfig();
+#if defined(_WIN32)
+    _putenv_s("JASPERENGINE_REMOTE_CONSOLE", "fromtheenvironment0001");
+#else
+    setenv("JASPERENGINE_REMOTE_CONSOLE", "fromtheenvironment0001", 1);
+#endif
+    EXPECT_EQ(launch({}, ParseMode::Strict), -1);
+    EXPECT_EQ(RunControl::options().remoteConsoleToken, "fromtheenvironment0001");
+    const char* left = std::getenv("JASPERENGINE_REMOTE_CONSOLE");
+    EXPECT_TRUE(left == nullptr || left[0] == '\0') << "read, then gone: a process the game starts does not inherit it";
+#if defined(_WIN32)
+    _putenv_s("JASPERENGINE_REMOTE_CONSOLE", "fromtheenvironment0001");
+#else
+    setenv("JASPERENGINE_REMOTE_CONSOLE", "fromtheenvironment0001", 1);
+#endif
+    EXPECT_EQ(launch({"--remote-console", "fromtheoption00000001"}, ParseMode::Strict), -1);
+    EXPECT_EQ(RunControl::options().remoteConsoleToken, "fromtheoption00000001") << "the option wins";
+#if defined(_WIN32)
+    _putenv_s("JASPERENGINE_REMOTE_CONSOLE", "");
+#else
+    unsetenv("JASPERENGINE_REMOTE_CONSOLE");
+#endif
+    EXPECT_EQ(launch({}, ParseMode::Strict), -1);
+    EXPECT_TRUE(RunControl::options().remoteConsoleToken.empty());
+    RunControl::reset();
+    platformConfig() = saved;
 }
 
 }  // namespace LaunchOptionsTest_cpp

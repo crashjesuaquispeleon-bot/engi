@@ -49,6 +49,8 @@ namespace jasperengine{
         // PARTICLE_PATH: an Analytic effect with a Path shape or Follow Path reads the bound path
         // from its second block (docs/specs/VFX-visual-effects.md R11, D5)
         bool path = false;
+        // FOG_SLICES: with fog, the volumetric fog at the particle's depth (includes/height_fog.glsl)
+        bool fogSlices = false;
     };
 
     class JASPERENGINE_API ShaderPool{
@@ -131,10 +133,30 @@ namespace jasperengine{
         static size_t getPendingPipelineCount();
         // no shader, pipeline or GL warm draw is being created
         static bool isGpuCreationIdle();
+        // Shaders created in the current creation run, which starts when a shader or pipeline
+        // is pending and ends when none is (the last run's once idle; 0 before any). A loading
+        // screen's bar is getCreatedShaderCount() / getShaderCreationTotal()
+        static size_t getCreatedShaderCount();
+        // The current run's created shaders plus those pending now: it grows while scenes still
+        // ask for variants
+        static size_t getShaderCreationTotal();
+        // a creation run is in progress
+        static bool isShaderCreationRunning();
+        // Shaders this run loaded from the compiled-shader cache instead of compiling them (Project
+        // Settings > Graphics > Shader Creation > Cache Compiled Shaders); 0 with it off
+        static size_t getCachedShaderCount();
+        // Removes the compiled-shader cache's entries of this device: the next launch compiles
+        // every shader again (and caches it anew)
+        static void clearShaderCache();
+        // once a frame (Engine::updateGpuCreation): the run's counts, and its progress logged
+        // when it is slow (render/ShaderCreationProgress.h)
+        static void updateCreationProgress(double nowSeconds);
         // nothing a draw waits for is being made: no variant compiling at runtime or building in
         // the shader builder, and the GPU creation idle. What a screenshot waits for (spec S32: a
         // captured frame never shows a stand-in)
         static bool isCreationIdle();
+        // variants the shader builder (the editor's) is still building
+        static size_t getBuilderPendingCount();
 
         // ---- Runtime compilation of variants the build lacks (RuntimeShaderCompiler) ----
         // The build carries the compiler (export setting "Runtime shader compilation")
@@ -169,9 +191,15 @@ namespace jasperengine{
         static bool parseShaderTypeToken(const std::string& typeToken, ShaderType& shaderType);
         static int getShaderPropertyCount(ShaderType shaderType);
         // the variant bit of the post-processing colour (USE_POST_COLOR, includes/post_color.glsl:
-        // phase 4's in-shader tier) of a shader type, 0 for a type that never applies it (UI,
-        // depth, effects)
+        // phase 4's in-shader tier) of a shader type, 0 for a type that never applies it (depth,
+        // effects); UI's is a Text Mesh's alone (S107 R14)
         static uint64_t getPostColorProperty(ShaderType shaderType);
+        // UI 'Wld': a Text Mesh's scene fog (HAS_FOG with HAS_HEIGHT_FOG, S107 R14)
+        static uint64_t getUIWorldFogProperty();
+        // PARTICLES and UI (a Text Mesh's) 'Fsl': FOG_SLICES; a mesh takes it as a define of its reference
+        static uint64_t getFogSlicesProperty(ShaderType shaderType);
+        // the key without either of them: what draws while a build has no variant that reads the slices
+        static ShaderKey getKeyWithoutFogSlices(ShaderKey key);
         // 'Pxs': the pixel-snapped vertex stage of MESH, DEPTH, UI and PARTICLES (S41); 0 for the others
         static uint64_t getPixelSnapProperty(ShaderType shaderType);
         // the G-buffer's HAS_VOXEL ('Vox', T6 R49): Lit defines reach only colour shaders
@@ -179,6 +207,8 @@ namespace jasperengine{
         // GBUFFER 'Trt': its UVs through the submesh's texture rect (a sprite frame, the material's
         // Tiling and Offset), as the colour pass reads its maps
         static uint64_t getGBufferTextureRectProperty();
+        // GBUFFER 'Vao': SSR uses the same vertex colour occlusion as Lit
+        static uint64_t getGBufferVertexOcclusionProperty();
         // S52's pixel-art batching inputs (after 'Pxs'): MESH 'Sfx' (the FX slots, a_spriteFx /
         // i_spriteFx), 'Sfr' (the frame rect, a_frameRect), 'Spv' (the snap pivot, a_snapPivot;
         // DEPTH too); 0 for a type without it
@@ -200,9 +230,16 @@ namespace jasperengine{
         // and their mask
         static uint64_t getVertexColorViewProperties(int channel);
         static uint64_t getVertexColorViewMask();
+        // MESH's material channel Draw Mode bits (scene-rendering-controls R29, D8): bit 63 ('Mcv')
+        // the view, the channel (0 Unlit .. 8 Validate Albedo, materialChannelOf) in bits 56-59,
+        // which the Vertex Color view's are not while 63 is set; the mask of all five, and the
+        // channel of a key with the view (-1 without)
+        static uint64_t getMaterialChannelViewProperties(int channel);
+        static uint64_t getMaterialChannelViewMask();
+        static int getMaterialChannel(uint64_t properties);
         // MESH's baked lighting bits (S105 R57): the 2-bit field at bits 60-61 ('Bk1', 'Bk2': 0
         // none, 1 depth tiles, 2 the shadow masks of a baked receiver, 3 the masks and bounce
-        // light) and bit 62 ('Lpt') for light patterns; their mask. Bit 63 stays free.
+        // light) and bit 62 ('Lpt') for light patterns; their mask.
         enum class BakedLighting { NONE, DEPTH_TILES, MASKS, MASKS_AND_BOUNCE };
         static uint64_t getBakedLightingProperty(BakedLighting field);
         static BakedLighting getBakedLighting(uint64_t properties);
@@ -292,8 +329,8 @@ namespace jasperengine{
         static std::string resolveUiEffect(const std::string& effectName);
         // the effect name of a UI effect's custom name (a project .frag: its stem)
         static std::string getUiEffectName(const std::string& customShader);
-        // Bumped when the custom shader registry is reset (clear, clearUnused): every id
-        // registered before is stale and must be registered again
+        // Bumped when the shaders are reset (clear, clearUnused) or the custom shader registry too
+        // (clearCustomShaders): what holds a shader or a custom id resolves it again
         static uint32_t getCustomShaderGeneration();
 
         // Frees the GPU handle of every cached forked-shader variant (library ids excepted)
@@ -344,7 +381,7 @@ namespace jasperengine{
                                                bool normals = false, bool vertexColorVec3 = false, bool vertexColorVec4 = false, bool uv1 = false,
                                                bool textureRect = false, bool stochasticTiling = false, bool lattice = false,
                                                bool vat = false, bool vatBones = false);
-        // vertexColorVec3/4: the vertex colour a lattice's mask reads (set only with lattice)
+        // vertexColorVec3/4: the colour read by vertex occlusion, a lattice or foliage wind
         static uint64_t getGBufferMeshProperties(bool baseColorTexture, bool normals, bool skinning, bool morphTarget, bool morphNormal, bool morphTangent, bool terrain, bool instanced, bool metallicRoughnessTexture, bool terrainPBR = false,
                                                  bool stochasticTiling = false, bool lattice = false,
                                                  bool vertexColorVec3 = false, bool vertexColorVec4 = false,
@@ -368,10 +405,14 @@ namespace jasperengine{
         // ('Pxw', LINE_PIXEL_WIDTH). The hairline is (false, true) as before
         static uint64_t getLinesProperties(bool vertexColorVec3, bool vertexColorVec4, bool ribbon = false, bool texture = false, bool pixelWidth = false);
 
-		// necessary for engine shutdown
+		// the shaders (a view loss, Engine::clearPools); the custom shader registry stays, as the
+		// keys made before (a ShaderVariantCollection's, a component's) still name its shaders
 		static void clear();
-		// Destroys shaders no one else references and resets per-project state
-		// (missing/failed lists, custom shader registry)
+		// the custom shader registry: every id registered before is stale (a project change, engine
+		// shutdown)
+		static void clearCustomShaders();
+		// Destroys shaders no one else references and resets the missing/failed lists (a project
+		// change, a low-memory warning); the custom shader registry stays (clearCustomShaders)
 		static void clearUnused();
     };
 }

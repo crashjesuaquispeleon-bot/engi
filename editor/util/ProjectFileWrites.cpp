@@ -23,6 +23,8 @@
 #include "util/Util.h"
 #include "vat/VatDocument.h"
 #include "window/ProjectWindow.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectShaders.h"
 
 #include <memory>
 #include <set>
@@ -231,18 +233,18 @@ editor::ProjectFileWrites::Refreshed editor::ProjectFileWrites::refresh(Project*
 
     if (anyMaterial || force) {
         // the linked .material files written (every one when forced) read again into their
-        // submeshes (oe-port's Project::applyLinkedMaterialFile; upstream's refreshLinkedMaterials)
-        for (const std::string& linked : project->getLinkedMaterialFiles()) {
+        // submeshes (oe-port's ProjectModels::applyLinkedMaterialFile; upstream's refreshLinkedMaterials)
+        for (const std::string& linked : project->models().getLinkedMaterialFiles()) {
             const fs::path path = (project->getProjectPath() / linked).lexically_normal();
             if (!force && changed.count(path) == 0) continue;
             try {
-                project->applyLinkedMaterialFile(linked, Stream::decodeMaterial(DocumentFiles::read(path, DocumentKind::Material).root));
+                project->models().applyLinkedMaterialFile(linked, Stream::decodeMaterial(DocumentFiles::read(path, DocumentKind::Material).root));
             } catch (const std::exception& e) {
                 Out::error("%s", e.what());
             }
         }
     }
-    if (anyShader || force) project->invalidateCustomShaders();
+    if (anyShader || force) project->shaders().invalidateCustomShaders();
     refreshed.shadersInvalidated = anyShader;
     refreshed.texturesReloaded = reloadTextures(project, images);
 
@@ -265,8 +267,22 @@ editor::ProjectFileWrites::Refreshed editor::ProjectFileWrites::refresh(Project*
 
 void editor::ProjectFileWrites::filesWritten(Project* project, const std::vector<fs::path>& changed) {
     if (!project) return;
-    if (const SyncHook& hook = syncHook(); hook && hook(project, changed)) return;
+    if (const SyncHook& hook = syncHook()) {
+        identifyNewFiles(project, changed);
+        if (hook(project, changed)) return;
+    }
     refresh(project, changed, false);
+}
+
+void editor::ProjectFileWrites::identifyNewFiles(Project* project, const std::vector<fs::path>& written) {
+    // As in refreshAssetDatabase, a Play session defers imports until it stops.
+    if (!project || project->isAnyScenePlaying()) return;
+    for (const fs::path& path : written) {
+        const fs::path relative = project->normalizeToProjectRelative(path);
+        if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") continue;
+        // a file the database knows keeps what it has (a meta deleted alone is not written back here)
+        project->importUnseenAsset(FileUtils::pathToGenericUtf8(relative));
+    }
 }
 
 void editor::ProjectFileWrites::setSyncHook(SyncHook hook) {

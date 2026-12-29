@@ -13,6 +13,7 @@
 #include "component/Transform.h"
 #include "object/physics/Rigidbody2D.h"
 #include "physics/WorldSettings.h"
+#include "registry/PhysicsLayers.h"
 #include "subsystem/PhysicsSystem.h"
 #include "subsystem/RenderSystem.h"
 #include "util/Angle.h"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -523,6 +525,187 @@ TEST_F(Physics2DWorldSettingsTest, WorldCenterOfMassAndPointVelocity){
     const Vector2 moved = (plankBody.getPosition() - origin) / step;
     EXPECT_NEAR(moved.x, atOrigin.x, 0.03f * std::hypot(atOrigin.x, atOrigin.y));
     EXPECT_NEAR(moved.y, atOrigin.y, 0.03f * std::hypot(atOrigin.x, atOrigin.y));
+}
+
+// #432's hazard in 2D: a script driving the bodies of switched-off roots (velocities, forces, poses,
+// setAwake) must not bring them back into the step; Box2D keeps a disabled body in its disabled set
+// whatever is called on it, and the bodies return where they were left when switched on
+TEST_F(Physics2DWorldSettingsTest, BodiesOfSwitchedOffRootsStayOutWhateverDrivesThem){
+    box(Vector2(0.0f, -0.5f * M), Vector2(40.0f * M, 1.0f * M), BodyType::STATIC);
+    std::vector<Entity> karts;
+    for (int i = 0; i < 5; i++){
+        karts.push_back(box(Vector2((i * 1.6f - 3.2f) * M, 0.3f * M), Vector2(1.0f * M, 0.5f * M), BodyType::DYNAMIC));
+    }
+    const auto drive = [&](){
+        for (Entity kart : karts){
+            Rigidbody2D body = rb(kart);
+            body.setLinearVelocity(Vector2(3.0f * M, body.getLinearVelocity().y));
+            body.setAngularVelocity(0.5f);
+        }
+    };
+    const auto poke = [&](Entity kart){
+        Rigidbody2D body = rb(kart);
+        body.applyForceToCenter(Vector2(10.0f * M, 0.0f), true);
+        body.applyForce(Vector2(10.0f * M, 0.0f), body.getPosition(), true);
+        body.applyTorque(5.0f, true);
+        body.applyLinearImpulseToCenter(Vector2(0.0f, 2.0f * M), true);
+        body.applyLinearImpulse(Vector2(0.0f, 2.0f * M), body.getPosition(), true);
+        body.setPosition(body.getPosition() + Vector2(0.0f, 0.01f * M));
+        body.setAwake(true);
+    };
+    for (int i = 0; i < 30; i++){
+        drive();
+        steps(1);
+    }
+    for (Entity kart : karts) scene->setEntityActive(kart, false);
+    drive();
+    steps(1);
+    std::vector<Vector2> left;
+    for (Entity kart : karts){
+        poke(kart);
+        left.push_back(rb(kart).getPosition());
+    }
+    for (int i = 0; i < 30; i++){
+        drive();
+        steps(1);
+        for (Entity kart : karts){
+            ASSERT_FALSE(b2Body_IsEnabled(component(kart).body));
+            ASSERT_FALSE(b2Body_IsAwake(component(kart).body)) << "a disabled body was woken";
+        }
+    }
+    for (size_t i = 0; i < karts.size(); i++){
+        EXPECT_EQ(rb(karts[i]).getPosition().x, left[i].x) << "a switched-off body moved";
+    }
+    for (Entity kart : karts) scene->setEntityActive(kart, true);
+    for (int i = 0; i < 30; i++){
+        drive();
+        steps(1);
+    }
+    for (size_t i = 0; i < karts.size(); i++){
+        EXPECT_TRUE(b2Body_IsEnabled(component(karts[i]).body));
+        EXPECT_GT(rb(karts[i]).getPosition().x - left[i].x, 0.5f * M) << "kart " << i << " drives again";
+        EXPECT_GT(rb(karts[i]).getPosition().y, 0.0f) << "kart " << i << " fell through the ground";
+    }
+}
+
+// physics2d-new-scene-defaults: a Scene made at runtime (Lua Scene(), C++ new Scene) starts with the
+// project's New Scenes sweeps (Physics2D::setNewSceneSweeps: the editor's open project, a player's
+// game.json) and reaches the world with them; off by default, as every scene before them. Red: main
+// before it (no such setting: a runtime scene starts off)
+TEST(Physics2DNewScenes, ARuntimeSceneStartsWithTheProjectsSweeps) {
+    {
+        Scene before;
+        EXPECT_FALSE(before.isPhysics2DContinuousChains()) << "off unless a project turns them on";
+        EXPECT_FALSE(before.isPhysics2DContinuousPairs());
+    }
+    Physics2D::setNewSceneSweeps(true, false);
+    {
+        Scene made;
+        EXPECT_TRUE(made.isPhysics2DContinuousChains());
+        EXPECT_FALSE(made.isPhysics2DContinuousPairs());
+    }
+    Physics2D::setNewSceneSweeps(true, true);
+    {
+        Scene made;
+        EXPECT_TRUE(made.isPhysics2DContinuousChains());
+        EXPECT_TRUE(made.isPhysics2DContinuousPairs());
+        // what its world steps with: the settings the PhysicsSystem holds
+        EXPECT_TRUE(made.getSystem<PhysicsSystem>()->getWorldSettings2D().continuousChains);
+    }
+    Physics2D::setNewSceneSweeps(false, false);
+}
+
+namespace {
+
+    // The hash of every body's position, rotation and velocities. The scene's numbers are exact in a
+    // float, so only Box2D's own maths can round
+    uint32_t solverSceneHash(){
+        b2WorldDef worldDef = b2DefaultWorldDef();
+        const b2WorldId world = b2CreateWorld(&worldDef);
+        b2BodyDef groundDef = b2DefaultBodyDef();
+        const b2BodyId ground = b2CreateBody(world, &groundDef);
+        b2ShapeDef groundShape = b2DefaultShapeDef();
+        const b2Polygon floorBox = b2MakeBox(60.0f, 1.0f);
+        b2CreatePolygonShape(ground, &groundShape, &floorBox);
+        b2BodyId bodies[256];
+        int count = 0;
+        // a pyramid: two-point contacts, many constraint colors
+        const b2Polygon box = b2MakeBox(0.5f, 0.5f);
+        for (int row = 0; row < 16; row++){
+            for (int column = row; column < 16; column++){
+                b2BodyDef def = b2DefaultBodyDef();
+                def.type = b2_dynamicBody;
+                def.position.x = static_cast<float>(column) * 1.125f - static_cast<float>(row) * 0.5625f - 8.0f;
+                def.position.y = 1.5625f + static_cast<float>(row) * 1.125f;
+                b2ShapeDef shape = b2DefaultShapeDef();
+                shape.friction = 0.25f + 0.0625f * static_cast<float>(column % 5);
+                bodies[count] = b2CreateBody(world, &def);
+                b2CreatePolygonShape(bodies[count++], &shape, &box);
+            }
+        }
+        // balls and capsules thrown at it: one-point contacts, restitution, rolling resistance
+        for (int i = 0; i < 40; i++){
+            b2BodyDef def = b2DefaultBodyDef();
+            def.type = b2_dynamicBody;
+            def.position.x = -24.0f + 1.25f * static_cast<float>(i % 10);
+            def.position.y = 2.0f + 1.25f * static_cast<float>(i / 10);
+            def.linearVelocity.x = 14.0f + 0.25f * static_cast<float>(i);
+            def.angularVelocity = static_cast<float>(i % 7) - 3.0f;
+            b2ShapeDef shape = b2DefaultShapeDef();
+            shape.restitution = 0.125f * static_cast<float>(i % 6);
+            shape.rollingResistance = 0.015625f * static_cast<float>(i % 3);
+            shape.density = 1.0f + static_cast<float>(i % 4);
+            bodies[count] = b2CreateBody(world, &def);
+            if (i % 2 == 0){
+                const b2Circle circle = {{0.0f, 0.0f}, 0.375f};
+                b2CreateCircleShape(bodies[count++], &shape, &circle);
+            }else{
+                const b2Capsule capsule = {{-0.25f, 0.0f}, {0.25f, 0.0f}, 0.25f};
+                b2CreateCapsuleShape(bodies[count++], &shape, &capsule);
+            }
+        }
+        for (int i = 0; i < 180; i++)
+            b2World_Step(world, 1.0f / 60.0f, 4);
+        uint32_t hash = 2166136261u;
+        for (int i = 0; i < count; i++){
+            const b2Transform transform = b2Body_GetTransform(bodies[i]);
+            const b2Vec2 velocity = b2Body_GetLinearVelocity(bodies[i]);
+            const float values[7] = {transform.p.x, transform.p.y, transform.q.c, transform.q.s,
+                                     velocity.x, velocity.y, b2Body_GetAngularVelocity(bodies[i])};
+            for (int k = 0; k < 7; k++){
+                uint32_t bits = 0;
+                // + 0: a negative zero is the same number
+                const float value = values[k] + 0.0f;
+                std::memcpy(&bits, &value, sizeof(bits));
+                hash = (hash ^ bits) * 16777619u;
+            }
+        }
+        b2DestroyWorld(world);
+        return hash;
+    }
+
+}  // namespace
+
+// The contact solver runs on SIMD wherever the engine's builds have it (engine/libs/box2d/README.jasper.md).
+// Red: main before it ("scalar" everywhere)
+TEST(Box2DSolver, UsesTheSimdOfTheMachine) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    EXPECT_STREQ(b2GetSimdName(), "neon");
+#elif defined(__x86_64__) || defined(_M_X64)
+    EXPECT_STREQ(b2GetSimdName(), "sse2");
+#else
+    EXPECT_STREQ(b2GetSimdName(), "scalar");
+#endif
+}
+
+// The hashes the scalar solver gives: SIMD changes how no level plays. arm64 compilers fuse a multiply
+// and an add into one rounding, in the scalar solver and in NEON alike, so it has its own
+TEST(Box2DSolver, SimulatesWhatTheScalarSolverDoes) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    EXPECT_EQ(solverSceneHash(), 0x5d9b16edu);
+#else
+    EXPECT_EQ(solverSceneHash(), 0x1c3e2905u);
+#endif
 }
 
 }  // namespace Physics2DWorldSettingsTest_cpp

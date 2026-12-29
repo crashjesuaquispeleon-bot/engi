@@ -16,17 +16,16 @@ Runs in a new empty project (EDITOR create).
 
 from __future__ import annotations
 
-import asyncio
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import harness
 from harness import Editor
+from job_result import wait_job
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from htmlui_pixels import decode_png  # noqa: E402
@@ -45,17 +44,6 @@ S: dict = {}
 # the run configuration: a small, seeded, paused SCREEN fluid (scripted steps only)
 RUN = {"output": "screen", "interactive": False, "paused": True, "seed": 4242, "splatsOnStart": True,
        "randomSplatCount": 10, "dyeResolution": 256, "simResolution": 64}
-
-
-async def wait_job(ed: Editor, job_id: str, timeout: float, poll: float = 3.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while True:
-        job = await ed.call("get_job", job_id=job_id, log_lines=10)
-        if job["status"] != "running":
-            return job
-        if time.monotonic() > deadline:
-            ed.fail(f"job {job_id} still running after {timeout}s: {job}")
-        await asyncio.sleep(poll)
 
 
 def copy_project(source: Path) -> Path:
@@ -198,7 +186,6 @@ async def test_edit_mode_step(ed: Editor):
         _, after = await fluid(ed)
         if after["steps"] >= before["steps"] + 5:
             break
-        await asyncio.sleep(0.25)
     ed.check(after["steps"] >= before["steps"] + 5, f"edit-mode steps: {before['steps']} -> {after['steps']}")
     ed.check(after["running"] and min(after["dye_size"]) == 256, f"the edit-mode fluid runs at its dye size: {after}")
 
@@ -251,10 +238,8 @@ async def test_splat_orientation_and_drag(ed: Editor):
 
 async def source_export(ed: Editor, name: str) -> Path:
     out = ed.scratch.root / name
-    r = await ed.call("build_project", mode="source", output_dir=str(out), platform="linux", overwrite=True,
-                      timeout_seconds=900)
-    if r.get("status") == "running":
-        r = await wait_job(ed, r["job_id"], 1200)
+    r = await ed.call("build_project", mode="source", output_dir=str(out), platform="linux", overwrite=True)
+    r = await wait_job(ed, r)
     ed.check_eq(r["status"], "succeeded", f"{r}")
     return out
 
@@ -275,10 +260,10 @@ async def test_export_ships_the_notice(ed: Editor):
     plain = project.parent / "export-plain"
     try:
         cli_export(ed, project, plain, "--shader", "mesh")
-        # every game ships S18's OpenEngine notice (the spline module) and S105's Dynamic
-        # Lighting one (the light effects and presets): nothing else
+        # Every game links splines, lighting presets and the renderer's CORTAO table.
         shipped = sorted(p.name for p in (plain / "licenses").iterdir()) if (plain / "licenses").is_dir() else []
-        ed.check(shipped == ["OpenEngine-LICENSE.txt", "dynamiclighting-LICENSE.txt"], f"no fluid variant: no notice of its own: {shipped}")
+        ed.check_eq(shipped, ["CORTAO-LICENSE.txt", "OpenEngine-LICENSE.txt", "dynamiclighting-LICENSE.txt"],
+                    "a game without fluid variants ships only the shared notices")
         only = project.parent / "export-fluid-only"
         cli_export(ed, project, only, "--shader", "fluid")
         ed.check((only / NOTICE).is_file(), "the fluid's variants alone: the notice")

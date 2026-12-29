@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "util/FileUtils.h"
+#include "project/ProjectSettings.h"
 
 using namespace jasperengine;
 using namespace jasperengine::editor;
@@ -338,19 +339,19 @@ bool editor::InspectorWindow::drawSpriteNormalsAsset(const fs::path& asset) {
     std::string atlas;
     if (s.recipe.is_object() && s.recipe.contains("outputs") && s.recipe["outputs"].is_object() && s.recipe["outputs"].contains("atlas") &&
         s.recipe["outputs"]["atlas"].is_string()) {
-        atlas = jasperengine::editor::FileUtils::pathToGenericUtf8(fs::u8path(s.recipe["outputs"]["atlas"].get<std::string>()).lexically_normal());
+        atlas = jasperengine::editor::FileUtils::pathToGenericUtf8(jasperengine::editor::FileUtils::pathFromUtf8(s.recipe["outputs"]["atlas"].get<std::string>()).lexically_normal());
     }
     const uint32_t sceneId = project->getSelectedSceneId();
     SceneProject* sceneProject = project->getScene(sceneId);
     std::vector<sn::ApplyRequest> requests;
     if (sceneProject && sceneProject->scene && normalHead.role == "normal") {
-        const std::string source = jasperengine::editor::FileUtils::pathToGenericUtf8(fs::u8path(normalHead.source).lexically_normal());
+        const std::string source = jasperengine::editor::FileUtils::pathToGenericUtf8(jasperengine::editor::FileUtils::pathFromUtf8(normalHead.source).lexically_normal());
         const std::string normalRel = sn::projectRelative(root, normal);
         for (Entity e : project->getSelectedEntities(sceneId)) {
             MeshComponent* mesh = sceneProject->scene->findComponent<MeshComponent>(e);
             if (!mesh || !sceneProject->scene->findComponent<SpriteComponent>(e)) continue;
             const std::string base = jasperengine::editor::FileUtils::pathToGenericUtf8(
-                fs::u8path(mcp::McpValues::assetPathToJson(project, mesh->submeshes[0].material.baseColorTexture.getPath())).lexically_normal());
+                jasperengine::editor::FileUtils::pathFromUtf8(mcp::McpValues::assetPathToJson(project, mesh->submeshes[0].material.baseColorTexture.getPath())).lexically_normal());
             if (base.empty() || (base != source && base != atlas)) continue;
             sn::ApplyRequest request;
             request.sceneId = sceneId;
@@ -375,9 +376,9 @@ bool editor::InspectorWindow::drawSpriteNormalsAsset(const fs::path& asset) {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", playing ? "Stop the scene first" : "Set it as the Normal Texture of the selected sprites");
     }
 
-    bool autoRegenerate = project->getSpriteNormalsSettings().autoRegenerate;
+    bool autoRegenerate = project->settings().getSpriteNormalsSettings().autoRegenerate;
     if (ImGui::Checkbox("Auto-regenerate when sources change##snAssetAuto", &autoRegenerate)) {
-        project->getSpriteNormalsSettings().autoRegenerate = autoRegenerate;
+        project->settings().getSpriteNormalsSettings().autoRegenerate = autoRegenerate;
     }
     UIProbe::item("snAsset.autoRegenerate");
     ImGui::SetItemTooltip("Regenerate this project's normal maps when their source images change (not undoable, logged in the Console)");

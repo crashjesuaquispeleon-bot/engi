@@ -3,11 +3,16 @@
 
 #include "Catalog.h"
 #include "component/ButtonComponent.h"
+#include "component/ProgressbarComponent.h"
+#include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/Transform.h"
+#include "object/TerrainEdit.h"
 #include "component/DecalProjectorComponent.h"
 #include "component/GridComponent.h"
 #include "component/TilemapLayerComponent.h"
 #include "component/TilemapCollider2DComponent.h"
+#include "component/TilemapComponent.h"
 #include "component/AnimatorComponent.h"
 #include "component/AudioSourceComponent.h"
 #include "component/CameraComponent.h"
@@ -23,10 +28,13 @@
 #include "component/RagdollComponent.h"
 #include "component/Rigidbody2DComponent.h"
 #include "component/RigidbodyComponent.h"
+#include "component/SpriteComponent.h"
 #include "component/TextComponent.h"
 #include "component/UIDocumentComponent.h"
 #include "component/VertexAnimatorComponent.h"
 #include "component/TextEffectComponent.h"
+#include "component/TextMeshComponent.h"
+#include "component/RectTransformComponent.h"
 #include "component/TitleArtRendererComponent.h"
 #include "titleart/runtime/TitleArtOverrides.h"
 #include "vfx/VisualEffectOverrides.h"
@@ -57,6 +65,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 namespace {
 
@@ -126,6 +135,9 @@ namespace {
         target = source;
         target.shape = nullptr;
         target.surface = nullptr;
+#ifdef JASPERENGINE_PHYSICS_3D
+        target.partSurfaces.clear();
+#endif
         target.dirty = true;
         target.materialInstance.reset();
         target.ownsMaterialInstance = false;
@@ -183,6 +195,7 @@ namespace {
         {"material.emissiveTexture", SubmeshOverride_EmissiveTexture},
         {"material.metallicRoughnessTexture", SubmeshOverride_MetallicRoughnessTexture},
         {"material.occlusionTexture", SubmeshOverride_OcclusionTexture},
+        {"material.occlusionTexCoord", SubmeshOverride_OcclusionTexture},
         {"material.normalTexture", SubmeshOverride_NormalTexture},
         {"material.shader", SubmeshOverride_Shader},
         {"material.shaderParams", SubmeshOverride_ShaderParams},
@@ -213,6 +226,7 @@ namespace {
         {"material.stochasticContrast", SubmeshOverride_StochasticTiling},
         {"material.stochasticRotation", SubmeshOverride_StochasticTiling},
         {"material.emissiveStrength", SubmeshOverride_EmissiveStrength},
+        {"material.emissionGI", SubmeshOverride_EmissionGI},
         {"material.uvTransform", SubmeshOverride_UvTransform},
         {"material.pbr", SubmeshOverride_PbrExtensions},
         {"propertyOverrides", SubmeshOverride_PropertyOverrides},
@@ -357,6 +371,11 @@ std::string editor::Catalog::getComponentConflict(EntityRegistry* registry, Enti
             return "A Decal Projector draws its own Mesh: add it to a GameObject without one (create_entity type "
                    "decal_projector, or GameObject > Effects > Decal Projector).";
     }
+    // a Text Mesh draws its Text in the world, with no RectTransform: one beside it makes the Text a
+    // UI element laid out by the canvas (S107 R1)
+    if (type == ComponentType::TextMeshComponent && registry && registry->isEntityCreated(entity) &&
+            registry->findComponent<RectTransformComponent>(entity))
+        return "A Text Mesh draws without a RectTransform: remove the RectTransform, or use a UI Text (GameObject > UI > Text).";
     if (type == ComponentType::VertexColorsComponent && registry && registry->isEntityCreated(entity)) {
         const std::string refusal = vertexColorsRefusal(registry, entity);
         if (!refusal.empty()) return refusal;
@@ -464,6 +483,13 @@ bool editor::Catalog::mayHoldReferences(EntityRegistry* registry, Entity entity,
         // A line renderer lists its lines only with a component: one with a line
         LineRendererComponent lines;
         lines.lines.resize(1);
+        // what the Mesh case reads: the material's textures, and its extended maps (MaterialPbr::getMap)
+        static const std::set<std::string> materialTextures = {
+            "baseColorTexture", "emissiveTexture", "metallicRoughnessTexture", "occlusionTexture", "normalTexture",
+            "pbr.clearcoat.map", "pbr.clearcoat.normalMap", "pbr.specular.map", "pbr.transmission.map", "pbr.sheen.map",
+            "pbr.anisotropy.map", "pbr.iridescence.map", "pbr.hair.flowMap",
+        };
+        const std::string material = "submeshes[].material.";
         for (ComponentType type : {ComponentType::Transform, ComponentType::SpriteComponent, ComponentType::MeshComponent,
                                    ComponentType::LineRendererComponent}) {
             for (const auto& [name, property] : getProperties(type, type == ComponentType::LineRendererComponent ? &lines : nullptr)) {
@@ -471,9 +497,7 @@ bool editor::Catalog::mayHoldReferences(EntityRegistry* registry, Entity entity,
                     return false;
                 }
                 if (property.type == PropertyType::Texture && (type != ComponentType::MeshComponent ||
-                        (name != "submeshes[].material.baseColorTexture" && name != "submeshes[].material.emissiveTexture" &&
-                         name != "submeshes[].material.metallicRoughnessTexture" && name != "submeshes[].material.occlusionTexture" &&
-                         name != "submeshes[].material.normalTexture"))) {
+                        name.compare(0, material.size(), material) != 0 || !materialTextures.count(name.substr(material.size())))) {
                     return false;
                 }
             }
@@ -508,6 +532,12 @@ bool editor::Catalog::mayHoldReferences(EntityRegistry* registry, Entity entity,
                         &material.metallicRoughnessTexture, &material.occlusionTexture, &material.normalTexture}) {
                     // Most are empty: no id to parse ("camera|<e>" or "fluid|<e>")
                     if (!texture->getId().empty() && CameraTextureLink::isLinkTexture(*texture)) {
+                        return true;
+                    }
+                }
+                for (int map = 0; map < static_cast<int>(PbrMap::COUNT); map++) {
+                    const Texture& texture = MaterialPbr::getMap(material.pbr.get(), static_cast<PbrMap>(map));
+                    if (!texture.getId().empty() && CameraTextureLink::isLinkTexture(texture)) {
                         return true;
                     }
                 }
@@ -831,7 +861,12 @@ std::string editor::Catalog::getShaderReferenceForProperty(Scene* scene, Entity 
             if (!mesh) return std::string();
             size_t submesh = 0;
             size_t pos = 10;
-            if (propertyName.compare(0, 10, "submeshes[") == 0 && parseIndex(propertyName, pos, submesh) && submesh < mesh->numSubmeshes) {
+            // a sprite or tilemap just created holds its material in submeshes[0] before a frame
+            // builds its quad (numSubmeshes 0 until its texture has loaded): what it will draw with
+            const bool unbuiltSlot = mesh->numSubmeshes == 0 &&
+                                     (scene->findComponent<SpriteComponent>(entity) || scene->findComponent<TilemapComponent>(entity));
+            if (propertyName.compare(0, 10, "submeshes[") == 0 && parseIndex(propertyName, pos, submesh) &&
+                (submesh < mesh->numSubmeshes || (submesh == 0 && unbuiltSlot))) {
                 // the extra pass draws with its own shader only
                 if (propertyName.compare(pos, 21, "].material.extraPass.") == 0)
                     return mesh->submeshes[submesh].material.extraPass->shader;
@@ -1070,6 +1105,11 @@ void editor::Catalog::updateEntity(EntityRegistry* registry, Entity entity, uint
         if (ButtonComponent* button = registry->findComponent<ButtonComponent>(entity)){
             button->needUpdateButton = true;
         }
+    }
+    if (updateFlags & UpdateFlags_UI_Widget){
+        if (ScrollbarComponent* scrollbar = registry->findComponent<ScrollbarComponent>(entity)) scrollbar->needUpdateScrollbar = true;
+        if (ProgressbarComponent* progressbar = registry->findComponent<ProgressbarComponent>(entity)) progressbar->needUpdateProgressbar = true;
+        if (SliderComponent* slider = registry->findComponent<SliderComponent>(entity)) slider->needUpdateSlider = true;
     }
     if (updateFlags & UpdateFlags_CanvasGroup){
         // alpha in [0, 1] at once (a NaN keeps the value UISystem last saw)
@@ -1326,8 +1366,10 @@ void editor::Catalog::updateEntity(EntityRegistry* registry, Entity entity, uint
             tilemap->needUpdateTilemap = true;
         }
     }
-    if (updateFlags & (UpdateFlags_Terrain | UpdateFlags_Terrain_Texture | UpdateFlags_Terrain_Foliage)){
+    if (updateFlags & (UpdateFlags_Terrain | UpdateFlags_Terrain_Texture | UpdateFlags_Terrain_Foliage | UpdateFlags_Terrain_Physics)){
         if (TerrainComponent* terrain = registry->findComponent<TerrainComponent>(entity)){
+            if (updateFlags & UpdateFlags_Terrain_Physics)
+                markTerrainLayerMaterials(*terrain);
             if (updateFlags & UpdateFlags_Terrain)
                 terrain->needUpdateTerrain = true;
             if (updateFlags & UpdateFlags_Terrain_Texture)

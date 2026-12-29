@@ -7,11 +7,11 @@ The run builds its prebuilt glcore runtime once: set JASPER_SLOW_BUILD=1 to run 
 
 from __future__ import annotations
 
-import asyncio
 import os
 
 import build_cache
 from harness import Editor, skip
+from job_result import wait_job
 
 CI = True
 EDITOR = {"create": True, "name": "Vehicles Export", "env": build_cache.player_env("glcore", "release")}
@@ -53,7 +53,7 @@ CORNERS = {"WheelFL": (-0.8, -0.25, 1.3), "WheelFR": (0.8, -0.25, 1.3), "WheelRL
 async def test_prebuilt_player_drives_the_car(ed: Editor):
     if os.environ.get("JASPER_SLOW_BUILD", "") in ("", "0"):
         skip("set JASPER_SLOW_BUILD=1 to build and run a real Desktop player (the run builds its prebuilt runtime once)")
-    sid = (await ed.call("create_scene", name="Drive", type="3D", path="scenes/Drive"))["scene"]["id"]
+    sid = (await ed.call("create_scene", name="Drive", type="3D", path="scenes/Drive", in_build=True))["scene"]["id"]
     floor = (await ed.call("create_entity", scene=sid, name="Floor", type="cube", position=[0, -0.5, 0], scale=[200, 1, 200]))["entity_id"]
     await ed.call("edit_colliders", scene=sid, entity=floor, body_type="static", add=[{"shape": "box"}])
     car = (await ed.call("create_entity", scene=sid, name="Car", type="empty", position=[0, 1, 0]))["entity_id"]
@@ -71,11 +71,8 @@ async def test_prebuilt_player_drives_the_car(ed: Editor):
 
     runtime = await build_cache.player_runtime(ed, "glcore", "release")
     out = ed.scratch.root / "export-vehicles"
-    r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-    job = r
-    while job["status"] == "running":
-        await asyncio.sleep(5.0)
-        job = await ed.call("get_job", job_id=r["job_id"])
+    job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(ed, job)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq((job["result"]["method_used"], job["result"]["player_id"]), ("prebuilt", runtime.name), f"{job}")
 

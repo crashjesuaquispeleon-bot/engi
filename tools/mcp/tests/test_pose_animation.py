@@ -10,17 +10,14 @@ follows edits made on disk.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shutil
-import time
 
 import harness
 from harness import Editor
 
 EDITOR = {"project": harness.REPO / "tools" / "fixtures" / "pose-animation"}
 CI = True
-TIMEOUT = 600
 
 HERO = "assets/models/hero_tpose.gltf"
 ROBOT = "assets/models/robot_apose.gltf"
@@ -394,7 +391,11 @@ async def test_rig_and_metrics_on_the_preview_model(ed: Editor):
 async def test_b_rig_maps_and_notes_its_spine_proxy(ed: Editor):
     # Kevin Iglesias' B- names map every required slot of a new import; the animated spine proxy
     # node beside the hips is said once in the notes (mesh-space-rotation R1, R3)
-    # the B- rig lives outside the fixture project, so opening the project cooks no extra model
+    # the B- rig lives outside the fixture project, so opening the project cooks no extra model. It is
+    # copied in once the project is open (a call waits for that): a model found while the project first
+    # opens (no asset cache yet) is not a new import and keeps the old naming rules, which map no "B-"
+    # bone, until a reimport (docs/specs/mesh-space-rotation.md, Deviations, R1, R2)
+    await ed.call("editor_status")
     shutil.copyfile(B_RIG_SOURCE, ed.project / B_RIG)
     await ed.call("sync_files")
     path = "assets/anim/b_rig.poseanim"
@@ -420,6 +421,37 @@ async def test_b_rig_maps_and_notes_its_spine_proxy(ed: Editor):
     ed.check_eq((rig["mapped"], rig["missing"], "error" in rig), (21, [], False), f"the reimport maps it: {rig}")
 
 
+async def test_a_b_rig_copied_in_while_closed_is_imported_at_open(ed: Editor):
+    # Owner decision 2026-12-08 (mesh-space-rotation, Deviations, R1, R2): a model copied into the project
+    # while no editor had it open is imported at the next open exactly as one arriving with it open, when
+    # the project's asset cache tells it is new; the editor's first call sees it imported
+    await ed.call("editor_status")
+    arrived = "assets/models/b_rig_arrived.gltf"
+    shutil.copyfile(B_RIG_SOURCE, ed.project / arrived)
+    await ed.call("sync_files")
+    sidecar = ed.project / (arrived + ".humanoid")
+    for _ in range(300):
+        if sidecar.is_file():
+            break
+        await ed.call("wait", frames=2)
+    ed.check(sidecar.is_file(), "the import with the project open wrote no .humanoid")
+    # the project as this session left it (its asset cache), the same rig copied in with no editor on it
+    closed = "assets/models/b_rig_closed.gltf"
+    still = ed.scratch.root / "closed-copy"
+    shutil.copytree(ed.project, still, symlinks=True, ignore=shutil.ignore_patterns("*.je-tmp", ".git"))
+    shutil.copyfile(B_RIG_SOURCE, still / closed)
+    async with Editor(project=still, label="closed-copy") as again:
+        rigs = {}
+        for name, model in (("arrived", arrived), ("closed", closed)):
+            path = f"assets/anim/{name}.poseanim"
+            await again.call("edit_pose_animation", path=path, create={"preview_model": model}, ops=[{"op": "add_pose", "name": "Stand"}])
+            rigs[name] = (await again.call("get_pose_animation", path=path))["rig"]
+        again.check("error" not in rigs["closed"] and rigs["closed"]["mapped"] == 21, f"imported at the open: {rigs['closed']}")
+        again.check_eq(rigs["closed"]["bones"], rigs["arrived"]["bones"], "the same map as the import with the project open")
+        again.check_eq(json.loads((again.project / (closed + ".humanoid")).read_text()), json.loads(sidecar.read_text()),
+                       "the same .humanoid as the import with the project open")
+
+
 async def test_a_new_fbx_b_rig_takes_the_naming_rules_once_imported(ed: Editor):
     # #128's new-import rule on S98's queued FBX import (REQ-32): the main thread only queues the
     # conversion, so the B- names are read from the .glb once it lands and the sidecar records the
@@ -430,14 +462,15 @@ async def test_a_new_fbx_b_rig_takes_the_naming_rules_once_imported(ed: Editor):
     await ed.call("editor_status")
     (ed.project / fbx).write_text(b_rig_fbx(), encoding="utf-8")
     await ed.call("sync_files", paths=[fbx])
-    deadline = time.monotonic() + 120
-    while not (sidecar.is_file() and json.loads(sidecar.read_text()).get("name_rules") == 2):
-        if time.monotonic() > deadline:
-            info = await ed.call("get_asset_info", path=fbx)
-            console = await ed.call("read_console", limit=30)
-            ed.fail(f"no sidecar with name_rules 2 after the import: {sidecar.read_text() if sidecar.is_file() else 'none'}; "
-                    f"the import: {info.get('fbx_import')}; console: {str(console)[-1500:]}")
-        await asyncio.sleep(0.5)
+    for _ in range(600):
+        if sidecar.is_file() and json.loads(sidecar.read_text()).get("name_rules") == 2:
+            break
+        await ed.call("wait", frames=2)
+    else:
+        info = await ed.call("get_asset_info", path=fbx)
+        console = await ed.call("read_console", limit=30)
+        ed.fail(f"no sidecar with name_rules 2 after the import: {sidecar.read_text() if sidecar.is_file() else 'none'}; "
+                f"the import: {info.get('fbx_import')}; console: {str(console)[-1500:]}")
     rig = (await ed.call("get_asset_info", path=fbx)).get("fbx_import", {})
     ed.check_eq(rig.get("state"), "current", f"the FBX was imported: {rig}")
 
@@ -690,15 +723,15 @@ async def test_baked_animation_plays(ed: Editor):
     r = await ed.call("edit_pose_animation", path=WALK, bake={"model": "Hero"})
     ed.check(r["bake"]["created"], f"bake: {r['bake']}")
     rest = harness.find_key(await ed.call("get_entity", entity="mixamorig:RightUpLeg", detail="full"), "rotation")
-    await ed.call("play", action="start")
+    await ed.call("play", action="start", fixed_fps=60, auto_pause=True, render=False)
     try:
         await ed.call("eval_lua", code='object("Hero", "Model"):playAnimation("walk"); return true')
-        await ed.call("wait", game_seconds=0.15)
+        await ed.call("wait", frames=9)
         got = await ed.call("get_runtime_entity", entity="mixamorig:RightUpLeg")
         playing = harness.find_key(got, "rotation")
         ed.check(rest is not None and playing is not None and playing != rest, f"the thigh moves: rest {rest}, playing {playing}")
     finally:
-        await ed.call("play", action="stop")
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False, render=True)
     await ed.call("undo", scope="scene")
 
 
@@ -720,16 +753,17 @@ async def test_default_named_bakes_on_two_models(ed: Editor):
     ed.check_eq(again["animation"]["id"], robot["animation"]["id"], "the same Animation")
     ed.check_eq(await anim_ids(ed, robot["animation"]["id"]), ids, "the same track entities")
     rest = harness.find_key(await ed.call("get_entity", entity="thigh.R", detail="full"), "rotation")
-    await ed.call("play", action="start")
+    await ed.console_since(None, limit=1)
+    await ed.call("play", action="start", fixed_fps=60, auto_pause=True, render=False)
     try:
         await ed.call("eval_lua", code='object("Robot", "Model"):playAnimation("' + again["name"] + '"); return true')
-        await ed.call("wait", game_seconds=0.15)
+        await ed.call("wait", frames=9)
         playing = harness.find_key(await ed.call("get_runtime_entity", entity="thigh.R"), "rotation")
         ed.check(rest is not None and playing is not None and playing != rest, f"the robot's thigh moves: {rest} -> {playing}")
-        console = await ed.console_since("last")
-        ed.check(not any("non-existent animation" in str(line) for line in console), f"playAnimation found it: {console}")
+        console = await ed.console_since(contains="non-existent animation", limit=1)
+        ed.check(not console, f"playAnimation found it: {console}")
     finally:
-        await ed.call("play", action="stop")
+        await ed.call("play", action="stop", fixed_fps=0, auto_pause=False, render=True)
     await ed.call("undo", scope="scene", steps=3)
     for bake in (hero, robot):
         ed.check((await ed.call_raw("get_animation", {"entity": bake["animation"]["id"]})).is_error, "undone")

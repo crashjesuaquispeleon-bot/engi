@@ -4,6 +4,7 @@
 #include "ExportFeatureScan.h"
 
 #include "io/watch/LinkedFolders.h"
+#include "io/watch/FileWatcher.h"
 
 #include <algorithm>
 #include <fstream>
@@ -37,6 +38,22 @@ ExportFeatureScan::Feature ExportFeatureScan::http() {
     return feature;
 }
 
+ExportFeatureScan::Feature ExportFeatureScan::sockets() {
+    Feature feature;
+    feature.name = "Network";
+    feature.lua = std::regex(R"(\b(Network|WebSocket|WebTransport|Tcp|Udp)\b)");
+    feature.cpp = std::regex(R"(\bjasperengine::Network\b|\bNetwork\s*::|\b(NetworkSocket|SocketOptions|SocketTransport)\b|"net/Network\.h")");
+    return feature;
+}
+
+ExportFeatureScan::Feature ExportFeatureScan::udp() {
+    Feature feature;
+    feature.name = "Udp";
+    feature.lua = std::regex(R"(\bUdp\b)");
+    feature.cpp = std::regex(R"(\bSocketTransport\s*::\s*Udp\b)");
+    return feature;
+}
+
 std::string ExportFeatureScan::luaOfHtml(const std::string& html) {
     std::string lua;
     const std::string lower = lowerText(html);
@@ -64,7 +81,7 @@ void ExportFeatureScan::collect(const fs::path& root, const fs::path& dir, std::
          !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
         if (it->is_directory(ec)) {
-            if (!name.empty() && (name[0] == '.' || name == "build")) it.disable_recursion_pending();
+            if (watch::isExcludedName(name)) it.disable_recursion_pending();
             continue;
         }
         if (it->is_regular_file(ec)) files.push_back(it->path().lexically_relative(root));

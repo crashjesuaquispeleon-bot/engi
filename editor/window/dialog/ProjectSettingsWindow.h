@@ -7,9 +7,25 @@
 #include "NativePluginDialog.h"
 #include "PixelArtPresetDialog.h"
 #include "imgui.h"
+#include "settings/SettingsRegistry.h"
 #include "util/ShaderGlobalsEdit.h"
 #include "util/ShaderGlobalsUsage.h"
 #include "util/NativePluginMerge.h"
+#include "SaveGameSettings.h"
+#include "device/DeviceSettings.h"
+#include "procmat/ProcMatQaSettings.h"
+#include "vfx/VfxQaSettings.h"
+#include "model/ModelImportSettings.h"
+#include "Generator.h"
+#include "DebugSettings.h"
+#include "pixelart/ScreenTransition.h"
+#include "project/ProjectSettingsTypes.h"
+#include "input/InputManagerFormat.h"
+#include "navigation/NavigationProjectSettings.h"
+#include "particles/ParticleQaSettings.h"
+#include "pixelart/PixelArtSettings.h"
+#include "subsystem/GamepadCursor.h"
+#include "titleart/TitleArtSettings.h"
 
 #include <string>
 #include <filesystem>
@@ -40,6 +56,7 @@ namespace jasperengine::editor {
         int m_scalingModeIndex = 0;
         int m_pixelsPerUnit = 1;
         int m_bitmapTextCacheMiB = 0;
+        std::string m_uiDefaultFont;   // #984, assets-relative
         CanvasScalerSettings m_uiScale;
         int m_textureStrategyIndex = 0;
         bool m_vsyncEnabled = true;
@@ -133,6 +150,7 @@ namespace jasperengine::editor {
         // Time (S95 REQ-13), seconds
         double m_fixedTimestep = 1.0 / 60.0;
         double m_maximumDeltaTime = 0.25;
+        int m_smoothStartFrames = 0;
         std::string m_inputStatus;
         // Pixel Art: the Default Palette (project-relative, or "builtin:<id>" until OK copies it
         // into the project), and the project's palettes as the picker lists them (path, name)
@@ -146,7 +164,9 @@ namespace jasperengine::editor {
         std::unique_ptr<PixelArtPresetDialog> m_presetDialog;
         Physics3DWorldSettings m_physics3DWorld;
         PhysicsQuerySettings m_physicsQueries;
+        Physics2DNewSceneSettings m_physics2DNewScenes;
         int m_particleWorldBudget = 0;
+        int m_maxDecals = 256;
         ParticleQaSettings m_particleQa;
         procmat::ProcMatQaSettings m_procMatQa;
         vfxedit::VfxQaSettings m_vfxQa;
@@ -170,12 +190,14 @@ namespace jasperengine::editor {
         std::vector<std::string> m_excludedFolders;
         char m_excludedFolderInput[256] = {0};
         int m_androidPackageFormatIndex = 0;   // apk, aab
+        int m_androidDebugSymbolsIndex = 0;    // androidDebugSymbols: full, symbol_table, none
         fs::path m_androidKeystorePath;
         char m_androidKeystoreAliasBuffer[128] = {0};
         char m_androidDebugPackageSuffixBuffer[64] = {0};
         char m_iosTeamIdBuffer[32] = {0};
         int m_iosExportMethodIndex = 0;        // development, ad-hoc, app-store, enterprise
         bool m_allowInsecureHttp = false;
+        char m_microphoneUsageBuffer[512] = {0};
         bool m_versionControlMetadata = true;
         VcsProjectSettings m_vcs;
         char m_webApplicationNameBuffer[256] = {0};
@@ -222,6 +244,7 @@ namespace jasperengine::editor {
         int m_androidInternetAccessIndex = 0;
         bool m_androidAllowBackup = true;
         bool m_androidFullscreen = true;
+        bool m_androidEndProcessOnQuit = true;
 
         // Native Plugins being edited (Project Settings > Native Plugins); plist entries as rows
         std::vector<std::string> m_gradleDependencies;
@@ -324,11 +347,14 @@ namespace jasperengine::editor {
         char m_categorySearch[64] = {0};
 
         void drawSettings();
+        // the chosen page, inside settingsui::drawPages
+        void drawPage();
         void drawPlayerSettings();
         // Default Orientation, Allowed Orientations, Keep Screen On, Target Frame Rate (rows of the open table)
         void drawPresentationSettings();
         // Player > Build: Asset Stripping, Always Include, Exclude From Build
         void drawAssetStrippingSettings();
+        void drawBundleSettings();
         void drawGraphicsSettings();
         void drawShaderCreationSettings();
         void drawShaderGlobals();
@@ -351,9 +377,20 @@ namespace jasperengine::editor {
         void drawLocalizationSettings();
         void drawTimeSettings();
         void drawDialogueSettings();
+        // Preset Manager (scene-check-presets-build-content R25): its rows apply at once, each change
+        // one undo step of the project history
+        void drawPresetManagerSettings();
+        void drawUISettings();
+        char m_presetFilterInput[128] = {};
         void draw2DSettings();
         void drawAnimationSettings();
         void drawPixelArtSettings();
+        void drawVoxelSettings();
+        // rows drawn from their registry entry (settingsui::registryRow), and their values until OK
+        SettingsContext rowContext() const;
+        std::string rowEditsError() const;
+        std::string m_shippedTerrainTiers;   // read once per opening
+        std::map<std::string, mcp::Json> m_rowEdits;
         // Unity's triangular Layer Collision Matrix over the named layers (as typed in
         // Tags and Layers, not yet applied)
         void drawLayerCollisionMatrix(const char* id, LayerCollisionRows& rows);
@@ -414,6 +451,8 @@ namespace jasperengine::editor {
         // typed for it ("Size Budgets" shows that row only)
         void open(Project* project, const char* category = nullptr, const char* search = nullptr);
         void show();
+        // a page by its name with a search in its field ("" none), in the open window; false: no such page
+        bool showPage(const std::string& name, const char* search = "");
         bool isOpen() const { return m_isOpen; }
         // a native plugin's Lua mock the Create Plugin dialog wrote (to open in the code editor); once
         std::filesystem::path consumeCreatedFile() { return m_nativePluginDialog.consumeCreatedFile(); }

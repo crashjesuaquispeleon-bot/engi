@@ -9,37 +9,52 @@
 #include "Engine.h"
 #include "device/GpuQuirks.h"
 #include "Scene.h"
+#include "component/MeshComponent.h"
+#include "jobs/Primitives.h"
 #include "object/Camera.h"
 #include "object/Light.h"
+#include "object/Mesh.h"
 #include "object/Primitive.h"
 #include "object/environment/Fog.h"
+#include "jobs/JobSystem.h"
 #include "player/RunControl.h"
 #include "pool/ShaderPool.h"
+#include "profiler/FrameTimes.h"
+#include "render/GpuCreation.h"
+#include "render/ShaderBinaryCache.h"
 #include "render/ObjectRender.h"
 #include "render/ShaderRender.h"
 #include "render/SystemRender.h"
+#include "script/LuaBinding.h"
 #include "shader/RuntimeShaderCompiler.h"
 #include "shader/ShaderVariantCompiler.h"
 #include "shader/ShaderWarmup.h"
 #include "sokol/SokolAsyncCreate.h"
 #include "sokol/SokolPipelineCache.h"
 #include "sokol/SokolPipelineRecord.h"
+#include "sokol_async.h"
 #include "subsystem/RenderSystem.h"
 
 #include "json.hpp"
+#include "lua.hpp"
 
 #include "GpuEnvironment.h"
+#include "support/AllocationCounter.h"
 #include "ImageCompare.h"
 #include "LogCapture.h"
 #include "Readback.h"
 #include "TempDir.h"
+#include "TestSystem.h"
+#include "support/AsyncReceipts.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -67,12 +82,31 @@ namespace {
     #endif
     }
 
-    // the creation set up again with JASPER_ASYNC_SHADERS / JASPER_ASYNC_SHADERS_DELAY_MS
-    void restartCreation(const char* mode, const char* delayMs = nullptr){
+    // Cache Compiled Shaders for what follows (a change sets the creation up again): the tests of how
+    // programs are compiled turn it off, so a program an earlier test cached is compiled anyway
+    void setCompiledShaderCache(bool on){
+        ShaderCreationSettings settings = SokolAsyncCreate::getSettings();
+        settings.cacheCompiledShaders = on;
+        SokolAsyncCreate::setSettings(settings);
+    }
+
+    void restartCreation(const char* mode){
         SokolAsyncCreate::shutdown();
         setEnv("JASPER_ASYNC_SHADERS", mode);
-        setEnv("JASPER_ASYNC_SHADERS_DELAY_MS", delayMs);
+        setEnv("JASPER_ASYNC_SHADERS_DELAY_MS", nullptr);
         SokolAsyncCreate::setup();
+    }
+
+    // When the host owns a frame, it chooses when to publish the worker's shaders and
+    // pipelines. Keep drawing with them pending until the next ordinary frame.
+    void drawBeforePublication(){
+        const bool external = FrameTimes::hasExternalFrames();
+        FrameTimes::setExternalFrames(true);
+        FrameTimes::beginFrame();
+        Engine::latchShaderTime();
+        Engine::systemDraw();
+        FrameTimes::endFrameWork();
+        FrameTimes::setExternalFrames(external);
     }
 
     sg_pipeline_desc sampleDesc(){
@@ -223,6 +257,18 @@ namespace {
 
 }
 
+// A frame under a held screen transition cover (spec S32 deviation 8): the creation gets twice the
+// rest of the last frame (a slow GPU's frame is mostly raster), 50 ms at least and 500 ms at most,
+// and 16 ms when something draws over the cover
+TEST(CoveredCreationBudget, IsTwiceTheRestOfTheFrameWithinItsBounds){
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(16.0, 2.0, false), 50.0) << "a fast frame: the floor";
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(250.0, 50.0, false), 400.0) << "a 200 ms raster: twice it";
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(900.0, 50.0, false), 500.0) << "the ceiling";
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(30000.0, 29000.0, false), 500.0) << "a frame of loads: the ceiling";
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(40.0, 60.0, false), 50.0) << "creation longer than the frame measured";
+    EXPECT_DOUBLE_EQ(coveredCreationBudgetMs(250.0, 50.0, true), 16.0) << "something drawn over the cover";
+}
+
 TEST(ShaderWarmup, ReadShaderKeysLeavesTheLoadedList){
     const std::string loaded = R"({"version":1,"family":"gl","shaders":[{"key":"0x20000001","custom":""}],"pipelines":[]})";
     std::string error;
@@ -237,6 +283,35 @@ TEST(ShaderWarmup, ReadShaderKeysLeavesTheLoadedList){
     keys.clear();
     EXPECT_FALSE(ShaderWarmup::readShaderKeys("not json", keys, &error));
     EXPECT_TRUE(keys.empty());
+    ShaderWarmup::clear();
+}
+
+// the export's worker filters the project's list while the main thread's frames use the loaded one
+// (ShaderWarmup::update): the filter works on its own copy, so the loaded list is never written
+TEST(ShaderWarmup, FilterStringLeavesTheLoadedList){
+    const std::string loaded = R"({"version":1,"family":"gl","shaders":[{"key":"0x20000001","custom":""}],"pipelines":[]})";
+    std::string error;
+    ASSERT_TRUE(ShaderWarmup::loadFromString(loaded, &error)) << error;
+    const std::string before = ShaderWarmup::saveToString();
+
+    const ShaderKey kept = ShaderPool::getShaderKey(ShaderType::MESH, shaderPropertyBit(6));
+    const ShaderKey dropped = ShaderPool::getShaderKey(ShaderType::MESH, shaderPropertyBit(1));
+    const std::string record = SokolPipelineRecord::toJson(sampleDesc());
+    const std::string project = R"({"version":1,"shaders":[{"key":")" + ShaderPool::getShaderKeyText(kept) + R"(","custom":""},{"key":")" +
+                                ShaderPool::getShaderKeyText(dropped) + R"(","custom":""}],"pipelines":[{"shader":0,"family":"gl","desc":)" +
+                                record + R"(},{"shader":1,"family":"gl","desc":)" + record + "}]}";
+    std::string filtered;
+    ASSERT_TRUE(ShaderWarmup::filterString(project, {ShaderPool::normalizeKey(kept)}, filtered, &error)) << error;
+    EXPECT_EQ(ShaderWarmup::saveToString(), before) << "the loaded list stays as it was";
+
+    std::vector<ShaderKey> keys;
+    ASSERT_TRUE(ShaderWarmup::readShaderKeys(filtered, keys, &error)) << error;
+    ASSERT_EQ(keys.size(), 1u) << filtered;
+    EXPECT_EQ(ShaderPool::normalizeKey(keys[0]), ShaderPool::normalizeKey(kept));
+    EXPECT_EQ(nlohmann::json::parse(filtered)["pipelines"].size(), 1u) << "the kept variant's pipeline only";
+
+    EXPECT_FALSE(ShaderWarmup::filterString("not json", {}, filtered, &error));
+    EXPECT_EQ(ShaderWarmup::saveToString(), before);
     ShaderWarmup::clear();
 }
 
@@ -405,6 +480,19 @@ void main(){
     protected:
         Scene scene;
         Camera camera{&scene};
+        std::unique_ptr<TempDir> cacheDirectory;
+
+        void restartWithCache(const char* mode, bool on){
+            // A relaunch reads this test's files. Other shards draw and populate the
+            // process default while these tests clear, corrupt and count their entries.
+            if (!cacheDirectory){
+                cacheDirectory = std::make_unique<TempDir>();
+                TestSystem::get().setUserDataPath(cacheDirectory->str());
+            }
+            setCompiledShaderCache(on);
+            restartCreation(mode);
+            SokolAsyncCreate::waitCacheIdle();
+        }
 
         void SetUp() override{
             scene.setBackgroundColor(0.12f, 0.12f, 0.16f, 1.0f);
@@ -419,9 +507,12 @@ void main(){
 
         void TearDown() override{
             Engine::removeScene(&scene);
+            if (cacheDirectory)
+                TestSystem::get().setUserDataPath("");
             // every test leaves the creation as the process started it
+            setCompiledShaderCache(true);
             if (std::getenv("JASPER_ASYNC_SHADERS") || std::getenv("JASPER_ASYNC_SHADERS_DELAY_MS"))
-                restartCreation(nullptr, nullptr);
+                restartCreation(nullptr);
         }
 
         bool render(){
@@ -510,14 +601,224 @@ TEST_F(AsyncCreateGpu, AShaderIsPendingUntilItsCreationIsPublished){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+// What a player says while shaders are created slowly (ShaderPool::updateCreationProgress, fed by
+// Engine::updateGpuCreation): in `deferred` mode, the one the GPU quirks of a software GL choose (the
+// Android emulator's SwiftShader made 553 programs one a frame for two minutes under a Transition's
+// cover, with nothing in the log), a run longer than 2 s logs "N of M" and one ready line; a quick one
+// logs nothing. Lua reads the same counts. The clock is given: the creation is real.
+namespace {
+    std::vector<std::string> shaderProgressLines(const LogCapture& log){
+        std::vector<std::string> lines;
+        for (const TestSystem::LogEntry& entry : log.entries(0, "[gpu] ")){
+            if (entry.message.find("creating shaders") != std::string::npos || entry.message.find("shaders ready") != std::string::npos)
+                lines.push_back(entry.message);
+        }
+        return lines;
+    }
+
+    // ShaderPool.getCreatedShaderCount() .. " of " .. ShaderPool.getShaderCreationTotal(), from Lua
+    std::string luaShaderCreationCounts(){
+        lua_State* L = LuaBinding::getLuaState();
+        if (!L)
+            return "no Lua state";
+        const char* chunk = "return tostring(ShaderPool.getCreatedShaderCount()) .. ' of ' .. tostring(ShaderPool.getShaderCreationTotal())";
+        if (luaL_loadstring(L, chunk) != LUA_OK || lua_pcall(L, 0, 1, 0) != LUA_OK){
+            const std::string error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "(error)";
+            lua_pop(L, 1);
+            return error;
+        }
+        const std::string out = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+        lua_pop(L, 1);
+        return out;
+    }
+}
+
+TEST_F(AsyncCreateGpu, ASlowCreationLogsItsProgressAndReadyOnce){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_progress.frag", data, error)) << error;
+    setCompiledShaderCache(false);
+    restartCreation("deferred");
+    // what the tests before this one in the process left compiling or unpublished (a variant a
+    // scene's last frame settled, a creation still running) is settled by frames first: the run
+    // this test counts is its own
+    const bool settled = ShaderPool::isCreationIdle() || GpuEnvironment::runFrames([](){ return ShaderPool::isCreationIdle(); }, 1);
+    ASSERT_TRUE(settled && ShaderPool::isCreationIdle()) << "creation pending from earlier tests: "
+        << ShaderPool::getPendingShaderCount() << " shaders compiling or being created ("
+        << RuntimeShaderCompiler::getPendingCount() << " compiling), "
+        << ShaderPool::getPendingPipelineCount() << " pipelines, GPU creation idle: " << SystemRender::isGpuCreationIdle();
+    // the frames before this test fed the clock; whatever run they saw ends here
+    const double t0 = Engine::getSystemTime() + 1000.0;
+    ShaderPool::updateCreationProgress(t0);
+    ASSERT_FALSE(ShaderPool::isShaderCreationRunning());
+
+    // a slow run: three programs, still pending 2.5 s later
+    {
+        LogCapture log;
+        ShaderRender shaders[3];
+        for (ShaderRender& shader : shaders){
+            ASSERT_TRUE(shader.createShader(data));
+        }
+        const size_t pending = ShaderPool::getPendingShaderCount();
+        ShaderPool::updateCreationProgress(t0 + 0.1);
+        ShaderPool::updateCreationProgress(t0 + 1.0);
+        ShaderPool::updateCreationProgress(t0 + 2.7);
+        ShaderPool::updateCreationProgress(t0 + 4.0);
+        if (pending == 3){
+            // GL's deferred mode, Metal: pending until a frame publishes them
+            EXPECT_TRUE(ShaderPool::isShaderCreationRunning());
+            EXPECT_EQ(ShaderPool::getCreatedShaderCount(), 0u);
+            EXPECT_EQ(ShaderPool::getShaderCreationTotal(), 3u);
+            EXPECT_EQ(luaShaderCreationCounts(), "0 of 3");
+            EXPECT_EQ(shaderProgressLines(log), std::vector<std::string>{"[gpu] creating shaders: 0 of 3 (3 s)"})
+                << "one line after 2 s, none again within 5 s";
+            ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+            ShaderPool::updateCreationProgress(t0 + 4.4);
+            ShaderPool::updateCreationProgress(t0 + 20.0);
+            EXPECT_EQ(shaderProgressLines(log), (std::vector<std::string>{"[gpu] creating shaders: 0 of 3 (3 s)", "[gpu] shaders ready: 3 in 4 s"}));
+            EXPECT_EQ(luaShaderCreationCounts(), "3 of 3") << "the last run's counts once idle";
+        }else{
+            // Vulkan makes shader modules at once (its pipelines are what it creates off the thread)
+            EXPECT_EQ(pending, 0u);
+            EXPECT_TRUE(shaderProgressLines(log).empty());
+        }
+        EXPECT_FALSE(ShaderPool::isShaderCreationRunning());
+        for (ShaderRender& shader : shaders){
+            shader.destroyShader();
+        }
+    }
+
+    // a quick run: published within a second, nothing logged
+    {
+        LogCapture log;
+        ShaderRender shader;
+        ASSERT_TRUE(shader.createShader(data));
+        ShaderPool::updateCreationProgress(t0 + 30.0);
+        ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+        ShaderPool::updateCreationProgress(t0 + 30.8);
+        EXPECT_TRUE(shaderProgressLines(log).empty());
+        shader.destroyShader();
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+// GL's deferred mode (a software GL's, the Android emulator's): a visible frame takes one program
+// (its link status can be the driver's whole compile, so a frame stays smooth), a frame under a
+// held screen transition cover takes every one due within the covered budget (spec S32 deviation:
+// the emulator's 553 programs took two minutes under a cover at one a frame)
+namespace {
+    // updates (frames) until nothing is pending, and the most programs one of them published
+    int asyncCreateFramesToIdle(size_t& mostInAFrame){
+        mostInAFrame = 0;
+        for (int frame = 1; frame <= 2000; frame++){
+            const uint64_t before = SystemRender::getGpuCreationStats().createdShaders;
+            SystemRender::updateGpuCreation();
+            mostInAFrame = std::max(mostInAFrame, (size_t)(SystemRender::getGpuCreationStats().createdShaders - before));
+            if (SystemRender::isGpuCreationIdle())
+                return frame;
+        }
+        return -1;
+    }
+}
+
+TEST_F(AsyncCreateGpu, ACoveredFrameCreatesSeveralDeferredPrograms){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_covered.frag", data, error)) << error;
+    setCompiledShaderCache(false);
+    restartCreation("deferred");
+    ASSERT_EQ(SokolAsyncCreate::getMode(), GpuCreationMode::GlDeferred);
+    constexpr size_t PROGRAMS = 24;
+    for (bool covered : {false, true}){
+        SCOPED_TRACE(covered ? "covered" : "visible");
+        SystemRender::setGpuCreationCoveredBudget(covered ? 50.0 : 0.0);
+        std::vector<ShaderRender> shaders(PROGRAMS);
+        for (ShaderRender& shader : shaders){
+            ASSERT_TRUE(shader.createShader(data));
+        }
+        size_t most = 0;
+        const int frames = asyncCreateFramesToIdle(most);
+        ASSERT_GT(frames, 0) << "never idle";
+        std::printf("[bench] AsyncCreateGpu deferred %s: %zu programs in %d frames, at most %zu a frame\n",
+                    covered ? "covered" : "visible", PROGRAMS, frames, most);
+        if (covered){
+            EXPECT_LE(frames, 8) << "several programs a covered frame";
+        }else{
+            EXPECT_EQ(most, 1u) << "one program a visible frame";
+            EXPECT_GE(frames, (int)PROGRAMS);
+        }
+        for (ShaderRender& shader : shaders){
+            shader.destroyShader();
+        }
+    }
+    SystemRender::setGpuCreationCoveredBudget(0.0);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// A load that asks for many programs in one frame (a scene's first frame, a view restore) issues
+// their compiles and links within the Main Thread Budget, one at least, and the rest in the frames
+// after; parallel mode polls their completion within it too. Each step is held over the budget
+// here, as a slow driver's round trips (the 1-CPU emulator, #1365): one of each a frame
+TEST_F(AsyncCreateGpu, ManyProgramsIssueAndPollWithinTheFrameBudget){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_budget.frag", data, error)) << error;
+    setCompiledShaderCache(false);
+    const ShaderCreationSettings kept = SokolAsyncCreate::getSettings();
+    ShaderCreationSettings tight = kept;
+    tight.mainThreadBudgetMs = 0.5f;
+    SokolAsyncCreate::setSettings(tight);
+    test::setGlCreationStepDelayMs(2);
+    constexpr uint64_t PROGRAMS = 6;
+    for (const char* mode : {"deferred", "parallel"}){
+        SCOPED_TRACE(mode);
+        restartCreation(mode);
+        ASSERT_STREQ(gpuCreationModeName(SokolAsyncCreate::getMode()), mode);
+        const test::GlCreationSteps start = test::getGlCreationSteps();
+        std::vector<ShaderRender> shaders(PROGRAMS);
+        for (ShaderRender& shader : shaders){
+            ASSERT_TRUE(shader.createShader(data));
+        }
+        EXPECT_EQ(test::getGlCreationSteps().issues - start.issues, 1u) << "the frame that asked issues one";
+        uint64_t mostIssues = 0;
+        uint64_t mostPolls = 0;
+        for (int frame = 0; frame < 2000 && !SystemRender::isGpuCreationIdle(); frame++){
+            const test::GlCreationSteps before = test::getGlCreationSteps();
+            SystemRender::updateGpuCreation();
+            const test::GlCreationSteps after = test::getGlCreationSteps();
+            mostIssues = std::max(mostIssues, after.issues - before.issues);
+            mostPolls = std::max(mostPolls, after.polls - before.polls);
+        }
+        ASSERT_TRUE(SystemRender::isGpuCreationIdle()) << "never idle";
+        EXPECT_EQ(test::getGlCreationSteps().issues - start.issues, PROGRAMS) << "each issued once";
+        EXPECT_EQ(mostIssues, 1u) << "one issue a frame";
+        if (std::string(mode) == "parallel"){
+            EXPECT_EQ(mostPolls, 1u) << "one poll a frame";
+        }
+        for (ShaderRender& shader : shaders){
+            EXPECT_TRUE(shader.isCreated());
+            shader.destroyShader();
+        }
+    }
+    test::setGlCreationStepDelayMs(0);
+    SokolAsyncCreate::setSettings(kept);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+#endif
+
 // A strand has asked for a new variant: its MAKE_SHADER is queued, and the main thread gets there
 // first, closing a project or reloading its shaders.
 namespace {
     template<class MainThread>
     void withAVariantsMakeQueued(uint64_t properties, uint16_t customId, const MainThread& mainThread){
-        std::atomic<bool> queued{false};
-        std::atomic<bool> letGo{false};
-        std::atomic<bool> done{false};
+        jobs::Event queued, letGo, done;
         std::thread strand([&](){
             {
                 Engine::AsyncThreadScope scope;
@@ -525,17 +826,16 @@ namespace {
                     std::shared_ptr<ShaderRender> shader = ShaderPool::get(ShaderType::POSTPROCESS, properties, customId);
                     EXPECT_TRUE(shader->loading.load()) << "not queued";
                 }
-                queued.store(true);
-                while (!letGo.load())
-                    std::this_thread::yield();
+                queued.set();
+                letGo.wait();
             }
-            done.store(true);
+            done.set();
         });
-        while (!queued.load())
-            std::this_thread::yield();
+        queued.wait();
         mainThread();
-        letGo.store(true);
-        while (!done.load())
+        letGo.set();
+        // The strand's final commit can need another render permit before it can join.
+        while (!done.isSet())
             GpuEnvironment::drawFrames(1);
         strand.join();
         GpuEnvironment::drawFrames(2);
@@ -550,7 +850,7 @@ TEST_F(AsyncCreateGpu, ClearWhileAVariantsMakeIsQueued){
     JASPER_REQUIRE_GPU();
     for (const char* mode : {(const char*)nullptr, "sync"}){
         if (mode)
-            restartCreation(mode, nullptr);
+            restartCreation(mode);
         ShaderData data;
         std::string error;
         ASSERT_TRUE(compileFlat("tests/async_queued_clear.frag", data, error)) << error;
@@ -762,6 +1062,9 @@ TEST_F(AsyncCreateGpu, EveryGlModeDrawsTheLitCube){
     scene.setLitQuality(LitQuality::STANDARD);
     for (const char* mode : {"worker", "parallel", "deferred", "sync"}){
         SCOPED_TRACE(mode);
+        // the cube's programs, left by an earlier mode or test (RenderGpu.LitCube), go, so this mode makes its own
+        GpuEnvironment::drawFrames(2);
+        ShaderPool::clearUnused();
         restartCreation(mode);
         if (std::string(mode) == "worker" && SokolAsyncCreate::isSoftwareGl()){
             // no worker context on a software GL: the driver's compile threads or a deferred status
@@ -785,9 +1088,6 @@ TEST_F(AsyncCreateGpu, EveryGlModeDrawsTheLitCube){
                 EXPECT_EQ(after.warmDraws, before.warmDraws) << "no warm draws: off, another mode or a software GL";
             }
         }
-        // the cube's programs go, so the next mode makes its own
-        GpuEnvironment::drawFrames(2);
-        ShaderPool::clearUnused();
     }
     EXPECT_NO_ENGINE_ERRORS();
 }
@@ -850,7 +1150,7 @@ TEST_F(AsyncCreateGpu, SoftwareGlDecisionsComeFromQuirks){
     GpuQuirks::install(GpuQuirks::resolve(GpuQuirks::runningDevice(), GpuQuirks::builtInRules(), GpuQuirks::environmentOverrides()));
     restartCreation("parallel");
     EXPECT_FALSE(SokolAsyncCreate::compileThreadsEnabled());
-    restartCreation(nullptr, nullptr);
+    restartCreation(nullptr);
     EXPECT_NO_ENGINE_ERRORS();
 }
 #endif
@@ -871,10 +1171,10 @@ TEST_F(AsyncCreateGpu, AStandInDrawsWhileTheVariantIsPending){
     ASSERT_TRUE(render());
     const std::vector<uint8_t> unfogged = readAsyncCreateTarget();
 
-    // every creation from now takes 1.5 s on the worker; the second cube loads again into a fog
+    // The second cube loads again into a fog.
     second.reset();
     GpuEnvironment::drawFrames(1);
-    restartCreation(nullptr, "1500");
+    restartCreation(nullptr);
     if (SokolAsyncCreate::getMode() == GpuCreationMode::Sync)
         GTEST_SKIP() << "asynchronous creation is off in this run";
     Fog fog(&scene);
@@ -885,7 +1185,8 @@ TEST_F(AsyncCreateGpu, AStandInDrawsWhileTheVariantIsPending){
     second->createBox(1.0f, 1.0f, 1.0f);
     second->setColor(0.9f, 0.4f, 0.2f);
     second->setPosition(1.4f, 0.0f, 0.0f);
-    GpuEnvironment::drawFrames(3);
+    for (int frame = 0; frame < 3; frame++)
+        drawBeforePublication();
     // GL, D3D11, Metal: the fogged programs are pending, so the second cube draws its stand-in.
     // Vulkan creates programs at once and only the pipelines wait: the cube shows up once they
     // are made (a pipeline has no stand-in)
@@ -930,8 +1231,7 @@ TEST_F(AsyncCreateGpu, AVariantSwitchLeavesNoFrameEmpty){
     const size_t cubePixels = covered(unfogged);
     ASSERT_GT(cubePixels, unfogged.size() / 4 / 50) << "the cube covers part of the view";
 
-    // every creation from now takes 600 ms off the render thread; fog makes a new variant
-    restartCreation(nullptr, "600");
+    restartCreation(nullptr);
     if (SokolAsyncCreate::getMode() == GpuCreationMode::Sync)
         GTEST_SKIP() << "asynchronous creation is off in this run";
     const uint64_t createdBefore = SystemRender::getGpuCreationStats().createdPipelines;
@@ -943,15 +1243,19 @@ TEST_F(AsyncCreateGpu, AVariantSwitchLeavesNoFrameEmpty){
     RenderSystem* system = scene.getSystem<RenderSystem>().get();
     int emptyFrames = 0;
     int frames = 0;
-    const auto start = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60)){
-        GpuEnvironment::drawFrames(1);
+    const auto observe = [&](){
         frames++;
         if (covered(readAsyncCreateTarget()) < cubePixels / 2)
             emptyFrames++;
-        if (frames > 3 && system->isAllLoaded() && SystemRender::isGpuCreationIdle())
-            break;
+    };
+    for (int frame = 0; frame < 3; frame++){
+        drawBeforePublication();
+        observe();
     }
+    ASSERT_TRUE(GpuEnvironment::runFrames([&](){
+        observe();
+        return system->isAllLoaded() && SystemRender::isGpuCreationIdle();
+    }));
     ASSERT_TRUE(system->isAllLoaded() && SystemRender::isGpuCreationIdle()) << "the variant never came";
     EXPECT_EQ(emptyFrames, 0) << "of " << frames << " frames, some drew no cube";
     // a lit cube's pipelines and the frame's passes, once: none made again frame after frame
@@ -961,9 +1265,651 @@ TEST_F(AsyncCreateGpu, AVariantSwitchLeavesNoFrameEmpty){
     EXPECT_NO_ENGINE_ERRORS();
 }
 
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+// #1199: a visible mesh whose variant changes never misses a frame. On GL with warm draws (a
+// hardware GL's worker context) the reload's first draw waits for the warm draw of its pipeline
+// with its own bindings; the switch warms that draw ahead, while the loaded variant draws, with
+// the bindings the load will make (SokolObject::bindingsFor, RenderSystem::bindSubmeshTextures).
+// llvmpipe runs no warm draw, so the warm draws are held (setWarmDrawsHeld) and
+// released once a frame before it draws: a first draw that asks for a warm draw nobody made ahead
+// draws nothing in that frame. getWarmBackstopDrawCount counts the first draws that
+// did not wait because their bindings could not be known ahead (spec S32 deviation 9)
+namespace {
+
+    struct VariantSwitchRun {
+        int frames = 0;
+        int emptyFrames = 0;
+        uint32_t backstopDraws = 0;
+        bool settled = false;
+    };
+
+    class VariantSwitchGpu : public AsyncCreateGpu {
+    protected:
+        Light sun{&scene};
+        std::vector<std::unique_ptr<Mesh>> quads;
+
+        void SetUp() override{
+            AsyncCreateGpu::SetUp();
+            scene.setBackgroundColor(0.0f, 0.0f, 0.0f, 1.0f);
+            scene.setShadowQuality(ShadowQuality::LOW);
+            camera.setPerspective(50.0f, 16.0f / 9.0f, 0.1f, 50.0f);
+            camera.setPosition(0.0f, 0.0f, 14.0f);
+            camera.setTarget(0.0f, 0.0f, 0.0f);
+            sun.setType(LightType::DIRECTIONAL);
+            sun.setDirection(-0.3f, -0.5f, -1.0f);
+            sun.setIntensity(3.0f);
+            sun.setShadows(true);
+            // the variants of an earlier test (or row) are made again, and their warm draws asked again
+            GpuEnvironment::drawFrames(1);
+            ShaderPool::clearUnused();
+            SokolAsyncCreate::forgetWarmDraws();
+        }
+
+        void TearDown() override{
+            setWarmDrawsHeld(false);
+            quads.clear();
+            AsyncCreateGpu::TearDown();
+        }
+
+        // count quads of the issue's shape (texture, UVs, vertex colours, custom block) in a grid
+        // over the view; customShader empty: the built-in Lit
+        void addQuads(int count, const std::string& customShader){
+            const int columns = count == 1 ? 1 : 8;
+            const float size = count == 1 ? 10.0f : 1.2f;
+            for (int q = 0; q < count; q++){
+                auto quad = std::make_unique<Mesh>(&scene);
+                std::string error;
+                const std::vector<Vector3> positions = {{-0.42f, -0.42f, 0.0f}, {0.42f, -0.42f, 0.0f}, {0.42f, 0.42f, 0.0f}, {-0.42f, 0.42f, 0.0f}};
+                const std::vector<Vector3> normals(4, Vector3(0.0f, 0.0f, 1.0f));
+                const std::vector<Vector2> uvs = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+                const std::vector<Vector4> colors(4, Vector4(1.0f, 1.0f, 1.0f, 1.0f));
+                EXPECT_TRUE(quad->setGeometry(positions, normals, uvs, colors, {0, 1, 2, 2, 3, 0}, false, error)) << error;
+                quad->setScale(size, size, size);
+                if (count > 1)
+                    quad->setPosition(-5.6f + 1.6f * (float)(q % columns), -3.6f + 1.6f * (float)(q / columns), 0.0f);
+                quad->setAllowGpuInstancing(false);
+                if (!customShader.empty())
+                    quad->setCustomShader(customShader);
+                quad->setReceiveIBL(false);
+                quad->setReceiveLights(true);
+                quad->setCastShadows(true);
+                quad->setReceiveShadows(true);
+                quads.push_back(std::move(quad));
+            }
+        }
+
+        MeshComponent& meshOf(size_t index){
+            return scene.getComponent<MeshComponent>(quads[index]->getEntity());
+        }
+
+        size_t covered(const std::vector<uint8_t>& frame) const{
+            size_t count = 0;
+            for (size_t i = 0; i + 3 < frame.size(); i += 4)
+                count += std::max({frame[i], frame[i + 1], frame[i + 2]}) > 32 ? 1 : 0;
+            return count;
+        }
+
+        bool settled(){
+            RenderSystem* system = scene.getSystem<RenderSystem>().get();
+            return system->isAllLoaded() && SystemRender::isGpuCreationIdle();
+        }
+
+        // one frame as a held run draws it: last frame's warm draws done, then the frame
+        void heldFrame(){
+            releaseWarmDraws();
+            GpuEnvironment::drawFrames(1);
+        }
+
+        // loaded and drawn; the pixels the quads cover
+        size_t loadAndMeasure(){
+            for (int frame = 0; frame < 3000 && !(frame > 2 && settled()); frame++)
+                heldFrame();
+            EXPECT_TRUE(settled()) << "the scene never finished loading";
+            heldFrame();
+            return covered(readAsyncCreateTarget());
+        }
+
+        // the frames from the change until the new variants are drawn, and a few after: those that
+        // drew less than half the quads' pixels
+        VariantSwitchRun runSwitch(size_t quadPixels){
+            VariantSwitchRun run;
+            const uint32_t backstopBefore = getWarmBackstopDrawCount();
+            int settledFrames = 0;
+            for (; run.frames < 3000 && settledFrames < 4; run.frames++){
+                heldFrame();
+                if (covered(readAsyncCreateTarget()) < quadPixels / 2)
+                    run.emptyFrames++;
+                settledFrames = (run.frames > 2 && settled()) ? settledFrames + 1 : 0;
+            }
+            run.settled = settledFrames >= 4;
+            run.backstopDraws = getWarmBackstopDrawCount() - backstopBefore;
+            return run;
+        }
+    };
+
+}
+
+// The reported case: shadows turned off under one textured quad. The shadow-less variant's
+// u_baseTexture sits at another slot, so warmed with the loaded variant's bindings (as before
+// #1199) its warm draw was not the one the reload's first draw asks for: frames with no quad
+TEST_F(VariantSwitchGpu, ShadowsOffKeepsATexturedMeshDrawn){
+    JASPER_REQUIRE_GPU();
+    for (const char* mode : {(const char*)nullptr, "sync"}){
+        SCOPED_TRACE(mode ? mode : "default");
+        // the variants of the mode before are made again, and their warm draws asked again; what
+        // the scene makes meanwhile (the shadow atlases' programs) is made before the creation is
+        // set up again in the mode
+        for (int frame = 0; frame < 3000 && !(settled() && ShaderPool::isCreationIdle()); frame++)
+            GpuEnvironment::drawFrames(1);
+        ASSERT_TRUE(settled() && ShaderPool::isCreationIdle());
+        ShaderPool::clearUnused();
+        SokolAsyncCreate::forgetWarmDraws();
+        restartCreation(mode);
+        setWarmDrawsHeld(true);
+        sun.setShadows(true);
+        addQuads(1, "variant_switch/probe");
+        const size_t quadPixels = loadAndMeasure();
+        ASSERT_GT(quadPixels, readAsyncCreateTarget().size() / 4 / 10) << "the quad covers part of the view";
+        const std::pair<int, int> shadowedSlot = meshOf(0).submeshes[0].shader->shaderData.getTextureIndexByName("u_baseTexture");
+
+        sun.setShadows(false);
+        const VariantSwitchRun run = runSwitch(quadPixels);
+        ASSERT_TRUE(run.settled) << "the shadow-less variant never came";
+        const std::pair<int, int> plainSlot = meshOf(0).submeshes[0].shader->shaderData.getTextureIndexByName("u_baseTexture");
+        EXPECT_NE(shadowedSlot, plainSlot) << "the case of #1199: the base texture moves to another slot";
+        EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+        EXPECT_EQ(run.backstopDraws, 0u) << "its warm draw was made ahead with the load's bindings";
+        quads.clear();
+        setWarmDrawsHeld(false);
+        GpuEnvironment::drawFrames(1);
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// many quads of that shader, and each change of the rows after: every frame draws them, and no
+// first draw needs the backstop (the load's bindings were predicted), or exactly the ones expected
+TEST_F(VariantSwitchGpu, ManyMeshesKeepDrawingThroughShadowsOff){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(64, "variant_switch/probe");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    sun.setShadows(false);
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled);
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quads";
+    EXPECT_EQ(run.backstopDraws, 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// shadows on again: the new variant adds the shadow atlases, which the loaded one never bound;
+// the load binds them (loadShadowTextures), so the prediction has them
+TEST_F(VariantSwitchGpu, ShadowsOnKeepsATexturedMeshDrawn){
+    JASPER_REQUIRE_GPU();
+    sun.setShadows(false);
+    setWarmDrawsHeld(true);
+    addQuads(1, "variant_switch/probe");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    sun.setShadows(true);
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled);
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_EQ(run.backstopDraws, 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// SSAO turned on adds its texture to the variant (Scene::setSSAOEnabled, needReloadMeshVariants)
+TEST_F(VariantSwitchGpu, SsaoOnKeepsATexturedMeshDrawn){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(1, "variant_switch/probe");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    scene.setSSAOEnabled(true);
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    scene.setSSAOEnabled(false);
+    ASSERT_TRUE(run.settled);
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_EQ(run.backstopDraws, 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// a material texture that flips the built-in Lit's variant (a normal map over its base colour
+// texture: the same vertex inputs): the image loads while the loaded variant draws (the prediction
+// waits for it as the load would), then the switch, its warm draw made ahead
+TEST_F(VariantSwitchGpu, ANormalMapAddedKeepsTheMeshDrawn){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(1, "");
+    quads[0]->setTexture("picking/tiles.png");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    const uint64_t before = meshOf(0).submeshes[0].shaderProperties;
+    quads[0]->setNormalTexture("picking/tiles.png");
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled);
+    EXPECT_NE(meshOf(0).submeshes[0].shaderProperties, before) << "the normal map is a variant of its own";
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_EQ(run.backstopDraws, 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// a base colour texture on a mesh that had none: its variant reads the UVs (a vertex input the
+// loaded one has not), so its pipelines are made by the reload and its warm draw cannot be made
+// ahead (prewarmWith: another layout). The colour pass's first draw is the one backstop draw
+TEST_F(VariantSwitchGpu, ATextureThatAddsUvsUsesTheBackstopOnce){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(1, "");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    const uint64_t before = meshOf(0).submeshes[0].shaderProperties;
+    quads[0]->setTexture("picking/tiles.png");
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled);
+    EXPECT_NE(meshOf(0).submeshes[0].shaderProperties, before) << "the textured variant reads the UVs";
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_EQ(run.backstopDraws, 1u) << "the colour pass's first draw on the new layout";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// an image that does not exist: its failed load binds the fallback, nothing waits past it, and the
+// mesh draws in every frame
+TEST_F(VariantSwitchGpu, AMissingTextureNeverHoldsTheMesh){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(1, "");
+    quads[0]->setTexture("picking/tiles.png");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    LogCapture missing;
+    quads[0]->setNormalTexture("variant_switch/missing.png");
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled) << "the mesh waited past the failed load";
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_LT(run.frames, 120) << "nothing waits past the load's failure";
+    EXPECT_GE(missing.count(D_LOG_ERROR, "missing.png"), 1u) << "the load failed (and said so)";
+}
+
+// a first appearance keeps S32 R4: a mesh never drawn waits for its warm draw
+TEST_F(VariantSwitchGpu, AFirstAppearanceWaitsForItsWarmDraw){
+    JASPER_REQUIRE_GPU();
+    setWarmDrawsHeld(true);
+    addQuads(1, "variant_switch/probe");
+    const uint32_t backstopBefore = getWarmBackstopDrawCount();
+    // never released: loaded, then waiting for its warm draws (a pending warm draw is not loaded
+    // for isAllLoaded, R9)
+    // (GpuEnvironment::runFrames waits for the creation to be idle, which a held warm draw is not)
+    MeshComponent& loading = meshOf(0);
+    for (int frame = 0; frame < 3000 && !(loading.loaded && SystemRender::getGpuCreationStats().pendingWarmDraws > 0); frame++)
+        GpuEnvironment::drawFrames(1);
+    ASSERT_TRUE(loading.loaded && SystemRender::getGpuCreationStats().pendingWarmDraws > 0) << "loaded, its warm draws asked for";
+    GpuEnvironment::drawFrames(2);
+    EXPECT_EQ(covered(readAsyncCreateTarget()), 0u) << "drawn before its warm draw";
+    heldFrame();
+    heldFrame();
+    EXPECT_GT(covered(readAsyncCreateTarget()), 0u) << "drawn once its warm draw is done";
+    EXPECT_EQ(getWarmBackstopDrawCount(), backstopBefore);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// without held warm draws (no warm draw on llvmpipe), with a slow creation: the switch of the
+// reported case leaves no frame empty either
+TEST_F(VariantSwitchGpu, ShadowsOffWithASlowCreationLeavesNoFrameEmpty){
+    JASPER_REQUIRE_GPU();
+    addQuads(1, "variant_switch/probe");
+    const size_t quadPixels = loadAndMeasure();
+    ASSERT_GT(quadPixels, 0u);
+    restartCreation("deferred");
+    sun.setShadows(false);
+    // Keep drawing the previous variant until an ordinary frame can publish the new one.
+    for (int frame = 0; frame < 3; frame++){
+        drawBeforePublication();
+        EXPECT_GE(covered(readAsyncCreateTarget()), quadPixels / 2) << "frame " << frame;
+    }
+    const VariantSwitchRun run = runSwitch(quadPixels);
+    ASSERT_TRUE(run.settled);
+    EXPECT_EQ(run.emptyFrames, 0) << "of " << run.frames << " frames, some drew no quad";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+#endif
+
+#if defined(SOKOL_GLCORE) || defined(SOKOL_GLES3)
+// The compiled-shader cache on GL (spec S32 deviation 10): a program compiled from source is saved as
+// the driver's binary, and the next setup of the creation (a relaunch) loads it instead of compiling,
+// drawing the same image; off, every mode takes the path it took before the cache (no
+// glGetProgramBinary, no file); a binary the driver refuses is compiled again and replaced; a clear
+// asked while writes are queued leaves nothing behind. Mesa offers program binaries only with its
+// own shader cache on (the tests keep it on).
+namespace {
+    // the files of a directory (0 when it does not exist)
+    size_t asyncCacheFiles(const std::string& directory){
+        std::error_code error;
+        size_t count = 0;
+        for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
+            count++;
+        return count;
+    }
+}
+
+TEST_F(AsyncCreateGpu, ACachedProgramIsLoadedOnTheNextSetup){
+    JASPER_REQUIRE_GPU();
+    scene.setLitQuality(LitQuality::STANDARD);
+    for (const char* mode : {"deferred", "parallel"}){
+        SCOPED_TRACE(mode);
+        restartWithCache(mode, true);
+        const ShaderCacheInfo first = SokolAsyncCreate::getCacheInfo();
+        ASSERT_TRUE(first.enabled) << "off: " << first.reason;
+        SokolAsyncCreate::clearCache();
+        SokolAsyncCreate::waitCacheIdle();
+        // the cube's programs made by an earlier test go, so this run compiles them
+        GpuEnvironment::drawFrames(2);
+        ShaderPool::clearUnused();
+        const GpuCreationStats before = SystemRender::getGpuCreationStats();
+        {
+            Primitive cube(&scene);
+            Light sun(&scene);
+            asyncCreateLitCube(cube, sun);
+            ASSERT_TRUE(render());
+        }
+        SokolAsyncCreate::waitCacheIdle();
+        const GpuCreationStats compiled = SystemRender::getGpuCreationStats();
+        EXPECT_GT(compiled.cacheMisses, before.cacheMisses) << "compiled from source with the cache on";
+        EXPECT_EQ(compiled.cachedShaders, before.cachedShaders);
+        const size_t entries = SokolAsyncCreate::getCacheInfo().entries;
+        EXPECT_GT(entries, 0u) << "their binaries were saved";
+        EXPECT_EQ(asyncCacheFiles(first.path), entries);
+
+        // a relaunch: the setup scans the directory, the same programs come from it
+        GpuEnvironment::drawFrames(2);
+        ShaderPool::clearUnused();
+        restartWithCache(mode, true);
+        EXPECT_EQ(SokolAsyncCreate::getCacheInfo().entries, entries) << "the scan finds what the last run wrote";
+        {
+            Primitive cube(&scene);
+            Light sun(&scene);
+            asyncCreateLitCube(cube, sun);
+            ASSERT_TRUE(render());
+            EXPECT_GOLDEN("render_lit_cube");
+        }
+        const GpuCreationStats loaded = SystemRender::getGpuCreationStats();
+        EXPECT_GT(loaded.cachedShaders, 0u) << "loaded from the cache";
+        EXPECT_EQ(loaded.cacheMisses, 0u) << "nothing compiled again";
+        EXPECT_EQ(loaded.cacheRejected, 0u);
+        // Lua reads the same count
+        lua_State* L = LuaBinding::getLuaState();
+        ASSERT_NE(L, nullptr);
+        ASSERT_EQ(luaL_loadstring(L, "return ShaderPool.getCachedShaderCount()"), LUA_OK);
+        ASSERT_EQ(lua_pcall(L, 0, 1, 0), LUA_OK);
+        EXPECT_EQ((uint64_t)lua_tointeger(L, -1), loaded.cachedShaders);
+        lua_pop(L, 1);
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(AsyncCreateGpu, TheCacheOffTakesTodaysPath){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_cache_off.frag", data, error)) << error;
+    restartWithCache("deferred", true);
+    const std::string directory = SokolAsyncCreate::getCacheInfo().path;
+    ASSERT_FALSE(directory.empty()) << SokolAsyncCreate::getCacheInfo().reason;
+    SokolAsyncCreate::clearCache();
+    SokolAsyncCreate::waitCacheIdle();
+    for (const char* mode : {"deferred", "parallel", "sync"}){
+        SCOPED_TRACE(mode);
+        restartWithCache(mode, false);
+        const ShaderCacheInfo info = SokolAsyncCreate::getCacheInfo();
+        EXPECT_FALSE(info.enabled);
+        EXPECT_EQ(info.reason, "Cache Compiled Shaders is off");
+        const uint64_t gets = sgj_gl_binary_get_count();
+        ShaderRender shader;
+        ASSERT_TRUE(shader.createShader(data) || std::string(mode) == "sync");
+        ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+        SokolAsyncCreate::waitCacheIdle();
+        EXPECT_TRUE(shader.isCreated());
+        EXPECT_EQ(sgj_gl_binary_get_count(), gets) << "no glGetProgramBinary with the cache off";
+        EXPECT_EQ(asyncCacheFiles(directory), 0u) << "no file with the cache off";
+        const GpuCreationStats stats = SystemRender::getGpuCreationStats();
+        EXPECT_EQ(stats.cachedShaders + stats.cacheMisses + stats.cacheRejected, 0u);
+        shader.destroyShader();
+    }
+    // the GPU quirk turns it off the same way
+    GpuQuirks::install(GpuQuirks::resolve(GpuQuirks::runningDevice(), GpuQuirks::builtInRules(), {{GpuQuirk::GlNoProgramBinary, true}}));
+    restartWithCache("deferred", true);
+    EXPECT_EQ(SokolAsyncCreate::getCacheInfo().reason, "GPU quirk gl_no_program_binary");
+    GpuQuirks::install(GpuQuirks::resolve(GpuQuirks::runningDevice(), GpuQuirks::builtInRules(), GpuQuirks::environmentOverrides()));
+    setCompiledShaderCache(true);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(AsyncCreateGpu, ARefusedBinaryIsCompiledAgain){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_cache_refused.frag", data, error)) << error;
+    restartWithCache("deferred", true);
+    const std::string directory = SokolAsyncCreate::getCacheInfo().path;
+    ASSERT_FALSE(directory.empty()) << SokolAsyncCreate::getCacheInfo().reason;
+    SokolAsyncCreate::clearCache();
+    SokolAsyncCreate::waitCacheIdle();
+    {
+        ShaderRender shader;
+        ASSERT_TRUE(shader.createShader(data));
+        ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+        shader.destroyShader();
+    }
+    SokolAsyncCreate::waitCacheIdle();
+    ASSERT_EQ(asyncCacheFiles(directory), 1u);
+    // the entry stays intact for the cache (its checksum matches) but holds bytes no driver takes
+    std::filesystem::path file;
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+        file = entry.path();
+    std::string bytes;
+    {
+        std::ifstream in(file, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    constexpr size_t headerSize = 48;
+    ASSERT_GT(bytes.size(), headerSize);
+    for (size_t i = headerSize; i < bytes.size(); i++)
+        bytes[i] = (char)(0xA5 ^ (char)i);
+    const uint64_t checksum = ShaderBinaryCache::hash64(std::string_view(bytes.data() + headerSize, bytes.size() - headerSize));
+    std::memcpy(&bytes[40], &checksum, sizeof(checksum));
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), (std::streamsize)bytes.size());
+    }
+
+    restartWithCache("deferred", true);
+    LogCapture log;
+    ShaderRender shader;
+    ASSERT_TRUE(shader.createShader(data));
+    ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+    SokolAsyncCreate::waitCacheIdle();
+    EXPECT_TRUE(shader.isCreated()) << "compiled from source instead";
+    const GpuCreationStats stats = SystemRender::getGpuCreationStats();
+    EXPECT_EQ(stats.cacheRejected, 1u);
+    EXPECT_EQ(stats.cachedShaders, 0u);
+    EXPECT_EQ(log.count(D_LOG_WARN, "refused a cached program"), 1u);
+    EXPECT_EQ(asyncCacheFiles(directory), 1u) << "replaced by the program compiled now";
+    shader.destroyShader();
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// The numbers of the compiled-shader cache, opt-in: PROGRAMS distinct programs (one fragment source
+// salted per program) created in `deferred` mode, one update a frame; the seconds until all exist and
+// the longest update (the render thread's creation work of a frame, the misses' glGetProgramBinary
+// included). Run it twice in a row (a cold launch, then a warm one) with JASPER_SHADER_CACHE_BENCH_CLEAR=1
+// on the first; with JASPERENGINE_GPU_QUIRKS=gl_no_program_binary:on for the cache off; a fresh
+// MESA_SHADER_CACHE_DIR per launch keeps Mesa's own cache out of the second launch
+TEST_F(AsyncCreateGpu, DISABLED_BenchTheCompiledShaderCache){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_cache_bench.frag", data, error)) << error;
+    const char* countText = ::testing::internal::posix::GetEnv("JASPER_SHADER_CACHE_BENCH_PROGRAMS");
+    const size_t programs = countText ? (size_t)std::max(1, std::atoi(countText)) : 300;
+    restartCreation("deferred");
+    SokolAsyncCreate::waitCacheIdle();
+    if (::testing::internal::posix::GetEnv("JASPER_SHADER_CACHE_BENCH_CLEAR")){
+        SokolAsyncCreate::clearCache();
+        restartCreation("deferred");
+        SokolAsyncCreate::waitCacheIdle();
+    }
+    std::vector<ShaderData> variants(programs, data);
+    for (size_t i = 0; i < programs; i++){
+        for (ShaderStage& stage : variants[i].stages){
+            if (stage.type == ShaderStageType::FRAGMENT)
+                stage.source += "\n// bench program " + std::to_string(i) + "\n";
+        }
+    }
+    std::vector<ShaderRender> shaders(programs);
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < programs; i++){
+        ASSERT_TRUE(shaders[i].createShader(variants[i]));
+    }
+    double longestUpdateMs = 0.0;
+    int frames = 0;
+    while (!SystemRender::isGpuCreationIdle() && frames < 100000){
+        const auto updateStart = std::chrono::steady_clock::now();
+        SystemRender::updateGpuCreation();
+        longestUpdateMs = std::max(longestUpdateMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - updateStart).count());
+        frames++;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    SokolAsyncCreate::waitCacheIdle();
+    const GpuCreationStats stats = SystemRender::getGpuCreationStats();
+    const ShaderCacheInfo cache = SokolAsyncCreate::getCacheInfo();
+    std::printf("[bench] compiled-shader cache %s: %zu programs in %.3f s over %d frames, longest update %.2f ms; "
+                "%llu from the cache, %llu compiled, %llu refused; %zu entries, %llu bytes\n",
+                cache.enabled ? "on" : ("off (" + cache.reason + ")").c_str(), programs, seconds, frames, longestUpdateMs,
+                (unsigned long long)stats.cachedShaders, (unsigned long long)stats.cacheMisses, (unsigned long long)stats.cacheRejected,
+                cache.entries, (unsigned long long)cache.bytes);
+    for (ShaderRender& shader : shaders)
+        shader.destroyShader();
+}
+
+// A cached program's read runs on the cache's own thread: with every Background job slot taken (a
+// scene's texture decodes, a cook), it is still read and the program published while they hold the
+// lane. The whole core binary on a build machine hung on that: a scene waited for a read queued
+// behind the lane's jobs. The time is printed, and a budget only under perfSlack()
+TEST_F(AsyncCreateGpu, ACachedProgramIsReadWhileTheBackgroundLaneIsFull){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_cache_lane.frag", data, error)) << error;
+    restartWithCache("deferred", true);
+    ASSERT_TRUE(SokolAsyncCreate::getCacheInfo().enabled) << SokolAsyncCreate::getCacheInfo().reason;
+    {
+        ShaderRender shader;
+        ASSERT_TRUE(shader.createShader(data));
+        ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+        shader.destroyShader();
+    }
+    restartWithCache("deferred", true);
+    // more blocked Background jobs than the lane has slots: whatever queues on it waits
+    std::atomic<bool> release{false};
+    std::vector<jobs::Task<void>> blockers;
+    for (int i = 0; i < 64; i++){
+        blockers.push_back(jobs::submit([&release](){
+            while (!release.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }, jobs::SubmitOptions{jobs::Lane::Background, jobs::GateClass::Default, "test-blocker"}));
+    }
+    ShaderRender shader;
+    // Release every blocker even if creation fails. They borrow release from this frame.
+    const bool submitted = shader.createShader(data);
+    // published while the lane is still held (the 60 s only ends a red run that would wait forever)
+    const auto start = std::chrono::steady_clock::now();
+    const bool published = submitted && SystemRender::waitGpuCreationIdle(60000) && shader.isCreated();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const bool laneStillHeld = !release.load();
+    release.store(true);
+    for (jobs::Task<void>& blocker : blockers)
+        blocker.wait();
+    ASSERT_TRUE(submitted);
+    EXPECT_TRUE(published && laneStillHeld) << "the cached program's read waited for the Background lane";
+    std::printf("[bench] a cached program with the Background lane full: published in %.1f ms\n", ms);
+    // the time is a wall-clock budget: enforced only where perfSlack() asks (the benchmark run)
+    if (testsupport::perfSlack() > 0.0) {
+        EXPECT_LT(ms, 10000.0 * testsupport::perfSlack());
+    }
+    EXPECT_EQ(SystemRender::getGpuCreationStats().cachedShaders, 1u);
+    shader.destroyShader();
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(AsyncCreateGpu, AClearAskedWhileWritesAreQueuedLeavesNothing){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(ShaderVariantCompiler::isAvailable());
+    ShaderData data;
+    std::string error;
+    ASSERT_TRUE(compileFlat("tests/async_cache_clear.frag", data, error)) << error;
+    restartWithCache("deferred", true);
+    const std::string directory = SokolAsyncCreate::getCacheInfo().path;
+    ASSERT_FALSE(directory.empty()) << SokolAsyncCreate::getCacheInfo().reason;
+    // distinct programs (the same source would be one entry): each its own custom shader
+    std::vector<ShaderData> variants(6);
+    for (size_t i = 0; i < variants.size(); i++){
+        ASSERT_TRUE(compileFlat("tests/async_cache_clear_" + std::to_string(i) + ".frag", variants[i], error)) << error;
+    }
+    std::vector<ShaderRender> shaders(variants.size());
+    for (size_t i = 0; i < shaders.size(); i++){
+        ASSERT_TRUE(shaders[i].createShader(variants[i]));
+    }
+    ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+    // the writes are queued, maybe not done: the clear goes after them on the same queue
+    SokolAsyncCreate::clearCache();
+    SokolAsyncCreate::waitCacheIdle();
+    EXPECT_EQ(asyncCacheFiles(directory), 0u);
+    EXPECT_EQ(SokolAsyncCreate::getCacheInfo().entries, 0u);
+    for (ShaderRender& shader : shaders)
+        shader.destroyShader();
+    EXPECT_NO_ENGINE_ERRORS();
+}
+#endif
+
 #if defined(SOKOL_VULKAN)
 // the device's pipeline cache is saved, read back when intact, and ignored (then replaced) when it
 // is damaged, another device's or cut short (R13, AC11)
+// the pipeline cache follows Cache Compiled Shaders (spec S32 deviation 10): off, none is made and
+// nothing is saved; on, get_render_stats' cache names its file
+TEST_F(AsyncCreateGpu, ThePipelineCacheFollowsTheSetting){
+    JASPER_REQUIRE_GPU();
+    setCompiledShaderCache(true);
+    restartCreation("thread");
+    const std::string path = SokolAsyncCreate::getPipelineCachePath();
+    ASSERT_FALSE(path.empty());
+    const ShaderCacheInfo on = SokolAsyncCreate::getCacheInfo();
+    EXPECT_TRUE(on.enabled);
+    EXPECT_EQ(on.path, path);
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    setCompiledShaderCache(false);
+    EXPECT_TRUE(SokolAsyncCreate::getPipelineCachePath().empty()) << "no pipeline cache with the setting off";
+    const ShaderCacheInfo off = SokolAsyncCreate::getCacheInfo();
+    EXPECT_FALSE(off.enabled);
+    EXPECT_EQ(off.reason, "Cache Compiled Shaders is off");
+    {
+        Primitive cube(&scene);
+        Light sun(&scene);
+        asyncCreateLitCube(cube, sun);
+        ASSERT_TRUE(render());
+    }
+    SokolAsyncCreate::savePipelineCache();
+    restartCreation("thread");
+    EXPECT_FALSE(std::filesystem::exists(path)) << "nothing saved with the setting off";
+    setCompiledShaderCache(true);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
 TEST_F(AsyncCreateGpu, ThePipelineCacheIsSavedAndValidated){
     JASPER_REQUIRE_GPU();
     {
@@ -1034,6 +1980,8 @@ TEST_F(AsyncCreateGpu, AScreenshotWaitsForAVariantCompilingAtRuntime){
     // on the main thread, one compile a frame: of two variants asked for in one frame, the second
     // compiles at the next frame start (RuntimeShaderCompiler::beginFrame), not before
     ShaderPool::setAsyncCompilation(false);
+    // GL publishes by frame here, independent of how fast the driver compiles.
+    restartCreation("deferred");
     // their filter form (Flt): pixelate has no other
     const uint64_t filter = 1;
     const uint16_t first = ShaderPool::registerCustomShader("@effects/pixelate");
@@ -1074,17 +2022,19 @@ TEST_F(AsyncCreateGpu, AScreenshotWaitsForAVariantCompilingAtRuntime){
     player::RunControl::frameDrawn(true, reader);
     EXPECT_EQ(reads, 0) << "the frame without the variant is not captured";
 
-    // the next frames compile it, create it and then capture
+    // Update publishes earlier GPU work and runs the next compile. Supply the draw's
+    // shader request and reader here so every frame goes through the player's wait.
     for (int frame = 0; frame < 600 && reads == 0; frame++){
-        RuntimeShaderCompiler::beginFrame();
+        Engine::systemUpdate();
         waiting = ShaderPool::get(ShaderType::UI_EFFECT, filter, second);
-        SystemRender::updateGpuCreation();
-        if (!waiting->isCreated()){
-            EXPECT_FALSE(ShaderPool::isCreationIdle()) << "frame " << frame << ": not created yet, and not counted";
+        const bool created = waiting->isCreated();
+        if (!created){
+            EXPECT_FALSE(ShaderPool::isCreationIdle()) << "frame " << frame;
         }
         player::RunControl::frameDrawn(false, reader);
-        if (reads == 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!created){
+            EXPECT_EQ(reads, 0) << "captured before the variant was ready on frame " << frame;
+        }
     }
     EXPECT_EQ(reads, 1);
     EXPECT_TRUE(waiting->isCreated()) << "captured once the variant is made";

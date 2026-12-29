@@ -20,12 +20,44 @@ goes wrong, and the rules code that writes files or adds serialized data follows
   and `scene-dump`'s `save` op and `--save` (exit 1). A complete file whose Transform order splits
   a branch is written with a console warning. Members of a prefab instance whose root is written
   are in the prefab file, not the scene's.
+- **A prefab another program is writing is not written over.** Saving a scene also brings its
+  prefabs of an older format to the current one. One whose file changed since it was read is read
+  again first; one that is empty, cut or gone at that moment is left as it is, with a warning that
+  names it, and its instances follow when the whole file arrives. A prefab with unsaved changes whose
+  file another program changed is not written either: the Scene view's bar asks **Reload** or
+  **Keep Mine**. Its scenes save meanwhile. In Prefab Mode no save writes it before the answer, which
+  counts for the open prefab and for changes a scene made in it.
+- **A scene another program changed is not written over.** Every save of a scene whose file changed since
+  it was read (Save, Save All, a close that saves) writes nothing, and the Scene view's bar asks
+  **Reload** or **Keep Mine**. Save As to another file goes on. Play runs such a scene from memory and
+  leaves it modified (`play` start's `not_saved`, why `changed_on_disk`).
+- **Nor is a file that holds a scene's edits beside it**: a navigation grid (`.navgrid`), Vertex Colors
+  (`.vcolors`), a voxel volume (`.voxelvolume`) or a terrain map (`terrain_maps/terrain_edit_*.png`). One with
+  unsaved edits that another program changed is asked about in the same bar, by its name. A terrain map or a
+  voxel volume without them is read again at once. Until the answer it is not written, by a save of the scene or by
+  the write that follows a paint stroke, and the scene is not saved. Reload reads the file and drops the edits
+  and their undo steps. Play runs from memory, as above.
+- **The editor's GUID waits for the file.** A new `.material`, `.prefab`, `.scene` or clip of another
+  program may still be being written, and replacing it then takes the rest of its bytes. Its GUID is in
+  memory at once and goes into the file when that kept still for 2 s (S04, deviation 20). A build stops,
+  naming the file, when one is still being written after 10 s.
+- **Undo and redo ask before they write over another program's change** in a file the step wrote whole:
+  **Undo Anyway**, **Skip This Step** or **Cancel** (`docs/undo.md`).
 - **Read-only files are not written over.** Git LFS and Perforce lock files by making them
   read-only; the save fails with "the file is read-only (is it locked by version control?)".
+- **An empty or changed `project.yaml` is not written over.** A `project.yaml` that is empty or
+  holds no settings (another program is still writing it) is not opened: the error names the file.
+  One another program changed after the project opened is not saved over either: the Scene view's
+  bar asks **Reload** or **Keep Mine** first. Scenes saved meanwhile are written; only
+  `project.yaml` waits.
 - **One editor per project.** Opening a project another editor has open shows
   *"MyGame" is already open in another JasperEngine editor (PID 4242 on host "ws1", since 09:12).*
   with **Cancel** and **Open Anyway**. The lock is `.jasperengine/user/editor.lock`; the
-  operating system releases it when that editor exits or crashes, so a stale lock never blocks.
+  operating system releases it when that editor exits or crashes, so a stale lock never blocks:
+  the next editor takes over the file a crashed one left. An editor that closes the project
+  (quits, opens another one) deletes the file. The PID in the file is only for the message; a
+  lock still held after that PID ended (a process it started still has it) keeps the project
+  locked, and the message says so.
   On a network share without file locks the editor warns once and opens the project unlocked.
 - **Editor settings are shared safely.** Two editors saving the global `settings.yaml` merge
   their changes (each writes only the settings it changed; recent projects are merged). A
@@ -64,19 +96,31 @@ the generated code and `SceneManager.loadScene("Level1")`).
   scene on it keeps its place in the build list, and `undo scope=project` puts the old file back.
 - **Two files claiming one id.** A copy made outside the editor, or a merge, can still bring two
   files with one id. As Unity regenerates a duplicate GUID, the scene listed first in
-  `project.yaml` (or open first) keeps it, and the other gets a fresh id written into its file at
-  once; the Console names the file and both ids. A read-only file (a version control lock) keeps
+  `project.yaml` (or open first) keeps it, and the other gets a fresh id at once, written into its
+  file when that kept still for 2 s, as a GUID is; the Console names the file and both ids. A read-only file (a version control lock) keeps
   the fresh id in the editor until the next save writes it.
 - **Save All saves every scene.** File > Save All saves the scenes with changes, then asks where
   to save each scene that was never saved (Ctrl+S on an untitled scene asks too, changed or not).
   Cancel stops there. The save before quitting or switching projects leaves out an untitled scene
-  with no changes (there is nothing in it to keep). The first scene saved becomes the project's
+  with no changes (there is nothing in it to keep). MCP `save_project` saves an untitled scene with
+  changes to `<untitled_scene_dir>/<name>.scene`, and one without changes only while no saved scene
+  is in the build (a new project's scene, so it reaches the build); otherwise it leaves that scene
+  unsaved and out of the build, as `save_scene all` does, and names it. The first scene saved becomes the project's
   start scene when it has none. A file read in an older format is migrated in memory and not
   marked modified, so Save All leaves it as it is; MCP `save_scene all migrated` writes every
   scene and prefab file read in an older format in the current one.
-- **Rotations are stored w first.** A `.scene` or `.prefab` file stores a rotation as
-  `[w, x, y, z]`; the MCP tools take and return `[x, y, z, w]` (a value copied from a file needs
-  its first number moved to the end).
+- **Rotations are stored by name.** A `.scene` or `.prefab` file (and the clipboard) stores a
+  rotation as `{x: 0, y: 0.7071068, z: 0, w: 0.7071068}`, as Unity does; the MCP tools take that
+  form, `[x, y, z, w]` or `{"euler": [x, y, z]}`. Files written before scene format 13 and prefab
+  version 12 hold four numbers `[w, x, y, z]`: they are read in that order and written named by
+  the next save. Four numbers in a newer file are not read (their order is ambiguous): the load
+  report names the file, line and key, and the value is kept as written at a component's top level
+  or dropped below it (the save is then refused, as for any dropped value). The one exception: a
+  Rotate Tracks' `values`, `inTangents` and `outTangents` of a scene 13 / prefab 12 file, which
+  nightlies of 2026-12-11 to 13 could write as four numbers (merge-scene, Convert to Sprite Sheet),
+  are read as `[w, x, y, z]`; the load report lists that as a migration, and `save_scene all
+  migrated` writes the file again. Lua's and C++'s
+  `Quaternion(w, x, y, z)` and the cooked scenes keep the w-first order on purpose.
 - **Every failed save says why**, in an alert and in the Console, whatever the route.
 
 ## Auto Save and crash recovery
@@ -119,7 +163,9 @@ Each issue is **kept** (preserved) or **dropped**:
   whose value does not read (an unknown enum name, text where a number goes): the field shows
   its default and the original text is written back for as long as you do not change that
   field. A component that cannot be read at all is kept but not loaded (a Transform gets a
-  default so the hierarchy stays). Duplicate, copy/paste, undo and prefab Apply carry kept data
+  default so the hierarchy stays). An inline particle effect that does not read is such a field:
+  the Inspector, the particle tools and every other edit of the effect refuse it rather than
+  start from the default effect, so only replacing the effect whole changes it. Duplicate, copy/paste, undo and prefab Apply carry kept data
   along.
 - **Dropped, lost by the next save:** a GameObject `type` other than `Entity`, an unknown key
   nested inside a component (`submeshes[0].glint`), an unknown component in a prefab override,
@@ -133,6 +179,12 @@ Data** lists what would go, with **Cancel** (default), **Save As…** (the origi
 data) and **Save Anyway**. Save All saves the clean documents and asks about each degraded one.
 Prefab Mode's Auto Save pauses for such a prefab. Play and Export save modified scenes first,
 so they stop and say why.
+
+An MCP client's Play start saves only the modified scenes that client alone changed (its undo
+steps since the last save); a scene another client or the editor's user changed, or one changed
+outside the undo history, plays from memory and stays modified, never written (`play` start's
+`not_saved`). The toolbar's Play saves every modified scene but one whose file another program changed. Auto Save does not run in Play, so a
+crash during Play loses that scene's changes since its last Auto Save backup.
 
 Play and exported builds are made from the scene in memory, so kept unknown components are not
 in them: *Level1.scene: 2 components this editor does not know are kept in the file but not in
@@ -203,7 +255,9 @@ the current format by its next save.
   its key, aliases and enum names are known from it. A component with a codec of its own lists
   the keys its decoder reads in its table's `extraKeys`; other keys go into
   `editor/StreamSchema.cpp` (`knownNestedKeys` or `knownRootKeys`). `tools/check_stream_keys.py`
-  and `StreamSchemaTest` fail otherwise.
+  and `StreamSchemaTest` fail otherwise. A key a hand-written encoder writes is read by its decoder
+  (the same script checks it); a value derived from others is not written. A key old files carry
+  and nothing writes any more stays in the table, read as nothing.
 - Renaming, moving or re-typing a key, or changing what a value means: **bump the kind's
   version** and add a migration (a pure `void(YAML::Node& root, MigrationLog&)` in
   `StreamMigrations.cpp`, appended to its table), with a fixture under

@@ -291,12 +291,15 @@ return {tostring(ma), tostring(mb), tostring(mc)}
         ed.check("unknown_value" in errors[1] and "Solid, Water" in errors[1], f"an unknown value name lists the values: {errors[1]}")
         ed.check("values_layer" in errors[2], f"R2: a terrain write on a Values layer: {errors[2]}")
 
-        # R91 (positive control): a value written every frame solves every frame, under its own scope
+        # R91 (positive control): a value written every frame solves every frame, under its own scope.
+        # Each write changes its cell (a cell rewritten with its own value solves nothing), past the
+        # first round of the 10 cells too: the capture below starts after it.
         await ed.call("eval_lua", code=VALUES_HEAD + """
 local n = 0
-local function tick() n = n + 1; values:setValue(50 + n % 10, 0, (n % 2) + 1); Timer.nextFrame(tick) end
+local function tick() n = n + 1; values:setValue(50 + n % 10, 0, (n // 10) % 2 + 1); Timer.nextFrame(tick) end
 Timer.nextFrame(tick)
 return true""")
+        await ed.call("wait", frames=12)
         r = await ed.call("capture_profile", frames=10, gpu=False)
         tree = await ed.call("get_cpu_profile", capture_id=r["capture_id"], frame="median", filter="TileRules", view="flat")
         ed.check(any(row["name"] == "TileRules.Solve" for row in tree["rows"]), f"the solve shows in the profiler: {tree['rows']}")
@@ -306,6 +309,7 @@ return true""")
 
 async def test_no_rule_layers_no_solver_time(ed: Editor):
     """R91: a scene whose layers have no Tile Rules runs no solver code, even with a tile written every frame"""
+    await setup(ed)
     made = await ed.call("create_scene", name="PlainTiles", type="2D", path="scenes/PlainTiles")
     plain = made["scene"]["id"]
     await ed.call("create_entity", scene=plain, type="camera", name="Main Camera")
@@ -317,14 +321,16 @@ async def test_no_rule_layers_no_solver_time(ed: Editor):
         await ed.call("eval_lua", code="""
 local layer = TilemapLayer(scene, scene:findEntity('Tilemap'))
 local n = 0
-local function tick() n = n + 1; layer:setCell(n % 30, 0, 1); Timer.nextFrame(tick) end
+local function tick() n = n + 1; layer:setCell(n % 30, 0, (n // 30) % 2 + 1); Timer.nextFrame(tick) end
 Timer.nextFrame(tick)
 return true""")
         r = await ed.call("capture_profile", frames=10, gpu=False)
         for frame in ("median", "worst"):
             tree = await ed.call("get_cpu_profile", capture_id=r["capture_id"], frame=frame, filter="TileRules", view="flat")
             ed.check_eq([row["name"] for row in tree["rows"]], [], f"no TileRules scope in the {frame} frame")
-        tiles = await ed.call("get_cpu_profile", capture_id=r["capture_id"], frame="median", filter="Tilemap", view="flat")
-        ed.check(tiles["rows"] is not None, "the capture has rows to filter")
+        profile = await ed.call("get_cpu_profile", capture_id=r["capture_id"], frame="median", max_rows=1, view="flat")
+        ed.check(profile["rows"], "the capture has CPU scopes before filtering")
+        written = await ed.call("eval_lua", code="return TilemapLayer(scene, scene:findEntity('Tilemap')).cellCount")
+        ed.check(written["values"][0] > 0, "the plain layer received tile writes during Play")
     finally:
         await ed.call("play", action="stop")

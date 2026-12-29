@@ -8,6 +8,7 @@
 #include "util/AssetDatabase.h"
 
 #include "TempDir.h"
+#include "LogCapture.h"
 #include "io/AtomicFile.h"
 
 #include <gtest/gtest.h>
@@ -292,6 +293,39 @@ TEST_F(AssetDatabaseTest, AWalkOlderThanADeletionBringsNothingBack){
     EXPECT_FALSE(std::filesystem::exists(project.file("assets/rbs"))) << "the meta made the folder again";
 }
 
+TEST_F(AssetDatabaseTest, AFileDeletedBeforeTheRefreshWritesItsMetaGetsNone){
+    // #1313: a refresh writes the metas of the walk's new files last; one deleted after the walk's
+    // own check (an rm -rf of its folder meanwhile) must get none, which would leave the folder not empty
+    project.write("assets/keep.txt", "text\n");
+    database.open(project.path(), "assets");
+    project.write("assets/a.png", "png\n");
+    project.write("assets/b.png", "png\n");
+    const AssetDatabase::DiskScan scan = database.scanDisk();
+    ASSERT_TRUE(scan.valid);
+    // whichever meta is written first, the other file is deleted then
+    std::string deleted;
+    io::setAtomicFileFaultInjector([&](std::string_view step, const std::filesystem::path& temp) -> std::error_code {
+        const std::string name = temp.filename().string();
+        const bool ofA = name.rfind(".a.png.meta.", 0) == 0, ofB = name.rfind(".b.png.meta.", 0) == 0;
+        if ((ofA || ofB) && step == "write" && deleted.empty()) {
+            deleted = ofA ? "assets/b.png" : "assets/a.png";
+            std::error_code ec;
+            std::filesystem::remove(project.file(deleted), ec);
+        }
+        return {};
+    });
+    const std::vector<AssetDatabaseChange> changes = database.refresh(scan);
+    io::setAtomicFileFaultInjector(nullptr);
+    ASSERT_FALSE(deleted.empty());
+    const std::string kept = deleted == "assets/a.png" ? "assets/b.png" : "assets/a.png";
+    EXPECT_FALSE(database.getGuid(kept).empty());
+    EXPECT_TRUE(project.exists(kept + ".meta"));
+    EXPECT_FALSE(project.exists(deleted)) << "deleted during the refresh";
+    EXPECT_FALSE(project.exists(deleted + ".meta")) << "a meta beside no file";
+    EXPECT_TRUE(database.getGuid(deleted).empty());
+    EXPECT_EQ(count(changes, AssetDatabaseChange::Type::Added), 1u);
+}
+
 TEST_F(AssetDatabaseTest, AShaderForkIsFoundByItsAssetsRelativeSpelling){
     project.write("assets/shaders/fork.frag", "#version 450\n");
     database.open(project.path(), "assets");
@@ -403,6 +437,76 @@ TEST_F(AssetDatabaseTest, ReopeningKeepsTheGuids){
     EXPECT_EQ(database.getGuid("b.prefab"), assetDatabaseGuidB);
 }
 
+// A file copied in while the editor was closed is new since the session the cache was written in:
+// open() reports it Added, as a refresh reports a file arriving with the project open (the editor
+// then imports it the same way: a model takes the current humanoid naming rules)
+TEST_F(AssetDatabaseTest, AFileAddedWhileClosedIsAddedAtTheNextOpen){
+    project.write("a.prefab", prefab(assetDatabaseGuidA));
+    project.write("textures/old.png", "not decoded");
+    open();
+    EXPECT_TRUE(database.takeOpenChanges().empty()) << "a first open: nothing tells what is new";
+    database.close();
+    project.write("textures/new.png", "not decoded");
+    project.write("b.prefab", prefab(assetDatabaseGuidB));
+    open();
+    std::vector<AssetDatabaseChange> changes = database.takeOpenChanges();
+    std::sort(changes.begin(), changes.end(), [](const AssetDatabaseChange& x, const AssetDatabaseChange& y){ return x.path < y.path; });
+    ASSERT_EQ(changes.size(), 2u);
+    EXPECT_EQ(changes[0].type, AssetDatabaseChange::Type::Added);
+    EXPECT_EQ(changes[0].path, std::filesystem::path("b.prefab"));
+    EXPECT_EQ(changes[0].guid, assetDatabaseGuidB);
+    EXPECT_EQ(changes[1].type, AssetDatabaseChange::Type::Added);
+    EXPECT_EQ(changes[1].path, std::filesystem::path("textures/new.png"));
+    EXPECT_EQ(changes[1].guid, database.getGuid("textures/new.png"));
+    EXPECT_TRUE(database.takeOpenChanges().empty()) << "taken once";
+    database.close();
+    open();
+    EXPECT_TRUE(database.takeOpenChanges().empty()) << "known to the cache since";
+}
+
+// Without the last session's cache (a fresh clone, a project an older editor wrote) a file is
+// not known to be new: the open reports nothing, an old project's models keep what they were.
+// Nor does a read-only session (the CLI's check), which writes no cache either
+TEST_F(AssetDatabaseTest, WithoutTheLastSessionsCacheNothingIsAddedAtOpen){
+    project.write("a.prefab", prefab(assetDatabaseGuidA));
+    open();
+    database.close();
+    project.write("textures/new.png", "not decoded");
+    database.setReadOnly(true);
+    open();
+    EXPECT_TRUE(database.takeOpenChanges().empty()) << "read-only";
+    EXPECT_TRUE(database.takeOpenMoves().empty()) << "read-only";
+    database.close();
+    database.setReadOnly(false);
+    std::filesystem::remove_all(project.file(".jasperengine"));
+    open();
+    EXPECT_TRUE(database.takeOpenChanges().empty()) << "no cache";
+    const std::vector<AssetDatabaseChange> moves = database.takeOpenMoves();
+    ASSERT_EQ(moves.size(), 2u) << "nothing tells what moved: every asset";
+    EXPECT_TRUE(moves[0].oldPath.empty());
+}
+
+// A cached asset at another path moved while the editor was closed: not new
+TEST_F(AssetDatabaseTest, AFileMovedWhileClosedIsNotAddedAtOpen){
+    project.write("a.prefab", prefab(assetDatabaseGuidA));
+    open();
+    database.close();
+    std::filesystem::create_directories(project.file("moved"));
+    std::filesystem::rename(project.file("a.prefab"), project.file("moved/a.prefab"));
+    open();
+    EXPECT_TRUE(database.takeOpenChanges().empty());
+    EXPECT_EQ(database.getPath(assetDatabaseGuidA), std::filesystem::path("moved/a.prefab"));
+    const std::vector<AssetDatabaseChange> moves = database.takeOpenMoves();
+    ASSERT_EQ(moves.size(), 1u);
+    EXPECT_EQ(moves[0].type, AssetDatabaseChange::Type::Moved);
+    EXPECT_EQ(moves[0].guid, assetDatabaseGuidA);
+    EXPECT_EQ(moves[0].path, std::filesystem::path("moved/a.prefab"));
+    EXPECT_EQ(moves[0].oldPath, std::filesystem::path("a.prefab"));
+    database.close();
+    open();
+    EXPECT_TRUE(database.takeOpenMoves().empty()) << "known to the cache since";
+}
+
 TEST_F(AssetDatabaseTest, RefreshWithoutChangesReportsNothing){
     project.write("a.prefab", prefab(assetDatabaseGuidA));
     open();
@@ -433,6 +537,7 @@ TEST_F(AssetDatabaseTest, RefreshSeesRemovedFiles){
 TEST_F(AssetDatabaseTest, RefreshSeesMovedFiles){
     project.write("a.prefab", prefab(assetDatabaseGuidA));
     open();
+    database.waitForBackgroundWork();
     std::filesystem::rename(project.file("a.prefab"), project.file("moved/a.prefab"));
     const std::vector<AssetDatabaseChange> changes = database.refresh();
     ASSERT_EQ(changes.size(), 1u);
@@ -450,6 +555,45 @@ TEST_F(AssetDatabaseTest, RefreshSeesModifiedFiles){
     ASSERT_EQ(changes.size(), 1u);
     EXPECT_EQ(changes[0].type, AssetDatabaseChange::Type::Modified);
     EXPECT_EQ(changes[0].guid, assetDatabaseGuidA);
+}
+
+// #1456: what is kept of GUIDs resolved lasts as long as the places version, which a scene's save leaves
+TEST_F(AssetDatabaseTest, ThePlacesVersionChangesWithWhatAGuidLeadsToAndNotWithAFilesContents){
+    project.write("a.prefab", prefab(assetDatabaseGuidA));
+    open();
+    uint64_t places = database.getPlacesVersion();
+    const auto moved = [&](){
+        const uint64_t before = places;
+        places = database.getPlacesVersion();
+        return places != before;
+    };
+    uint64_t version = database.getVersion();
+    project.write("a.prefab", prefab(assetDatabaseGuidA, "Written again"));
+    database.registerAsset("a.prefab", assetDatabaseGuidA);
+    EXPECT_NE(database.getVersion(), version);
+    EXPECT_FALSE(moved()) << "written by the editor";
+    version = database.getVersion();
+    project.write("a.prefab", prefab(assetDatabaseGuidA, "Written by another program"));
+    ASSERT_EQ(count(database.refresh(), AssetDatabaseChange::Type::Modified), 1u);
+    EXPECT_NE(database.getVersion(), version);
+    EXPECT_FALSE(moved()) << "written by another program";
+
+    project.write("b.prefab", prefab(assetDatabaseGuidB));
+    database.refresh();
+    EXPECT_TRUE(moved()) << "a file added";
+    std::filesystem::rename(project.file("b.prefab"), project.file("c.prefab"));
+    database.refresh();
+    EXPECT_TRUE(moved()) << "a file moved";
+    std::filesystem::remove(project.file("c.prefab"));
+    database.refresh();
+    EXPECT_TRUE(moved()) << "a file removed";
+    database.registerAsset("a.prefab", assetDatabaseGuidB);
+    EXPECT_TRUE(moved()) << "another GUID for the file";
+    project.write("a.prefab", "guid: " + assetDatabaseGuidB + "\nformerGuids: [" + assetDatabaseGuidA + "]\nname: Thing\nentities: []\n");
+    database.refresh();
+    EXPECT_TRUE(moved()) << "a former GUID leading to the file";
+    database.registerAsset("a.prefab", assetDatabaseGuidB);
+    EXPECT_FALSE(moved()) << "a file with a former GUID written again";
 }
 
 TEST_F(AssetDatabaseTest, RefreshPutsBackAGuidAnotherToolDropped){
@@ -482,44 +626,57 @@ TEST_F(AssetDatabaseTest, AFolderDeletedFileByFileMetaFirstLeavesNothingBehind){
     std::error_code ec;
     EXPECT_TRUE(std::filesystem::remove(project.path() / "extra", ec)) << ec.message() << ": the folder is not empty";
     EXPECT_FALSE(database.contains(icon));
-    EXPECT_FALSE(database.isMetaRestoreDue());
+    EXPECT_TRUE(database.missingMetas().empty());
 }
 
-// A meta deleted alone comes back with its GUID: from the next refresh due after the one that
-// found it gone, and not while other files of its folder change (a delete going on there)
-TEST_F(AssetDatabaseTest, AMetaDeletedAloneIsWrittenAgainOnceItsFolderIsQuiet){
-    struct NoDelay {
-        NoDelay(){ AssetDatabase::setMetaRestoreDelayForTesting(std::chrono::milliseconds(0)); }
-        ~NoDelay(){ AssetDatabase::setMetaRestoreDelayForTesting(std::chrono::seconds(1)); }
-    } noDelay;
+// The same delete with a pause between the meta and its file, however long (a deleter under load):
+// walks that find nothing else changed in the folder write nothing into it either
+TEST_F(AssetDatabaseTest, AFolderDeletedFileByFileWithAPauseLeavesNothingBehind){
     project.write("extra/icon.png", "png");
-    project.write("extra/a.prefab", prefab(assetDatabaseGuidA));
+    project.write("extra/other.png", "png");
+    open();
+    ASSERT_TRUE(project.exists("extra/icon.png.meta"));
+
+    std::filesystem::remove(project.file("extra/icon.png.meta"));
+    database.refresh();
+    // the deleter's pause: the editor walks again, nothing else changed in the folder
+    database.refresh();
+    database.refresh();
+    EXPECT_FALSE(project.exists("extra/icon.png.meta")) << "written back while the folder was being deleted";
+    for (const char* file : {"extra/icon.png", "extra/other.png.meta", "extra/other.png"}) {
+        std::filesystem::remove(project.file(file));
+        database.refresh();
+    }
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::remove(project.path() / "extra", ec)) << ec.message() << ": the folder is not empty";
+}
+
+// A meta deleted alone keeps its GUID in memory through every refresh, and comes back with that
+// GUID at the editor's next moment that writes (an explicit sync, a save, close())
+TEST_F(AssetDatabaseTest, AMetaDeletedAloneIsWrittenAgainByTheNextSyncWithItsGuid){
+    project.write("extra/icon.png", "png");
     open();
     const std::string icon = database.getGuid("extra/icon.png");
     ASSERT_FALSE(icon.empty());
 
     std::filesystem::remove(project.file("extra/icon.png.meta"));
     EXPECT_TRUE(database.refresh().empty());
-    EXPECT_FALSE(project.exists("extra/icon.png.meta")) << "written by the refresh that found it gone";
+    EXPECT_TRUE(database.refresh().empty());
+    EXPECT_FALSE(project.exists("extra/icon.png.meta")) << "written by a refresh";
     EXPECT_EQ(database.getGuid("extra/icon.png"), icon) << "still the same asset meanwhile";
-    EXPECT_TRUE(database.isMetaRestoreDue());
+    EXPECT_EQ(database.missingMetas(), std::vector<std::string>{"extra/icon.png"});
 
-    std::filesystem::remove(project.file("extra/a.prefab"));
-    EXPECT_EQ(count(database.refresh(), AssetDatabaseChange::Type::Removed), 1u);
-    EXPECT_FALSE(project.exists("extra/icon.png.meta")) << "written while another file of its folder went";
-
-    const std::vector<AssetDatabaseChange> changes = database.refresh();
-    ASSERT_EQ(changes.size(), 1u);
-    EXPECT_EQ(changes[0].type, AssetDatabaseChange::Type::Modified);
+    EXPECT_EQ(database.writeMissingMetas(), 1u);
     ASSERT_TRUE(project.exists("extra/icon.png.meta"));
     EXPECT_EQ(AssetDatabase::readGuid(project.file("extra/icon.png.meta")), icon);
-    EXPECT_FALSE(database.isMetaRestoreDue());
+    EXPECT_TRUE(database.missingMetas().empty());
     EXPECT_TRUE(database.refresh().empty());
+    EXPECT_EQ(database.writeMissingMetas(), 0u);
 }
 
-// A file written again without its meta (a tool replacing the file and its meta) gets the meta
-// back from the refresh that sees it, its GUID kept: only an unchanged file waits for a delete
-TEST_F(AssetDatabaseTest, AFileWrittenAgainWithoutItsMetaGetsItAtOnce){
+// A file written again without its meta (a tool replacing the file and its meta): the same asset,
+// its GUID in memory until the editor writes the meta, as for a meta deleted alone
+TEST_F(AssetDatabaseTest, AFileWrittenAgainWithoutItsMetaKeepsItsGuidUntilTheSync){
     project.write("sfx/tone.wav", "riff");
     open();
     const std::string tone = database.getGuid("sfx/tone.wav");
@@ -528,12 +685,14 @@ TEST_F(AssetDatabaseTest, AFileWrittenAgainWithoutItsMetaGetsItAtOnce){
     const std::vector<AssetDatabaseChange> changes = database.refresh();
     ASSERT_EQ(changes.size(), 1u);
     EXPECT_EQ(changes[0].type, AssetDatabaseChange::Type::Modified);
+    EXPECT_FALSE(project.exists("sfx/tone.wav.meta")) << "written by a refresh";
+    EXPECT_EQ(database.getGuid("sfx/tone.wav"), tone);
+    EXPECT_EQ(database.writeMissingMetas(), 1u);
     ASSERT_TRUE(project.exists("sfx/tone.wav.meta"));
     EXPECT_EQ(AssetDatabase::readGuid(project.file("sfx/tone.wav.meta")), tone);
-    EXPECT_FALSE(database.isMetaRestoreDue());
 }
 
-// Closed before it was due: written then, or the next open would give the file a new GUID
+// Closed with a meta still missing: written then, so the next open finds the same GUID on disk
 TEST_F(AssetDatabaseTest, CloseWritesADeletedMetaStillWaiting){
     project.write("icon.png", "png");
     open();
@@ -545,6 +704,47 @@ TEST_F(AssetDatabaseTest, CloseWritesADeletedMetaStillWaiting){
     EXPECT_TRUE(project.exists("icon.png.meta"));
     open();
     EXPECT_EQ(database.getGuid("icon.png"), icon);
+}
+
+// The editor gone without close() (a crash) after a meta was deleted alone: the next open finds
+// the file as the session cache knew it and gives it the GUID the cache kept
+TEST_F(AssetDatabaseTest, OpenAfterACrashKeepsTheGuidOfAMetaDeletedAlone){
+    project.write("icon.png", "png");
+    database.setBackgroundHashing(false);
+    open();
+    const std::string icon = database.getGuid("icon.png");
+    std::filesystem::remove(project.file("icon.png.meta"));
+    database.refresh();
+    ASSERT_FALSE(project.exists("icon.png.meta"));
+
+    AssetDatabase afterCrash;
+    afterCrash.setBackgroundHashing(false);
+    afterCrash.open(project.path());
+    EXPECT_EQ(afterCrash.getGuid("icon.png"), icon);
+    ASSERT_TRUE(project.exists("icon.png.meta"));
+    EXPECT_EQ(AssetDatabase::readGuid(project.file("icon.png.meta")), icon);
+}
+
+// A meta deleted while the editor was closed, the file unchanged: the GUID the cache kept. A file
+// whose cached GUID another file holds now (its meta went with a copy) gets a new one, as before
+TEST_F(AssetDatabaseTest, OpenAdoptsTheCachedGuidOnlyForTheSameFileAndAFreeGuid){
+    project.write("icon.png", "png");
+    project.write("logo.png", "logo");
+    database.setBackgroundHashing(false);
+    open();
+    const std::string icon = database.getGuid("icon.png");
+    const std::string logo = database.getGuid("logo.png");
+    database.close();
+
+    std::filesystem::remove(project.file("icon.png.meta"));
+    // logo.png's meta now names copy.png, a copy of it; logo.png keeps its bytes
+    std::filesystem::copy_file(project.file("logo.png"), project.file("copy.png"));
+    std::filesystem::rename(project.file("logo.png.meta"), project.file("copy.png.meta"));
+    open();
+    EXPECT_EQ(database.getGuid("icon.png"), icon) << "the same file, its GUID free: the cached one";
+    EXPECT_EQ(database.getGuid("copy.png"), logo) << "the meta's GUID is its file's";
+    EXPECT_NE(database.getGuid("logo.png"), logo) << "a GUID another file holds is not adopted";
+    EXPECT_FALSE(database.getGuid("logo.png").empty());
 }
 
 TEST_F(AssetDatabaseTest, RefreshGivesACopyANewGuid){
@@ -574,6 +774,7 @@ TEST_F(AssetDatabaseTest, MoveAssetsKeepsTheGuids){
     project.write("dir/a.prefab", prefab(assetDatabaseGuidA));
     project.write("dir/b.prefab", prefab(assetDatabaseGuidB));
     open();
+    database.waitForBackgroundWork();
     std::filesystem::rename(project.file("dir"), project.file("other"));
     const std::vector<AssetDatabaseChange> changes = database.moveAssets(project.path() / "dir", project.path() / "other");
     EXPECT_EQ(count(changes, AssetDatabaseChange::Type::Moved), 2u);
@@ -584,6 +785,7 @@ TEST_F(AssetDatabaseTest, MoveAssetsKeepsTheGuids){
 TEST_F(AssetDatabaseTest, RenamingAwayFromAnAssetTypeRemovesTheAsset){
     project.write("a.prefab", prefab(assetDatabaseGuidA));
     open();
+    database.waitForBackgroundWork();
     std::filesystem::rename(project.file("a.prefab"), project.file("a.bak"));
     const std::vector<AssetDatabaseChange> changes = database.moveAssets(project.path() / "a.prefab", project.path() / "a.bak");
     ASSERT_EQ(changes.size(), 1u);
@@ -645,6 +847,7 @@ TEST_F(AssetDatabaseTest, ImportingACopyGivesItANewGuidAndRedoRepeatsIt){
 TEST_F(AssetDatabaseTest, ImportingAFileWhoseTwinIsGoneTreatsItAsMoved){
     project.write("a.prefab", prefab(assetDatabaseGuidA));
     open();
+    database.waitForBackgroundWork();
     std::filesystem::rename(project.file("a.prefab"), project.file("b.prefab"));
     const std::vector<AssetDatabaseChange> changes = database.importAssets(project.path() / "b.prefab");
     ASSERT_EQ(changes.size(), 1u);
@@ -666,6 +869,224 @@ TEST_F(AssetDatabaseTest, ToRelativeStripsTheProject){
     EXPECT_EQ(database.toRelative(project.path() / "x" / ".." / "y.prefab"), std::filesystem::path("y.prefab"));
     EXPECT_EQ(database.toRelative("already/relative.prefab"), std::filesystem::path("already/relative.prefab"));
     EXPECT_EQ(database.toRelative(""), std::filesystem::path());
+}
+
+// An in-file identity whose file another program is still writing (a non-atomic save: truncated,
+// then written) is the file's: the database never puts a GUID of its own over the one the file
+// holds once complete, nor into a file that does not parse yet (found by merge group 74f0c84:
+// a .procmat written while the project opened got a new GUID written over its own)
+namespace {
+
+    struct InFileKind {
+        const char* name;
+        // a version of the file without its GUID that parses, and the complete one holding `guid`
+        std::string (*partial)();
+        std::string (*complete)(const std::string& guid);
+    };
+
+    std::string yamlPartial() { return "name: Thing\n"; }
+    std::string yamlComplete(const std::string& guid) { return "guid: " + guid + "\nname: Thing\n"; }
+    std::string procMatPartial() {
+        return "{\n  \"formatVersion\": 1,\n  \"kind\": \"procedural_material\",\n  \"kindVersion\": 1,\n  \"nextId\": 1,\n  \"nodes\": []\n}\n";
+    }
+    std::string procMatComplete(const std::string& guid) {
+        return "{\n  \"formatVersion\": 1,\n  \"kind\": \"procedural_material\",\n  \"kindVersion\": 1,\n  \"nextId\": 1,\n  \"nodes\": [],\n"
+               "  \"guid\": \"" + guid + "\"\n}\n";
+    }
+
+    const InFileKind inFileKinds[] = {
+        {"assets/wood.procmat", procMatPartial, procMatComplete},
+        {"assets/box.prefab", yamlPartial, yamlComplete},
+        {"scenes/Level.scene", yamlPartial, yamlComplete},
+        {"assets/stone.material", yamlPartial, yamlComplete},
+    };
+
+    // the modification time of a file another program is writing now (the database's "moments ago")
+    void touchNow(const std::filesystem::path& path) {
+        std::error_code ec;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+    }
+
+    // an old file, settled long ago
+    void touchOld(const std::filesystem::path& path) {
+        std::error_code ec;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1), ec);
+    }
+
+    // the log lines of any level that hold `text`
+    size_t inFileLogLines(const jasperengine::test::LogCapture& log, const std::string& text) {
+        size_t count = 0;
+        for (const auto& entry : log.entries()) {
+            if (entry.message.find(text) != std::string::npos) count++;
+        }
+        return count;
+    }
+
+}
+
+TEST_F(AssetDatabaseTest, AFileCompletedWithItsGuidDuringTheIdentityWriteKeepsItsGuid){
+    for (const InFileKind& kind : inFileKinds) {
+        SCOPED_TRACE(kind.name);
+        TempDir dir;
+        AssetDatabase db;
+        jasperengine::test::LogCapture log;
+        dir.write(kind.name, kind.partial());
+        touchOld(dir.file(kind.name));
+        // the other program's write lands while the database publishes the GUID it chose
+        bool completed = false;
+        const std::string ownTemp = "." + std::filesystem::path(kind.name).filename().string() + ".";
+        io::setAtomicFileFaultInjector([&](std::string_view step, const std::filesystem::path& temp) -> std::error_code {
+            if (step == "write" && !completed && temp.filename().string().rfind(ownTemp, 0) == 0) {
+                completed = true;
+                dir.write(kind.name, kind.complete(assetDatabaseGuidB));
+            }
+            return {};
+        });
+        db.open(dir.path());
+        io::setAtomicFileFaultInjector(nullptr);
+        ASSERT_TRUE(completed);
+        EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidB) << "the file's own GUID";
+        EXPECT_EQ(dir.read(kind.name), kind.complete(assetDatabaseGuidB)) << "its bytes untouched";
+        EXPECT_EQ(inFileLogLines(log, "invalid GUID"), 0u) << "a valid GUID is not reported as invalid";
+    }
+}
+
+TEST_F(AssetDatabaseTest, AFileFirstSeenEmptyGetsNoWriteAndItsGuidOnceComplete){
+    for (const bool atOpen : {true, false}) {
+        for (const InFileKind& kind : inFileKinds) {
+            SCOPED_TRACE(std::string(kind.name) + (atOpen ? " at open" : " in a refresh"));
+            TempDir dir;
+            AssetDatabase db;
+            if (!atOpen) db.open(dir.path());
+            // truncated by its writer, not written yet
+            dir.write(kind.name, "");
+            touchNow(dir.file(kind.name));
+            if (atOpen) db.open(dir.path());
+            else db.refresh();
+            EXPECT_TRUE(AssetDatabase::isGuid(db.getGuid(kind.name))) << "tracked, its identity in memory";
+            EXPECT_EQ(dir.read(kind.name), "") << "nothing is put into a file being written";
+            dir.write(kind.name, kind.complete(assetDatabaseGuidA));
+            db.refresh();
+            EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidA) << "the GUID it holds once complete";
+            EXPECT_EQ(dir.read(kind.name), kind.complete(assetDatabaseGuidA)) << "its bytes untouched";
+        }
+    }
+}
+
+TEST_F(AssetDatabaseTest, AFileLeftEmptyLongerThanAMomentIsStillNotWrittenTo){
+    for (const InFileKind& kind : inFileKinds) {
+        SCOPED_TRACE(kind.name);
+        TempDir dir;
+        AssetDatabase db;
+        dir.write(kind.name, kind.complete(assetDatabaseGuidA));
+        db.open(dir.path());
+        // a slow writer: truncated, and nothing more written for a long while
+        dir.write(kind.name, "");
+        touchOld(dir.file(kind.name));
+        db.refresh();
+        db.refresh();
+        EXPECT_EQ(dir.read(kind.name), "") << "no GUID line is put into a file that is not that asset yet";
+        EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidA) << "it keeps its identity meanwhile";
+        dir.write(kind.name, kind.complete(assetDatabaseGuidA));
+        db.refresh();
+        EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidA);
+        EXPECT_EQ(dir.read(kind.name), kind.complete(assetDatabaseGuidA)) << "the writer's bytes, untouched";
+    }
+}
+
+// A YAML asset's first lines parse without its GUID (a scene starts with formatVersion): a writer
+// still writing such a prefix after the walk found it is seen by its stamp (size or time), and
+// nothing is put in
+TEST_F(AssetDatabaseTest, APrefixRewrittenBeforeTheIdentityWriteIsNotWrittenTo){
+    const std::string prefix = "formatVersion: 12\n";
+    // grown, or written again at the same size
+    for (const std::string& rewritten : {prefix + "name: Lev\n", std::string("formatVersion: 13\n")}) {
+        for (const InFileKind& kind : inFileKinds) {
+            if (std::string(kind.name).find(".procmat") != std::string::npos) continue;   // a cut JSON object does not parse
+            SCOPED_TRACE(std::string(kind.name) + " rewritten as " + rewritten);
+            TempDir dir;
+            AssetDatabase db;
+            db.open(dir.path());
+            dir.write(kind.name, prefix);
+            touchOld(dir.file(kind.name));
+            bool rewrote = false;
+            const std::string ownTemp = "." + std::filesystem::path(kind.name).filename().string() + ".";
+            io::setAtomicFileFaultInjector([&](std::string_view step, const std::filesystem::path& temp) -> std::error_code {
+                if (step == "write" && !rewrote && temp.filename().string().rfind(ownTemp, 0) == 0) {
+                    rewrote = true;
+                    dir.write(kind.name, rewritten);
+                    touchNow(dir.file(kind.name));
+                }
+                return {};
+            });
+            db.refresh();
+            io::setAtomicFileFaultInjector(nullptr);
+            ASSERT_TRUE(rewrote);
+            EXPECT_EQ(dir.read(kind.name), rewritten) << "nothing put into a file its writer is still writing";
+            dir.write(kind.name, "guid: " + assetDatabaseGuidA + "\n" + rewritten);
+            db.refresh();
+            EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidA) << "settled once whole";
+            EXPECT_EQ(dir.read(kind.name), "guid: " + assetDatabaseGuidA + "\n" + rewritten);
+        }
+    }
+}
+
+// A folder asset keeps its identity in its manifest: the walk's stamp is the folder's, so it says
+// nothing of whether the manifest is being written, and the manifest still gets its GUID
+TEST_F(AssetDatabaseTest, AFolderAssetWithoutAGuidGetsOneWrittenIntoItsManifest){
+    for (const bool atOpen : {true, false}) {
+        SCOPED_TRACE(atOpen ? "at open" : "in a refresh");
+        TempDir dir;
+        AssetDatabase db;
+        const std::string world = "assets/Island.terrainworld";
+        if (!atOpen) db.open(dir.path());
+        dir.write(world + "/manifest.yaml", "name: Island\n");
+        touchOld(dir.file(world + "/manifest.yaml"));
+        if (atOpen) db.open(dir.path());
+        else db.refresh();
+        const std::string guid = db.getGuid(world);
+        EXPECT_TRUE(AssetDatabase::isGuid(guid));
+        EXPECT_EQ(AssetDatabase::readGuid(dir.file(world + "/manifest.yaml")), guid) << "written into the manifest";
+    }
+}
+
+TEST_F(AssetDatabaseTest, AFileWithoutAGuidOrWithAnInvalidOneStillGetsANewOneWritten){
+    for (const InFileKind& kind : inFileKinds) {
+        SCOPED_TRACE(kind.name);
+        TempDir dir;
+        AssetDatabase db;
+        jasperengine::test::LogCapture log;
+        const std::string bad = std::string(kind.name).insert(std::string(kind.name).rfind('.'), "_bad");
+        dir.write(kind.name, kind.partial());
+        dir.write(bad, kind.complete("not-a-guid"));
+        db.open(dir.path());
+        const std::string minted = db.getGuid(kind.name);
+        EXPECT_TRUE(AssetDatabase::isGuid(minted));
+        EXPECT_EQ(AssetDatabase::readGuid(dir.file(kind.name)), minted) << "written into the file, as before";
+        const std::string replaced = db.getGuid(bad);
+        EXPECT_TRUE(AssetDatabase::isGuid(replaced));
+        EXPECT_EQ(AssetDatabase::readGuid(dir.file(bad)), replaced) << "an invalid GUID is replaced, as before";
+        // the open walk reports the invalid `guid:` line of a YAML asset (a JSON one is replaced quietly, as before)
+        const bool yaml = std::string(kind.name).find(".procmat") == std::string::npos;
+        EXPECT_EQ(inFileLogLines(log, "invalid GUID"), yaml ? 1u : 0u) << "reported only for the file that really holds one";
+        EXPECT_EQ(inFileLogLines(log, std::filesystem::path(bad).filename().string() + " has an invalid GUID"), yaml ? 1u : 0u);
+    }
+}
+
+TEST_F(AssetDatabaseTest, ACopyWithAnotherFilesGuidStillGetsANewOne){
+    for (const InFileKind& kind : inFileKinds) {
+        SCOPED_TRACE(kind.name);
+        TempDir dir;
+        AssetDatabase db;
+        dir.write(kind.name, kind.complete(assetDatabaseGuidA));
+        db.open(dir.path());
+        const std::string copy = std::string(kind.name).insert(std::string(kind.name).rfind('.'), "_copy");
+        dir.write(copy, kind.complete(assetDatabaseGuidA));
+        db.refresh();
+        EXPECT_EQ(db.getGuid(kind.name), assetDatabaseGuidA);
+        EXPECT_NE(db.getGuid(copy), assetDatabaseGuidA);
+        EXPECT_EQ(AssetDatabase::readGuid(dir.file(copy)), db.getGuid(copy)) << "the copy's new GUID is written into it";
+    }
 }
 
 }  // namespace AssetDatabaseTest_cpp

@@ -41,14 +41,14 @@ The preview plays the effect in a scene of its own, with its own clock:
 - **Play / Pause**, **Step** (one tick, paused), **Restart** (back to the start, same seed) and the
   playback speed.
 - **Seed**: the seed every system plays with. **Reroll** picks another one at the same time.
-  **Seed per loop** (off by default) gives each loop of the preview a new seed, to see the variation. It is
+  **Seed Per Loop** (off by default) gives each loop of the preview a new seed, to see the variation. It is
   a preview-only option: the game keeps one seed, so with it on the preview differs from the game on purpose.
   Otherwise the seed changes only when you ask, and the seed field always shows the one in use.
 - **Loop Range**: the clock loops between two times. Without it, a one-shot effect starts again shortly
   after its last particle dies. A looping effect's clock runs through whole Durations: once it is steady (enough
   loops for its longest-lived particle, plus one), it goes back one Duration at a time, and the preview simulates
   to the time it shows. So what you see at a time is what the game shows at that time, the whole Duration stays
-  on the timeline, and an edit never has more than that to simulate again. With Seed per loop on, each step back
+  on the timeline, and an edit never has more than that to simulate again. With Seed Per Loop on, each step back
   also takes a new seed.
 - While the game plays, the preview holds its frame and spends nothing; it goes on after Stop. A closed
   window keeps no preview scene.
@@ -110,14 +110,30 @@ The **?** link on each module header opens its section here.
 Duration, Looping, Prewarm, Start Delay, the start values (lifetime, speed, size, rotation, colour), gravity,
 simulation space and speed, Max Particles, the seed, culling and bounds.
 
+**Max Instances** caps how many Particle Systems play this `.particles` asset at once, over every running
+scene (0: no limit). A system starting past it does what **When Limited** says: Skip (it stays stopped), Steal Oldest (the
+one that started first stops and clears, and its Stop Action runs) or Use Fallback (it plays **Fallback
+Effect**, a cheaper `.particles`, whose own limit applies in turn). Only assets are counted: an inline
+effect's Max Instances does nothing, and the Inspector says so. A fallback chain that comes back, or a
+fallback that cannot be read, shows as a warning on Fallback Effect; Use Fallback with no Fallback Effect yet
+is a warning too, and such a start is skipped. Scripts read these fields but cannot set them: edit the asset.
+
 ### Emission
 Rate over Time, Rate over Distance and bursts (time, count, cycles, interval, probability).
 
 ### Shape
 Where particles are born and their first direction: sphere, hemisphere, cone, box, circle, donut, edge,
-rectangle, a mesh, or a path. A path is bound by what plays the effect (a Visual Effect layer); the
-effect alone runs on a unit line along +X. Radius makes a ring around the path, and Arc Mode picks where
-along it (at random, moving at Arc Speed in path lengths per second, or a burst spread evenly).
+rectangle, a mesh, a path, or a Skinned Mesh Renderer. A path is bound by what plays the effect: a
+Particle System's **Path** section in the Inspector (Endpoints between two points or GameObjects, for a beam
+or tether between moving objects, or a Spline), or a Visual Effect layer. Unbound, the effect runs on a
+unit line along +X and the Path section warns. Radius makes a ring around the path, and Arc Mode picks
+where along it (at random, moving at Arc Speed in path lengths per second, or a burst spread evenly).
+
+**Skinned Mesh Renderer** emits from an animated mesh as it is posed now: Emit from Vertex or Triangle. The
+mesh is the Particle System's **Skinned Mesh Renderer** GameObject in the Inspector (a skinned Mesh, or a
+model's root: the first skinned Mesh in its children; none: the system's own GameObject). **Follow Bone**
+keeps each particle on the bone it was born on, by **Strength** times **Over Lifetime** (a curve over its
+life), so fire or sparks stay on a moving limb. It needs Simulation Mode Simulated.
 
 ### Start Velocity
 A velocity added at birth, on top of Start Speed along the shape's direction.
@@ -141,6 +157,9 @@ Particles circle an axis through the emitter.
 Moves each particle along the effect's path over its life: Travel (how far along it, by the particle's
 normalized age), Radius (its distance from the path) and Orbit (turns around the path), on top of its own
 motion. It works in Analytic mode too.
+
+A curve's driver **Distance to Path End** reads each particle's distance to the path's end (Driver Min and
+Max set the range in units): a beam that thins or fades towards its target. It needs Simulated mode.
 
 ### External Forces
 Which Force Fields act on the system (by layer), and how strongly.

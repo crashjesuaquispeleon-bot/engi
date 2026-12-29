@@ -6,6 +6,7 @@ points per game second. record_game:
   frame k sits k x 60/30 points from frame 0 (frame k is game time k/30);
 - the same recording twice gives identical bytes (fixed timestep);
 - Frame Interval [30, 59]: 30 frames named frame_0030..frame_0059, and Exit Play Mode stops Play;
+- the encoder, constant quality and chroma asked for are the movie's, or the call fails (#1470);
 - mp4 through FFmpeg (when the host has one with an H.264 encoder): ffprobe says h264, 90 frames,
   30 fps, 640x360, BT.709; mov is ProRes 422 HQ (yuv422p10le); with audio an AAC stream of 3 s;
 - without FFmpeg (JASPER_FFMPEG=/nonexistent) a movie fails pointing at Preferences, png works;
@@ -22,20 +23,24 @@ points per game second. record_game:
 - get_job's progress counts the frames, and MCP calls during a take change no frame (#87);
 - a take Play ends early (a script error) fails naming the error; an error that leaves Play running is named in
   the text and `next` (#88);
+- exr: linear half-float frames of the scene without its post-processing, highlights above 1 kept, the
+  size and count of a PNG take, what they leave out named; a fixed resolution is refused (#1468);
 - shadows_debug_view shadow_factor records a grey shadow mask and leaves the scene's own view (#79).
 """
-
-import asyncio
 
 import array
 import json
 import math
 import shutil
+import struct
 import subprocess
+import zlib
+from functools import cache
 from pathlib import Path
 
 import harness
 import pngdiff
+import ui_input
 from audio_refs import capture_sessions, read_float_wav, write_tone
 from harness import Editor
 
@@ -74,6 +79,8 @@ async def setup(ed: Editor) -> dict:
                                                    "graphics.scaling_mode": "letterbox"})
     made = await ed.call("create_scene", name="Rec", type="2D", path="scenes/Rec")
     S["scene"] = made["scene"]["id"]
+    # a 2D scene draws its sprites through a camera of its own (no-camera spec)
+    await ed.call("create_entity", scene=S["scene"], type="camera", name="Main Camera")
     square = (await ed.call("create_entity", scene=S["scene"], type="sprite", name="Square", position=[0, 180, 0],
                             values={"sprite": {"width": 32, "height": 32},
                                     "mesh": {"submeshes[0].material.baseColorFactor": [1, 0, 0, 1]}}))["entity_id"]
@@ -86,6 +93,7 @@ async def script_scene(ed: Editor, name: str, script: str) -> tuple[int, str]:
     """A 2D scene of a red square running `script` (class `name`): its id and the script's path"""
     made = await ed.call("create_scene", name=name, type="2D", path=f"scenes/{name}")
     scene = made["scene"]["id"]
+    await ed.call("create_entity", scene=scene, type="camera", name="Main Camera")
     square = (await ed.call("create_entity", scene=scene, type="sprite", name="Square", position=[320, 180, 0],
                             values={"sprite": {"width": 32, "height": 32},
                                     "mesh": {"submeshes[0].material.baseColorFactor": [1, 0, 0, 1]}}))["entity_id"]
@@ -120,6 +128,46 @@ def red_centre(png: bytes) -> tuple[float, int, int]:
             if rgba[i] > 200 and rgba[i + 1] < 60 and rgba[i + 2] < 60:
                 xs.append(x)
     return (sum(xs) / len(xs) if xs else -1.0), width, height
+
+
+def read_exr(data: bytes) -> tuple[int, int, dict]:
+    """A ZIP scanline EXR of half channels, as the Recorder writes: width, height, {channel: rows of floats}"""
+    assert struct.unpack_from("<II", data) == (20000630, 2), "an EXR, version 2, one scanline part"
+    at, attributes = 8, {}
+    while data[at]:
+        name_end = data.index(0, at)
+        type_end = data.index(0, name_end + 1)
+        size, = struct.unpack_from("<i", data, type_end + 1)
+        attributes[data[at:name_end].decode()] = data[type_end + 5:type_end + 5 + size]
+        at = type_end + 5 + size
+    at += 1
+    assert attributes["compression"][0] == 3, "ZIP"
+    x0, y0, x1, y1 = struct.unpack("<4i", attributes["dataWindow"])
+    width, height = x1 - x0 + 1, y1 - y0 + 1
+    names, rest = [], attributes["channels"]
+    while rest[0]:
+        end = rest.index(0)
+        assert struct.unpack_from("<i", rest, end + 1)[0] == 1, "half"
+        names.append(rest[:end].decode())
+        rest = rest[end + 17:]
+    channels: dict = {name: [None] * height for name in names}
+    line = width * 2 * len(names)
+    for offset in struct.unpack_from(f"<{(height + 15) // 16}Q", data, at):
+        y, size = struct.unpack_from("<ii", data, offset)
+        rows = min(16, y1 - y + 1)
+        block = data[offset + 8:offset + 8 + size]
+        if size < line * rows:
+            coded = bytearray(zlib.decompress(block))
+            for i in range(1, len(coded)):
+                coded[i] = (coded[i - 1] + coded[i] - 128) & 255
+            half = (len(coded) + 1) // 2
+            raw = bytearray(len(coded))
+            raw[0::2], raw[1::2] = coded[:half], coded[half:]
+            block = bytes(raw)
+        for r in range(rows):
+            for c, name in enumerate(names):
+                channels[name][y - y0 + r] = struct.unpack_from(f"<{width}e", block, r * line + c * width * 2)
+    return width, height, channels
 
 
 async def test_tool_group(ed: Editor):
@@ -175,11 +223,8 @@ async def finished_job(ed: Editor, job_id: str) -> dict:
         state = await ed.call("get_job", job_id=job_id)
         if state.get("status") not in ("running", "pending"):
             break
-        try:
-            await ed.call("wait", frames=5, timeout_seconds=60)
-        except harness.ToolError as e:
-            # the recording ends Play (exit_play): the job finishes with it
-            ed.check("Play ended" in str(e), f"{e}")
+        # exit_play can stop game frames before the next status receipt.
+        await ui_input.frames(ed, 4)
     play = await ed.call("get_play_state")
     if play.get("state") not in (None, "stopped"):
         await ed.call("play", action="stop")
@@ -214,15 +259,23 @@ async def test_estimate_and_report(ed: Editor):
     ed.check_eq(len(stored["kinds"]["record_game:png"]), 1, f"the completion replaced the corrupt history: {stored}")
 
     # fps and width past the Recorder's limits: clamped, and listed as fallbacks
-    started = await ed.call("record_game", frames=4, fps=500, format="png", width=8, height=180,
+    started = await ed.call("record_game", frames=4, fps=5000, format="png", width=8, height=180,
                             output=str(ed.scratch.root / "rec-clamped"), wait=False)
     ed.check_eq(started["estimate"]["basis"], "history", f"estimated from the last recording: {started['estimate']}")
     state = await finished_job(ed, started["job_id"])
     ed.check_eq(state["status"], "succeeded", f"{json.dumps(state)[:800]}")
     fallbacks = {f["step"]: f for f in state["result"]["report"]["fallbacks"]}
-    ed.check_eq((fallbacks.get("frame_rate", {}).get("from"), fallbacks.get("frame_rate", {}).get("to")), ("500", "240"), f"{fallbacks}")
+    ed.check_eq((fallbacks.get("frame_rate", {}).get("from"), fallbacks.get("frame_rate", {}).get("to")), ("5000", "3840"), f"{fallbacks}")
     ed.check_eq((fallbacks.get("resolution", {}).get("from"), fallbacks.get("resolution", {}).get("to")), ("8x180", "16x180"), f"{fallbacks}")
-    ed.check_eq((state["result"]["fps"], state["result"]["width"]), (240, 16), "what was recorded is what the fallbacks say")
+    ed.check_eq((state["result"]["fps"], state["result"]["width"]), (3840, 16), "what was recorded is what the fallbacks say")
+    # samples and shutter the same (their schema limits are not enforced on a call)
+    started = await ed.call("record_game", frames=1, fps=30, samples=300, shutter=3, format="png", width=64, height=36,
+                            output=str(ed.scratch.root / "rec-clamped-samples"), wait=False)
+    state = await finished_job(ed, started["job_id"])
+    ed.check_eq(state["status"], "succeeded", f"{json.dumps(state)[:800]}")
+    fallbacks = {f["step"]: (f["from"], f["to"]) for f in state["result"]["report"]["fallbacks"]}
+    ed.check_eq((fallbacks.get("samples"), fallbacks.get("shutter")), (("300", "256"), ("3", "1")), f"{fallbacks}")
+    ed.check_eq((state["result"]["samples"], state["result"]["shutter"]), (256, 1), "what was averaged is what the fallbacks say")
 
 
 async def test_frame_interval(ed: Editor):
@@ -249,6 +302,7 @@ def ffprobe(path: Path) -> dict:
     return json.loads(out.stdout or "{}")
 
 
+@cache
 def has_h264() -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):
@@ -272,6 +326,43 @@ async def test_mp4(ed: Editor):
     ed.check_eq(video["r_frame_rate"], "30/1")
     ed.check_eq(video.get("color_space"), "bt709", f"BT.709 tagged: {video}")
     ed.check(Path(str(movie) + ".recording.json").is_file(), "the sidecar")
+
+
+@cache
+def h264_encoders() -> list[str]:
+    out = subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=60).stdout
+    return [name for name in ("libx264", "h264_nvenc", "h264_qsv", "h264_amf") if f" {name} " in out]
+
+
+def encodes(name: str) -> bool:
+    """Whether the encoder works on this computer: FFmpeg lists h264_nvenc with no card in it"""
+    return subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "640x360", "-i", "pipe:0", "-c:v", name,
+                           "-pix_fmt", "yuv420p", "-f", "null", "-"], input=bytes(640 * 360 * 4), capture_output=True, timeout=60).returncode == 0
+
+
+async def test_mp4_encoder_choice(ed: Editor):
+    """The encoder asked for records or the call fails naming the others, never another one (#1470)"""
+    if not has_h264() or "libx264" not in h264_encoders():
+        harness.skip("no ffmpeg/ffprobe with libx264 on this host")
+    await setup(ed)
+    movie = ed.scratch.root / "rec-444.mp4"
+    r = await record(ed, frames=6, fps=30, format="mp4", width=640, height=360, output=str(movie), encoder="libx264", constant_quality=12, chroma="444")
+    ed.check_eq(r["encoder"], "libx264")
+    video = ffprobe(movie)["streams"][0]
+    ed.check_eq((video["codec_name"], video["pix_fmt"], int(video["nb_read_frames"])), ("h264", "yuv444p", 6), f"4:4:4: {video}")
+    # the CRF is x264's own note in the stream
+    ed.check(b"crf=12.0" in movie.read_bytes(), "constant_quality is the encoder's CRF")
+    small = {"frames": 6, "fps": 30, "width": 640, "height": 360}
+    missing = ed.scratch.root / "missing.mp4"
+    msg = await ed.call("record_game", **small, format="mp4", output=str(missing), encoder="h264_nothing", expect_error=True)
+    ed.check("h264_nothing" in msg and "libx264" in msg, f"the error names those there are: {msg}")
+    for name in [n for n in h264_encoders() if not encodes(n)]:
+        msg = await ed.call("record_game", **small, format="mp4", output=str(missing), encoder=name, expect_error=True)
+        ed.check(name in msg and "libx264" in msg, f"listed, but not working here: {msg}")
+    ed.check(not missing.exists(), "nothing was recorded with another encoder")
+    msg = await ed.call("record_game", **small, format="mov", encoder="libx264", expect_error=True)
+    ed.check("mp4" in msg, f"a MOV is ProRes: {msg}")
+    ed.check_eq((await ed.call("get_play_state"))["state"], "stopped", "a refused take does not enter Play")
 
 
 async def test_mov(ed: Editor):
@@ -316,6 +407,20 @@ async def test_movie_audio_matches_capture():
         await ed.call("set_properties", scene=scene, entity="Source", values={"audiosource": {
             "filename": "sounds/tone.wav", "looping": True, "outputGroup": "Music", "state": "playing"}})
         await ed.call("save_scene", scene=scene)
+
+        # 7 sub-frames a frame, 228.57 audio frames each, and the same game at 7 times the rate
+        takes = []
+        for name, args in (("sub", {"frames": 15, "fps": 30, "samples": 7}), ("single", {"frames": 105, "fps": 210})):
+            movie = ed.scratch.root / f"rec-{name}.mov"
+            await record(ed, format="mov", width=64, height=64, output=str(movie), audio=True, **args)
+            pcm = movie.with_suffix(".pcm")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(movie), "-f", "s16le", "-acodec", "copy", str(pcm)], check=True)
+            takes.append(array.array("h"))
+            takes[-1].frombytes(pcm.read_bytes())
+        ed.check_eq([len(take) // 2 for take in takes], [15 * 1600] * 2, "0.5 s of audio with sub-frames and without")
+        ed.check(max(takes[0]) > 0, "the tone is in it")
+        different = next((i for i in range(len(takes[0])) if takes[0][i] != takes[1][i]), -1)
+        ed.check_eq(different, -1, "sub-frames sound as the game they are of: nothing lost or doubled between them")
 
         movie = ed.scratch.root / "rec-capture.mov"
         await ed.call("record_game", frames=60, fps=30, format="mov", width=64, height=64, output=str(movie), audio=True, timeout_seconds=900)
@@ -429,16 +534,21 @@ async def test_script_saved_during_a_take_reloads_in_it(ed: Editor):
         await ed.call("set_script_settings", changes_while_playing="reload")
         _, path = await script_scene(ed, "ReloadTake", RELOADED.replace("BODY", "self.updates = (self.updates or 0) + 1"))
         out = ed.scratch.root / "rec-reload"
-        take = asyncio.create_task(ed.call_raw("record_game", {"frames": 6000, "fps": 30, "format": "png", "width": 64, "height": 64,
-                                                               "output": str(out), "timeout_seconds": 1200}, timeout=1500))
-        # the take is under way once its first frames are on disk (under hidden names until it ends)
-        for _ in range(1200):
-            if take.done() or (out.is_dir() and any(out.iterdir())):
-                break
-            await asyncio.sleep(0.05)
-        ed.check(not take.done(), "the take was still running when the script was saved")
-        (ed.project / path).write_text(RELOADED.replace("BODY", 'error("saved during the take")'))
-        r = await take
+        saved = False
+
+        async def change_script(progress, total, message):
+            nonlocal saved
+            if not saved and total and 0 < progress < total:
+                target = ed.project / path
+                temp = target.with_suffix(".tmp")
+                temp.write_text(RELOADED.replace("BODY", 'error("saved during the take")'))
+                temp.replace(target)
+                saved = True
+
+        # A progress notification marks a recorded frame without a second auto-syncing MCP call.
+        r = await ed.call_raw("record_game", {"frames": 6000, "fps": 30, "format": "png", "width": 64, "height": 64,
+                                              "output": str(out), "timeout_seconds": 1200}, progress=change_script, timeout=1500)
+        ed.check(saved, "the running take reported a frame before it ended")
         ed.check(r.is_error and "saved during the take" in r.text,
                  f"the new code ran during the take (its error ended Play): {r.text[:600]}")
         ed.check(0 < r.structured.get("frames", 0) < 6000, f"the take ended early: {r.structured.get('frames')}")
@@ -636,6 +746,117 @@ async def test_play_ending_early_fails(ed: Editor):
             await back_to(ed, s["scene"])
     finally:
         await back_to(ed, s["scene"])
+
+
+# ---- linear frames (#1468)
+
+async def test_exr_sequence(ed: Editor):
+    s = await setup(ed)
+    made = await ed.call("create_scene", name="ExrRec", type="3D", path="scenes/ExrRec")
+    scene = made["scene"]["id"]
+    try:
+        camera = (await ed.call("create_entity", scene=scene, type="camera", name="Camera", position=[0, 0, 6]))["entity_id"]
+        await ed.call("set_main_camera", scene=scene, entity=camera)
+        await ed.call("set_properties", scene=scene, entity=camera, values={"camera": {"useTarget": True, "target": [0, 0, 0]}})
+        await ed.call("create_entity", scene=scene, type="cube", name="Lamp", position=[1.2, 0.8, 0], scale=[1.4, 1.4, 1.4], select=False,
+                      values={"mesh": {"submeshes[0].material.baseColorFactor": [6, 1.5, 0.25, 1], "submeshes[0].material.lighting": "none"}})
+        await ed.call("set_scene_settings", scene=scene, settings={"post_processing": {"tonemap": "aces", "exposure": -1.0, "fxaa_enabled": True}})
+        await ed.call("save_scene", scene=scene)
+        args = {"frames": 3, "fps": 30, "width": 160, "height": 90}
+        png = await record(ed, format="png", output=str(ed.scratch.root / "rec-exr-png"), **args)
+        exr = await record(ed, format="exr", output=str(ed.scratch.root / "rec-exr"), **args)
+        ed.check_eq([Path(f).name for f in exr["files"]], ["frame_0000.exr", "frame_0001.exr", "frame_0002.exr"], f"{json.dumps(exr)[:600]}")
+        ed.check_eq(exr["encoder"], "exr")
+        ed.check(any("post-processing" in what for what in exr["left_out"]), f"says what the files leave out: {exr.get('left_out')}")
+        width, height, channels = read_exr(Path(exr["files"][-1]).read_bytes())
+        ed.check_eq((width, height, sorted(channels)), (160, 90, ["B", "G", "R"]))
+        in_exr = {(x, y) for y in range(height) for x in range(width)
+                  if all(abs(channels[c][y][x] - want) <= 0.01 * want for c, want in zip("RGB", (6, 1.5, 0.25)))}
+        ed.check(200 < len(in_exr) < width * height // 2, f"the lamp's own linear colour, highlights and all: {len(in_exr)} pixels, "
+                 f"the brightest {max(max(row) for row in channels['R'])}")
+        # the same picture as the PNG's: the lamp, up and to the right, covers the same pixels
+        cx, cy = (sum(at[axis] for at in in_exr) // len(in_exr) for axis in (0, 1))
+        ed.check(cx > 85 and cy < 40, f"the lamp is up and to the right: {cx}, {cy}")
+        w, h, rgba = pngdiff.decode(Path(png["files"][-1]).read_bytes())
+        ed.check_eq((w, h), (width, height), "the size of the PNG take")
+        graded = rgba[(cy * w + cx) * 4:(cy * w + cx) * 4 + 3]
+        in_png = {(x, y) for y in range(h) for x in range(w) if max(abs(a - b) for a, b in zip(rgba[(y * w + x) * 4:(y * w + x) * 4 + 3], graded)) <= 8}
+        differs = sorted(in_png ^ in_exr)
+        ed.check(len(differs) <= w + h,
+                 f"the lamp is where the PNG shows it: {len(in_png)} pixels there, {len(in_exr)} here, {len(differs)} differ: " +
+                 str([(at, list(rgba[(at[1] * w + at[0]) * 4:(at[1] * w + at[0]) * 4 + 3]), [round(channels[c][at[1]][at[0]], 3) for c in "RGB"]) for at in differs[:4]]))
+        # a take after it is a graded PNG again
+        again = await record(ed, format="png", output=str(ed.scratch.root / "rec-exr-png2"), **args)
+        ed.check_eq(Path(again["files"][-1]).read_bytes(), Path(png["files"][-1]).read_bytes(), "a PNG take after it is as before it")
+
+        # refused before Play starts
+        await ed.call("set_scene_settings", scene=scene, settings={"fixed_resolution_enabled": True, "fixed_resolution_width": 160, "fixed_resolution_height": 90})
+        r = await ed.call_raw("record_game", {"format": "exr", "output": str(ed.scratch.root / "rec-exr-fixed"), **args})
+        ed.check(r.is_error and "Fixed Resolution" in r.text and "PNG" in r.text, f"a fixed resolution is refused: {r.text[:400]}")
+        state = await ed.call("get_play_state")
+        ed.check(state.get("state") in (None, "stopped"), f"Play did not start: {state}")
+        r = await ed.call_raw("record_game", {"format": "exr", "encoder": "libx264", **args})
+        ed.check(r.is_error and "MP4" in r.text, f"an encoder is a movie's: {r.text[:300]}")
+    finally:
+        await back_to(ed, s["scene"])
+
+
+# ---- sub-frames (#1469)
+
+async def test_sub_frames_average(ed: Editor):
+    s = await setup(ed)
+    # (8 canvas pixels, 2 of the take, from one sub-frame to the next)
+    await script_scene(ed, "Fast", MOVER.replace("Mover", "Fast").replace("SPEED_START", "100").replace("SPEED", "1920"))
+    size = {"width": 160, "height": 90}
+    # the sub-frames themselves: the same game at 8 times the rate
+    plain = await record(ed, frames=24, fps=240, format="png", output=str(ed.scratch.root / "rec-sub-plain"), **size)
+    blurred = await record(ed, frames=3, fps=30, samples=8, format="png", output=str(ed.scratch.root / "rec-sub"), **size)
+    ed.check_eq((blurred["frames"], blurred["fps"], blurred["samples"], blurred["shutter"]), (3, 30, 8, 0.5), f"{json.dumps(blurred)[:600]}")
+    ed.check_eq([Path(f).name for f in blurred["files"]], ["frame_0000.png", "frame_0001.png", "frame_0002.png"])
+    singles = [pngdiff.decode(Path(f).read_bytes())[2] for f in plain["files"]]
+    linear = [(v / 255) ** 2.2 for v in range(256)]
+    for k, file in enumerate(blurred["files"]):
+        average = pngdiff.decode(Path(file).read_bytes())[2]
+        inside = singles[8 * k:8 * k + 4]
+        wrong = partial = 0
+        for i in range(0, len(average), 4):
+            for c in range(3):
+                values = [frame[i + c] for frame in inside]
+                want = 255 * (sum(linear[v] for v in values) / 4) ** (1 / 2.2)
+                wrong += abs(average[i + c] - want) > 1
+                partial += len(set(values)) > 1
+        ed.check(partial > 0, f"frame {k}: the square moves while the shutter is open")
+        ed.check_eq(wrong, 0, f"frame {k} is the linear average of sub-frames {8 * k}-{8 * k + 3}")
+
+    # half floats the same way
+    plain = await record(ed, frames=2, fps=60, format="exr", output=str(ed.scratch.root / "rec-sub-exr-plain"), **size)
+    blurred = await record(ed, frames=1, fps=30, samples=2, shutter=1, format="exr", output=str(ed.scratch.root / "rec-sub-exr"), **size)
+    one, two = (read_exr(Path(f).read_bytes())[2] for f in plain["files"])
+    average = read_exr(Path(blurred["files"][0]).read_bytes())[2]
+    wrong = sum(abs(average[c][y][x] - (one[c][y][x] + two[c][y][x]) / 2) > 0.004 * max(1, average[c][y][x])
+                for c in "RGB" for y in range(90) for x in range(160))
+    ed.check_eq(wrong, 0, "an EXR of 2 sub-frames is their average")
+
+    # Sub-Pixel Jitter: the edges of a picture that does not move are smoothed
+    scene, _ = await script_scene(ed, "Still", "local Still = {}\nfunction Still:init()\n    GameObject(self.scene, self.entity).rotation = Quaternion(0, 0, 20)\nend\nreturn Still\n")
+    try:
+        args = {"frames": 1, "fps": 30, "format": "png", **size}
+        hard = await record(ed, samples=16, output=str(ed.scratch.root / "rec-hard"), **args)
+        soft = await record(ed, samples=16, jitter=True, output=str(ed.scratch.root / "rec-soft"), **args)
+        # (a paused Play still draws every sub-frame)
+        await ed.call("play", action="start", scene=scene)
+        await ed.call("wait", frames=5)
+        await ed.call("play", action="pause")
+        paused = await record(ed, samples=16, jitter=True, output=str(ed.scratch.root / "rec-soft-paused"), **args)
+        shades = [len({pixels[i:i + 3] for i in range(0, len(pixels), 4)}) for pixels in
+                  (bytes(pngdiff.decode(Path(take["files"][0]).read_bytes())[2]) for take in (hard, soft, paused))]
+        ed.check(min(shades[1:]) >= shades[0] + 5, f"the jittered edge has the shades between: {shades[0]} colours, then {shades[1:]}")
+    finally:
+        await back_to(ed, s["scene"])
+
+    for args, said in (({"samples": 256, "fps": 3840}, "sub-frames"), ({"shutter": 0.5}, "samples"), ({"jitter": True}, "samples")):
+        r = await ed.call_raw("record_game", {"frames": 1, "format": "png", "output": str(ed.scratch.root / "rec-refused"), **size, **args})
+        ed.check(r.is_error and said in r.text, f"{args} is refused: {r.text[:300]}")
 
 
 # ---- a shadow mask (#79)

@@ -12,6 +12,7 @@
 #include "texture/Material.h"
 #include "texture/Texture.h"
 #include "shader/ShaderManifest.h"
+#include "shader/ShaderBuildTypes.h"
 #include "yaml-cpp/yaml.h"
 
 #include <functional>
@@ -22,6 +23,10 @@
 
 namespace jasperengine {
     class Scene;
+}
+
+namespace jasperengine::particles {
+    struct ParticleEffectDocument;
 }
 
 namespace jasperengine::editor {
@@ -119,6 +124,22 @@ namespace jasperengine::editor::mcp {
                                              const std::string* shaderReference = nullptr,
                                              const std::set<std::string>* editedKeys = nullptr);
 
+        // #998: how set_properties takes the path of an asset reference (AssetRef) property:
+        // Verbatim (stored as given), OwnRule (a rule of its own: a model loads its file, a clip
+        // takes its GUID...), AssetsRelative (project-relative or relative to the assets folder,
+        // stored relative to it, a missing file refused; read project-relative)
+        enum class AssetPathRule { Verbatim, OwnRule, AssetsRelative };
+        static AssetPathRule assetPathRule(ComponentType component, const std::string& propertyName);
+        // That rule on one path: `text` given project-relative, relative to the assets folder or as
+        // a GUID becomes the stored form (relative to the assets folder) of a file or folder that
+        // exists; false with `error` ("<what>: ...", naming both forms) otherwise
+        static bool assetsRelativePathFromJson(Project* project, const std::string& what, std::string& text, std::string& error);
+        // #1003: every asset path of a particle effect (ParticleModules::visitAssets: textures,
+        // models, child effects, sound events, palettes) that differs from `before`'s (null: all)
+        // by that rule; a "<scheme>:" value (builtin:, library:) is kept as it is
+        static bool effectAssetPathsFromJson(Project* project, particles::ParticleEffectDocument& document,
+                                             const particles::ParticleEffectDocument* before, std::string& error);
+
         // A value set on a script property "scripts[N].<name>" as its script declares it (S106 R43, R44):
         // `out` is the value with numbers clamped to min/max; false (error names the fix) for an enum
         // name its list lacks (fix: the fix alone). Any other property: true, out = value
@@ -151,9 +172,16 @@ namespace jasperengine::editor::mcp {
         // is now light.new"); one that is read-only, or a value outside its hard range, is refused.
         // Properties no table describes are left to the edit.
         static bool checkReflectedChanges(std::vector<Change>& changes, std::vector<std::string>& warnings, std::string& error);
+        // The anchor rules of a write of RectTransform anchor points or offsets (#601, #983): the
+        // preset goes to none and usingAnchors on in the same command so they hold; with a preset
+        // other than none or usingAnchors false in the same call it is refused (error names the fix)
+        static bool withAnchorWrites(Scene* scene, Entity entity, std::vector<Change>& changes, std::string& error);
         // A RectTransform property the entity's Safe Area component drives (anchors, offsets,
         // size): the error that refuses setting it, "" when it is free
         static std::string safeAreaDrivenError(Scene* scene, Entity entity, const std::string& property);
+        // A Text Mesh (S107 R11: a Text drawn in the world, no RectTransform) given to a UI tool:
+        // the error naming it and where its box is set, "" for any other GameObject
+        static std::string textMeshNotUiError(Scene* scene, Entity entity);
         // A model's node GameObject without a Mesh whose mesh the model's own GameObject draws (a
         // lone mesh baked into the root, spec S94 F45): the error that names the root and Preserve
         // Hierarchy, "" for any other GameObject
@@ -166,8 +194,13 @@ namespace jasperengine::editor::mcp {
         // PropertyCmds. False with `error` (multi may hold part of the commands then).
         static bool appendChangeCommands(Project* project, SceneProject* scene, const std::vector<Entity>& entities,
                                          const std::vector<Change>& changes, MultiPropertyCmd& multi, std::string& error);
-        // Valid property names of a component on an entity (for error messages)
+        // Valid property names of a component on an entity (for error messages): the whole
+        // properties first, then their parts; past `max`, how many more
         static std::string propertyNamesText(SceneProject* scene, Entity entity, ComponentType component, size_t max = 80);
+        // "Unknown property ..." naming every unknown name of a call (name, its " (suggestion)" or ""),
+        // names with the same suggestion together
+        static std::string unknownPropertiesText(const std::string& componentLabel, const std::string& entityLabel,
+                                                 const std::vector<std::pair<std::string, std::string>>& unknown);
 
         // ---- enums ---------------------------------------------------------------------
 
@@ -224,6 +257,12 @@ namespace jasperengine::editor::mcp {
         // when none has a mesh with bounds yet (a model still loading). World transforms as of the
         // last refreshTransforms.
         static Json meshBoundsJson(Scene* scene, Entity entity);
+        // A Text Mesh's laid-out box (S107 D3): {text_size: [w, h] in text units, world_size: [w, h] in
+        // metres, before the Transform's scale}, laid out first; null for any other GameObject
+        static Json textMeshSizeJson(Scene* scene, Entity entity);
+        // A Model GameObject whose meshes are being built: its load is in flight, or its file's
+        // import is queued, converting or waiting for the scenes' reload (ProjectModels::isModelReloadPending)
+        static bool isModelLoading(Project* project, uint32_t sceneId, Entity entity);
 
         // A Canvas Scaler as {mode, scale_factor, reference, match_mode, match, physical_unit,
         // fallback_dpi} (enums by snake name). FromJson changes the fields the object names on
@@ -238,6 +277,10 @@ namespace jasperengine::editor::mcp {
         static bool entityReferenceFromJson(Project* project, SceneProject* scene, const Json& value, EntityReference& out, std::string& error);
 
 
+        // A six-face cube map: {"cube": {"px": ..., "nx": ..., "py": ..., "ny": ..., "pz": ..., "nz": ...}}
+        // (cubeFaceNames, the face index order); cubeFacesHint says so in an error
+        static const char* const cubeFaceNames[6];
+        static const char* const cubeFacesHint;
         static Json textureToJson(Project* project, SceneProject* scene, const Texture& texture);
         // `camera` gets the camera entity of a {"camera": ...} value (NULL_ENTITY otherwise; a
         // {"fluid": ...} value is a plain texture bound to the fluid's output)
@@ -281,6 +324,12 @@ namespace jasperengine::editor::mcp {
         static bool checkShaderReference(Project* project, const std::string& reference, ShaderType type, std::string& error);
         // The library shaders, "library:a, library:b"
         static std::string libraryShaderNamesText();
+        // A `backends` argument (generate_shaders, build_project, check_shader): a list or a
+        // comma-separated string of graphics API names (ShaderPool::parseShaderBackend) or
+        // "all". False with `error` naming the valid ones.
+        static bool shaderBackendsFromJson(const Json& value, std::set<ShaderBackend>& out, std::string& error);
+        // The graphics API names, "opengl, opengles, ..."
+        static std::string shaderBackendTokensText();
         // A manifest as list_shaders gives it
         static Json manifestToJson(const std::string& reference, const ShaderManifest& manifest, bool detail = true);
         // ShaderRequire_SceneDepth / _SceneColor bits as names: [], ["scenedepth"], ["scenecolor"] or both
@@ -371,6 +420,8 @@ namespace jasperengine::editor::mcp {
 
         // Asset references: stored (assets-relative) <-> project-relative
         static std::string assetPathToJson(Project* project, const std::string& stored);
+        // the `next` of a Game view image of a scene with no camera rendering (Project::isNoCameraRendering)
+        static std::string noCameraNext(const SceneProject* scene);
         static bool assetPathFromJson(Project* project, const std::string& projectRelative, std::string& stored, std::string& error);
         // that, or the stored (assets-relative) form of an existing file: a reference either form names
         static bool storedAssetPathFromJson(Project* project, const std::string& text, std::string& stored, std::string& error);
@@ -410,6 +461,8 @@ namespace jasperengine::editor::mcp {
         bool affectsStructure() const override { return true; }
         // its steps' files and refusals (Command::touchedPaths; a step's own canUndo / canRedo)
         std::vector<Touched> touchedPaths(bool undo) const override;
+        std::vector<StepFile> stepFiles(bool undo) const override;
+        std::vector<const Command*> parts() const override;
         std::string undoRefusal() const override;
         std::string redoRefusal() const override;
         std::string failure() const override { return !redoFailure.empty() ? redoFailure : error ? *error : std::string(); }

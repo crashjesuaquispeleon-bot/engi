@@ -64,6 +64,7 @@ RECORD = {
     "project_settings_all": ("get_project_settings", {}),
     "search_api_rotate": ("search_engine_api", {"query": "GameObject rotate rotation"}),
     "search_api_events": ("search_engine_api", {"query": "RegisterEngineEvent onUpdate deltatime"}),
+    "search_api_register_event": ("search_engine_api", {"query": "RegisterEngineEvent"}),
     "search_api_profiling": ("search_engine_api", {"query": "profiler frame time draw calls stats"}),
     "search_source_drawcalls": ("search_engine_source", {"query": "drawCalls"}),
     "search_api_game_view": ("search_engine_api", {"query": "game view resolution aspect device"}),
@@ -112,7 +113,7 @@ RECORD_WORLD = {
 async def build_world(ed) -> None:
     """The scenes world.py describes, made and saved by the editor, so a sample's files match what
     the mocks report (Main with its GameObjects as the start scene, Hud, Level2; ids differ)."""
-    await ed.call("create_scene", name="Main", path="scenes/Main.scene", close_previous=True, unsaved="discard")
+    await ed.call("create_scene", name="Main", path="scenes/Main.scene", close_previous=True, unsaved="discard", in_build=True)
     for args in ({"type": "camera", "name": "Main Camera", "position": [0, 5, -10]},
                  {"type": "plane", "name": "Ground", "scale": [20, 1, 20]},
                  {"type": "sprite", "name": "Player"},
@@ -122,8 +123,8 @@ async def build_world(ed) -> None:
     for child in ("Gun", "Shield"):
         await ed.call("create_entity", type="sprite", name=child, parent="Player")
     await ed.call("save_scene", scene="Main")
-    await ed.call("create_scene", name="Hud", path="scenes/Hud.scene", type="2D")
-    await ed.call("create_scene", name="Level2", path="scenes/Level2.scene")
+    await ed.call("create_scene", name="Hud", path="scenes/Hud.scene", type="2D", in_build=True)
+    await ed.call("create_scene", name="Level2", path="scenes/Level2.scene", in_build=True)
     await ed.call("edit_build_scenes", action="set_start", scene="scenes/Main.scene")
     await ed.call("save_project")
 

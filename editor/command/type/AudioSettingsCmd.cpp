@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "AudioSettingsCmd.h"
+#include "Generator.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
 
 using namespace jasperengine;
 
@@ -10,9 +13,9 @@ editor::AudioSettingsCmd::AudioSettingsCmd(Project* project, AudioSettings befor
 }
 
 bool editor::AudioSettingsCmd::apply(const AudioSettings& settings){
-    project->setAudioSettings(settings);
+    project->settings().setAudioSettings(settings);
     // the standalone build's main.cpp bakes them in
-    project->markGeneratedSourcesDirty();
+    project->cook().markGeneratedSourcesDirty();
     if (project->getProjectPath().empty())
         return true;
     return project->saveProjectFile();

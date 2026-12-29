@@ -9,6 +9,8 @@
 // the lobe ("Set Clear Coat Roughness").
 
 #include "InspectorWindow.h"
+#include "InspectorNotes.h"
+#include "InspectorRows.h"
 #include "util/TextFit.h"
 #include "component/TerrainComponent.h"
 
@@ -16,6 +18,7 @@
 
 #include "Backend.h"
 #include "DocumentFile.h"
+#include "asset/AssetFileWrite.h"
 #include "EditorHost.h"
 #include "Out.h"
 #include "Catalog.h"
@@ -37,6 +40,9 @@
 #include "subsystem/RenderSystem.h"
 #include "texture/MaterialPbr.h"
 #include "util/Util.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -99,7 +105,7 @@ namespace {
 
     // one project undo step, through what update_material writes
     bool writeMaterialStep(editor::Project* project, const std::filesystem::path& file, const Material& material) {
-        std::vector<editor::WriteFilesCmd::Item> items = {{file, project->materialFileText(file, material)}};
+        std::vector<editor::WriteFilesCmd::Item> items = {{file, project->models().materialFileText(file, material)}};
         auto failure = std::make_shared<std::string>();
         auto* command = new editor::WriteFilesCmd(std::move(items), [project](const std::vector<std::filesystem::path>& changed) {
             editor::ProjectFileWrites::filesWritten(project, changed);
@@ -136,12 +142,29 @@ void editor::InspectorWindow::leaveMaterialAsset(){
     view.path.clear();
 }
 
+void editor::InspectorWindow::createMaterialAsset(){
+    materialAsset = std::make_unique<MaterialAssetView>();
+    MaterialAssetView& created = *materialAsset;
+    created.project = project;
+    created.host.id = project->allocateSceneId();
+    created.host.name = "Material";
+    created.host.sceneType = SceneType::SCENE_3D;
+    created.host.scene = new Scene(EntityPool::System);
+    created.entity = created.host.scene->createSystemEntity();
+    created.host.scene->addComponent<MeshComponent>(created.entity, {});
+    created.host.scene->getComponent<MeshComponent>(created.entity).numSubmeshes = 1;
+    created.host.entities.push_back(created.entity);
+    project->setMaterialAssetScene(&created.host);
+    UndoTimeline::setAssetEditHistory(CommandHandle::get(created.host.id));
+}
+
 void editor::InspectorWindow::readMaterialAsset(const std::filesystem::path& asset){
     MaterialAssetView& view = *materialAsset;
     std::error_code ec;
     view.path = asset;
     view.time = std::filesystem::last_write_time(asset, ec);
     view.size = std::filesystem::file_size(asset, ec);
+    view.fileSha1 = DocumentFiles::fileSha1(asset);
     view.error.clear();
     try {
         Material material = Stream::decodeMaterial(DocumentFiles::read(asset, DocumentKind::Material).root);
@@ -158,10 +181,11 @@ void editor::InspectorWindow::writeMaterialAsset(){
     MaterialAssetView& view = *materialAsset;
     Material& edited = view.host.scene->getComponent<MeshComponent>(view.entity).submeshes[0].material;
     const Material material = edited;
-    // what cannot be written shows as the file has it, and the linked submeshes go back to that
+    // what cannot be written shows as the file was read, and the linked submeshes go back to that: the
+    // version each one's link has is still the one it shows (the file may be another by now)
     auto keepFile = [this, &view, &edited]() {
         edited = view.inFile;
-        project->applyLinkedMaterialFile(view.inFile.name, view.inFile);
+        project->models().applyLinkedMaterialFile(view.inFile.name, view.inFile, false);
         view.inLinked = view.inFile;
     };
     // the file changed or went while this edit was held: what it has now wins, and the edit says so
@@ -169,7 +193,8 @@ void editor::InspectorWindow::writeMaterialAsset(){
         std::error_code timeError, sizeError;
         const std::filesystem::file_time_type time = std::filesystem::last_write_time(view.path, timeError);
         const std::uintmax_t size = std::filesystem::file_size(view.path, sizeError);
-        if (timeError || sizeError || time != view.time || size != view.size) {
+        if (timeError || sizeError ||
+            ((time != view.time || size != view.size) && !assetio::madeByOwnWrites(DocumentFiles::fileSha1(view.path), view.fileSha1))) {
             editor::Out::warning("%s changed on disk during this edit: the edit was not written", view.path.filename().string().c_str());
             keepFile();
             return;
@@ -196,6 +221,7 @@ void editor::InspectorWindow::writeMaterialAsset(){
         std::error_code ec;
         view.time = std::filesystem::last_write_time(view.path, ec);
         view.size = std::filesystem::file_size(view.path, ec);
+        view.fileSha1 = DocumentFiles::fileSha1(view.path);
     } else {
         keepFile();
     }
@@ -206,21 +232,7 @@ void editor::InspectorWindow::drawMaterialAsset(const std::filesystem::path& ass
     ImGui::Separator();
     materialAssetFrame = ImGui::GetFrameCount();
 
-    if (!materialAsset) {
-        materialAsset = std::make_unique<MaterialAssetView>();
-        MaterialAssetView& created = *materialAsset;
-        created.project = project;
-        created.host.id = project->allocateSceneId();
-        created.host.name = "Material";
-        created.host.sceneType = SceneType::SCENE_3D;
-        created.host.scene = new Scene(EntityPool::System);
-        created.entity = created.host.scene->createSystemEntity();
-        created.host.scene->addComponent<MeshComponent>(created.entity, {});
-        created.host.scene->getComponent<MeshComponent>(created.entity).numSubmeshes = 1;
-        created.host.entities.push_back(created.entity);
-        project->setMaterialAssetScene(&created.host);
-        UndoTimeline::setAssetEditHistory(CommandHandle::get(created.host.id));
-    }
+    if (!materialAsset) createMaterialAsset();
     MaterialAssetView& view = *materialAsset;
     auto edited = [&view]() -> Material& { return view.host.scene->getComponent<MeshComponent>(view.entity).submeshes[0].material; };
 
@@ -239,7 +251,7 @@ void editor::InspectorWindow::drawMaterialAsset(const std::filesystem::path& ass
         if (time != view.time || std::filesystem::file_size(asset, ec) != view.size) readMaterialAsset(asset);
     }
     if (!view.error.empty()) {
-        ImGui::TextColored(Theme::Colors::WarningText, "Cannot read this material: %s", view.error.c_str());
+        editor::inspectornotes::colored(Theme::Colors::WarningText, "Cannot read this material: %s", view.error.c_str());
     } else {
         const float previewSize = ImGui::GetFrameHeight() * 6;
         Texture preview = getMaterialPreview(edited(), "asset:" + asset.generic_string(), true, std::string());
@@ -266,7 +278,7 @@ void editor::InspectorWindow::drawMaterialAsset(const std::filesystem::path& ass
             view.scenesModified.clear();
             for (const SceneProject* scene : project->getScenesAndPrefabStages()) view.scenesModified[scene->id] = scene->isModified;
         }
-        project->applyLinkedMaterialFile(view.inFile.name, edited());
+        project->models().applyLinkedMaterialFile(view.inFile.name, edited(), false);
         view.inLinked = edited();
         // back to what the file has (Esc, a drag back): nothing changed, so no scene did (docs/undo.md)
         if (view.inLinked == view.inFile) {
@@ -371,7 +383,7 @@ void editor::InspectorWindow::drawMaterialVertexColorRows(ComponentType cpType, 
             vertexColor.b == VertexColorTarget::NONE)
         editor::textfit::wrappedDisabled("RGB tints the albedo (no colour channel is mapped)");
     if (entities.size() == 1 && !sub.hasVertexColor3 && !sub.hasVertexColor4)
-        ImGui::TextDisabled("This mesh has no vertex colours");
+        editor::inspectornotes::dim("This mesh has no vertex colours");
 }
 
 void editor::InspectorWindow::drawMaterialShadingModelRows(ComponentType cpType, SceneProject* sceneProject, const std::vector<Entity>& entities,
@@ -406,18 +418,18 @@ void editor::InspectorWindow::drawMaterialShadingModelRows(ComponentType cpType,
     };
 
     const ShadingModel current = hair ? ShadingModel::HAIR : ShadingModel::STANDARD;
-    if (propertyHeader("Shading Model", -1, !mixed && current != ShadingModel::STANDARD, settingsMaterial.child))
+    const std::string modelHelp = std::string("Standard: the metallic-roughness surface (and its Advanced Surface lobes). Hair: ") + lobeHelp(PbrLobe::HAIR);
+    if (propertyHeader("Shading Model", -1, !mixed && current != ShadingModel::STANDARD, settingsMaterial.child, false,
+                       inspectorrow::needCombo(modelNames, 2), modelHelp.c_str()))
         setModel(ShadingModel::STANDARD);
-    ImGui::SetNextItemWidth(-(ImGui::CalcTextSize("(?)").x + ImGui::GetStyle().ItemSpacing.x));
-    if (ImGui::BeginCombo("##shading_model", mixed ? "—" : modelNames[(int)current])){
+    if (inspectorrow::beginCombo("##shading_model", mixed ? "—" : modelNames[(int)current])){
         for (int m = 0; m < 2; m++){
             if (ImGui::Selectable(modelNames[m], !mixed && (int)current == m) && (mixed || (int)current != m))
                 setModel((ShadingModel)m);
         }
         ImGui::EndCombo();
     }
-    ImGui::SameLine();
-    helpMarker(std::string("Standard: the metallic-roughness surface (and its Advanced Surface lobes). Hair: ") + lobeHelp(PbrLobe::HAIR));
+    inspectorrow::help();
 
     if (hair && !mixed){
         RowSettings settings = settingsMaterial;
@@ -446,9 +458,9 @@ void editor::InspectorWindow::drawMaterialAdvancedSurfaceRows(ComponentType cpTy
     const std::string drawnShader = RenderSystem::getSubmeshShader(*mesh, sub, scene->getDefaultCustomShader(ShaderType::MESH));
     bool forkWithoutHooks = false;
     if (!drawnShader.empty() && !ShaderReference::isLibrary(drawnShader)){
-        const Util::CustomShaderPaths paths = project->resolveCustomShaderFiles(drawnShader);
+        const Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(drawnShader);
         const std::filesystem::path frag = paths.frag.empty() ? std::filesystem::path()
-            : Project::findShaderFile(project->getProjectPath(), project->getAssetsPath(), paths.frag);
+            : ProjectShaders::findShaderFile(project->getProjectPath(), project->getAssetsPath(), paths.frag);
         forkWithoutHooks = frag.empty() || !forkHasPbrHooks(frag);
     }
     if (forkWithoutHooks)
@@ -521,7 +533,7 @@ void editor::InspectorWindow::drawMaterialAdvancedSurfaceRows(ComponentType cpTy
     const std::vector<std::string> loaded = MaterialPbr::getDefinesFromBits(sub.litDefineBits);
     ImGui::Spacing();
     if (variant.defines.empty() && loaded.empty()){
-        ImGui::TextDisabled("Variant: builtin:lit (no extended lobes)");
+        editor::inspectornotes::dim("Variant: builtin:lit (no extended lobes)");
     }else{
         const std::vector<std::string>& shown = variant.defines.empty() ? loaded : variant.defines;
         // the variant asked for at the last load: built (drawn), still building (the plain
@@ -531,26 +543,26 @@ void editor::InspectorWindow::drawMaterialAdvancedSurfaceRows(ComponentType cpTy
             ShaderPool::isShaderBuildFailed(ShaderType::MESH, sub.shaderProperties, ShaderPool::registerCustomShader(reference));
         const bool building = !mesh->loaded || mesh->needReload || mesh->needVariantReload || (!loaded.empty() && sub.customShaderId == 0);
         const std::string status = failed ? "Failed (drawn with the plain variant, see the Console)" : building ? "Compiling..." : "Ready";
-        ImGui::TextDisabled("Variant: %s, %s", MaterialPbr::getVariantBasename(shown).c_str(), status.c_str());
+        editor::inspectornotes::dim("Variant: %s, %s", MaterialPbr::getVariantBasename(shown).c_str(), status.c_str());
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", ShaderReference::withFeatures(ShaderReference::BUILTIN_LIT, shown).c_str());
     }
     const int budget = MaterialPbr::MAX_EXTENSION_MAPS - (((sub.shaderProperties & (1u << 23)) != 0) ? 1 : 0);
-    ImGui::TextDisabled("Extension maps %d / %d", (int)variant.maps.size(), budget);
+    editor::inspectornotes::dim("Extension maps %d / %d", (int)variant.maps.size(), budget);
     if (!variant.droppedMaps.empty()){
         std::string dropped;
         for (const std::string& map : variant.droppedMaps)
             dropped += (dropped.empty() ? "" : ", ") + map;
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Over the map budget, drawn with their factors: %s", dropped.c_str());
+        editor::inspectornotes::colored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Over the map budget, drawn with their factors: %s", dropped.c_str());
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("A variant binds at most %d extension maps (16 fragment textures on mobile and web). They are kept by priority: clear coat, specular, transmission, sheen, anisotropy, iridescence, clear coat normal.", MaterialPbr::MAX_EXTENSION_MAPS);
     }
     // what the mobile and web exports leave out (Project Settings > Graphics > Mobile PBR Tier)
-    const PbrVariant mobile = RenderSystem::getLoadedPbrVariant(sub, MaterialPbr::resolveTier(true, project->getMobilePbrTier()));
+    const PbrVariant mobile = RenderSystem::getLoadedPbrVariant(sub, MaterialPbr::resolveTier(true, project->settings().getMobilePbrTier()));
     if (!mobile.strippedMaps.empty()){
         std::string stripped;
         for (const std::string& map : mobile.strippedMaps)
             stripped += (stripped.empty() ? "" : ", ") + map;
-        ImGui::TextDisabled("Mobile and web (Reduced tier) leave out: %s", stripped.c_str());
+        editor::inspectornotes::dim("Mobile and web (Reduced tier) leave out: %s", stripped.c_str());
     }
 }

@@ -2,7 +2,8 @@
 # tools/ci/mcp_shard.sh <shard-id> <plan-dir>: one CI MCP shard (contract C2; CI design §8.2, §9).
 #
 # Runs <plan-dir>/mcp-plan/plan-<shard-id>.json (tools/ci/plan_lanes.py, tools/mcp/shard.py plan) in
-# the Linux image against build/linux/editor-install, -j 2, without the uncommitted default fixture
+# the Linux image against build/linux/editor-install, at the plan's "workers" editors (-j; 2 when it has
+# none, MCP_WORKERS overrides), without the uncommitted default fixture
 # (the CI suite needs none: run_tests.py's ci_files guard), with the MCP suite's slow opt-ins on (the
 # real player builds), then gates the results with tools/ci/mcp_gate.py. Writes
 # build/test-results/mcp.json and build/test-results/mcp-test-seconds.json.
@@ -11,6 +12,14 @@
 # which run_tests.py refuses with --plan, and MCP_SUITE=all requires the fixture. So this runs the
 # same command in the image through `tools/build.sh exec linux` (the same mounts and forwarded
 # variables, no fixture mount).
+#
+# The editors' crash reports go to build/test-results/mcp-crash-reports, each failed test's editor logs (and failed comparisons' images) to
+# build/test-results/mcp-failed-logs/<test>, the GNU build IDs of the editor and its engine library to
+# build/test-results/mcp-build-ids.txt, followed by what the editors render with (the Mesa package, glxinfo's
+# renderer and version, LP_NUM_THREADS, GALLIUM_DRIVER, the CPUs, the heap checks: tools/mcp/harness.py
+# graphics_record, which run_tests.py appends as it starts): all are uploaded with the shard's results.
+# JASPER_MCP_HEAP_CHECK=1 (the nightly's mcp job; tools/build.sh forwards JASPER_MCP_*) turns glibc's heap checks
+# on in the editors (tools/mcp/harness.py heap_check_env).
 #
 # MCP_WEB_BUILD=1 (the nightly): when the shard holds test_mesh_raycast.py, build its web project
 # first (WEB_PROJECT=mesh-raycast tools/build.sh web) and gate as the lane "nightly", where the
@@ -68,13 +77,24 @@ if [[ "${MCP_WEB_BUILD:-0}" == 1 ]]; then
     fi
 fi
 rm -f build/test-results/mcp.json
+# the editors' crash reports and the failed tests' editor logs, which their scratch dirs (in the container's
+# /tmp) would take with them (tools/mcp/harness.py save_crash_reports, save_failed_logs), and the build IDs
+# of the binaries that ran, which symbolize the crashes' frames (tools/ci/report.py names them)
+CRASH_DIR=build/test-results/mcp-crash-reports
+LOG_DIR=build/test-results/mcp-failed-logs
+rm -rf "$CRASH_DIR" "$LOG_DIR"
+# (a record: never the shard's failure)
+python3 -I tools/ci/report.py build-ids --out build/test-results/mcp-build-ids.txt \
+    build/linux/editor-install/bin/jasperengine-editor build/linux/editor-install/bin/libjasperengine.so \
+    || echo "mcp_shard: the build IDs were not recorded" >&2
 status=0
 # the games' builds (an hour or more each, cold) run in the nightly; PR and merge-queue shards leave them to
 # the smoke lane, and mcp_gate.py lets their "set JASPER_SLOW_BUILD=1" skips pass outside the nightly
 SLOW_BUILD=0
 [[ "$LANE" == nightly ]] && SLOW_BUILD=1
-JASPER_SLOW_BUILD="${JASPER_SLOW_BUILD:-$SLOW_BUILD}" JASPER_SLOW_TESTS=1 tools/build.sh exec linux env -u JASPER_FIXTURE \
-    dbus-run-session -- tools/mcp/run-tests.sh --plan "$PLAN" -j 2 --json build/test-results/mcp.json || status=$?
+WORKERS="${MCP_WORKERS:-$(python3 -I -c 'import json, sys; print(max(1, int(json.load(open(sys.argv[1])).get("workers", 2))))' "$PLAN" 2>/dev/null || echo 2)}"
+JASPER_SLOW_BUILD="${JASPER_SLOW_BUILD:-$SLOW_BUILD}" JASPER_SLOW_TESTS=1 tools/build.sh exec linux env -u JASPER_FIXTURE JASPER_MCP_CRASH_DIR="$CRASH_DIR" JASPER_MCP_LOG_DIR="$LOG_DIR" \
+    JASPER_MCP_GRAPHICS_RECORD=build/test-results/mcp-build-ids.txt dbus-run-session -- tools/mcp/run-tests.sh --plan "$PLAN" -j "$WORKERS" --json build/test-results/mcp.json || status=$?
 echo "mcp_shard: run_tests.py exited $status"
 python3 tools/ci/mcp_gate.py --json build/test-results/mcp.json --allowed tools/ci/mcp-allowed-skips.txt \
     --plan "$PLAN" --lane "$LANE" || exit 1

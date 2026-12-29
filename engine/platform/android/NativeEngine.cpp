@@ -7,7 +7,9 @@
 
 #include "NativeEngine.h"
 #include "AndroidTextInput.h"
+#include "LifecycleWaits.h"
 #include "HttpBackendAndroid.h"
+#include "MicrophoneAndroid.h"
 #include "MediaCodecBackend.h"
 #include "NativePlatformAndroid.h"
 
@@ -29,12 +31,14 @@
 
 #include "JasperEngineAndroid.h"
 #include "Engine.h"
+#include "audio/AudioMixer.h"
 #include "System.h"
 #include "Input.h"
 #include "input/InputScheme.h"
 #include "input/TextEntry.h"
 #include "Screen.h"
 #include "Log.h"
+#include "debug/RemoteConsole.h"
 #include "render/GpuWorkerContext.h"
 #include "render/SystemRender.h"
 #include "util/StringUtils.h"
@@ -248,6 +252,48 @@ constexpr int getJasperEngineGamepadButton(int32_t key) {
     return -1;
 }
 
+// The key at an evdev scan code's position, for the keys whose character is the layout's
+constexpr int getScanCodePosition(int32_t scanCode) {
+    constexpr int TOP[] = {D_KEY_1, D_KEY_2, D_KEY_3, D_KEY_4, D_KEY_5, D_KEY_6, D_KEY_7, D_KEY_8, D_KEY_9, D_KEY_0,
+                           D_KEY_MINUS, D_KEY_EQUAL};
+    constexpr int UPPER[] = {D_KEY_Q, D_KEY_W, D_KEY_E, D_KEY_R, D_KEY_T, D_KEY_Y, D_KEY_U, D_KEY_I, D_KEY_O, D_KEY_P,
+                             D_KEY_LEFT_BRACKET, D_KEY_RIGHT_BRACKET};
+    constexpr int HOME[] = {D_KEY_A, D_KEY_S, D_KEY_D, D_KEY_F, D_KEY_G, D_KEY_H, D_KEY_J, D_KEY_K, D_KEY_L,
+                            D_KEY_SEMICOLON, D_KEY_APOSTROPHE, D_KEY_GRAVE_ACCENT};
+    constexpr int LOWER[] = {D_KEY_BACKSLASH, D_KEY_Z, D_KEY_X, D_KEY_C, D_KEY_V, D_KEY_B, D_KEY_N, D_KEY_M,
+                             D_KEY_COMMA, D_KEY_PERIOD, D_KEY_SLASH};
+    if (scanCode >= KEY_1 && scanCode <= KEY_EQUAL)
+        return TOP[scanCode - KEY_1];
+    if (scanCode >= KEY_Q && scanCode <= KEY_RIGHTBRACE)
+        return UPPER[scanCode - KEY_Q];
+    if (scanCode >= KEY_A && scanCode <= KEY_GRAVE)
+        return HOME[scanCode - KEY_A];
+    if (scanCode >= KEY_BACKSLASH && scanCode <= KEY_SLASH)
+        return LOWER[scanCode - KEY_BACKSLASH];
+    return D_KEY_UNKNOWN;
+}
+
+// A key code follows the layout chosen for the keyboard, a scan code the position, which is what
+// a game's keys mean. A software keyboard sends no scan code: its key code is all there is
+constexpr int getJasperEngineKeyPosition(int32_t key, int32_t scanCode) {
+    const int named = getJasperEngineKey(key, scanCode);
+    if (named != D_KEY_UNKNOWN && (named <= D_KEY_SPACE || named > D_KEY_GRAVE_ACCENT))
+        return named;
+    const int position = getScanCodePosition(scanCode);
+    return position != D_KEY_UNKNOWN ? position : named;
+}
+
+static_assert(getJasperEngineKeyPosition(AKEYCODE_Z, KEY_W) == D_KEY_W, "a French keyboard's Z is the key at W");
+static_assert(getJasperEngineKeyPosition(AKEYCODE_A, KEY_Q) == D_KEY_Q, "a French keyboard's A is the key at Q");
+static_assert(getJasperEngineKeyPosition(AKEYCODE_UNKNOWN, KEY_2) == D_KEY_2, "a key with no key code has a position");
+static_assert(getJasperEngineKeyPosition(AKEYCODE_Z, 0) == D_KEY_Z, "a software keyboard's keys go by their key code");
+static_assert(getJasperEngineKeyPosition(AKEYCODE_M, KEY_SEMICOLON) == D_KEY_SEMICOLON && getScanCodePosition(KEY_0) == D_KEY_0 &&
+              getScanCodePosition(KEY_GRAVE) == D_KEY_GRAVE_ACCENT && getScanCodePosition(KEY_SLASH) == D_KEY_SLASH &&
+              getScanCodePosition(KEY_P) == D_KEY_P && getScanCodePosition(KEY_M) == D_KEY_M, "Android scan-code positions are broken");
+static_assert(getJasperEngineKeyPosition(AKEYCODE_ENTER, KEY_ENTER) == D_KEY_ENTER &&
+              getJasperEngineKeyPosition(AKEYCODE_SPACE, KEY_SPACE) == D_KEY_SPACE &&
+              getJasperEngineKeyPosition(AKEYCODE_BACK, KEY_BACK) == D_KEY_UNKNOWN, "other keys go by their key code");
+
 static_assert(getJasperEngineKey(AKEYCODE_0, 0) == D_KEY_0, "Android digit key mapping is broken");
 static_assert(getJasperEngineKey(AKEYCODE_9, 0) == D_KEY_9, "Android digit key range is broken");
 static_assert(getJasperEngineKey(AKEYCODE_A, 0) == D_KEY_A, "Android letter key mapping is broken");
@@ -294,7 +340,7 @@ static bool all_motion_filter(const GameActivityMotionEvent* event) {
 static bool key_filter(const GameActivityKeyEvent* event) {
   if (event->keyCode == AKEYCODE_BACK)
     return (event->flags & AKEY_EVENT_FLAG_SOFT_KEYBOARD) != 0;
-  return getJasperEngineKey(event->keyCode, event->scanCode) != D_KEY_UNKNOWN ||
+  return getJasperEngineKeyPosition(event->keyCode, event->scanCode) != D_KEY_UNKNOWN ||
          getJasperEngineGamepadButton(event->keyCode) >= 0;
 }
 
@@ -348,6 +394,35 @@ Java_com_jaspergameengine_jasperengine_MainActivity_onBackPressedNative(JNIEnv* 
     backPressed = true;
 }
 
+// the game view's keys the soft keyboard's InputConnection gets (AndroidTextInput.h)
+static jasperengine::android::FieldKeyRoute fieldKeyRoute;
+
+// MainActivity's surface view, on the UI thread: `field` is GameTextInput's key listener
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_jaspergameengine_jasperengine_MainActivity_routeFieldKeyNative(JNIEnv* env, jclass, jobject field, jobject view,
+                                                                         jint keyCode, jobject event, jint action, jint repeatCount) {
+    const bool consumed = fieldKeyRoute.route(keyCode, action, repeatCount, [&]() {
+        jclass listenerClass = env->GetObjectClass(field);
+        jmethodID onKey = env->GetMethodID(listenerClass, "onKey", "(Landroid/view/View;ILandroid/view/KeyEvent;)Z");
+        env->DeleteLocalRef(listenerClass);
+        if (!onKey)
+            return false;
+        const bool taken = env->CallBooleanMethod(field, onKey, view, keyCode, event) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            return false;
+        }
+        return taken;
+    });
+    return consumed ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_jaspergameengine_jasperengine_MainActivity_imeVisibilityNative(JNIEnv*, jclass, jboolean visible) {
+    fieldKeyRoute.setImeVisible(visible == JNI_TRUE);
+}
+
 // The field's EditorInfo to the IME when it differs from what this activity's IME has (the
 // cache), so moving between fields of one kind keeps the keyboard as it is
 static bool applyImeEditorInfo(GameActivity* activity, jasperengine::android::ImeEditorInfoCache& cache,
@@ -392,6 +467,7 @@ NativeEngine::NativeEngine(struct android_app *app) {
     mEglReleaseSurface = EGL_NO_SURFACE;
     mEglConfig = 0;
     mSurfWidth = mSurfHeight = 0;
+    mViewChangePending = false;
     mDisplayRotation = 0;
     mNaturalPortrait = true;
     mFullscreenGame = true;
@@ -447,6 +523,18 @@ NativeEngine::NativeEngine(struct android_app *app) {
         std::istringstream words(property);
         for (std::string word; words >> word;) launchArgs.push_back(word);
     }
+#if JASPERENGINE_REMOTE_CONSOLE
+    // the remote console's token: a file the editor's Build And Run wrote into this app's own
+    // files folder with run-as (only this app's user can read it; never a system property, which
+    // every app reads), deleted once read
+    {
+        std::string consoleToken, problem;
+        if (jasperengine::console::remote::takeTokenFile(mInternalDataPath + "/" + jasperengine::console::remote::ANDROID_TOKEN_FILE, consoleToken, problem))
+            launchArgs.insert(std::find(launchArgs.begin(), launchArgs.end(), std::string("--")), {"--remote-console", consoleToken});
+        else if (!problem.empty())
+            __android_log_print(ANDROID_LOG_ERROR, "JasperEngine", "%s%s", jasperengine::console::remote::CANNOT_LISTEN_PREFIX, problem.c_str());
+    }
+#endif
     // the platform's System is made first: a player reads its content (game.json, the content
     // manifest) inside the APK's assets/game, which only the asset manager behind it can open
     JasperEngineAndroid* system = new JasperEngineAndroid();
@@ -562,6 +650,9 @@ bool NativeEngine::refreshDisplayRotation(){
     JNIEnv* env = getJniEnv();
     const int rotation = env->GetStaticIntField(mJniData.platformClsRef, mJniData.platformDisplayRotation);
     if (rotation == mDisplayRotation) return false;
+    // (a line a change, past the game's log level as the engine run lines are: tools/android-emulator-test.sh
+    // --task-relaunch checks a rotation reaches the activity that runs the engine)
+    if (mDisplayRotation >= 0) __android_log_print(ANDROID_LOG_INFO, "JasperEngine", "[android] display rotation %d", rotation);
     mDisplayRotation = rotation;
     if (mJniData.platformIsNaturalPortrait) {
         mNaturalPortrait = env->CallStaticBooleanMethod(mJniData.platformClsRef, mJniData.platformIsNaturalPortrait,
@@ -647,6 +738,7 @@ void NativeEngine::showSoftInput(const std::wstring& text, const jasperengine::T
     jasperengine::Engine::resetTextInputState(codepointsToUtf8(codepoints, 0, codepoints.size()), codepoints.size());
     if (restart)
         GameActivity_restartInput(mApp->activity);
+    fieldKeyRoute.setFieldActive(true);
     GameActivity_showSoftInput(mApp->activity, 0);
 }
 
@@ -657,6 +749,7 @@ void NativeEngine::setSoftInputText(const std::wstring& text, int selectionStart
 }
 
 void NativeEngine::hideSoftInput(){
+    fieldKeyRoute.setFieldActive(false);
     GameActivity_hideSoftInput(mApp->activity, 0);
 }
 
@@ -797,6 +890,7 @@ void NativeEngine::setupJNI(){
 
     // the HTTP client's Java side (JasperHttp) and its native callbacks
     jasperengine::httpAndroidSetup(env, mJniData.gameActivityObjRef);
+    jasperengine::microphoneAndroidSetup(env, mJniData.gameActivityObjRef);
     // (MediaCodecBackend.cpp is compiled with the video module only: the -ui, -core and lite players have none)
 #if JASPERENGINE_VIDEO
     jasperengine::mediaCodecSetAssetManager(getAssetManager());
@@ -1221,13 +1315,13 @@ bool NativeEngine::prepareToRender() {
             return false;
         }
 
+        mViewChangePending = true;
     }
     if (!mHasGLObjects) {
         jasperengine::Engine::systemViewLoaded();
         mHasGLObjects = true;
+        mViewChangePending = true;
     }
-
-    jasperengine::Engine::systemViewChanged();
 
     // ready to render
     return true;
@@ -1250,9 +1344,10 @@ void NativeEngine::doFrame() {
     // a rotation changes the display rotation; a half turn changes nothing else
     const bool rotated = refreshDisplayRotation();
 
-    if (width != mSurfWidth || height != mSurfHeight) {
+    if (width != mSurfWidth || height != mSurfHeight || mViewChangePending) {
         mSurfWidth = width;
         mSurfHeight = height;
+        mViewChangePending = false;
 
         // the insets that go with the new size, then onCanvasChanged, onOrientationChanged and
         // onSafeAreaChanged
@@ -1421,8 +1516,12 @@ void NativeEngine::handleGameActivityInput(){
             }
 
             // metaState works with capslock, numlock and others
-            int keyCode = getJasperEngineKey(keyEvent->keyCode, keyEvent->scanCode);
+            int keyCode = getJasperEngineKeyPosition(keyEvent->keyCode, keyEvent->scanCode);
             int modifiers = getJasperEngineModifiers(keyEvent->metaState);
+            // what a key prints is known from its presses (negative: a dead key)
+            if (keyEvent->action == AKEY_EVENT_ACTION_DOWN && keyEvent->unicodeChar > 0 &&
+                !(modifiers & (D_MODIFIER_SHIFT | D_MODIFIER_ALT | D_MODIFIER_CONTROL | D_MODIFIER_SUPER)))
+                jasperengine::Input::setKeyLabel(keyCode, jasperengine::StringUtils::toUTF8(static_cast<char32_t>(keyEvent->unicodeChar)));
             bool repeat = keyEvent->repeatCount > 0;
 
             if (keyEvent->action == AKEY_EVENT_ACTION_DOWN) {
@@ -1571,6 +1670,7 @@ void NativeEngine::handleCommand(int32_t cmd) {
             // The window is going away -- kill the surface
             killSurface();
             mHasWindow = false;
+            jasperengine::android::releaseKeptWindows();
             break;
         case APP_CMD_GAINED_FOCUS:
             mHasFocus = true;
@@ -1593,8 +1693,12 @@ void NativeEngine::handleCommand(int32_t cmd) {
             break;
         case APP_CMD_STOP:
             mIsVisible = false;
+            // a stopped game is paused, whatever came between onPause and here (a pause again is
+            // nothing); only APP_CMD_RESUME ends it, never a focus gain (Engine::systemFocus)
+            jasperengine::Engine::systemPause();
             break;
         case APP_CMD_START:
+            // visible again, not resumed: onResume follows
             mIsVisible = true;
             break;
         case APP_CMD_WINDOW_INSETS_CHANGED:
@@ -1635,4 +1739,20 @@ void NativeEngine::handleCommand(int32_t cmd) {
             break;
     }
 
+    // the lifecycle as the engine took it (the emulator check reads the state after each command)
+    const char* lifecycle = nullptr;
+    switch (cmd) {
+        case APP_CMD_START: lifecycle = "START"; break;
+        case APP_CMD_RESUME: lifecycle = "RESUME"; break;
+        case APP_CMD_GAINED_FOCUS: lifecycle = "GAINED_FOCUS"; break;
+        case APP_CMD_LOST_FOCUS: lifecycle = "LOST_FOCUS"; break;
+        case APP_CMD_PAUSE: lifecycle = "PAUSE"; break;
+        case APP_CMD_STOP: lifecycle = "STOP"; break;
+        default: break;
+    }
+    if (lifecycle) {
+        __android_log_print(ANDROID_LOG_INFO, "JasperEngine", "[android] lifecycle %s: paused %d focused %d audio paused %d",
+                            lifecycle, jasperengine::Engine::isPaused() ? 1 : 0, jasperengine::Engine::isFocused() ? 1 : 0,
+                            jasperengine::AudioMixer::isPlatformPaused() ? 1 : 0);
+    }
 }

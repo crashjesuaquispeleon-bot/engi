@@ -11,10 +11,13 @@
 #include <memory>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 
 #include "Scene.h"     // Entity, EntityRegistry, NULL_ENTITY
 #include "Catalog.h"   // ComponentType
 #include "LoadReport.h"
+#include "util/ModifiedFlag.h"
+#include "util/PrefabInstance.h"
 
 #include "yaml-cpp/yaml.h"
 
@@ -25,87 +28,6 @@ namespace jasperengine{
 namespace jasperengine::editor {
 
 struct PrefabPlacement;   // util/PrefabPlacement.h
-
-// What one prefab instance changes on one of its prefab's GameObjects (Unity's
-// PropertyModifications and friends, per object). See editor/project/PREFABS.md.
-struct PrefabObjectOverrides {
-    // The name, active state, tag and layer of the GameObject (`state` bits)
-    enum State : uint8_t {
-        StateName   = 1 << 0,
-        StateActive = 1 << 1,
-        StateTag    = 1 << 2,
-        StateLayer  = 1 << 3
-    };
-    // A property name standing for every property of the component: what component-level
-    // overrides (files written before property overrides, "Override Prefab Component", a
-    // reference outside the instance) record
-    static constexpr const char* WHOLE_COMPONENT = "*";
-
-    // Overridden properties per component, by the Catalog property names PropertyCmd uses
-    // ("position", "color", "submeshes[0].material", ...): whole-property granularity, an
-    // indexed name is one element, a compound one (scripts, actions) the whole of it
-    std::map<ComponentType, std::set<std::string>> properties;
-    uint8_t state = 0;
-    // Components the instance added to the GameObject, and prefab components it removed
-    std::set<ComponentType> addedComponents;
-    std::set<ComponentType> removedComponents;
-
-    bool empty() const {
-        return properties.empty() && state == 0 && addedComponents.empty() && removedComponents.empty();
-    }
-    // Any property of the component
-    bool hasComponent(ComponentType type) const {
-        return properties.count(type) != 0;
-    }
-    bool hasProperty(ComponentType type, const std::string& property) const;
-    bool isWholeComponent(ComponentType type) const;
-    void addProperty(ComponentType type, const std::string& property);
-    void addWholeComponent(ComponentType type);
-    // Merges `other` in (an added component stays added)
-    void merge(const PrefabObjectOverrides& other);
-};
-
-// The data an instance keeps relative to its prefab, as files hold it (scene files, the
-// Missing Prefab records, and prefab files for the instances nested in them): every key is
-// a registry entity of the prefab. Read from the v3 `prefabInstance` block or from the
-// older prefabOverrides/prefabLocalEntities/prefabRemovedGameObjects keys
-// (Stream::decodePrefabInstanceData). Recursive: `nested` holds the same for each nested
-// instance, by the registry entity of its root in this prefab, to any depth.
-struct PrefabInstanceData {
-    struct Object {
-        PrefabObjectOverrides overrides;
-        // The values: name/active/tag/layer and `components` (whole components as Stream
-        // writes them; only the overridden properties and the added components are read).
-        // Null for a root, whose values are its own (the instance root node, or the nested
-        // root in the containing prefab's registry).
-        YAML::Node values;
-    };
-
-    bool present = false;  // read from something: false for an instance without data
-    // Written before the real-root model (no `prefabInstance` block): the root's own
-    // components and state are the old per-instance wrapper's, made into overrides against
-    // the prefab's root when imported
-    bool legacy = false;
-
-    std::map<Entity, Object> objects;            // by registry entity, the root included
-    std::set<Entity> removedGameObjects;         // removed GameObject overrides
-    // Added GameObjects: entity nodes with parentRegistryEntity (the root's, or NULL for it)
-    // and childIndex among the parent's children
-    std::vector<YAML::Node> addedGameObjects;
-    std::map<Entity, Entity> memberIds;          // registry entity -> local entity, members
-
-    // Nested instances: by their root's registry entity in this prefab (nestedRoot), or for
-    // the oldest files by the nested prefab's path (nestedRoot NULL_ENTITY)
-    Entity nestedRoot = NULL_ENTITY;
-    std::string nestedPath;
-    std::vector<PrefabInstanceData> nested;
-
-    const PrefabInstanceData* findNested(Entity registryRoot, const std::string& path) const;
-    PrefabInstanceData* findNested(Entity registryRoot, const std::string& path);
-    // The nested entry for registryRoot, made when missing
-    PrefabInstanceData& nestedFor(Entity registryRoot, const std::string& path);
-    bool empty() const;
-};
 
 class Prefab {
 public:
@@ -118,8 +40,9 @@ public:
     // gradients in S27's form (the S27 upstream absorption, prefab 7 -> 8); 9: sprite sheets; 10:
     // Mesh Renderers showing .mesh assets (S98 F1) and linked .material files followed (S98 REQ-29;
     // prefab 9 -> 10 keeps an older file's embedded copies: followMaterialFiles); 11: Text alignment
-    // instead of its pivots and Legacy Root Drift (S94, prefab 10 -> 11)
-    static constexpr int FILE_VERSION = 11;
+    // instead of its pivots and Legacy Root Drift (S94, prefab 10 -> 11); 12: rotations by name
+    // {x, y, z, w}, no longer [w, x, y, z] (#579, prefab 11 -> 12)
+    static constexpr int FILE_VERSION = 12;
     // the first version with the root-GameObject layout of today (`root`, members as written)
     static constexpr int ROOT_LAYOUT_VERSION = 3;
 
@@ -146,32 +69,8 @@ public:
 
     using ObjectOverrides = PrefabObjectOverrides;
 
-    struct EntityMember {
-        Entity localEntity;     // Entity in the scene
-        Entity registryEntity;  // Corresponding entity in the shared registry
-    };
-
-    struct Instance {
-        uint32_t instanceId;
-        Entity rootEntity = NULL_ENTITY;          // Root entity of this instance in the scene
-        Entity rootRegistryEntity = NULL_ENTITY;  // the prefab's root GameObject it instantiates
-        // The instance's other GameObjects (the root is not one of them)
-        std::vector<EntityMember> members;
-        // Overrides by local entity, the root's included (see PREFABS.md for what the root
-        // keeps: its name, position and rotation are never overrides)
-        std::map<Entity, ObjectOverrides> overrides;
-        // Unity's removed GameObject overrides: registry entities taken out of this instance
-        // only, each with the members its branch had then (whose ids a revert takes back;
-        // empty after a reload). A Prefab GameObject is absent from the instance when it or
-        // one of its registry ancestors is listed, so what the Prefab adds below a removed
-        // GameObject stays out too. Members only ever hold the GameObjects present.
-        std::unordered_map<Entity, std::vector<EntityMember>> removed;
-
-        // Root included
-        Entity getRegistryEntity(Entity localEntity) const;
-        Entity getLocalEntity(Entity registryEntity) const;
-        const ObjectOverrides* findOverrides(Entity localEntity) const;
-    };
+    using EntityMember = PrefabEntityMember;
+    using Instance = PrefabInstance;
 
     // sceneId → list of instances
     std::map<uint32_t, std::vector<Instance>> instances;
@@ -184,7 +83,7 @@ public:
 
     // Asset-level data of the instances nested in this prefab, by the registry entity of
     // their root here: what this prefab overrides of them (the layer between the nested
-    // prefab and the scene, see Project::importPrefab). Written on the nested root's node.
+    // prefab and the scene, see ProjectPrefabs::importPrefab). Written on the nested root's node.
     std::map<Entity, PrefabInstanceData> nestedInstances;
 
     // Unity's stripped objects: GameObjects of the instances nested in this prefab (at any
@@ -209,7 +108,15 @@ public:
     };
     std::map<Entity, AddedObject> addedObjects;
 
-    bool isModified = false;
+    ModifiedFlag isModified;
+    // Bumped when the asset's content is replaced (loadRegistry, takeAssetData) or changed in
+    // place without marking it modified (a linked .material's values, script fields, reference
+    // hints). With isModified's set count it tells the cook pass a prefab changed between two
+    // steps of a scene's decode (#1397)
+    uint64_t contentVersion = 0;
+    // Which load of the asset this is, never given twice: a prefab unloaded and read again can have
+    // the old one's address, its registry's, and the counts above
+    uint64_t loadId = nextLoadId();
     // CommandHistory::stampSave when its file was last written or read back (0: since it loaded):
     // an undo that captured another one gives back a state the file does not hold
     uint64_t savedAt = 0;
@@ -226,7 +133,7 @@ public:
     // variant then uses its base's, tilemap/ObjectPlacement.h)
     std::shared_ptr<const PrefabPlacement> placement;
     // What the asset's file load could not read (docs/data-safety.md): with dropped issues
-    // outstanding, its saves are gated (Project::savePrefabToDisk)
+    // outstanding, its saves are gated (ProjectPrefabs::savePrefabToDisk)
     LoadReport loadReport;
     // SHA-1 of the file's bytes as last loaded or saved by this session
     std::string diskSha1;
@@ -283,6 +190,11 @@ public:
     // added GameObjects), keeping the instances and the id counter's high-water mark
     void takeAssetData(Prefab&& loaded);
 
+private:
+    static uint64_t nextLoadId() {
+        static std::atomic<uint64_t> last{0};   // prefab files are read on jobs too
+        return ++last;
+    }
 };
 
 } // namespace jasperengine::editor

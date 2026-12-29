@@ -21,6 +21,9 @@ Module variable PREBUILT_PLAYERS = ["glcore-release", ...] names the prebuilt pl
 file's tests build games with (tools/mcp/build_cache.py): with JASPER_SLOW_BUILD=1 and no -k, the
 run starts building them (once, for every worker) as it starts, and -j N starts such a file once
 its runtimes are built (the other files run meanwhile).
+Module variable AFTER_PLAYER_BUILDS = "why" marks a file whose tests compile (C++ scripts, the shader
+library's matrix): -j N starts it while that build is not running nor still to come, so its compiles
+do not share the CPUs with it. A runtime that only waits for a release's archive holds nothing back.
 With -j N the longest files start first, by each file's wall time in the last unfiltered run
 (build/test-results/mcp-file-seconds.json, JASPER_MCP_FILE_SECONDS; files it has no time for go
 first, in their order): a long file never starts last and alone.
@@ -129,6 +132,15 @@ async def _run_file(path: Path, filt: list[str], results_path: Path, url: str | 
     ed_skip: str | None = None
     results = []
 
+    async def close_editor(e: harness.Editor) -> None:
+        """Closes the file's editor; a crash as it exits is one more failed result of the file."""
+        await e.close()
+        if not e.exit_crash:
+            return
+        name = harness.exit_crash_test(f"{path.name}::")
+        print(f"FAIL {name} (0.0s)\n     " + e.exit_crash.replace("\n", "\n     "), flush=True)
+        results.append({"name": name, "status": "fail", "detail": e.exit_crash, "seconds": 0.0, "kind": "exit_crash"})
+
     async def get_editor() -> harness.Editor:
         nonlocal ed, ed_error, ed_skip
         if ed is not None:
@@ -174,6 +186,8 @@ async def _run_file(path: Path, filt: list[str], results_path: Path, url: str | 
             detail = "".join(tb[-6:]).rstrip()
         if status == "fail" and ed is not None:
             ed.failed = True
+            if wants_ed:
+                ed.save_failed_logs(full)
             if "editor stderr tail" not in detail:
                 detail += "\n" + ed._tail_block(30)
         dt = time.monotonic() - t0
@@ -188,10 +202,10 @@ async def _run_file(path: Path, filt: list[str], results_path: Path, url: str | 
                 await asyncio.wait_for(ed.session.send_ping(), 10)
             except Exception:  # noqa: BLE001
                 print(f"     [runner] editor unresponsive after {name}; restarting it", flush=True)
-                await ed.close()
+                await close_editor(ed)
                 ed = None
     if ed is not None:
-        await ed.close()
+        await close_editor(ed)
     # a chunk's test that the file no longer has: reported, never silently dropped
     for name in [n for n in (only or []) if n not in {t for t, _ in tests}]:
         detail = f"the plan names {path.name}::{name}, which the file does not have"
@@ -277,6 +291,15 @@ def default_fixture_reason(path: Path) -> str | None:
 def ci_excluded(path: Path) -> str | None:
     """A module-level CI_EXCLUDED = "why" (a file left out of CI for a reason of its own)."""
     value = _module_assignments(path).get("CI_EXCLUDED")
+    if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.strip():
+        return value.value.strip()
+    return None
+
+
+def after_player_builds(path: Path) -> str | None:
+    """A module-level AFTER_PLAYER_BUILDS = "why" (the file's tests compile: it starts once the run's
+    prebuilt player runtimes are not being built)."""
+    value = _module_assignments(path).get("AFTER_PLAYER_BUILDS")
     if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.strip():
         return value.value.strip()
     return None
@@ -370,6 +393,23 @@ def _gpu_env() -> dict[str, str]:
         return {}
     return {k: os.environ[k] for k in ("DISPLAY", "VK_ICD_FILENAMES", "__EGL_VENDOR_LIBRARY_FILENAMES",
                                        "__GL_SYNC_TO_VBLANK", "vblank_mode") if k in os.environ}
+
+
+def write_graphics_record(real_editors: bool) -> None:
+    """Appends what the editors render with to JASPER_MCP_GRAPHICS_RECORD (tools/ci/mcp_shard.sh: beside the
+    build IDs that symbolize their crashes), once a run: the variable leaves this process's environment, so a
+    runner a test starts (test_runner_filter.py) adds no record of its own. A record only, never a failure."""
+    record = os.environ.pop("JASPER_MCP_GRAPHICS_RECORD", "")
+    if not (record and real_editors):
+        return
+    import harness
+    lines = harness.graphics_record()
+    try:
+        with open(record, "a", encoding="utf-8") as f:
+            f.write("".join(line + "\n" for line in lines))
+    except OSError as error:
+        print(f"run_tests: the graphics record was not written to {record}: {error}", flush=True)
+    print("run_tests: graphics: " + "; ".join(lines), flush=True)
 
 
 def main() -> int:
@@ -483,6 +523,7 @@ def main() -> int:
     os.environ.setdefault("JASPER_MCP_SESSION", f"{os.getpid()}-{int(time.time())}")
     prewarm = None
     ready: dict[str, threading.Event] = {}
+    quiet: threading.Event | None = None
     if not (args.fake or args.url or args.k) and os.environ.get("JASPER_SLOW_BUILD", "") not in ("", "0"):
         wanted = prebuilt_players(files)
         if wanted:
@@ -490,12 +531,14 @@ def main() -> int:
             print(f"run_tests: building the prebuilt player runtime(s) {', '.join(wanted)} as the run starts "
                   f"(tools/mcp/build_cache.py, {build_cache.shared_root() or build_cache.cache_root()})", flush=True)
             ready = {name: threading.Event() for name in wanted}
-            prewarm = threading.Thread(target=build_cache.prewarm, args=(wanted, ready), daemon=True)
+            quiet = threading.Event()
+            prewarm = threading.Thread(target=build_cache.prewarm, args=(wanted, ready, quiet), daemon=True)
             prewarm.start()
 
     tmp = Path(tempfile.mkdtemp(prefix="jasper-mcp-results-"))
     # the editors at once, for their share of the CPUs (harness.render_threads)
     os.environ.setdefault("JASPER_MCP_WORKERS", str(max(1, args.j)))
+    write_graphics_record(not (args.fake or args.url))
     gpu_env = _gpu_env()
     if any(c.lane == "gpu" for c in chunks) and not gpu_env:
         print("run_tests: the plan has GPU chunks, but this run is not on the GPU lane (JASPER_MCP_GPU_LANE=1 "
@@ -556,11 +599,16 @@ def main() -> int:
                        "editors": written.get("editors", [])})
         return chunk, p.returncode, out, results
 
-    # -j N: each worker takes the first chunk whose runtimes are built, and waits while only chunks
-    # that wait for one are left (the prewarm sets every event, built or failed): a test's own time and
-    # TIMEOUT never hold the wait (nightly 46746928762: 57 min waits in export tests, one timed out);
-    # a GPU chunk when one of the GPU's displays is free
+    # -j N: each worker takes the first chunk whose runtimes are built (an AFTER_PLAYER_BUILDS one: while
+    # none is being built or still to come), and waits while only chunks that wait are left (the prewarm
+    # sets every event, built or failed, and `quiet` as it ends): a test's own time and TIMEOUT never hold
+    # the wait (nightly 46746928762: 57 min waits in export tests, one timed out); a GPU chunk when one of
+    # the GPU's displays is free
     needs = {c.file: [n for n in prebuilt_players([c.file]) if n in ready] for c in chunks} if ready else {}
+    after_builds = {c.file for c in chunks if after_player_builds(c.file)} if quiet is not None else set()
+    if after_builds:
+        print(f"run_tests: {', '.join(sorted(f.name for f in after_builds))} start(s) while no prebuilt player "
+              "runtime is being built (AFTER_PLAYER_BUILDS)", flush=True)
     queue = list(enumerate(chunks))
     queue_lock = threading.Lock()
     free_displays = list(gpu_displays)
@@ -573,7 +621,8 @@ def main() -> int:
                 eligible = [(i, item) for i, item in enumerate(queue)
                             if not (gpu_env and item[1].lane == "gpu" and gpu_displays and not free_displays)]
                 for i, (index, c) in eligible:
-                    if all(ready[n].is_set() for n in needs.get(c.file, ())):
+                    if all(ready[n].is_set() for n in needs.get(c.file, ())) and \
+                            (c.file not in after_builds or quiet.is_set()):
                         break
                 else:
                     i, (index, c) = None, (None, None)
@@ -635,7 +684,9 @@ def main() -> int:
     if all_results and not (args.fake or args.url):
         with contextlib.suppress(OSError):
             TEST_SECONDS.parent.mkdir(parents=True, exist_ok=True)
-            TEST_SECONDS.write_text(json.dumps({**test_seconds, **{r["name"]: r["seconds"] for r in all_results}},
+            # (an exit crash is no test of its own)
+            TEST_SECONDS.write_text(json.dumps({**test_seconds, **{r["name"]: r["seconds"] for r in all_results
+                                                                   if r.get("kind") != "exit_crash"}},
                                                indent=1, sort_keys=True))
     shutil.rmtree(tmp, ignore_errors=True)
     setup = setup_report(setups)

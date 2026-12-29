@@ -31,7 +31,6 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <thread>
 
 namespace NoiseGraphDocumentTest_cpp {
 
@@ -94,6 +93,11 @@ namespace {
             project = noiseGraphDocumentHeadless().project.get();
             history = project->getProjectCommandHistory();
             history->clear();
+            // Ctrl+Z's timeline reads the project history the last Project made installed (its
+            // constructor): another file's headless project made since took it, and the second run's
+            // graph edit was not the timeline's to undo (#1354). This project's, while the fixture lives
+            timelineBefore = UndoTimeline::getProjectHistory();
+            UndoTimeline::setProjectHistory(history);
             file = project->getAssetsPath() / "test.noisegraph";
             writeFile(kGraph);
             document = std::make_unique<NoiseGraphDocument>(project);
@@ -102,6 +106,7 @@ namespace {
         ~NoiseDocumentFixture() {
             document.reset();
             history->clear();
+            UndoTimeline::setProjectHistory(timelineBefore);
             std::error_code error;
             fs::remove(file, error);
         }
@@ -111,15 +116,18 @@ namespace {
             std::ifstream in(file, std::ios::binary);
             return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
-        // refresh() compares a stat: wait for the clock to move so a same-size rewrite shows
-        void refreshUntilChanged() const {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (!document->refresh() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // A same-size edit must have a different timestamp even on a coarse filesystem.
+        fs::file_time_type writeTime = fs::file_time_type::clock::now();
+        void refreshAfterWrite() {
+            writeTime -= std::chrono::hours(1);
+            fs::last_write_time(file, writeTime);
+            ASSERT_TRUE(document->refresh());
         }
         std::string undoName() const { return history->undoCommand() ? history->undoCommand()->describe() : std::string(); }
 
         Project* project = nullptr;
         CommandHistory* history = nullptr;
+        CommandHistory* timelineBefore = nullptr;
         fs::path file;
         std::unique_ptr<NoiseGraphDocument> document;
         bool opened = false;
@@ -140,10 +148,10 @@ TEST(NoiseGraphDocument, GesturesAreOneUndoStep) {
     EXPECT_NE(f.readFile(), original);
     ASSERT_TRUE(f.history->undo());
     EXPECT_EQ(f.readFile(), original);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_EQ(d.graph().findNode(added), nullptr);
     ASSERT_TRUE(f.history->redo());
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_NE(d.graph().findNode(added), nullptr);
 
     // A rewire of a taken input is one step too: the old edge goes with the same undo
@@ -155,7 +163,7 @@ TEST(NoiseGraphDocument, GesturesAreOneUndoStep) {
     EXPECT_EQ(feedingRemap, 1u);
     ASSERT_TRUE(f.history->undo());
     EXPECT_EQ(f.readFile(), beforeConnect);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
 
     // Delete of several: one step, by count
     d.setSelection({"n1", "n4", added}, {});
@@ -167,7 +175,7 @@ TEST(NoiseGraphDocument, GesturesAreOneUndoStep) {
     EXPECT_EQ(d.graph().findNode("n1"), nullptr);
     ASSERT_TRUE(f.history->undo());
     EXPECT_EQ(f.readFile(), beforeDelete);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_NE(d.graph().findNode("n1"), nullptr);
 
     // A single wire by its own name, and a move
@@ -175,11 +183,11 @@ TEST(NoiseGraphDocument, GesturesAreOneUndoStep) {
     ASSERT_TRUE(d.deleteSelection());
     EXPECT_EQ(f.undoName(), "Disconnect");
     ASSERT_TRUE(f.history->undo());
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     ASSERT_TRUE(d.moveNodes({{"n1", graph::Vec2{20.0, 20.0}}, {"n2", graph::Vec2{260.0, 20.0}}}));
     EXPECT_EQ(f.undoName(), "Move 2 Nodes");
     ASSERT_TRUE(f.history->undo());
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
 
     // Copy, paste and duplicate: new ids, the inner wire kept, one step each
     d.setSelection({"n1", "n2"}, {});
@@ -192,13 +200,13 @@ TEST(NoiseGraphDocument, GesturesAreOneUndoStep) {
     EXPECT_EQ(d.graph().edges.size(), edgesBefore + 1);
     EXPECT_EQ(d.selectedNodes().size(), 2u);
     ASSERT_TRUE(f.history->undo());
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     d.setSelection({"n1"}, {});
     ASSERT_TRUE(d.duplicateSelection()) << d.status();
     EXPECT_EQ(f.undoName(), "Duplicate Node");
     EXPECT_EQ(d.graph().nodes.size(), nodesBefore + 1);
     ASSERT_TRUE(f.history->undo());
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_EQ(d.graph().nodes.size(), nodesBefore);
 }
 
@@ -225,7 +233,7 @@ TEST(NoiseGraphDocument, DragCommitsOnRelease) {
     ASSERT_TRUE(f.history->undo());
     EXPECT_EQ(f.readFile(), original) << "one undo takes the whole drag back";
     EXPECT_EQ(f.history->canUndo(), hadUndo);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_EQ(d.graph().findNode("n1")->params["frequency"].get<double>(), 2.0);
 
     // Cancelled: the value comes back and nothing is written
@@ -363,7 +371,7 @@ TEST(NoiseGraphDocument, ExternalEditRefreshes) {
     edited.nodes.erase(std::remove_if(edited.nodes.begin(), edited.nodes.end(), [](const graph::Node& n) { return n.id == "n4"; }), edited.nodes.end());
     const uint64_t revision = d.revision();
     f.writeFile(graph::save(edited));
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
 
     EXPECT_GT(d.revision(), revision);
     EXPECT_EQ(d.graph().findNode("n1")->params["frequency"].get<double>(), 5.0);
@@ -386,7 +394,7 @@ TEST(NoiseGraphDocument, BrokenFileRefusesEdits) {
     const std::string good = f.readFile();
     const std::string broken = "{ this is not a graph";
     f.writeFile(broken);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
 
     EXPECT_FALSE(d.loadError().empty());
     EXPECT_FALSE(d.canEdit());
@@ -408,7 +416,7 @@ TEST(NoiseGraphDocument, BrokenFileRefusesEdits) {
     EXPECT_EQ(d.previewService().jobsSubmitted(), jobs);
 
     f.writeFile(good);
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
     EXPECT_TRUE(d.loadError().empty());
     EXPECT_TRUE(d.canEdit());
     EXPECT_TRUE(d.setParam("n1", "frequency", 1.0)) << d.status();
@@ -464,7 +472,7 @@ TEST(NoiseGraphDocument, DropAddsAndConnects) {
     EXPECT_EQ(f.undoName(), "Add Remap");
     ASSERT_TRUE(f.history->undo());
     EXPECT_EQ(f.readFile(), original) << "the node and its wire were one step";
-    f.refreshUntilChanged();
+    f.refreshAfterWrite();
 
     // dragged out of an input already fed: the new node's output feeds it, the old wire goes
     const std::string constant = d.addFromSearch("constant", graph::Vec2{0.0, 500.0}, d.pinOf("n2", "in"));

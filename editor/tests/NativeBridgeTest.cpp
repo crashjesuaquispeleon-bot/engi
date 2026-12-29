@@ -13,8 +13,11 @@
 #include "Scene.h"
 #include "Stream.h"
 #include "Workspace.h"
+#include "support/JobsTestUtil.h"
 #include "native/NativeBridge.h"
 #include "native/NativePlatform.h"
+#include "support/AsyncReceipts.h"
+#include "support/ManualClock.h"
 #include "script/AsyncOwner.h"
 #include "thread/MainThreadQueue.h"
 #include "log/Logger.h"
@@ -24,12 +27,11 @@
 #include <gtest/gtest.h>
 
 #include "LuaBridge.h"
+#include "project/ProjectSettings.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -161,16 +163,6 @@ namespace {
             MainThreadQueue::drain();
         }
 
-        bool waitFor(const std::function<bool()>& done, double seconds = 5.0) {
-            const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
-            while (std::chrono::steady_clock::now() < end) {
-                frame();
-                if (done()) return true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            return false;
-        }
-
         NativeBridge::Completion recorder(const std::shared_ptr<Delivery>& d) {
             return [d](const NativeJson& result, const NativeError* error) {
                 d->calls++;
@@ -209,15 +201,23 @@ namespace {
         }
     };
 
-    void registerEcho(const char* name = "Echo") {
-        NativeBridge::registerPlugin(name)
+    auto registerEcho() {
+        auto pending = std::make_shared<NativeCall>();
+        NativeBridge::registerPlugin("Echo")
             .method("echo", [](const NativeJson& args) { return args; })
             .method("fail", [](const NativeJson&) -> NativeJson { throw NativeError("bad_args", "level must be > 0"); })
             .method("crash", [](const NativeJson&) -> NativeJson { throw std::runtime_error("boom"); })
             .method("nan", [](const NativeJson&) -> NativeJson { return NativeJson(std::nan("")); })
-            .asyncMethod("later", [](NativeCall call) {
-                std::thread([call]() { call.resolve(NativeJson{{"ok", true}, {"n", call.args().size()}}); }).detach();
-            });
+            .asyncMethod("later", [pending](NativeCall call) { *pending = call; });
+        // The plugin keeps the call after its method returns. Resolve only after dispatch drains.
+        return [pending] {
+            if (!pending->isValid()) return false;
+            bool accepted = false;
+            std::thread([call = *pending, &accepted] {
+                accepted = call.resolve(NativeJson{{"ok", true}, {"n", call.args().size()}});
+            }).join();
+            return accepted;
+        };
     }
 
 }
@@ -285,12 +285,17 @@ TEST_F(NativeBridgeTest, ErrorsAreValues) {
 
 // 3
 TEST_F(NativeBridgeTest, AsyncResolvesFromAWorkerOnceAtTheDeliveryPoint) {
-    registerEcho();
+    const auto resolveEcho = registerEcho();
     auto d = std::make_shared<Delivery>();
     NativeCall call = NativeBridge::callAsync("Echo", "later", NativeJson::array({1, 2}), recorder(d));
     EXPECT_EQ(d->calls, 0) << "never inside callAsync";
-    ASSERT_TRUE(waitFor([&] { return d->calls > 0; }));
-    EXPECT_EQ(d->calls, 1);
+    frame();    // dispatch the plugin method
+    ASSERT_TRUE(resolveEcho());
+    ASSERT_TRUE(call.isDone());
+    EXPECT_FALSE(call.isDelivered());
+    EXPECT_EQ(d->calls, 0) << "the worker queues delivery";
+    frame();
+    ASSERT_EQ(d->calls, 1);
     EXPECT_EQ(d->code, "");
     EXPECT_EQ(d->result["n"], 2);
     EXPECT_TRUE(call.isDelivered());
@@ -308,8 +313,12 @@ TEST_F(NativeBridgeTest, AsyncResolvesFromAWorkerOnceAtTheDeliveryPoint) {
     auto r = std::make_shared<Delivery>();
     NativeBridge::callAsync("R", "no", NativeJson::array(), recorder(r));
     auto s = std::make_shared<Delivery>();
+    testsupport::SingleBackgroundSlot background;
     NativeBridge::callAsync("R", "sum", NativeJson::array({2, 3}), recorder(s), true);
-    ASSERT_TRUE(waitFor([&] { return r->calls == 1 && s->calls == 1; }));
+    background.drain();
+    frame();
+    ASSERT_EQ(r->calls, 1);
+    ASSERT_EQ(s->calls, 1);
     EXPECT_EQ(r->code, "not_ready");
     EXPECT_EQ(r->message, "later please");
     EXPECT_EQ(s->result, 5);
@@ -319,10 +328,19 @@ TEST_F(NativeBridgeTest, TimeoutFailsAndNativeSeesCancelled) {
     NativeCall seen;
     NativeBridge::registerPlugin("Slow").asyncMethod("never", [&seen](NativeCall c) { seen = c; });
     auto d = std::make_shared<Delivery>();
+    jasperengine::test::ManualClock clock;
+    NativeBridgeInternal::setPlatformForTests(nullptr, nullptr, &jasperengine::test::ManualClock::now);
     NativeCall call = NativeBridge::callAsync("Slow", "never", NativeJson::array(), recorder(d), false, {}, 0.05);
-    ASSERT_TRUE(waitFor([&] { return d->calls > 0; }, 3.0));
-    EXPECT_EQ(d->code, "timeout");
+    clock.elapsed += std::chrono::milliseconds(49);
+    frame();
+    EXPECT_EQ(d->calls, 0);
     ASSERT_TRUE(seen.isValid());
+    EXPECT_FALSE(seen.isCancelled());
+    clock.elapsed += std::chrono::milliseconds(1);
+    frame();
+    ASSERT_EQ(d->calls, 1);
+    EXPECT_TRUE(call.isDelivered());
+    EXPECT_EQ(d->code, "timeout");
     EXPECT_TRUE(seen.isCancelled());
     EXPECT_FALSE(seen.resolve(1)) << "too late";
     frame();
@@ -331,7 +349,12 @@ TEST_F(NativeBridgeTest, TimeoutFailsAndNativeSeesCancelled) {
 
     // Lua: options.timeout and the callback's (nil, message, code)
     ASSERT_EQ(lua("got = nil; Native.callAsync('Slow', 'never', nil, function(r, e, c) got = c end, {timeout = 0.05})"), "");
-    ASSERT_TRUE(waitFor([&] { return luaTrue("got == 'timeout'"); }, 3.0));
+    clock.elapsed += std::chrono::milliseconds(49);
+    frame();
+    EXPECT_TRUE(luaTrue("got == nil"));
+    clock.elapsed += std::chrono::milliseconds(1);
+    frame();
+    ASSERT_TRUE(luaTrue("got == 'timeout'"));
 }
 
 // 4
@@ -504,7 +527,8 @@ TEST_F(NativeBridgeTest, ResolutionOrderCppPlatformMock) {
     EXPECT_EQ(platform.started[call.id()], NativeJson::array({"x"}));
     EXPECT_FALSE(platform.backgrounds[0]) << "main (the UI thread) is the default";
     std::thread([id = call.id()]() { NativeBridge::completeFromPlatform(id, NativeJson{{"done", 1}}, nullptr); }).join();
-    ASSERT_TRUE(waitFor([&] { return d->calls == 1; }));
+    frame();
+    ASSERT_EQ(d->calls, 1);
     EXPECT_EQ(d->result["done"], 1);
     // unknown ids are ignored
     NativeBridge::completeFromPlatform(999999, 1, nullptr);
@@ -589,7 +613,9 @@ TEST_F(NativeBridgeTest, MockInAShippedBuildWarnsOnce) {
     ASSERT_EQ(lua("assert(Native.call('Ads', 'show') == true)"), "");
     EXPECT_EQ(system.count("answered by its Lua mock"), 0) << "Play: mocks are what answers there";
     NativeBridge::setMockWarnings(true);
-    ASSERT_EQ(lua("Native.call('Ads', 'show'); Native.callAsync('Ads', 'show'); Native.call('Free', 'get')"), "");
+    ASSERT_EQ(lua("Native.call('Ads', 'show')"), "");
+    EXPECT_EQ(system.count("answered by its Lua mock"), 1) << "warn on the first shipped call";
+    ASSERT_EQ(lua("Native.callAsync('Ads', 'show'); Native.call('Free', 'get')"), "");
     frame();
     EXPECT_EQ(system.count("Native plugin \"Ads\" is answered by its Lua mock in this build: Java/Kotlin plugins run only on Android"), 1)
         << "once per plugin";
@@ -634,37 +660,46 @@ TEST_F(NativeBridgeTest, ShutdownAndClearLeaveNothing) {
 }
 
 TEST_F(NativeBridgeTest, ClearCppPluginsWaitsForBackgroundCalls) {
-    std::atomic<bool> release{false};
-    std::atomic<bool> running{false};
-    std::atomic<bool> finished{false};
+    testsupport::SingleBackgroundSlot background;
+    jobs::Event running, release, finished;
+    NativeBridgeInternal::setPlatformForTests(nullptr, &release);
     NativeBridge::registerPlugin("Bg").method("work", [&](const NativeJson&) {
-        running = true;
-        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        finished = true;
+        running.set();
+        release.wait();
+        finished.set();
         return NativeJson(1);
     });
-    NativeBridge::callAsync("Bg", "work", NativeJson::array(), nullptr, true);
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!running && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    ASSERT_TRUE(running);
-    std::thread releaser([&release]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        release = true;
+    bool finishedWhenCleared = false;
+    std::thread clearing([&] {
+        running.wait();
+        NativeBridge::clearCppPlugins();
+        finishedWhenCleared = finished.isSet();
+        release.set();  // cleanup if clear returned early or hit its own deadlock guard
     });
-    NativeBridge::clearCppPlugins();
-    EXPECT_TRUE(finished) << "the plugin code finished before the plugins went";
-    releaser.join();
+    NativeBridge::callAsync("Bg", "work", NativeJson::array(), nullptr, true);
+    // The marker follows work in the only Background slot. If work never ran,
+    // wake the clearer anyway. Only the plugin can set finished.
+    background.drain();
+    running.set();
+    clearing.join();
+    NativeBridgeInternal::setPlatformForTests(nullptr);
+    EXPECT_TRUE(finishedWhenCleared) << "the plugin code finished before the plugins went";
 }
 
 // 10 and the Lua handle
 TEST_F(NativeBridgeTest, LuaCallAsyncHandleAndNoOffThreadLua) {
-    registerEcho();
+    const auto resolveEcho = registerEcho();
+    testsupport::SingleBackgroundSlot background;
     ASSERT_EQ(lua("r = nil; c = Native.callAsync('Echo', 'later', {1, 2, 3}, function(res, err, code) r = res; rerr = err; rcode = code end, {thread = 'background', owner = nil})"), "");
+    background.drain();
+    ASSERT_TRUE(resolveEcho());
+    EXPECT_TRUE(luaTrue("r == nil"));
     EXPECT_EQ(luaValue("c:isDone()"), "false");
     EXPECT_EQ(luaValue("c.result"), "nil");
     EXPECT_EQ(luaValue("c.plugin .. '.' .. c.method"), "Echo.later");
     EXPECT_EQ(luaValue("math.type(c.id) == 'integer' and c.id > 0"), "true");
-    ASSERT_TRUE(waitFor([&] { return luaTrue("r ~= nil"); }));
+    frame();
+    ASSERT_TRUE(luaTrue("r ~= nil"));
     EXPECT_EQ(luaValue("r.n"), "3");
     EXPECT_EQ(luaValue("rerr == nil and rcode == nil"), "true");
     EXPECT_EQ(luaValue("c:isDone() and c.result.ok"), "true");
@@ -724,26 +759,21 @@ TEST_F(NativeBridgeTest, ManySyncCallsWarnOnce) {
     EXPECT_EQ(system.count("more than 200 Native.call in one frame"), 1);
 }
 
-// (declared at namespace scope: MSVC binds a block-scope extern to the global namespace, not to
-// this file's namespace, where the definition below is)
-void nativeBridgeTestRegisterMacroPlugin();
-
-TEST_F(NativeBridgeTest, MacroRegistersAtLoad) {
-    // a JASPERENGINE_NATIVE_PLUGIN below registered "MacroPlugin" at static initialization; the
-    // fixture's clearCppPlugins dropped it: register again the way the macro does
-    nativeBridgeTestRegisterMacroPlugin();
-    NativeError err;
-    EXPECT_EQ(NativeBridge::call("MacroPlugin", "hello", NativeJson::array({"x"}), err), "hello x");
-}
-
 namespace {
     JASPERENGINE_NATIVE_PLUGIN(MacroPlugin) {
         plugin.method("hello", [](const NativeJson& args) { return NativeJson("hello " + args[0].get<std::string>()); });
     }
+
+    // Exercise the plugin before the fixture clears the registry.
+    const NativeJson greetingAtLoad = [] {
+        if (!NativeBridge::hasCppPlugin("MacroPlugin")) return NativeJson{};
+        NativeError err;
+        return NativeBridge::call("MacroPlugin", "hello", NativeJson::array({"x"}), err);
+    }();
 }
 
-void nativeBridgeTestRegisterMacroPlugin() {
-    jasperNativePlugin_MacroPlugin(NativeBridge::registerPlugin("MacroPlugin"));
+TEST_F(NativeBridgeTest, MacroRegistersAtLoad) {
+    EXPECT_EQ(greetingAtLoad, "hello x");
 }
 
 // ---------------------------------------------------------------- plugins/native, scaffolding, settings
@@ -837,17 +867,17 @@ TEST_F(NativeBridgeTest, ScaffoldWritesEveryPlatformAndRefusesToOverwrite) {
 
 TEST_F(NativeBridgeTest, ProjectSettingsRoundTripThroughProjectYaml) {
     editor::Project project;
-    AndroidProjectSettings& android = project.getAndroidProjectSettings();
+    AndroidProjectSettings& android = project.settings().getAndroidProjectSettings();
     android.gradleDependencies = {"com.wortise:android-sdk:1.7.1", "implementation platform('com.google.firebase:firebase-bom:33.0.0')"};
     android.gradleRepositories = {"https://maven.wortise.com/artifactory/public"};
     android.gradleProperties = {"android.enableJetifier=true"};
     android.gradlePlugins = {"com.google.gms.google-services:4.4.2"};
     android.extraPermissions = {"com.google.android.gms.permission.AD_ID"};
     // S103 R21: the drop-in plugins' per-project values
-    project.setNativePluginValues({{"AdsKit", {{"ADSKIT_ANDROID_APP_ID", "ca-app-pub-1~2"}, {"TRUE_LOOKING", "true"}}}});
+    project.settings().setNativePluginValues({{"AdsKit", {{"ADSKIT_ANDROID_APP_ID", "ca-app-pub-1~2"}, {"TRUE_LOOKING", "true"}}}});
     android.manifestXml = "<queries><package android:name=\"com.x\"/></queries>";
     android.manifestApplicationXml = "<meta-data android:name=\"k\" android:value=\"v\"/>";
-    IOSProjectSettings& ios = project.getIOSProjectSettings();
+    IOSProjectSettings& ios = project.settings().getIOSProjectSettings();
     NativePlistValue text;
     text.text = "This identifier will be used to deliver personalized ads to you.";
     NativePlistValue looksNumeric;
@@ -872,10 +902,10 @@ TEST_F(NativeBridgeTest, ProjectSettingsRoundTripThroughProjectYaml) {
     ios.swiftPackages = {{"https://github.com/RevenueCat/purchases-ios", "4.0.0", {"RevenueCat"}}};
     ios.entitlementsXml = "<key>aps-environment</key><string>development</string>";
     ios.deploymentTarget = "16.0";
-    MacOSProjectSettings& macos = project.getMacOSProjectSettings();
+    MacOSProjectSettings& macos = project.settings().getMacOSProjectSettings();
     macos.plistEntries = {{"LSApplicationCategoryType", text}};
     macos.frameworks = {"GameKit"};
-    project.getWebProjectSettings().scriptUrls = {"https://sdk.example.com/sdk.js"};
+    project.settings().getWebProjectSettings().scriptUrls = {"https://sdk.example.com/sdk.js"};
 
     const YAML::Node node = editor::Stream::encodeProject(&project);
     YAML::Emitter out;
@@ -884,15 +914,15 @@ TEST_F(NativeBridgeTest, ProjectSettingsRoundTripThroughProjectYaml) {
     editor::Project loaded;
     editor::Workspace workspace;
     editor::Stream::decodeProject(&loaded, reread, workspace);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().gradleDependencies, android.gradleDependencies);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().gradleRepositories, android.gradleRepositories);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().gradleProperties, android.gradleProperties);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().gradlePlugins, android.gradlePlugins);
-    EXPECT_EQ(loaded.getNativePluginValues(), project.getNativePluginValues());
-    EXPECT_EQ(loaded.getAndroidProjectSettings().extraPermissions, android.extraPermissions);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().manifestXml, android.manifestXml);
-    EXPECT_EQ(loaded.getAndroidProjectSettings().manifestApplicationXml, android.manifestApplicationXml);
-    const IOSProjectSettings& lios = loaded.getIOSProjectSettings();
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().gradleDependencies, android.gradleDependencies);
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().gradleRepositories, android.gradleRepositories);
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().gradleProperties, android.gradleProperties);
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().gradlePlugins, android.gradlePlugins);
+    EXPECT_EQ(loaded.settings().getNativePluginValues(), project.settings().getNativePluginValues());
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().extraPermissions, android.extraPermissions);
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().manifestXml, android.manifestXml);
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().manifestApplicationXml, android.manifestApplicationXml);
+    const IOSProjectSettings& lios = loaded.settings().getIOSProjectSettings();
     EXPECT_TRUE(lios.plistEntries == ios.plistEntries);
     EXPECT_EQ(lios.plistEntries.at("Numeric").kind, NativePlistValue::Kind::String) << "a numeric-looking string stays a string";
     EXPECT_EQ(lios.plistEntries.at("Ratio").kind, NativePlistValue::Kind::Real);
@@ -902,9 +932,9 @@ TEST_F(NativeBridgeTest, ProjectSettingsRoundTripThroughProjectYaml) {
     EXPECT_TRUE(lios.swiftPackages == ios.swiftPackages);
     EXPECT_EQ(lios.entitlementsXml, ios.entitlementsXml);
     EXPECT_EQ(lios.deploymentTarget, "16.0");
-    EXPECT_TRUE(loaded.getMacOSProjectSettings().plistEntries == macos.plistEntries);
-    EXPECT_EQ(loaded.getMacOSProjectSettings().frameworks, macos.frameworks);
-    EXPECT_EQ(loaded.getWebProjectSettings().scriptUrls, project.getWebProjectSettings().scriptUrls);
+    EXPECT_TRUE(loaded.settings().getMacOSProjectSettings().plistEntries == macos.plistEntries);
+    EXPECT_EQ(loaded.settings().getMacOSProjectSettings().frameworks, macos.frameworks);
+    EXPECT_EQ(loaded.settings().getWebProjectSettings().scriptUrls, project.settings().getWebProjectSettings().scriptUrls);
 
     // defaults are not written (old projects read back the same)
     editor::Project empty;
@@ -1049,7 +1079,8 @@ TEST_F(NativeBridgeTest, CppValuesAreCheckedForUtf8AndHugeTimeoutsAreClamped) {
     // a timeout too long for the clock: no overflow, the call still completes normally
     auto d = std::make_shared<Delivery>();
     NativeBridge::callAsync("Echo", "echo", NativeJson::array({1}), recorder(d), false, {}, 1e300);
-    ASSERT_TRUE(waitFor([&] { return d->calls == 1; }));
+    frame();
+    ASSERT_EQ(d->calls, 1);
     EXPECT_EQ(d->code, "");
 }
 

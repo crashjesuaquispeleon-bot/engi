@@ -651,10 +651,25 @@ MCP tests are in `tools/mcp/tests/test_vcs.py`. Each test builds its repository 
   (`prefab_member: true`, its instance root and registry id), not under the instance root's
   `prefabInstance` component, so Revert to Baseline acts on the member as the Inspector's Revert
   does (`PrefabOverrideCmd`).
-- **Lock on edit** (R12) runs from S24's history hook, which reports an edit after it happened:
-  the question comes right after the first edit that dirties a lockable scene or prefab (or the
-  first import-settings edit of a lockable asset, `SetAssetMetaCmd`), and Cancel (or "Undo the
-  Edit" for a file locked by someone else) undoes that edit, which leaves the document as it was.
+- **Lock on edit** (R12) asks after the edit, not before it (R12 says "before an
+  import-settings/meta edit"): it watches S24's histories, which report an edit once it happened,
+  and asking before would need every tool that edits a file to ask first. So the question comes
+  right after the first edit that dirties a lockable scene or prefab, or after an import-settings
+  edit of a lockable asset (`SetAssetMetaCmd`, also inside a group: one call over several files
+  asks once, naming them all). Undo and redo make no new edit and ask nothing.
+  - The prompt is an advisory modal (`EditorModal::Role::Advisory`): it refuses no agent edit. The
+    edit it is about is in already, so refusing other edits until it is answered protects nothing,
+    and it stopped every agent edit (#990). Every other modal still refuses edits. The MCP call that
+    made the edit says the editor asks and how to answer (text and `next`), as does the next call
+    after a background lock that failed.
+  - Answers hold for the session, which ends when the project closes or `editor.vcs.lock_on_edit` is
+    written: Edit Without Lock (these files), Lock All Files This Session (Auto), Edit All Files
+    Without Lock This Session (Off). Another edit of a file whose prompt is open joins that prompt.
+  - "Undo the Edit" replaces Cancel and undoes exactly the steps that asked. It is greyed out, saying
+    why, once a later step is on top of them. Cancel undid the newest step, whatever it was.
+  - Auto's failed lock opens "Could not lock <file>" (Lock / Edit Without Lock / Undo the Edit), so an
+    agent hears of it. A file locked by someone else opens "Locked by <owner>" (Edit Anyway / Undo the
+    Edit) in every mode.
 - **AC16 goldens**: the build before R20 has no `scene-dump --world` (this stream adds it), so
   `editor/tests/fixtures/vcs/world/` was captured from this branch before the R20 commit; the
   fixtures upstream added later (html-ui, pose-animation, AllComponents' new GameObjects) were
@@ -666,14 +681,13 @@ MCP tests are in `tools/mcp/tests/test_vcs.py`. Each test builds its repository 
   are written again (needsUpgrade) the next time a scene using them is saved. The reflection
   table gains a `NotWritten` flag on the six transform fields: left out of documents (encodes
   inside a `reflect::DocumentEncodeScope`: `Stream::encodeSceneProject`,
-  `Project::encodePrefabNode`, `Project::encodePrefabStage`), read when present; the in-memory
+  `ProjectPrefabs::encodePrefabNode`, `Project::Impl::encodePrefabStage`), read when present; the in-memory
   encodes (undo snapshots, the clipboard) keep them, since a restore may need them before the
   next transform pass (a model's layout switch undone under a reparent does). The Transform's
   post-decode sets `needUpdate`, so the first transform pass computes them. That pass runs when a Scene view draws, so what reads world values in Edit mode before it (Lua `getWorldPosition`, MCP, picking, bounds, a navigation bake) saw zeros right after a load (BF7: `test_pose_runtime.py`): the world values are now computed where decoded transforms arrive (`editor/util/WorldTransforms.h`: a scene's load, a decode, a Prefab registry, an instantiated Prefab), with `updateWorldTransforms` (engine `TransformPropagation.h`, the math `RenderSystem::updateTransform` uses). A stream that bumps the scene version too (S18) renumbers on merge.
 - **Test hooks**: `ProviderConfig::svnGlobalArgs` (the SVN tests pass `--username` for two users
   of one `file://` repository) and `VcsSettings::usePathOverride` / `pathOverride` (AC20 runs the
-  detection with an empty `PATH`), and `VcsSettings::pollMilliseconds` /
-  `lockPollMilliseconds` (sub-second cadences for AC8). None is reachable from the UI or MCP.
+  detection with an empty `PATH`). None is reachable from the UI or MCP.
 - **Windows**: the process runner's Windows path (CreateProcessW with `QuoteArgument`, a job
   object, an explicit handle list) is built by the Windows CI job; the gate of this stream ran on
   Linux (the build servers have no Windows host), so AC1's Windows half and AC19 on Windows are

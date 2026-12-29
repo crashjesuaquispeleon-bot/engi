@@ -11,13 +11,11 @@ hud.css and textures/brick.png in its text.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 import yaml
@@ -245,6 +243,41 @@ async def test_path_and_guid_naming_two_assets_warn(ed: Editor):
         (ed.project / "Closed.scene").write_bytes(original)
 
 
+async def test_a_doubled_assets_folder_loads_without_a_write(ed: Editor):
+    """#998: a reference an older editor stored as given, project-relative in an assets-relative field
+    ("assets/ui/hud.html" for ui/hud.html), is no missing asset: the load takes the file in memory and
+    says so once, the scene is written with it only when saved (a close without saving leaves the file
+    as it was), and the Missing Assets check an export runs lists nothing for it"""
+    original = (ed.project / "Closed.scene").read_bytes()
+    closed = yaml.safe_load(original)
+    for entity in closed["entities"]:
+        if entity["name"] == "Hud":
+            document = entity["components"]["uidocument"]
+            document["filename"] = "assets/ui/hud.html"
+            document.pop("filenameGuid", None)
+    doubled = yaml.safe_dump(closed, sort_keys=False).encode()
+    (ed.project / "Closed.scene").write_bytes(doubled)
+
+    def hud_missing(listing: dict) -> list:
+        return [g for g in listing["missing"] if "hud.html" in (g.get("last_path") or "")]
+
+    try:
+        ed.check_eq(hud_missing(await ed.call("list_missing_assets")), [], "closed: the doubled path is not missing")
+        cursor = (await ed.call("read_console", limit=1))["next_cursor"]
+        await ed.call("open_scene", scene="Closed.scene")
+        hud = json.dumps(await ed.call("get_entity", scene="Closed.scene", entity="Hud", components=["uidocument"], properties=["filename"]))
+        ed.check("assets/ui/hud.html" in hud and "assets/assets" not in hud, f"the file it names: {hud}")
+        console = await ed.call("read_console", since=cursor, limit=200)
+        said = [e["message"] for e in console.get("entries", []) if "written with the assets folder twice were corrected" in e.get("message", "")]
+        ed.check(len(said) == 1 and "1 asset path" in said[0], f"one line with the count: {said}")
+        ed.check_eq(hud_missing(await ed.call("list_missing_assets", scope="open_scenes")), [], "open: not missing")
+    finally:
+        await ed.call("close_scene", scene="Closed.scene", unsaved="discard")
+    ed.check((ed.project / "Closed.scene").read_bytes() == doubled, "an open and a close without saving wrote the scene")
+    (ed.project / "Closed.scene").write_bytes(original)
+    await ed.call("list_missing_assets")
+
+
 async def test_clear_is_undoable(ed: Editor):
     mask = meta_guid(ed, "assets/textures/mask.png")
     await ed.call("delete_asset", paths=["assets/textures/mask.png"])
@@ -345,25 +378,62 @@ async def test_unsaved_path_follows_the_file(ed: Editor):
     ed.check((ed.project / "assets/textures/rock.png").exists(), "the move was not undone")
 
 
+async def test_a_file_seen_while_it_is_written_keeps_its_writers_bytes(ed: Editor):
+    """Another program holds the file open: what the editor sees of it is a whole document already"""
+    own = "5eed5eed5eed5eed5eed5eed5eed5eed"
+    head, rest = "name: Slow\nmetallicFactor: 0.25\n", f"roughnessFactor: 0.75\nguid: {own}\n"
+    slow = ed.project / "materials" / "Slow.material"
+    plain = ed.project / "materials" / "Plain.material"
+    with open(slow, "w", newline="") as out:
+        out.write(head)
+        out.flush()
+        await ed.call("sync_files")
+        made = await ed.call("resolve_asset", asset="materials/Slow.material")
+        assert made["guid"], made
+        assert slow.read_text() == head, "written over while its writer has it open"
+        out.write(rest)
+    assert slow.read_text() == head + rest, slow.read_text()
+    found = await ed.call("resolve_asset", asset="materials/Slow.material")
+    assert found["guid"] == own, (made, found)
+    # one without a GUID answers at once too, and gets it without another change
+    plain.write_text("name: Plain\n")
+    await ed.call("sync_files")
+    guid = (await ed.call("resolve_asset", asset="materials/Plain.material"))["guid"]
+    assert guid, "no GUID yet"
+    # copies made meanwhile, alone and with their folder, are the steps' own, GUID and all: the undo asks nothing
+    copies = {"materials/Plain.material": "materials/Copied.material", "materials": "materials_copied"}
+    for source, target in copies.items():
+        await ed.call("move_asset", path=source, to=target, copy=True)
+    await ed.written_guid(plain)
+    assert plain.read_text() == f"guid: {guid}\nname: Plain\n"
+    for copy in ("materials/Copied.material", "materials_copied/Plain.material"):
+        copied = (ed.project / copy).read_text()
+        assert copied.startswith("guid: ") and copied.endswith("name: Plain\n") and guid not in copied, (copy, copied)
+    for target in reversed(copies.values()):
+        await ed.call("undo", scope="project")
+        assert not (ed.project / target).exists(), target
+    assert plain.exists()
+    assert slow.read_text() == head + rest
+
+
 async def test_a_folder_deleted_file_by_file_leaves_no_meta(ed: Editor):
     """A folder deleted file by file, a meta before its file (a file manager, rm -rf): the editor does
-    not write that meta again in between, so the folder goes. A meta deleted alone comes back with its GUID."""
+    not write that meta again in between, so the folder goes. A meta deleted alone comes back with its
+    GUID at the next explicit sync (no automatic refresh writes it)."""
     folder = ed.project / "assets/deleted_by_hand"
     kept = ed.project / "assets/kept_by_hand/kept.png"
     for path in (folder / "icon.png", folder / "other.png", kept):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ed.project / "assets/textures/mask.png").read_bytes())
     await ed.call("sync_files")
-    # (the walk that writes their metas can end after the call)
+    # find_references refreshes the database before answering. Force the walk here, and again
+    # between removing the meta and its file (the point at which the meta used to reappear).
+    await ed.call("find_references", asset="assets/deleted_by_hand/icon.png")
     metas = [Path(str(p) + ".meta") for p in (folder / "icon.png", folder / "other.png", kept)]
-    deadline = time.monotonic() + 20
-    while not all(m.exists() for m in metas) and time.monotonic() < deadline:
-        await asyncio.sleep(0.1)
     ed.check(all(m.exists() for m in metas), f"the new files got their metas: {[m.name for m in metas if not m.exists()]}")
 
-    # the deleter's pause between two of its files, long past the editor's walk of the first delete
     (folder / "icon.png.meta").unlink()
-    await asyncio.sleep(0.3)
+    await ed.call("find_references", asset="assets/deleted_by_hand/icon.png")
     for name in ("icon.png", "other.png.meta", "other.png"):
         (folder / name).unlink()
     try:
@@ -371,12 +441,94 @@ async def test_a_folder_deleted_file_by_file_leaves_no_meta(ed: Editor):
     except OSError as error:
         ed.check(False, f"the folder did not go: {error}, holding {sorted(p.name for p in folder.iterdir())}")
 
-    # a meta deleted alone: written again (no event comes for it), with its GUID
+    # a meta deleted alone: kept in memory by the automatic refreshes, written again with its GUID
+    # by an explicit sync
     guid = meta_guid(ed, "assets/kept_by_hand/kept.png")
     metas[2].unlink()
-    deadline = time.monotonic() + 20
-    while not metas[2].exists() and time.monotonic() < deadline:
-        await asyncio.sleep(0.1)
-    ed.check(metas[2].exists(), "a meta deleted alone was not written again")
+    await ed.call("sync_files")
+    ed.check(metas[2].exists(), "a meta deleted alone was not written again by sync_files")
     ed.check_eq(meta_guid(ed, "assets/kept_by_hand/kept.png"), guid, "the meta written again has another GUID")
     ed.check(not folder.exists(), "the deleted folder came back")
+
+
+async def test_runtime_built_paths_are_named_not_counted(ed: Editor):
+    """#261: a texture a script names only through a path it builds at runtime has no reference, and
+    find_references says which scripts may name it; a path joined from literals is a reference"""
+    png = (ed.project / "assets/textures/mask.png").read_bytes()
+    for rel in ("assets/runtime_ui/icons/sword.png", "assets/runtime_ui/joined/coin.png", "assets/runtime_ui/joined/in_call.png",
+                "assets/runtime_ui/badges/star.png"):
+        (ed.project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ed.project / rel).write_bytes(png)
+    (ed.project / "scripts/RuntimeIcons.lua").write_text(
+        'local DIR = "/runtime_ui/"\n'
+        'local function icon(name)\n'
+        '    return "/runtime_ui/icons/" .. name .. ".png"\n'
+        'end\n'
+        'local coin = DIR .. "joined/" .. "coin.png"\n'
+        'local img = {setAttribute = function() end}\n'
+        'img:setAttribute("src", "/runtime_ui/joined/" .. "in_call.png")\n'
+        'local function badge(kind) return Texture("/runtime_ui/badges/" .. kind .. ".png") end\n'
+        'return { icon = icon, coin = coin, badge = badge }\n')
+    await ed.call("sync_files")
+    for _ in range(120):
+        sword = await ed.call("find_references", asset="assets/runtime_ui/icons/sword.png")
+        if sword.get("runtime_paths"):
+            break
+        await ed.call("wait", frames=2)
+    ed.check_eq(sword["references"], [], "a runtime-built path counted as a reference")
+    ed.check_eq(sword.get("runtime_paths"), [{"script": "scripts/RuntimeIcons.lua", "line": 3, "pattern": "assets/runtime_ui/icons/*.png"}])
+    ed.check("runtime_paths" in sword.get("next", ""), f"{sword.get('next')}")
+    coin = await ed.call("find_references", asset="assets/runtime_ui/joined/coin.png")
+    ed.check_eq([(r["referrer"]["path"], r["locator"]) for r in coin["references"]], [("scripts/RuntimeIcons.lua", "text:5")])
+    ed.check("runtime_paths" not in coin, f"{coin}")
+    # inside a call's arguments: a join of literals is a reference, a runtime part a runtime path
+    in_call = await ed.call("find_references", asset="assets/runtime_ui/joined/in_call.png")
+    ed.check_eq([(r["referrer"]["path"], r["locator"]) for r in in_call["references"]], [("scripts/RuntimeIcons.lua", "text:7")])
+    star = await ed.call("find_references", asset="assets/runtime_ui/badges/star.png")
+    ed.check_eq(star["references"], [])
+    ed.check_eq(star.get("runtime_paths"), [{"script": "scripts/RuntimeIcons.lua", "line": 8, "pattern": "assets/runtime_ui/badges/*.png"}])
+
+
+def unity_meta(guid: str, importer: str = "TextureImporter") -> str:
+    return f"fileFormatVersion: 2\nguid: {guid}\n{importer}:\n  serializedVersion: 9\n  userData: \n"
+
+
+async def test_import_files_takes_unity_metas_with_their_assets_only(ed: Editor):
+    """#1019: from a Unity project tree, a .meta comes only with its asset, and the copy keeps the Unity
+    GUID; a folder's .meta, an orphan .meta and a .meta named as a source are not copied; the result
+    counts both."""
+    png = (ed.project / "assets/textures/mask.png").read_bytes()
+    src = Path(tempfile.mkdtemp(prefix="jasper-unity-import-"))
+    try:
+        lab_guid, sign_guid, chair_guid = "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "1b2c3d4e5f60718293a4b5c6d7e8f90a", "2c3d4e5f60718293a4b5c6d7e8f90a1b"
+        tree = src / "Furniture"
+        (tree / "Lab").mkdir(parents=True)
+        (tree / "Lab" / "lab.png").write_bytes(png)
+        (tree / "Lab" / "lab.png.meta").write_text(unity_meta(lab_guid))
+        (tree / "Lab" / "gone.png.meta").write_text(unity_meta("3d4e5f60718293a4b5c6d7e8f90a1b2c"))
+        (tree / "Lab.meta").write_text("fileFormatVersion: 2\nguid: 4e5f60718293a4b5c6d7e8f90a1b2c3d\nfolderAsset: yes\n")
+        (tree / "sign.png").write_bytes(png)
+        (tree / "sign.png.meta").write_text(unity_meta(sign_guid))
+        (src / "Furniture.meta").write_text("fileFormatVersion: 2\nguid: 5f60718293a4b5c6d7e8f90a1b2c3d4e\nfolderAsset: yes\n")
+        (src / "chair.png").write_bytes(png)
+        (src / "chair.png.meta").write_text(unity_meta(chair_guid))
+
+        # a folder: its files with their metas, not its subfolder's meta nor an orphan
+        r = await ed.call("import_files", sources=[str(tree)], to_dir="assets/unity")
+        dest = ed.project / "assets/unity/Furniture"
+        ed.check_eq(r["imported"], ["assets/unity/Furniture"], "the folder is the item imported")
+        ed.check_eq(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
+                    ["Lab/lab.png", "Lab/lab.png.meta", "sign.png", "sign.png.meta"], "what landed of the folder")
+        ed.check_eq(meta_guid(ed, "assets/unity/Furniture/Lab/lab.png"), lab_guid, "the Unity GUID is the copy's")
+        ed.check_eq(meta_guid(ed, "assets/unity/Furniture/sign.png"), sign_guid, "the Unity GUID is the copy's")
+        ed.check_eq((r.get("unity_metas"), r.get("metas_skipped")), (2, 2), f"the counts: {r}")
+
+        # a list naming a file and its meta, an orphan meta and a folder's meta: the file and its meta only
+        r = await ed.call("import_files", sources=[str(src / "chair.png"), str(src / "chair.png.meta"),
+                                                   str(tree / "Lab" / "gone.png.meta"), str(src / "Furniture.meta")], to_dir="assets/listed")
+        ed.check_eq(r["imported"], ["assets/listed/chair.png"], "only the asset is an item imported")
+        ed.check_eq(sorted(p.name for p in (ed.project / "assets/listed").iterdir()), ["chair.png", "chair.png.meta"], "what landed of the list")
+        ed.check_eq(r["imported_guids"].get("assets/listed/chair.png"), chair_guid, "the Unity GUID is the copy's")
+        ed.check_eq((r.get("unity_metas"), r.get("metas_skipped")), (1, 3), f"the counts: {r}")
+    finally:
+        shutil.rmtree(src, ignore_errors=True)

@@ -12,6 +12,7 @@
 #include "shader/ShaderBuildTypes.h"
 
 #include "json.hpp"
+#include "Catalog.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -71,6 +72,10 @@ namespace jasperengine::editor {
         static bool isSkippedDir(const std::filesystem::path& dir);
         // True when a project-relative path goes through a skipped directory
         static bool isInSkippedDir(const std::filesystem::path& relative);
+        // An absolute file of the project that isInSkippedDir: the per-file checks of assets (a
+        // PNG's embedded recipe) pass it over, the Recordings' frames among them (S27 R31), though
+        // findProjectFiles lists them
+        static bool isInNonAssetFolder(const std::filesystem::path& projectRoot, const std::filesystem::path& file);
         static bool readFile(const std::filesystem::path& path, std::string& content);
         // Every file of the project with one of the extensions (lowercase, with the dot),
         // skipping the skipped directories; sorted, absolute
@@ -105,6 +110,15 @@ namespace jasperengine::editor {
         // fails ("runtime error at load: ...") or whose property defaults can't be read is an
         // error. path names the chunk and the findings.
         static LuaScriptCheck checkLuaScript(const std::string& code, const std::string& path, lua_State* L);
+        // The test root (docs/game-tests.md) when `file` is one of the *.test.lua files run_tests
+        // runs (gametests::findRoot, TestScan::listFiles), else empty
+        static std::filesystem::path gameTestRootOf(const std::filesystem::path& projectRoot, const std::filesystem::path& file);
+        // A game test file: its syntax, then its top level run in L (an isolated state) with the
+        // Test API the runner binds, declaring its cases (TestChunk::load); no case body runs. A
+        // load error, a Test call that is not a declaration, a refused option or a duplicate case
+        // name is an error. path names the chunk and the findings.
+        static LuaScriptCheck checkGameTestScript(const std::string& code, const std::string& path, lua_State* L,
+                                                  const std::filesystem::path& testRoot);
 
         // An isolated lua_State for checkLuaScript and the editor's reading of script properties
         // (ProjectUtils::readLuaScriptProperties), any thread: no io, os
@@ -131,7 +145,7 @@ namespace jasperengine::editor {
         };
         static CppHeaderInfo checkCppHeader(const std::string& code, const std::string& name);
 
-        // Building the C++ scripts as Play and compile_scripts do: Project::prepareScriptBuild
+        // Building the C++ scripts as Play and compile_scripts do: ProjectScripts::prepareScriptBuild
         // (generated sources, CMake configuration), the toolchain check, a Generator build.
         struct CppBuildPlan {
             std::vector<SceneScriptSource> scripts;
@@ -283,12 +297,13 @@ namespace jasperengine::editor {
         static void invalidateShaderCaches(Project* project);
         // Main thread: resolves an unknown type and registers the fork; returns its ShaderKey
         static ShaderKey prepareShaderCheck(Project* project, ShaderUse& use);
-        // Any thread: compiles the fork with the editor's shader builder for the editor's
-        // backend (ShaderBuilder::buildShaderForExport), the files read from the project. A UI
+        // Any thread: compiles the fork with the editor's shader builder for `backend` (default:
+        // the editor's own; ShaderBuilder::buildShaderForExport), the files read from the project. A UI
         // effect's manifest is checked first (HTMLUI-FX-0014 effect-manifest at its line, no
         // compile then); a compile error is HTMLUI-FX-0015 effect-shader-compile at the .frag
         // line, and the compiled variant is checked against the manifest (its parameter block)
-        static ShaderCheck runShaderCheck(Project* project, const ShaderUse& use, ShaderKey shaderKey, ShaderData* built = nullptr);
+        static ShaderCheck runShaderCheck(Project* project, const ShaderUse& use, ShaderKey shaderKey, ShaderData* built = nullptr,
+                                          std::optional<ShaderBackend> backend = std::nullopt);
         // {shader, type, ok, errors, log} (log and errors only on failure); a UI effect adds
         // effect, form (paint/filter) and, on failure, code
         static nlohmann::json toJson(const ShaderCheck& check);

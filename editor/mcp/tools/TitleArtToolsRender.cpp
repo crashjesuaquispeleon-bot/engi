@@ -29,6 +29,7 @@
 #include "titleart/TitleArtIO.h"
 #include "titleart/TitleArtOps.h"
 #include "titleart/render/TitleArtCaps.h"
+#include "titleart/render/TitleRenderJob.h"
 #include "command/UndoOrigin.h"
 #include "util/Base64.h"
 #include "util/FileUtils.h"
@@ -40,11 +41,11 @@
 #include <regex>
 #include "util/ProjectChecks.h"
 #include "util/Util.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <map>
 #include <optional>
 #include <set>
 
@@ -95,25 +96,9 @@ bool resolveTitlePath(Project* project, const std::string& given, bool mustExist
 }
 
 std::shared_ptr<TitleArtDocument> openTitle(Project* project, const fs::path& absolute, std::string& error) {
-    // the documents the tools opened stay open for the session: `rev` (TitleArtDocument::revision)
-    // counts the texts one document object held, so a document closed after each call would
-    // start again at 1 and expect_rev / compare "rev:<n>" would mean nothing
-    static std::map<std::string, std::shared_ptr<TitleArtDocument>> kept;
-    static Project* keptProject = nullptr;
-    static fs::path keptRoot;
-    if (keptProject != project || (project && keptRoot != project->getProjectPath())) {
-        kept.clear();
-        keptProject = project;
-        keptRoot = project ? project->getProjectPath() : fs::path();
-    }
-    const std::string key = absolute.lexically_normal().generic_string();
-    auto it = kept.find(key);
-    // a document the registry no longer holds (closed with its project, or moved) is opened again
-    if (it != kept.end() && TitleArtDocument::find(absolute) == it->second) return it->second;
-    std::shared_ptr<TitleArtDocument> document = TitleArtDocument::open(project, absolute.string(), &error);
-    if (document) kept[key] = document;
-    else if (it != kept.end()) kept.erase(it);
-    return document;
+    // held only for the call (and the jobs it starts): `rev` outlives the document object
+    // (TitleArtDocument's per-path mark), so nothing keeps every document a session opened
+    return TitleArtDocument::open(project, absolute.string(), &error);
 }
 
 bool pngBase64(const texsynth::Image& image, std::string& base64) {
@@ -997,6 +982,19 @@ void checkTitleTool(const CallPtr& call) {
         TitleCheckContext context;
         texsynth::Image lastRender;
         std::shared_ptr<void> animationRenderer;
+        // A 3D render can wait for a later pass after drawing dozens of earlier ones.
+        // Keep one unfinished job across ticks, just as render_title does.
+        std::unique_ptr<titleart::TitleRenderJob> pending;
+        std::string pendingKey;
+        bool yielded = false;
+
+        bool advanceRender() {
+            if (pending && !pending->done() && !pending->failed())
+                pending->step(titleart::StepBudget{12000, 0});
+            yielded = pending && !pending->done() && !pending->failed();
+            return !yielded;
+        }
+
         uint64_t passWaits = 0;             // the host's notReadyCount() as this pass began
     };
     auto runs = std::make_shared<std::unique_ptr<CheckRun>>();
@@ -1033,7 +1031,7 @@ void checkTitleTool(const CallPtr& call) {
                     return true;
                 }
             }
-            if (project) context.options.projectLanguages = project->getLocalizationSettings().languages;
+            if (project) context.options.projectLanguages = project->settings().getLocalizationSettings().languages;
             context.options.renderScale = std::clamp(a.value("render_scale", 1.0f), 0.05f, 1.0f);
             const std::string baseline = a.value("baseline", std::string());
             if (baseline.rfind("rev:", 0) == 0) {
@@ -1055,12 +1053,33 @@ void checkTitleTool(const CallPtr& call) {
                     TitleArtRenderHost& host = TitleArtRenderHost::editor();
                     // once a render of this pass met a program still being built, the pass runs
                     // again anyway: the renders after it wait for that pass instead of repeating
-                    if (host.notReadyCount() != run->passWaits) {
+                    if (run->yielded || host.notReadyCount() != run->passWaits) {
                         error = "not_ready: an earlier render of this check waits for a title art program";
                         return false;
                     }
                     TitleRenderedImage image;
-                    if (!host.render(project, request, image, error)) return false;
+                    const std::string& key = run->context.renderKey;
+                    if (key.empty()) {
+                        if (!host.render(project, request, image, error)) return false;
+                    } else {
+                        if (!run->pending || run->pendingKey != key) {
+                            run->pendingKey = key;
+                            run->pending = host.begin(project, request, error);
+                            if (!run->pending) return false;
+                            if (!run->advanceRender()) {
+                                error = "not_ready: the render continues on the next frame";
+                                return false;
+                            }
+                        }
+                        auto finished = std::move(run->pending);
+                        if (finished->failed()) {
+                            error = finished->error();
+                            return false;
+                        }
+                        if (!TitleArtRenderHost::readBack(*finished, 8, image, error)) return false;
+                        if (image.frame.empty()) image.frame = request.region.empty()
+                            ? TitleRectI{0, 0, request.doc->canvasWidth(), request.doc->canvasHeight()} : request.region;
+                    }
                     out.width = image.image.width;
                     out.height = image.image.height;
                     out.rgba = image.image.data;
@@ -1073,11 +1092,13 @@ void checkTitleTool(const CallPtr& call) {
         }
         TitleCheckContext& context = (*runs)->context;
         const texsynth::Image& lastRender = (*runs)->lastRender;
-        (*runs)->passWaits = TitleArtRenderHost::editor().notReadyCount();
+        CheckRun& run = **runs;
+        if (!run.advanceRender()) return false;
+        run.passWaits = TitleArtRenderHost::editor().notReadyCount();
         const TitleCheckReport report = TitleArtChecks::run(selected, context);
         // a render met a program still being built: the checks run again on a later frame, as the
         // frames build it
-        if (TitleArtRenderHost::editor().notReadyCount() != (*runs)->passWaits) {
+        if (run.yielded || TitleArtRenderHost::editor().notReadyCount() != run.passWaits) {
             job.setProgress(-1.0, "waiting for title art programs to be built");
             return false;
         }

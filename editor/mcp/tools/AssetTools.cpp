@@ -37,6 +37,7 @@
 #include "mcp/McpSchema.h"
 #include "mcp/McpServer.h"
 #include "mcp/McpValues.h"
+#include "mcp/McpJobs.h"
 
 #include "App.h"
 #include "jobs/JobSystem.h"
@@ -49,6 +50,7 @@
 #include "command/CommandHandle.h"
 #include "command/CommandHistory.h"
 #include "command/CommandNames.h"
+#include "command/MadeFiles.h"
 #include "command/type/CopyFileCmd.h"
 #include "command/type/CreateDirCmd.h"
 #include "command/type/DeleteFileCmd.h"
@@ -104,6 +106,11 @@
 #include "texture/TextureDecode.h"
 #include "texture/PsdLayerImport.h"
 #include "asset/ExcludedFolders.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectShaders.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -116,6 +123,7 @@
 #include <iterator>
 #include <span>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -131,56 +139,79 @@ namespace w4 {
 
 namespace {
 
-// Compiles the forks as a Background Heavy job (ProjectChecks::runShaderCheck); `done` gets, on the main
-// thread, the results [{shader, type, ok, errors, log}] and the findings of them all
-void checkShadersWithFindings(const CallPtr& call, std::vector<ProjectChecks::ShaderUse> forks, std::function<void(Json results, Json findings)> done) {
-    Project* project = call->ctx().project();
-    // Drops cached builds and source snapshots so both the check and the scene use the files on disk
+// A round of shader checks: each fork for each backend (none given: the editor's own)
+struct ShaderCheckRound {
+    std::vector<ProjectChecks::ShaderUse> forks;
+    std::vector<ShaderKey> keys;
+    std::vector<ShaderBackend> backends;
+    Json results = Json::array();
+    std::vector<ProjectChecks::Finding> findings;
+    std::atomic<bool> finished{false};
+};
+
+// Main thread: the files on disk are what the round compiles (cached builds and source snapshots
+// dropped, so the scene uses them too), each fork registered with its key
+std::shared_ptr<ShaderCheckRound> prepareShaderCheckRound(Project* project, std::vector<ProjectChecks::ShaderUse> forks,
+                                                          std::vector<ShaderBackend> backends) {
     ProjectChecks::invalidateShaderCaches(project);
-    struct Job {
-        std::vector<ProjectChecks::ShaderUse> forks;
-        std::vector<ShaderKey> keys;
-        Json results = Json::array();
-        std::vector<ProjectChecks::Finding> findings;
-        std::atomic<bool> finished{false};
-    };
-    auto job = std::make_shared<Job>();
-    job->forks = std::move(forks);
-    for (ProjectChecks::ShaderUse& fork : job->forks) {
-        job->keys.push_back(ProjectChecks::prepareShaderCheck(project, fork));
+    auto round = std::make_shared<ShaderCheckRound>();
+    round->forks = std::move(forks);
+    round->backends = std::move(backends);
+    for (ProjectChecks::ShaderUse& fork : round->forks) {
+        round->keys.push_back(ProjectChecks::prepareShaderCheck(project, fork));
     }
-    jobs::SubmitOptions options;
-    options.lane = jobs::Lane::Background;
-    options.gate = jobs::GateClass::Heavy;
-    options.name = "mcp-shader-check";
-    jobs::submit([job, project]() {
-        for (size_t i = 0; i < job->forks.size(); i++) {
-            const ProjectChecks::ShaderCheck check = ProjectChecks::runShaderCheck(project, job->forks[i], job->keys[i]);
-            job->results.push_back(ProjectChecks::toJson(check));
-            // a UI effect's forms (phase 5) share their source: an error is reported once
+    return round;
+}
+
+// Worker thread: the results [{shader, type, (backend,) ok, errors, log}] and the findings of them
+// all. With a job, its progress per compile, and it stops at the next compile once cancelled
+void runShaderCheckRound(Project* project, ShaderCheckRound& round, McpJob* job) {
+    const size_t perFork = std::max<size_t>(round.backends.size(), 1);
+    const size_t total = round.forks.size() * perFork;
+    size_t done = 0;
+    for (size_t i = 0; i < round.forks.size(); i++) {
+        for (size_t b = 0; b < perFork; b++, done++) {
+            if (job && job->cancelRequested()) return;
+            std::optional<ShaderBackend> backend;
+            if (!round.backends.empty()) backend = round.backends[b];
+            const std::string token = backend ? ShaderPool::getShaderBackendCliToken(*backend) : std::string();
+            if (job) job->setProgress(total ? static_cast<double>(done) / static_cast<double>(total) : 0.0,
+                                      round.forks[i].base + (backend ? " (" + token + ")" : std::string()));
+            const ProjectChecks::ShaderCheck check = ProjectChecks::runShaderCheck(project, round.forks[i], round.keys[i], nullptr, backend);
+            Json item = ProjectChecks::toJson(check);
+            if (backend) item["backend"] = token;
+            round.results.push_back(std::move(item));
+            // a UI effect's forms (phase 5), and the backends, share their source: an error is reported once
             for (const ProjectChecks::Finding& finding : check.findings) {
-                const bool seen = std::any_of(job->findings.begin(), job->findings.end(), [&](const ProjectChecks::Finding& f) {
+                const bool seen = std::any_of(round.findings.begin(), round.findings.end(), [&](const ProjectChecks::Finding& f) {
                     return f.path == finding.path && f.line == finding.line && f.col == finding.col && f.message == finding.message;
                 });
-                if (!seen) job->findings.push_back(finding);
+                if (!seen) round.findings.push_back(finding);
             }
         }
-        job->finished = true;
-    }, options);
-    call->waitUntil([job]() { return job->finished.load(); }, 120000, [job, done](bool timedOut) {
-        if (timedOut) {
-            done(Json::array({{{"ok", false}, {"log", "Shader check timed out."}}}), Json::array());
-            return;
-        }
-        ProjectChecks::sortFindings(job->findings);
-        done(job->results, ProjectChecks::toJson(job->findings));
-    });
+    }
 }
 
 } // namespace
 
 void checkShadersAsync(const CallPtr& call, std::vector<ProjectChecks::ShaderUse> forks, std::function<void(Json results)> done) {
-    checkShadersWithFindings(call, std::move(forks), [done](Json results, Json) { done(std::move(results)); });
+    Project* project = call->ctx().project();
+    std::shared_ptr<ShaderCheckRound> round = prepareShaderCheckRound(project, std::move(forks), {});
+    jobs::SubmitOptions options;
+    options.lane = jobs::Lane::Background;
+    options.gate = jobs::GateClass::Heavy;
+    options.name = "mcp-shader-check";
+    jobs::submit([round, project]() {
+        runShaderCheckRound(project, *round, nullptr);
+        round->finished = true;
+    }, options);
+    call->waitUntil([round]() { return round->finished.load(); }, 120000, [round, done](bool timedOut) {
+        if (timedOut) {
+            done(Json::array({{{"ok", false}, {"log", "Shader check timed out."}}}));
+            return;
+        }
+        done(round->results);
+    });
 }
 
 } // namespace w4
@@ -619,6 +650,8 @@ Json materialToJson(Project* project, const Material& material) {
     McpValues::materialShaderLibraryToJson(project, nullptr, material, data, true);
     // the built-in Lit's emission intensity and extended lobes (those set)
     data["emissiveStrength"] = McpValues::number(material.emissiveStrength);
+    // docs/specs/baked-probes-and-indirect.md R2
+    data["emissionGI"] = material.emissionGI == MaterialEmissionGI::NONE ? "none" : "baked";
     if (material.pbr != MaterialPbrExtensions()) data["pbr"] = McpValues::materialPbrToJson(project, nullptr, material.pbr);
     return data;
 }
@@ -673,6 +706,13 @@ bool applyMaterialJson(Project* project, Material& material, const Json& values,
                 return false;
             }
             material.emissiveStrength = value.get<float>();
+        } else if (key == "emissionGI") {
+            const std::string gi = value.is_string() ? value.get<std::string>() : std::string();
+            if (gi != "baked" && gi != "none") {
+                error = "emissionGI must be \"baked\" (its emission lights the bake) or \"none\".";
+                return false;
+            }
+            material.emissionGI = gi == "none" ? MaterialEmissionGI::NONE : MaterialEmissionGI::BAKED;
         } else if (key == "uvTransform") {
             if (!McpValues::materialUvTransformFromJson(value, material, error)) return false;
         } else if (key == "pbr") {
@@ -730,7 +770,7 @@ bool applyMaterialJson(Project* project, Material& material, const Json& values,
         }
         if (!handled) {
             error = "Unknown material field \"" + key + "\". Fields: baseColorFactor, metallicFactor, roughnessFactor, alphaCutoff, "
-                    "alphaMode, emissiveFactor, emissiveStrength, pbr, foliageTransmission, baseColorTexture, emissiveTexture, metallicRoughnessTexture, "
+                    "alphaMode, emissiveFactor, emissiveStrength, emissionGI, pbr, foliageTransmission, baseColorTexture, emissiveTexture, metallicRoughnessTexture, "
                     "occlusionTexture, normalTexture, the *TexCoord indices, uvTransform {scale, offset}, stochasticTiling and its stochasticCellSize, "
                     "stochasticBlendSharpness, stochasticContrast, stochasticRotation, and the shader library's shader, shaderParams, "
                     "shaderTextures, shaderFeatures, blendMode (Custom: blendSrc, blendDst, blendSrcAlpha, blendDstAlpha, blendOp, blendOpAlpha), cullMode, depthWrite, depthTest, depthOffsetFactor, "
@@ -760,7 +800,7 @@ bool loadMaterialFile(const fs::path& file, Material& material, std::string& err
 // The file's text with its identity (S04: the GUID it has, or a new one for a new file),
 // formatVersion first and the existing file's unknown root keys kept (docs/data-safety.md)
 std::string materialFileContent(Project* project, const fs::path& file, const Material& material) {
-    return project->materialFileText(file, material);
+    return project->models().materialFileText(file, material);
 }
 
 // A material file that did not load completely is written only with allow_data_loss: false
@@ -1068,7 +1108,7 @@ void getAssetInfoTool(const CallPtr& call) {
             if (!project->isInsideAssetsPath(file)) {
                 error = "Outside the assets directory, so never converted.";
             } else {
-                const fs::path glbPath = project->getImportedModelPath(file);
+                const fs::path glbPath = project->models().getImportedModelPath(file);
                 const FbxImporter::State state = FbxImporter::getState(file, glbPath, project->getAssetsPath());
                 data["fbx_import"] = {{"path", projectRelative(project, glbPath)},
                     {"state", state == FbxImporter::State::UpToDate ? "current" : state == FbxImporter::State::Stale ? "stale" : "missing"}};
@@ -1365,16 +1405,20 @@ void viewAssetTool(const CallPtr& call) {
         return;
     }
     window->requestThumbnailGeneration(file);
-    call->waitUntil([thumbnail]() {
+    // (named by the file's time: the editor may put its GUID into a new one meanwhile)
+    call->waitUntil([project, file]() {
         std::error_code e;
+        const fs::path thumbnail = project->getThumbnailPath(file);
         return fs::exists(thumbnail, e) && fs::file_size(thumbnail, e) > 0;
-    }, 15000, [call, thumbnail, rel, maxSize](bool timedOut) {
+    }, 15000, [call, project, file, rel, maxSize](bool timedOut) {
         if (timedOut) {
             call->fail("The thumbnail of " + rel + " was not ready in 15 s.");
             return;
         }
         // the writer may still be finishing the file
-        call->afterFrames(2, [call, thumbnail, rel, maxSize]() { replyImage(call, thumbnail, rel + " thumbnail", maxSize); });
+        call->afterFrames(2, [call, project, file, rel, maxSize]() {
+            replyImage(call, project->getThumbnailPath(file), rel + " thumbnail", maxSize);
+        });
     });
 }
 
@@ -1624,7 +1668,7 @@ void writeFileTool(const CallPtr& call) {
             return;
         }
         graphWarnings = graph::fileWarnings(report);
-        for (const graph::Issue& issue : graph::validate(loaded)) graphIssues.push_back(Json::parse(graph::toJson(issue).dump()));
+        for (const graph::Issue& issue : graph::validateFile(loaded)) graphIssues.push_back(Json::parse(graph::toJson(issue).dump()));
     }
     std::string error;
     if (!writeFilesUndoable(call->ctx(), {{file, content}}, error)) {
@@ -1756,7 +1800,7 @@ void nameVatMesh(Project* project, const fs::path& vatFile, std::string* before,
         return;
     }
     if (before) *before = text;
-    project->importPrefabFiles(vatFile);
+    project->prefabs().importPrefabFiles(vatFile);
     VatDocument::filesChanged({vatFile}, project);
     const std::string relative = projectRelative(project, vatFile);
     if (std::find(report.filesWritten.begin(), report.filesWritten.end(), relative) == report.filesWritten.end()) {
@@ -1786,7 +1830,7 @@ public:
         if (vat::renamedPair(from, to, pairFrom, pairTo)) {
             const AssetOps::Result pair = AssetOps::copy(*project, pairFrom, pairTo, &copyGuids, &copyScenes);
             if (!pair.ok) {
-                AssetOps::removeCopy(*project, to);
+                AssetOps::removeCopy(*project, to, AssetOps::copiedFiles(to));
                 report->ok = false;
                 report->error = pair.error;
                 pairTo.clear();
@@ -1801,12 +1845,26 @@ public:
         std::vector<std::pair<fs::path, fs::path>> went = {{from, to}};
         if (!pairTo.empty()) went.emplace_back(pairFrom, pairTo);
         vat::rebaseMovedVatMeshes(went);
+        made = AssetOps::copiedFiles(to);
+        pairMade = pairTo.empty() ? MadeFiles() : AssetOps::copiedFiles(pairTo);
         return true;
     }
+    // (a redo copies over no file)
+    std::vector<StepFile> stepFiles(bool undo) const override {
+        if (!undo) return {};
+        std::vector<StepFile> out = pairMade.stepFiles();
+        std::vector<StepFile> some = made.stepFiles();
+        out.insert(out.end(), std::make_move_iterator(some.begin()), std::make_move_iterator(some.end()));
+        return out;
+    }
+    bool writesOnlyFiles() const override { return true; }
     void undo() override {
         // references to the copies stay (Missing until a redo)
-        if (!pairTo.empty()) AssetOps::removeCopy(*project, pairTo);
-        AssetOps::removeCopy(*project, to);
+        const auto removed = [this](const AssetOps::Result& result) {
+            if (!result.ok) undoProblem += (undoProblem.empty() ? "" : "; ") + result.error;
+        };
+        if (!pairTo.empty()) removed(AssetOps::removeCopy(*project, pairTo, pairMade));
+        removed(AssetOps::removeCopy(*project, to, made));
     }
     bool affectsStructure() const override { return false; }
 
@@ -1818,7 +1876,7 @@ public:
     size_t memoryBytes() const override {
         size_t bytes = sizeof(*this) + from.native().size() + to.native().size() + pairFrom.native().size() + pairTo.native().size();
         for (const auto& [path, guid] : copyGuids) bytes += path.size() + guid.size();
-        return bytes;
+        return bytes + made.memoryBytes() + pairMade.memoryBytes();
     }
 
 private:
@@ -1826,6 +1884,7 @@ private:
     fs::path from;
     fs::path to;
     fs::path pairFrom, pairTo;      // the other file of a Vertex Animation and its copy
+    MadeFiles made, pairMade;       // what the last copy left there
     std::map<std::string, std::string> copyGuids;
     std::map<std::string, AssetOps::SceneCopy> copyScenes;
     std::shared_ptr<AssetOps::Result> report;
@@ -1882,7 +1941,7 @@ public:
         uriEdits.clear();
         if (!vatFile.empty()) {
             const fs::path vatBack = (vatFile == to) ? from : pairFrom;
-            project->importPrefabFiles(vatBack);
+            project->prefabs().importPrefabFiles(vatBack);
             VatDocument::filesChanged({vatBack}, project);
         }
     }
@@ -2254,11 +2313,17 @@ bool importLocalFiles(const CallPtr& call, const std::vector<std::string>& local
     std::error_code ec;
     std::vector<std::string> sources;
     Json imported = Json::array();
+    // a .meta goes with its asset (a Unity one too: the copy keeps its GUID), never as a file of its own (#1019)
+    size_t metasSkipped = 0;
     for (const std::string& item : local) {
         const fs::path source = FileUtils::pathFromUtf8(item).lexically_normal();
         if (!source.is_absolute() || !fs::exists(source, ec)) {
             call->fail(item + " must be an existing absolute path (or an http(s) URL).");
             return false;
+        }
+        if (fs::is_regular_file(source, ec) && AssetTypes::isMetaFile(source)) {
+            metasSkipped++;
+            continue;
         }
         // "already in the project" checked where it resolves, not just as spelled: /proc/self/root,
         // a \\?\ prefix, a symbolic link or a case variant all land inside the project
@@ -2295,12 +2360,17 @@ bool importLocalFiles(const CallPtr& call, const std::vector<std::string>& local
             return false;
         }
     }
-    auto* copyCmd = new CopyFileCmd(project, sources, target.string(), true);
-    copyCmd->setOverwrite(args.value("overwrite", false));
-    if (!addProjectCommand(call->ctx(), copyCmd)) {
-        call->fail("Copying the files failed.");
-        return false;
+    auto report = std::make_shared<CopyFileCmd::Report>();
+    if (!sources.empty()) {
+        auto* copyCmd = new CopyFileCmd(project, sources, target.string(), true);
+        copyCmd->setOverwrite(args.value("overwrite", false));
+        copyCmd->reportTo(report);
+        if (!addProjectCommand(call->ctx(), copyCmd)) {
+            call->fail("Copying the files failed.");
+            return false;
+        }
     }
+    metasSkipped += report->metasSkipped.size();
     std::vector<fs::path> changed;
     for (const Json& rel : imported) changed.push_back(project->getProjectPath() / FileUtils::pathFromUtf8(rel.get<std::string>()));
     syncFiles(call->ctx(), changed, false);
@@ -2309,7 +2379,7 @@ bool importLocalFiles(const CallPtr& call, const std::vector<std::string>& local
     // is made, so the next tool can use it
     auto importFbx = [&](const fs::path& fbxPath) {
         if (!FbxImporter::isFbxFile(fbxPath) || !project->isInsideAssetsPath(fbxPath)) return;
-        project->requestModelImport(fbxPath);
+        project->models().requestModelImport(fbxPath);
         fbxQueued.push_back(fbxPath);
     };
     for (const fs::path& path : changed) {
@@ -2330,6 +2400,14 @@ bool importLocalFiles(const CallPtr& call, const std::vector<std::string>& local
     }
     data["imported_guids"] = importedGuids;
     text = "Imported " + std::to_string(imported.size()) + " item(s) into " + projectRelative(project, target) + ".";
+    if (report->unityMetas > 0) {
+        data["unity_metas"] = report->unityMetas;
+        text += " " + std::to_string(report->unityMetas) + " Unity .meta file(s) came with their assets, which keep those GUIDs (unless another asset has one).";
+    }
+    if (metasSkipped > 0) {
+        data["metas_skipped"] = metasSkipped;
+        text += " Skipped " + std::to_string(metasSkipped) + " .meta file(s) without an imported asset (a .meta comes with its asset).";
+    }
     if (!project->isInsideAssetsPath(target)) {
         text += " Note: outside the assets directory (" + projectRelative(project, project->getAssetsPath()) + "), components can't reference them.";
     }
@@ -2341,7 +2419,7 @@ void addFbxImportResults(Project* project, const std::vector<fs::path>& fbxQueue
     Json fbxImports = Json::array();
     Json fbxFailed = Json::array();
     for (const fs::path& fbxPath : fbxQueued) {
-        const bool current = FbxImporter::getState(fbxPath, project->getImportedModelPath(fbxPath), project->getAssetsPath()) ==
+        const bool current = FbxImporter::getState(fbxPath, project->models().getImportedModelPath(fbxPath), project->getAssetsPath()) ==
                              FbxImporter::State::UpToDate;
         (current ? fbxImports : fbxFailed).push_back(projectRelative(project, fbxPath));
     }
@@ -2639,7 +2717,7 @@ void importFilesTool(const CallPtr& call) {
         // the conversions run on the import queue's job: other calls answer meanwhile
         call->waitUntil([call, fbxQueued]() {
             Project* current = call->ctx().project();
-            return std::none_of(fbxQueued.begin(), fbxQueued.end(), [current](const fs::path& fbx) { return current->isModelImportPending(fbx); });
+            return std::none_of(fbxQueued.begin(), fbxQueued.end(), [current](const fs::path& fbx) { return current->models().isModelImportPending(fbx); });
         }, 600000, [call, state, remote, fbxQueued, data, text](bool timedOut) mutable {
             if (timedOut) {
                 data["next"] = "The FBX import still runs (editor_status lists its model_import job): its models load once it ends.";
@@ -2688,6 +2766,17 @@ void continueImport(const CallPtr& call, const std::shared_ptr<RemoteImport>& st
 
 // ------------------------------------------------------------------ materials
 
+// Writes a .material file (one project undo step). What is linked to it has the new values when the
+// tool answers: the reload that follows the write reads the file on a worker and lands frames later.
+bool writeMaterialFile(const CallPtr& call, const fs::path& file, const std::string& rel, const Material& material, std::string& error) {
+    Project* project = call->ctx().project();
+    if (!writeFilesUndoable(call->ctx(), {{file, materialFileContent(project, file, material)}}, error)) return false;
+    Material written;
+    std::string unread;
+    if (loadMaterialFile(file, written, unread)) project->models().applyLinkedMaterialFile(rel, written);
+    return true;
+}
+
 void createMaterialTool(const CallPtr& call) {
     const Json& args = call->args();
     Project* project = call->ctx().project();
@@ -2732,7 +2821,7 @@ void createMaterialTool(const CallPtr& call) {
     }
     material.name = rel;
     if (!materialWriteAllowed(call, file, rel)) return;
-    if (!writeFilesUndoable(call->ctx(), {{file, materialFileContent(call->ctx().project(), file, material)}}, error)) {
+    if (!writeMaterialFile(call, file, rel, material, error)) {
         call->fail(error);
         return;
     }
@@ -2774,7 +2863,7 @@ void updateMaterialTool(const CallPtr& call) {
     }
     material.name = rel;
     if (!materialWriteAllowed(call, file, rel)) return;
-    if (!writeFilesUndoable(call->ctx(), {{file, materialFileContent(call->ctx().project(), file, material)}}, error)) {
+    if (!writeMaterialFile(call, file, rel, material, error)) {
         call->fail(error);
         return;
     }
@@ -2814,7 +2903,7 @@ void linkMaterialTool(const CallPtr& call) {
     const bool unlink = !args.contains("material") || args["material"].is_null() ||
                         (args["material"].is_string() && args["material"].get<std::string>().empty());
     if (unlink) {
-        if (!project->isMaterialFileLinked(sceneProject->id, entity, submesh)) {
+        if (!project->models().isMaterialFileLinked(sceneProject->id, entity, submesh)) {
             call->fail("Submesh " + std::to_string(submesh) + " is not linked to a material file.");
             return;
         }
@@ -2921,7 +3010,7 @@ void applyMaterialPresetTool(const CallPtr& call) {
         }
         material.name = rel;
         if (!materialWriteAllowed(call, file, rel)) return;
-        if (!writeFilesUndoable(call->ctx(), {{file, materialFileContent(call->ctx().project(), file, material)}}, error)) {
+        if (!writeMaterialFile(call, file, rel, material, error)) {
             call->fail(error);
             return;
         }
@@ -3000,7 +3089,7 @@ void applyMaterialPresetTool(const CallPtr& call) {
             if (oneSubmesh && (int)s != onlySubmesh) continue;
             Material from = mesh->submeshes[s].material;
             const std::string property = "submeshes[" + std::to_string(s) + "].material";
-            const std::string linked = project->getMaterialFilePath(sceneProject->id, entity, s);
+            const std::string linked = project->models().getMaterialFilePath(sceneProject->id, entity, s);
             if (!linked.empty()) {
                 // the preset makes it the GameObject's own material, as an inline material edit does
                 multi->addCommand(std::make_unique<UnlinkMaterialCmd>(project, sceneProject->id, ComponentType::MeshComponent, property, s,
@@ -3157,17 +3246,57 @@ void forkShaderTool(const CallPtr& call) {
                 return;
             }
             const Entity entity = where.entity;
-            auto makePropertyCmd = [project, sceneId, entity, submeshes](const std::string& forkBase) {
+            // a submesh linked to a .material file takes the fork through the file, as update_material
+            // writes it: every GameObject linked to it follows, and a reopen keeps it (#978)
+            std::vector<unsigned int> own;
+            std::map<std::string, Material> linkedFiles;
+            for (unsigned int i : submeshes) {
+                std::string linked = project->models().getMaterialFilePath(sceneId, entity, i);
+                if (linked.empty() && Util::isMaterialFile(mesh->submeshes[i].material.name.path)) linked = mesh->submeshes[i].material.name.path;
+                if (linked.empty()) {
+                    own.push_back(i);
+                    continue;
+                }
+                linked = FileUtils::pathToGenericUtf8(fs::path(linked).lexically_normal());
+                if (linkedFiles.count(linked)) continue;
+                std::string error;
+                Material material;
+                if (!loadMaterialFile(project->getProjectPath() / linked, material, error)) {
+                    call->fail(linked + " (linked to submesh " + std::to_string(i) + "): " + error);
+                    return;
+                }
+                if (!materialWriteAllowed(call, project->getProjectPath() / linked, linked)) return;
+                material.name = linked;
+                linkedFiles.emplace(linked, material);
+            }
+            auto makePropertyCmd = [project, sceneId, entity, own](const std::string& forkBase) {
                 auto multi = std::make_unique<MultiPropertyCmd>();
-                for (unsigned int i : submeshes)
+                for (unsigned int i : own)
                     multi->addPropertyCmd<std::string>(project, sceneId, entity, ComponentType::MeshComponent,
                                                        "submeshes[" + std::to_string(i) + "].material.shader", forkBase);
                 return std::unique_ptr<Command>(std::move(multi));
             };
             if (!runFork(new ForkShaderCmd(project, ShaderType::MESH, makePropertyCmd, directory, name, forkIncludes, source), base)) return;
+            Json files = Json::array();
+            for (auto& [linked, material] : linkedFiles) {
+                material.shader = base;
+                std::string error;
+                const fs::path file = project->getProjectPath() / linked;
+                if (!writeMaterialFile(call, file, linked, material, error)) {
+                    call->fail("Forked " + source + " to " + base + ", but writing it into " + linked + " failed: " + error +
+                               " Set it with update_material {path: \"" + linked + "\", values: {shader: \"" + base + "\"}}.");
+                    return;
+                }
+                files.push_back(linked);
+            }
             Json indices = Json::array();
             for (unsigned int i : submeshes) indices.push_back(i);
             data = Json{{"custom_shader", base}, {"entity", McpRefs::entityJson(sceneProject, entity)}, {"submeshes", indices}};
+            if (!files.empty()) {
+                data["material_files"] = files;
+                data["next"] = "The fork went into " + files.dump() + " (linked): every GameObject linked to it draws with it. "
+                               "Undo the file with scope project.";
+            }
         }
         data["source"] = source;
         if (sourceManifest->depth) {
@@ -3933,6 +4062,17 @@ void listShadersTool(const CallPtr& call) {
 void checkShaderTool(const CallPtr& call) {
     const Json& args = call->args();
     Project* project = call->ctx().project();
+    // the graphics APIs to compile for (none given: the editor's own, unnamed in the results)
+    std::vector<ShaderBackend> backends;
+    if (args.contains("backends")) {
+        std::set<ShaderBackend> parsed;
+        std::string error;
+        if (!McpValues::shaderBackendsFromJson(args["backends"], parsed, error)) {
+            call->fail("backends: " + error + ".");
+            return;
+        }
+        backends.assign(parsed.begin(), parsed.end());
+    }
     std::vector<ProjectChecks::ShaderUse> forks;
     // a project UI effect (phase 5): its .frag, checked in each of its forms
     if (args.contains("shader") && args["shader"].is_string() &&
@@ -3956,8 +4096,8 @@ void checkShaderTool(const CallPtr& call) {
                 return;
             }
         } else {
-            // project-relative, else under the assets directory (Project::findShaderFile)
-            Util::CustomShaderPaths paths = project->resolveCustomShaderFiles(base);
+            // project-relative, else under the assets directory (ProjectShaders::findShaderFile)
+            Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(base);
             std::error_code ec;
             if (!fs::exists(project->getProjectPath() / paths.vert, ec) || !fs::exists(project->getProjectPath() / paths.frag, ec)) {
                 call->fail("Shader files not found: " + paths.vert + ", " + paths.frag + ".");
@@ -3976,7 +4116,7 @@ void checkShaderTool(const CallPtr& call) {
             }
             type = static_cast<int>(it->second);
         } else if (!library) {
-            for (const ProjectChecks::ShaderUse& use : ProjectChecks::shaderForksUsingFiles(project, {project->resolveCustomShaderFiles(base).vert})) {
+            for (const ProjectChecks::ShaderUse& use : ProjectChecks::shaderForksUsingFiles(project, {project->shaders().resolveCustomShaderFiles(base).vert})) {
                 if (use.base == base) type = use.shaderType;
             }
         }
@@ -4042,19 +4182,43 @@ void checkShaderTool(const CallPtr& call) {
         const std::vector<ProjectChecks::Finding> particleChecks = ProjectChecks::particleFindings(project);
         stateFindings.insert(stateFindings.end(), particleChecks.begin(), particleChecks.end());
     }
-    checkShadersWithFindings(call, forks, [call, stateFindings](Json results, Json findings) {
+    // a job (get_job, cancel_job): every backend of many shaders is long work
+    std::shared_ptr<ShaderCheckRound> round = prepareShaderCheckRound(project, forks, backends);
+    std::string backendNames;
+    for (ShaderBackend backend : backends) backendNames += (backendNames.empty() ? "" : ", ") + ShaderPool::getShaderBackendCliToken(backend);
+    JobPtr job = call->ctx().jobs().create("shader_check", "Check " + std::to_string(forks.size()) + " shader(s)" +
+                                           (backendNames.empty() ? std::string() : " for " + backendNames));
+    jobs::SubmitOptions options;
+    options.lane = jobs::Lane::Background;
+    options.gate = jobs::GateClass::Heavy;
+    options.name = "mcp-shader-check";
+    jobs::submit([round, project, job, stateFindings, backendNames]() {
+        runShaderCheckRound(project, *round, job.get());
+        if (job->cancelRequested()) {
+            job->markCancelled("Shader check cancelled.");
+            return;
+        }
+        ProjectChecks::sortFindings(round->findings);
+        const Json& results = round->results;
+        Json findings = ProjectChecks::toJson(round->findings);
         for (const ProjectChecks::Finding& finding : stateFindings) findings.push_back(ProjectChecks::toJson(finding));
         size_t failed = 0;
         std::string text;
         for (const Json& r : results) {
+            const std::string what = "\n" + r.value("shader", std::string()) + " (" + r.value("type", std::string()) +
+                                     (r.contains("backend") ? ", " + r.value("backend", std::string()) : std::string()) + "): ";
             if (r.value("ok", false)) {
-                text += "\n" + r.value("shader", std::string()) + " (" + r.value("type", std::string()) + "): OK";
+                text += what + "OK";
                 continue;
             }
             failed++;
-            text += "\n" + r.value("shader", std::string()) + " (" + r.value("type", std::string()) + "): FAILED";
+            text += what + "FAILED";
             if (r.contains("errors") && !r["errors"].empty()) {
-                for (const Json& e : r["errors"]) text += "\n  line " + std::to_string(e["line"].get<int>()) + ": " + e["message"].get<std::string>();
+                for (const Json& e : r["errors"]) {
+                    const std::string source = e.value("source", std::string());
+                    text += "\n  " + (source.empty() ? std::string() : source + " ") + "line " + std::to_string(e.value("line", 0)) + ": " +
+                            e.value("message", std::string());
+                }
             } else {
                 text += "\n" + r.value("log", std::string());
             }
@@ -4067,10 +4231,17 @@ void checkShaderTool(const CallPtr& call) {
         const bool anyError = failed > 0 || std::any_of(findings.begin(), findings.end(), [](const Json& finding) {
             return finding.value("severity", std::string()) == "error";
         });
-        text = (failed ? std::to_string(failed) + " shader(s) failed to compile:" : std::string("All shaders compile:")) + text;
+        // what a backend's OK means off its platform: the engine's toolchain (glslang, SPIRV-Cross), no driver
+        const std::string scope = backendNames.empty() ? std::string() : " through the engine's shader toolchain for " + backendNames;
+        text = (failed ? std::to_string(failed) + " shader(s) failed to compile" + scope + ":" : "All shaders compile" + scope + ":") + text;
         Json data{{"results", results}, {"failed", failed}, {"findings", findings}};
-        if (anyError) call->fail(text, std::move(data));
-        else call->ok(text, std::move(data));
+        if (anyError) job->fail(text, std::move(data));
+        else job->succeed(text, std::move(data));
+    }, options);
+    replyWhenJobDone(call, job, true, 120.0 * static_cast<double>(std::max<size_t>(backends.size(), 1)), [](const McpJob& finished) {
+        if (finished.status() == JobStatus::Cancelled) return ToolResult::error(finished.message(), finished.toJson());
+        return finished.status() == JobStatus::Succeeded ? ToolResult::success(finished.message(), finished.result())
+                                                         : ToolResult::error(finished.message(), finished.result());
     });
 }
 
@@ -4307,7 +4478,7 @@ void importUnityParticlesTool(const CallPtr& call) {
         return;
     }
     unity::ImportOptions options;
-    options.file = fs::u8path(args["path"].get<std::string>()).lexically_normal();
+    options.file = jasperengine::editor::FileUtils::pathFromUtf8(args["path"].get<std::string>()).lexically_normal();
     if (!options.file.is_absolute()) {
         call->fail("path must be absolute (the Unity project is outside the engine project).");
         return;
@@ -4315,7 +4486,7 @@ void importUnityParticlesTool(const CallPtr& call) {
     if (args.contains("object") && args["object"].is_string()) options.object = args["object"].get<std::string>();
     if (args.contains("dest") && args["dest"].is_string()) options.dest = args["dest"].get<std::string>();
     if (args.contains("unity_project") && args["unity_project"].is_string()) {
-        options.unityProject = fs::u8path(args["unity_project"].get<std::string>()).lexically_normal();
+        options.unityProject = jasperengine::editor::FileUtils::pathFromUtf8(args["unity_project"].get<std::string>()).lexically_normal();
     }
     options.dryRun = args.value("dry_run", false);
     options.overwrite = args.value("overwrite", false);
@@ -4528,11 +4699,9 @@ void registerAssetTools(McpRegistry& registry) {
         tool.name = "get_asset_info";
         tool.title = "Get Asset Info";
         tool.description =
-            "One file's details by type: image size/channels, Sprite Mode, packed_in (synthesized PNG: recipe, changed sources, "
-            "regenerate arguments); model meshes, materials, animations, nodes (an FBX: of its glTF conversion, fbx_import.state); "
-            "audio format/duration; .material fields, "
-            ".anim clip settings, tracks, events, users; .vat clips, staleness, users; .aseprite layers, tags, slices, outputs; "
-            "linked submeshes; shader includes, forks using it; Lua syntax; scene status; unsaved code editor edits.";
+            "One file's details by type: image size, Sprite Mode, packed_in; model meshes, materials, animations, nodes (an FBX: "
+            "of its glTF conversion); audio; .material, .anim, .vat and .aseprite contents and users; shader includes and forks; "
+            "Lua syntax; scene status; unsaved code editor edits.";
         tool.inputSchema = object({{"path", assetPath("")}, {"skeleton", boolean("")}}, {"path"});
         tool.annotations.readOnly = true;
         tool.annotations.idempotent = true;
@@ -4580,7 +4749,7 @@ void registerAssetTools(McpRegistry& registry) {
         tool.title = "Write File";
         tool.description =
             "Create or change a project text file (undo scope project; for clients without file access) and "
-            "validate it: Lua syntax, forks using it recompiled (errors with lines), materials, .anim and .vat parsed. content = "
+            "validate it (Lua syntax, shader forks, materials, .anim, .vat; errors with lines). content = "
             "whole file, or edits [{old_text, new_text}] (old_text must match once unless replace_all). Refuses "
             "project.yaml, .scene, .prefab and files with unsaved code editor edits.";
         tool.inputSchema = object({
@@ -4646,10 +4815,9 @@ void registerAssetTools(McpRegistry& registry) {
         tool.title = "Import Files";
         tool.description =
             "Copy files/folders from absolute local paths into a project folder (made if missing), as a drop on "
-            "the Project window (assets under the assets dir). Remote: URLs in sources, fonts [\"Inter:400,700\"] "
-            "(Google Fonts -> .ttf + @font-face css), icons [\"lucide:play\"] (.svg), from_document (import every "
-            "remote URL a .html/.css uses and rewrite it). Videos become AV1+Opus .webm (FFmpeg), .fbx is converted "
-            "to glTF (fbx_imports).";
+            "the Project window. Remote: URLs in sources, fonts [\"Inter:400,700\"] (Google Fonts, with @font-face css), "
+            "icons [\"lucide:play\"] (.svg), from_document (a .html/.css's remote URLs, rewritten). Videos become .webm, "
+            ".fbx glTF.";
         tool.inputSchema = object({
             {"sources", array(string(""), "Absolute paths or http(s) URLs.")},
             {"to_dir", assetPath("e.g. \"assets/sprites\" (remote default assets/ui/imported).")},
@@ -4844,10 +5012,8 @@ void registerAssetTools(McpRegistry& registry) {
         tool.title = "List Shaders";
         tool.description =
             "The engine's library shaders (\"library:<name>\"), to pick before forking: type (mesh: a material's "
-            "shader; ui, points, lines, sky: a component's customShader; postprocess: a post_process pass), "
-            "lighting modes; detail (or name) adds parameters, textures, features/keywords, required inputs, "
-            "default state, rules; scene_inputs/cost_note: reads the scene (an extra pass per camera). Usage: "
-            "jasper://docs/shaders.";
+            "shader; ui, points, lines, sky: a component's customShader; postprocess), lighting modes; detail (or name) "
+            "adds parameters, textures, keywords, inputs, rules; scene_inputs: an extra pass per camera. jasper://docs/shaders.";
         tool.inputSchema = object({
             {"type", stringEnum("", {"mesh", "ui", "points", "lines", "sky", "postprocess"})},
             {"name", string("One shader (\"toon\" or \"library:toon\"); implies detail.")},
@@ -4864,12 +5030,12 @@ void registerAssetTools(McpRegistry& registry) {
         tool.name = "check_shader";
         tool.title = "Check Shader";
         tool.description =
-            "Compile shader forks or library shaders now: errors (line, message, log). shader: a customShader "
-            "base (\"shaders/Water\"), its .vert/.frag, or \"library:<name>[#FEATURES]\"; shader_type if unused "
-            "yet. No shader: every custom and library shader in use.";
+            "Compile forks or library shaders. shader: a fork base or .vert/.frag, or \"library:<name>[#FEATURES]\"; "
+            "shader_type if unused; none: all used. backends: the engine's toolchain, no driver; default: editor's.";
         tool.inputSchema = object({
             {"shader", string("")},
-            {"shader_type", stringEnum("", {"mesh", "ui", "sky", "points", "lines", "depth", "post_process"})}
+            {"shader_type", stringEnum("", {"mesh", "ui", "sky", "points", "lines", "depth", "post_process"})},
+            {"backends", array(string(""), "")}
         });
         tool.annotations.readOnly = true;
         tool.annotations.idempotent = true;
@@ -5010,7 +5176,9 @@ const std::vector<std::pair<std::string, std::string>>& textureSettingFields() {
         // S94 F48: a PSD/PSB's layers as sprites
         {"import_mode", "importMode"}, {"character_rig", "characterRig"},
         // S99 R29
-        {"remove_sun_disc", "removeSunDisc"}};
+        {"remove_sun_disc", "removeSunDisc"},
+        // docs/specs/baked-probes-and-indirect.md R27
+        {"convolution", "convolution"}};
     return fields;
 }
 
@@ -5097,7 +5265,7 @@ bool textureFamiliesArg(const CallPtr& call, const std::string& key, std::vector
         out = {TextureFamily::Desktop};
         if (allByDefault) {
             out = {TextureFamily::Desktop, TextureFamily::Mobile, TextureFamily::Web};
-            if (call->ctx().project()->getTextureSettings().androidEtc2Fallback) out.push_back(TextureFamily::AndroidEtc2);
+            if (call->ctx().project()->settings().getTextureSettings().androidEtc2Fallback) out.push_back(TextureFamily::AndroidEtc2);
         }
         return true;
     }
@@ -5183,8 +5351,8 @@ void getTextureImportSettingsTool(const CallPtr& call) {
                      {"resolved", resolved}, {"warnings", warnings}};
         // S42 R4, R7: Pixel Art and what an assignment copies
         data["pixel_art"] = {{"enabled", inputs.settings.resolvedPixelArt()},
-                             {"filter_mode", textureFilterModeName(inputs.settings.resolvedFilterMode(project->getDefaultFilterMode()))},
-                             {"pixels_per_unit", inputs.settings.resolvedPixelsPerUnit(project->getPixelsPerUnit())}};
+                             {"filter_mode", textureFilterModeName(inputs.settings.resolvedFilterMode(project->settings().getDefaultFilterMode()))},
+                             {"pixels_per_unit", inputs.settings.resolvedPixelsPerUnit(project->settings().getPixelsPerUnit())}};
         call->ok(projectPath + ": " + textureImportTypeName(inputs.settings.resolvedType()) +
                  (stored && !stored.IsNull() ? "" : " (inferred: " + inputs.inference.reason + ")"), data);
     });
@@ -5263,12 +5431,10 @@ void setTextureImportSettingsTool(const CallPtr& call) {
             }
         }
         // every texture's new section, checked whole before anything is written
+        const bool typeEdited = std::any_of(edits.begin(), edits.end(), [](const auto& e) { return e.first == "type"; });
         std::vector<std::pair<size_t, YAML::Node>> writes;
         for (size_t i = 0; i < assetPaths.size(); i++) {
-            const fs::path absolute = project->getAssetsPath() / assetPaths[i];
-            const YAML::Node stored = SetAssetMetaCmd::read(absolute, TextureImportSettings::metaKey);
-            YAML::Node node = stored && stored.IsMap() ? YAML::Clone(stored) : YAML::Node(YAML::NodeType::Map);
-            if (!node["version"]) node["version"] = TextureImportSettings::currentVersion;
+            YAML::Node node = importSettingsToEdit(*project, assetPaths[i], !typeEdited);
             // an explicit choice ends the inference's say on it
             if (!perPlatform) node.remove("inferredFrom");
             auto apply = [&edits](YAML::Node target) {
@@ -5298,7 +5464,6 @@ void setTextureImportSettingsTool(const CallPtr& call) {
             }
             // an uncompressed format override must hold the type's channels (a normal map is RG8):
             // checked for the family set here, and for every family when the type changes
-            const bool typeEdited = std::any_of(edits.begin(), edits.end(), [](const auto& e) { return e.first == "type"; });
             const std::string extension = lowerCase(fs::path(assetPaths[i]).extension().string());
             const bool floatSource = extension == ".hdr" || extension == ".exr";
             for (size_t f = 0; f < kTextureFamilyCount; f++) {

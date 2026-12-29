@@ -16,8 +16,10 @@
 #include <vector>
 #include "ecs/ComponentFwd.h"
 #include "io/watch/FileIdentity.h"
+#include "math/Vector4.h"
 
 namespace jasperengine{
+    struct BakedLightProbe;
     class Sprite;
     enum class LightType;
     struct BuoyancyComponent;
@@ -48,6 +50,11 @@ namespace jasperengine::editor{
         std::vector<PhysicsDebugLines::EdgeCache> shapeEdgeCaches;
     };
 
+    // The Light Probes Draw Mode's colour for a probe's circle around `axis` (0 x, 1 y, 2 z): the
+    // light its SH gives toward that axis, tone mapped by c / (1 + c). Linear: the line shader
+    // encodes it to sRGB.
+    Vector4 lightProbeMarkerColor(const BakedLightProbe& probe, int axis);
+
     class SceneRender3D: public SceneRender{
     private:
 
@@ -77,6 +84,8 @@ namespace jasperengine::editor{
         GizmoLineBatch waterExcluderLines;
         GizmoLineBatch waterWakeLines;
         GizmoLineBatch buoyancyLines;
+        // Launch Pads and effectors (docs/specs/physics-gameplay-volumes.md R28)
+        GizmoLineBatch physicsVolumeLines;
         // S96: the Wheel Colliders' circles, travels and (in Play) contacts
         GizmoLineBatch wheelLines;
         // a selected Particle System's emitter shape, bounds and collision planes; a Force
@@ -88,6 +97,8 @@ namespace jasperengine::editor{
         std::unique_ptr<anim::AnimatorOverlayPass> animatorOverlay;
         // a highlighted Capsule Shadow Caster's capsules, with the selected one's handles
         GizmoLineBatch capsuleShadowLines;
+        // Gizmos > Animation > Spring Bones: a selected Spring Bones' chains, limits and colliders
+        GizmoLineBatch springBoneLines{true};
 
         // every batch, for the passes that treat them alike (begin, flush, hide, sweep)
         std::vector<GizmoLineBatch*> lineBatches();
@@ -119,6 +130,7 @@ namespace jasperengine::editor{
         void createOrUpdateWheelLines(Entity entity, const Transform& transform, const WheelColliderComponent& wheel, bool visible, bool highlighted);
         void createOrUpdateControllerLines(Entity entity, const Transform& transform, const CharacterControllerComponent& controller, bool visible, bool highlighted);
         void createOrUpdateCapsuleShadowLines(Entity entity, const Transform& transform, const CapsuleShadowCasterComponent& caster, bool visible, bool selected);
+        void createOrUpdateSpringBoneLines(Entity entity, const SpringBonesComponent& springs);
         void createOrUpdateParticleLines(Entity entity, const Transform& transform, const ParticleSystemComponent& particles, bool visible);
         void createOrUpdateForceFieldLines(Entity entity, const Transform& transform, const ForceFieldComponent& field, bool visible);
         void createDirectionalLightArrow(const Transform& transform, const LightComponent& light);

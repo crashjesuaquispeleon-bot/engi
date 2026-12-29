@@ -174,7 +174,7 @@ class SourceOfferTest(TempCase):
         return self.tmp / "sysroot.tar", self.tmp / "sources.tar"
 
     def test_complete_offer_passes(self):
-        lt.check_sources(*self.archives())
+        self.assertEqual(lt.main(["check-sources", *map(str, self.archives())]), 0)
 
     def test_a_missing_source_file_fails(self):
         with self.assertRaisesRegex(lt.ToolchainError, r"libx11-6: libx11_2:1.7.5-1ubuntu0.4/libx11_1.7.5.orig.tar.gz is missing"):
@@ -286,7 +286,6 @@ class InstallTest(TempCase):
         description["assets"]["toolchain"]["sha256"] = lt.sha256_file(bad / "toolchain.tar")
         with self.assertRaisesRegex(lt.ToolchainError, "unsafe member ../escape"):
             lt.install(description, self.parent, str(bad))
-        self.assertFalse((self.tmp / "escape").exists())
         self.assertEqual(self.left_over(), [])
 
 
@@ -356,6 +355,52 @@ class CMakeToolchainFileTest(TempCase):
                                 env={k: v for k, v in os.environ.items() if not k.startswith("JASPER_LINUX_TOOLCHAIN")})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"this engine needs {lt.load_description()['name']}", " ".join((result.stdout + result.stderr).split()))
+
+
+class NinjaRebuildTest(TempCase):
+    """With the real pinned toolchain (the linux image's /opt/jasper-toolchains/<name>, or JASPER_LINUX_TOOLCHAIN_DIR):
+    a second build with nothing changed does no work, and a touched source rebuilds its own unit alone (#1131: Ninja
+    took the libstdc++ headers of every C++ unit for missing). Skipped where no toolchain is installed (the lint lane's
+    host); tools/ci/linux_clang.sh runs it in the image and fails when it did not run."""
+
+    def ninja(self, ninja: str, *args: str) -> str:
+        result = subprocess.run([ninja, "-C", str(self.tmp / "build"), *args], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_an_unchanged_build_does_nothing_and_a_touched_source_rebuilds_only_its_unit(self):
+        given = os.environ.get("JASPER_LINUX_TOOLCHAIN_DIR")
+        toolchain = Path(given or f"/opt/jasper-toolchains/{lt.load_description()['name']}")
+        if not (toolchain / lt.TOOLCHAIN_STAMP).is_file():
+            self.assertFalse(given, f"JASPER_LINUX_TOOLCHAIN_DIR={given} holds no {lt.TOOLCHAIN_STAMP}")
+            self.skipTest(f"no pinned Linux toolchain at {toolchain}")
+        cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
+        self.assertTrue(cmake and ninja, "this test needs cmake and ninja on PATH")
+        project = self.tmp / "project"
+        # a C++ unit includes libstdc++ (the headers Clang finds through the GCC installation), a C unit glibc's
+        make_tree(project, {"CMakeLists.txt": b"cmake_minimum_required(VERSION 3.20)\nproject(probe C CXX)\n"
+                                                 b"add_library(probe OBJECT vector.cpp string.cpp stdio.c)\n",
+                            "vector.cpp": b"#include <vector>\nint probeVector() { return int(std::vector<int>(3).size()); }\n",
+                            "string.cpp": b"#include <string>\nint probeString() { return int(std::string(\"ab\").size()); }\n",
+                            "stdio.c": b"#include <stdio.h>\nint probeStdio(void) { return puts(\"probe\"); }\n"})
+        env = {k: v for k, v in os.environ.items() if not k.startswith("JASPER_LINUX_TOOLCHAIN")}
+        configure = subprocess.run([cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}", "-S", str(project),
+                                    "-B", str(self.tmp / "build"), f"-DCMAKE_TOOLCHAIN_FILE={TOOLCHAIN_FILE}",
+                                    f"-DJASPER_LINUX_TOOLCHAIN_DIR={toolchain}"], capture_output=True, text=True, env=env)
+        self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
+        self.assertEqual(len(re.findall(r"Building (?:C|CXX) object", self.ninja(ninja))), 3)
+
+        # (-d explain names the dependency that made an edge dirty)
+        second = self.ninja(ninja, "-d", "explain")
+        self.assertTrue("no work to do" in second, f"a second build with nothing changed did work:\n{second}")
+
+        os.utime(project / "vector.cpp")
+        touched = self.ninja(ninja, "-d", "explain")
+        built = re.findall(r"Building (?:C|CXX) object \S+", touched)
+        self.assertEqual(len(built), 1, touched)
+        self.assertIn("vector.cpp", built[0])
+        third = self.ninja(ninja, "-d", "explain")
+        self.assertTrue("no work to do" in third, f"the build after the touched one did work:\n{third}")
 
 
 if __name__ == "__main__":

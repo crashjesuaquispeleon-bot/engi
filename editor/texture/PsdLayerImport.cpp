@@ -21,6 +21,8 @@
 #include "sprite/SpriteSheetPool.h"
 #include "util/Angle.h"
 #include "util/Sha256.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -402,7 +404,7 @@ namespace jasperengine::editor {
             memos.clear();
             assetsRoot = project ? project->getAssetsPath() : fs::path();
             cacheRoot = project ? project->getProjectInternalPath() / "cache" / "imported" / "v1" / kCacheDir : fs::path();
-            projectPixelsPerUnit = project ? project->getPixelsPerUnit() : 1;
+            projectPixelsPerUnit = project ? project->settings().getPixelsPerUnit() : 1;
         }
         if (!newProject) {
             SetAssetMetaCmd::removeWriteListener(this);
@@ -484,14 +486,19 @@ namespace jasperengine::editor {
                                           "|packer " + std::to_string(sprite::kPackerVersion));
         const fs::path dir = cache / key.substr(0, 2) / key;
         const fs::path sheetFile = dir / "sheet.json";
+        bool cached = false;
         if (fs::exists(sheetFile, ec)) {
-            // the record names its pages
+            // the record names its pages; one that does not read (a damaged cache) is imported again
             std::ifstream sheetIn(sheetFile, std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(sheetIn)), std::istreambuf_iterator<char>());
             SpriteSheetParseResult parsed = parseSheet(text);
-            stamp.dir = parsed.ok() ? dir : fs::path();
-            stamp.pages = parsed.ok() ? parsed.sheet->pages.size() : 0;
-        } else {
+            cached = parsed.ok();
+            if (cached) {
+                stamp.dir = dir;
+                stamp.pages = parsed.sheet->pages.size();
+            }
+        }
+        if (!cached) {
             PsdLayerImportResult result = importPsdLayers(bytes, assetPath, ppu, skins);
             if (result.ok) {
                 io::AtomicWriteOptions options;

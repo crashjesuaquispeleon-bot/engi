@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,8 @@ namespace jasperengine::editor {
 
     // The model files of the cook (.gltf, .glb, .fbx)
     bool isModelSource(const std::string& path);
+    // An .obj: loads from its file, no cook, no import settings
+    bool isObjModel(const std::string& path);
 
     struct ModelCookState {
         ModelCookStatus status = ModelCookStatus::None;
@@ -65,8 +68,9 @@ namespace jasperengine::editor {
         int64_t sourceTime = 0;
     };
 
-    // Every model source of the project, asset-relative
-    std::vector<std::string> projectModelSources(const Project& project);
+    // Every model source of the project, asset-relative; with `withObj` its .obj files too (the
+    // Model Audit's rows)
+    std::vector<std::string> projectModelSources(const Project& project, bool withObj = false);
     // The settings of a model as stored (none: the defaults); false with the reason when malformed
     bool modelSettingsOf(const Project& project, const std::string& assetPath, ModelImportSettings& out, std::string* error = nullptr);
     // What a cook of one model for one family reads, gathered on the main thread: its settings
@@ -99,6 +103,12 @@ namespace jasperengine::editor {
         void settingsChanged(const std::string& assetPath);
         // the status bar's cancel
         void cancelAll();
+
+        // MeshSystem's cook gate (#1138), main thread: true while the model's desktop cook changes its
+        // geometry (Scale Factor, lossy Mesh Compression) and has not landed, its source drawing at
+        // another size meanwhile. Queues that cook first, before the others. False once it lands,
+        // fails or is cancelled, and for a model whose cook keeps its geometry.
+        bool waitsForCook(const std::string& assetPath);
 
         bool getState(const std::string& assetPath, ModelFamily family, ModelCookState& out) const;
         bool isPending(const std::string& assetPath, ModelFamily family) const;
@@ -149,8 +159,14 @@ namespace jasperengine::editor {
         bool scanned = false;
         std::chrono::steady_clock::time_point lastUsageRefresh;
         bool usageReading = false;   // ModelUsageIndex::refreshInBackground has not landed yet
+        std::map<std::string, bool> geometryChanges;   // waitsForCook: whose cook changes its geometry
+        std::set<std::string> waitNoted;               // waitsForCook: the ones the Console was told of
+        std::vector<std::string> newWaits;             // ... not yet: one line for them at the next update
 
         bool cookedEntry(const std::string& assetPath, CookedModelEntry& out);
+        static bool sourceIsCooked(const ModelCookState& state);
+        // the cache still has the cooked file
+        bool artifactIsThere(const ModelCookState& state) const;
         void startJobs();
         void collectJobs();
         void reloadShown();

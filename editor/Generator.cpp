@@ -3,6 +3,8 @@
 
 #include "Generator.h"
 #include "RepositoryUrl.h"
+#include "io/watch/FileWatcher.h"
+#include "io/watch/SharedFileReader.h"
 #include "script/DataAsset.h"
 #include "object/FluidSimulation.h"
 #include "component/PrefabComponent.h"
@@ -33,6 +35,7 @@
 #include "Jolt/Jolt.h"
 #include "Jolt/Physics/Collision/ObjectLayer.h"
 #include "asset/ExcludedFolders.h"
+#include "HostServices.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -424,16 +427,35 @@ bool editor::Generator::configureCMake(const fs::path& projectPath, const fs::pa
     return result;
 }
 
+unsigned int editor::Generator::automaticParallelBuildJobs(unsigned int cores, unsigned long long memoryMiB, bool unity) {
+    cores = std::max(cores, 1u);
+    if (memoryMiB == 0) return cores;
+    // tools/ci/build_jobs.py's rule, exactly: `int(round(memory_gb) // per_job)`. A 16 GB machine reports
+    // 15.6 GiB, so the memory goes to the nearest GiB, and Python's round() takes a half to the EVEN
+    // neighbour (4.5 GiB -> 4, 5.5 GiB -> 6): written out in whole MiB, not left to a float rounding mode
+    unsigned long long gib = memoryMiB / 1024;
+    const unsigned long long rest = memoryMiB % 1024;
+    if (rest > 512 || (rest == 512 && gib % 2 == 1)) gib++;
+    // 2.5 GiB a compile (floor of gib / 2.5), 4 GiB a unity or sanitizer one
+    const unsigned long long fits = unity ? gib / 4 : gib * 2 / 5;
+    return static_cast<unsigned int>(std::max<unsigned long long>(1, std::min<unsigned long long>(cores, fits)));
+}
+
 unsigned int editor::Generator::getAutomaticParallelBuildJobs() {
-    return std::max(std::thread::hardware_concurrency(), 1u);
+    // all cores with no memory bound OOM-killed 8 compiles on a 16 GB machine; an editor's builds
+    // are not unity builds
+    static const unsigned int jobs = automaticParallelBuildJobs(
+        std::thread::hardware_concurrency(), static_cast<unsigned long long>(std::max(HostServices::systemMemoryMiB(), 0)), false);
+    return jobs;
 }
 
 unsigned int editor::Generator::getMaxParallelBuildJobs() {
     constexpr unsigned int maxJobsPerLogicalCpu = 4;
     // Keeping the shared limit within MAX_SUPPORTED_PARALLEL_BUILD_JOBS lets
-    // the same effective value drive every generator.
+    // the same effective value drive every generator. The cores, not the automatic value: a
+    // number the user chose is never lowered for memory
     const unsigned long long scaledJobs =
-        static_cast<unsigned long long>(getAutomaticParallelBuildJobs()) * maxJobsPerLogicalCpu;
+        static_cast<unsigned long long>(std::max(std::thread::hardware_concurrency(), 1u)) * maxJobsPerLogicalCpu;
     return static_cast<unsigned int>(std::min(
         scaledJobs,
         static_cast<unsigned long long>(MAX_SUPPORTED_PARALLEL_BUILD_JOBS)
@@ -559,7 +581,7 @@ std::string editor::Generator::getPlatformCMakeConfig(bool vsyncEnabled, const W
     content += "    add_definitions(\"-DJASPERENGINE_ASSET_PATH=\\\"" + toProjectRootCMakePath(projectPath, assetsPath) + "\\\"\")\n";
     content += "    add_definitions(\"-DJASPERENGINE_LUA_PATH=\\\"" + toProjectRootCMakePath(projectPath, luaPath) + "\\\"\")\n";
     // shader forks are named by their project-relative paths, inside the assets directory or not
-    // (the generated main.cpp reads them from here first, as Project::findShaderFile does)
+    // (the generated main.cpp reads them from here first, as ProjectShaders::findShaderFile does)
     content += "    add_definitions(\"-DJASPERENGINE_PROJECT_PATH=\\\"${PROJECT_ROOT}\\\"\")\n";
     // the cooked scenes, prefabs and game.json the editor keeps up to date (Project::writeCookedScene)
     content += "    add_definitions(\"-DJASPERENGINE_COOKED_PATH=\\\"${INTERNAL_DIR}/cooked\\\"\")\n";
@@ -632,7 +654,7 @@ std::string editor::Generator::getPlatformCMakeConfig(bool vsyncEnabled, const W
     content += "        )\n";
     content += "        # winhttp, iphlpapi: the HTTP client's backend (platform/win/HttpBackendWin.cpp);\n";
     content += "        # ole32, uuid, advapi32: platform services (platform/win/HostServicesWin.cpp)\n";
-    content += "        list(APPEND PLATFORM_LIBS gdi32 user32 shell32 imm32 winhttp iphlpapi ole32 uuid advapi32)\n";
+    content += "        list(APPEND PLATFORM_LIBS gdi32 user32 shell32 imm32 winhttp iphlpapi ws2_32 secur32 crypt32 bcrypt ole32 uuid advapi32)\n";
     content += "        if(JASPERENGINE_GRAPHIC_BACKEND STREQUAL \"vulkan\")\n";
     content += "            add_definitions(\"-DSOKOL_VULKAN\")\n";
     content += "            add_definitions(\"-DVK_USE_PLATFORM_WIN32_KHR\")\n";
@@ -656,7 +678,7 @@ std::string editor::Generator::getPlatformCMakeConfig(bool vsyncEnabled, const W
     content += "            ${JASPERENGINE_PLATFORM_DIR}/mac/MacTextInputClient.mm\n";
     content += "            ${JASPERENGINE_PLATFORM_DIR}/mac/main.mm\n";
     content += "        )\n";
-    content += "        list(APPEND PLATFORM_LIBS \"-framework Cocoa\" \"-framework QuartzCore\" \"-framework GameController\")\n";
+    content += "        list(APPEND PLATFORM_LIBS \"-framework Cocoa\" \"-framework QuartzCore\" \"-framework GameController\" \"-framework Network\")\n";
     content += "        # MTKView has no GL or Vulkan drawable, so those get views of their own\n";
     content += "        if(JASPERENGINE_GRAPHIC_BACKEND STREQUAL \"glcore\")\n";
     content += "            add_definitions(\"-DSOKOL_GLCORE\")\n";
@@ -741,7 +763,10 @@ std::string editor::Generator::buildInitSceneScriptsSource(const std::vector<Sce
     sourceContent += "using namespace jasperengine;\n";
 
     sourceContent += "\n";
-    sourceContent += "#if defined(_MSC_VER)\n";
+    // Exported only from the editor's Play library, which the editor loads and looks them up in. A
+    // game's executable calls them itself, and a release one exports nothing (content bundles R60):
+    // with them exported, every Windows Compile build of a release failed its symbol check
+    sourceContent += "#if defined(_MSC_VER) && defined(JASPERENGINE_EDITOR_PLUGIN)\n";
     sourceContent += "    #define PROJECT_API __declspec(dllexport)\n";
     sourceContent += "#else\n";
     sourceContent += "    #define PROJECT_API\n";
@@ -917,6 +942,17 @@ std::string editor::Generator::buildInitSceneScriptsSource(const std::vector<Sce
     }
     sourceContent += "    (void)instance;\n";
     sourceContent += "    return nullptr;\n";
+    sourceContent += "}\n\n";
+
+    // the C++ script classes this game has: a content bundle whose scenes use another is not
+    // mounted (content bundles R25)
+    sourceContent += "extern \"C\" PROJECT_API bool jasper_hasScriptClass(const char* className) {\n";
+    sourceContent += "    const std::string name = className ? className : \"\";\n";
+    for (const auto& s : scriptFiles) {
+        sourceContent += "    if (name == \"" + s.className + "\") return true;\n";
+    }
+    sourceContent += "    (void)name;\n";
+    sourceContent += "    return false;\n";
     sourceContent += "}\n\n";
 
     sourceContent += "extern \"C\" void PROJECT_API initEntityScripts(jasperengine::Scene* scene, const jasperengine::Entity* entities, size_t count) {\n";
@@ -1245,7 +1281,7 @@ void editor::Generator::writeSourceFiles(const fs::path& projectPath, const fs::
                 // Hidden and build directories hold the generated sources the
                 // target already compiles through PROJECT_SOURCE.
                 const std::string name = it->path().filename().string();
-                if (it->is_directory() && (name.empty() || name[0] == '.' || name == "build" || ExcludedFolders::isExcluded(it->path()))) {
+                if (it->is_directory() && (watch::isExcludedName(name) || ExcludedFolders::isExcluded(it->path()))) {
                     it.disable_recursion_pending();
                     continue;
                 }
@@ -1735,7 +1771,7 @@ void editor::Generator::writeAgentsFile(const fs::path& projectPath, const fs::p
     const std::string internal = relativeInternalPath.generic_string();
     std::string agentsContent;
     agentsContent += "# JasperEngine Project Context\n\n";
-    agentsContent += "Made with JasperEngine Editor version `" JASPERENGINE_EDITOR_VERSION "`.\n\n";
+    agentsContent += std::string("Made with JasperEngine Editor version `") + JASPERENGINE_EDITOR_VERSION + "`.\n\n";
     agentsContent += "## Working with the editor (MCP)\n\n";
     agentsContent += "Edit scenes, prefabs, UI and project settings, and playtest, with the editor's MCP tools, never by hand-editing "
                      "`*.scene`, `*.prefab` or `project.yaml` (the open editor overwrites them). Server: `jasperengine-editor mcp "
@@ -1990,9 +2026,9 @@ void writeLuaRc(const fs::path& projectPath, const std::string& library, const s
         return;
     }
 
-    std::ifstream input(file, std::ios::binary);
-    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (!input && !input.eof()) {
+    // read and closed before the merge replaces it (Windows refuses to replace a file still open)
+    std::string text;
+    if (!SharedFileReader::readAll(file, text)) {
         Out::warning("Could not read .luarc.json; leaving it unchanged.");
         return;
     }
@@ -2065,7 +2101,7 @@ void collectCppSources(const fs::path& root, std::vector<std::string>& out, std:
         // as script discovery (Generator::writeSourceFiles): hidden and build directories hold
         // generated sources and build trees
         if (it->is_directory(entryEc)) {
-            if (name.empty() || name[0] == '.' || name == "build" || ExcludedFolders::isExcluded(it->path())) {
+            if (watch::isExcludedName(name) || ExcludedFolders::isExcluded(it->path())) {
                 it.disable_recursion_pending();
             }
             continue;
@@ -2229,6 +2265,7 @@ std::string editor::Generator::mainSource() {
     mainContent += "extern \"C\" void initEntityScripts(jasperengine::Scene* scene, const jasperengine::Entity* entities, size_t count);\n";
     mainContent += "extern \"C\" void cleanupEntityScripts(jasperengine::Scene* scene, const jasperengine::Entity* entities, size_t count);\n";
     mainContent += "extern \"C\" void moveEntityScripts(jasperengine::Scene* from, jasperengine::Scene* to, const jasperengine::Entity* oldEntities, const jasperengine::Entity* newEntities, size_t count);\n";
+    mainContent += "extern \"C\" bool jasper_hasScriptClass(const char* className);\n";
     mainContent += "\n";
 
     // Entry point of the native application backend for this OS. On Apple the
@@ -2254,7 +2291,7 @@ std::string editor::Generator::mainSource() {
     // A build of this project (not an export) reads the assets directory, while a shader fork is
     // named by its project-relative path wherever it is (the fork default <project>/shaders, or
     // assets/shaders/...): its manifest and sources come from the project root first, then the
-    // assets directory, as in the editor (Project::findShaderFile). An export copies every fork
+    // assets directory, as in the editor (ProjectShaders::findShaderFile). An export copies every fork
     // to its asset root at that path, so it needs none of this.
     mainContent += "#ifdef JASPERENGINE_PROJECT_PATH\n";
     mainContent += "    ShaderManifests::setForkReader([](const std::string& path, std::string& content) {\n";
@@ -2286,6 +2323,7 @@ std::string editor::Generator::mainSource() {
     mainContent += "    hooks.initEntityScripts = initEntityScripts;\n";
     mainContent += "    hooks.cleanupEntityScripts = cleanupEntityScripts;\n";
     mainContent += "    hooks.moveEntityScripts = moveEntityScripts;\n";
+    mainContent += "    hooks.hasScriptClass = jasper_hasScriptClass;\n";
     mainContent += "    player::runGame(game, hooks, content);\n";
     mainContent += "}\n";
     return mainContent;

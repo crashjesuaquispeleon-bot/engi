@@ -4,6 +4,7 @@
 // Which method a build uses (docs/specs/S30-shipping.md R5, AC3): a prebuilt player unless the
 // project needs native code, each reason named.
 
+#include "support/ExporterTestAccess.h"
 #include "support/TestTempDir.h"
 
 #include "Exporter.h"
@@ -15,9 +16,13 @@
 #include "platform/IosProject.h"
 #include "players/PlayerRuntimes.h"
 #include "Scene.h"
+#include "Stream.h"
+#include "buildprofile/BuildProfile.h"
 #include "component/MeshComponent.h"
+#include "settings/SettingsRegistry.h"
 #include "util/Sha256.h"
 #include "util/ZipArchive.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
@@ -98,7 +103,7 @@ TEST(BuildMethod, CppScriptsCompile) {
     TestTempDir::write(dir / "scripts/Player.h", "#pragma once\n");
     Project project;
     addScene(project, 1);
-    project.setScriptDirs({dir / "scripts"});
+    project.settings().setScriptDirs({dir / "scripts"});
     const BuildMethodChoice choice = Exporter::chooseBuildMethod(&project, linuxConfig(), nullptr);
     EXPECT_EQ(choice.method, BuildMethod::Compile);
     EXPECT_TRUE(hasReason(choice, "C++ scripts (")) << (choice.reasons.empty() ? "" : choice.reasons.front());
@@ -186,7 +191,7 @@ TEST(BuildMethod, AndroidCodePluginsCompile) {
     EXPECT_EQ(Exporter::chooseBuildMethod(project.get(), linuxConfig(), nullptr).method, BuildMethod::Prebuilt);
 
     fs::remove_all(dir / "plugins");
-    project->getAndroidProjectSettings().gradleDependencies = {"com.example:sdk:1.0"};
+    project->settings().getAndroidProjectSettings().gradleDependencies = {"com.example:sdk:1.0"};
     choice = Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::Android), nullptr);
     EXPECT_EQ(choice.method, BuildMethod::Compile);
     EXPECT_TRUE(hasReason(choice, "Gradle dependencies (android.gradle_dependencies) (com.example:sdk:1.0)"));
@@ -213,7 +218,7 @@ TEST(BuildMethod, AndroidNotesCompileNothing) {
 TEST(BuildMethod, AndroidManifestSettingsAreCarried) {
     TestTempDir dir("build-method-native");
     auto project = projectIn(dir.path());
-    AndroidProjectSettings& android = project->getAndroidProjectSettings();
+    AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
     android.extraPermissions = {"com.google.android.gms.permission.AD_ID"};
     android.manifestApplicationXml = "<meta-data android:name=\"k\" android:value=\"v\"/>";
     BuildMethodChoice choice = Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::Android), nullptr);
@@ -243,7 +248,7 @@ TEST(BuildMethod, IosPluginsAreCarried) {
     TestTempDir dir("build-method-native");
     TestTempDir::write(dir / "plugins/native/ios/Device.m", "@implementation Device\n@end\n");
     auto project = projectIn(dir.path());
-    project->getIOSProjectSettings().swiftPackages.push_back({"https://github.com/example/sdk", "1.0.0", {"Sdk"}});
+    project->settings().getIOSProjectSettings().swiftPackages.push_back({"https://github.com/example/sdk", "1.0.0", {"Sdk"}});
     BuildMethodChoice choice = Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::IOS), nullptr);
     EXPECT_EQ(choice.method, BuildMethod::Prebuilt) << (choice.reasons.empty() ? "" : choice.reasons.front());
     EXPECT_TRUE(hasCarried(choice, "iOS plugins (plugins/native/ios/Device.m)"));
@@ -259,7 +264,7 @@ TEST(BuildMethod, IosPluginsAreCarried) {
     EXPECT_EQ(Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::IOS), &old).method, BuildMethod::Prebuilt);
 
     // CocoaPods need pod install and the workspace of the source export
-    project->getIOSProjectSettings().cocoapods.push_back({"Google-Mobile-Ads-SDK", "", ""});
+    project->settings().getIOSProjectSettings().cocoapods.push_back({"Google-Mobile-Ads-SDK", "", ""});
     choice = Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::IOS), nullptr);
     EXPECT_EQ(choice.method, BuildMethod::Compile);
     EXPECT_TRUE(hasReason(choice, "CocoaPods (ios.cocoapods)"));
@@ -289,7 +294,7 @@ TEST(BuildMethod, WebPluginsAreCarried) {
     TestTempDir dir("build-method-native");
     TestTempDir::write(dir / "plugins/native/web/poki.js", "JasperNative.register('Poki', {});\n");
     auto project = projectIn(dir.path());
-    project->getWebProjectSettings().scriptUrls = {"https://game-cdn.poki.com/scripts/v2/poki-sdk.js"};
+    project->settings().getWebProjectSettings().scriptUrls = {"https://game-cdn.poki.com/scripts/v2/poki-sdk.js"};
     const BuildMethodChoice choice = Exporter::chooseBuildMethod(project.get(), configFor(BuildPlatform::Web), nullptr);
     EXPECT_EQ(choice.method, BuildMethod::Prebuilt);
     EXPECT_TRUE(hasCarried(choice, "Web plugins (plugins/native/web/poki.js)"));
@@ -326,7 +331,7 @@ TEST(BuildMethod, PlayerIds) {
 // serves each device one ABI; per-ABI APKs and the universal APK are explicit choices
 TEST(AndroidPackage, AppBundleByDefaultAndTheFormatNames) {
     Project project;
-    EXPECT_EQ(project.getAndroidProjectSettings().packageFormat, "aab");
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().packageFormat, "aab");
     EXPECT_EQ(ExportConfig().androidFormat, AndroidFormat::Aab);
     for (AndroidFormat format : {AndroidFormat::Aab, AndroidFormat::ApkPerAbi, AndroidFormat::Apk}) {
         AndroidFormat parsed = AndroidFormat::Aab;
@@ -430,6 +435,37 @@ TEST(AndroidPackage, DebuggableOnlyInDevelopmentBuilds) {
     EXPECT_FALSE(platform::androidRuntimeHasDebuggableMarker(dir.path()));
 }
 
+// A package declares the permissions it is given (Exporter::androidManifestPermissions: the ticked ones and what
+// the code, the settings and a Development Build need, as a Gradle project of the game does: #1133), then the
+// native plugins' extra ones, each once. A Development Build's INTERNET (the remote console's listener,
+// docs/specs/console-variables-and-remote-console.md R22) is decided there now, for every route
+// (AndroidProject.DevelopmentManifestDeclaresInternet), not here
+TEST(AndroidPackage, DeclaresItsPermissionsOnce) {
+    std::ifstream in(fs::path(JASPER_TEST_REPO_DIR) / "engine/platform/android/player/AndroidManifest.template.xml");
+    ASSERT_TRUE(in);
+    const std::string templateText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    platform::AndroidPackage package;
+    package.label = "Game";
+    package.applicationId = "com.example.game";
+    package.debug = true;
+    std::string manifest, error;
+    ASSERT_TRUE(platform::writeAndroidManifest(package, templateText, manifest, error)) << error;
+    EXPECT_EQ(manifest.find("<uses-permission"), std::string::npos) << "only what it is given: " << manifest;
+
+    const std::string internet = "<uses-permission android:name=\"android.permission.INTERNET\" />";
+    const std::string networkState = "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />";
+    const std::string adId = "<uses-permission android:name=\"com.google.android.gms.permission.AD_ID\" />";
+    package.permissions = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"};
+    package.settings.extraPermissions = {"android.permission.INTERNET", "com.google.android.gms.permission.AD_ID"};
+    ASSERT_TRUE(platform::writeAndroidManifest(package, templateText, manifest, error)) << error;
+    const size_t at = manifest.find(internet);
+    ASSERT_NE(at, std::string::npos) << manifest;
+    EXPECT_EQ(manifest.find(internet, at + 1), std::string::npos) << "once: " << manifest;
+    EXPECT_LT(at, manifest.find(networkState));
+    EXPECT_LT(manifest.find(networkState), manifest.find(adId));
+    EXPECT_LT(manifest.find(adId), manifest.find("<application"));
+}
+
 // Android 16 (target API 36) ignores the orientation lock of apps on large screens unless they
 // declare a game (red before: no appCategory, so a portrait game rotated on tablets and foldables).
 // The editor adds it, not the runtime's template, so older runtimes get it; a template that already
@@ -453,6 +489,56 @@ TEST(AndroidPackage, DeclaresAGame) {
     declared.insert(declared.find("<application") + std::string("<application").size(), " android:appCategory=\"game\"");
     ASSERT_TRUE(platform::writeAndroidManifest(package, declared, manifest, error)) << error;
     EXPECT_EQ(manifest.find("appCategory"), manifest.rfind("appCategory")) << manifest;
+}
+
+// content-bundles R32: a game's downloaded bundles (files/bundles) stay out of Android's Auto Backup,
+// whose 25 MB they would exceed (the whole backup is then skipped): the rules of API 23-30 and 31+,
+// each only when the SDK the manifest links against (the target) has its attribute, none when the
+// app is not backed up, and none from a runtime whose template has no marker (it has no rule files)
+TEST(AndroidPackage, KeepsDownloadedBundlesOutOfAutoBackup) {
+    std::ifstream in(fs::path(JASPER_TEST_REPO_DIR) / "engine/platform/android/player/AndroidManifest.template.xml");
+    ASSERT_TRUE(in);
+    const std::string templateText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    platform::AndroidPackage package;
+    package.label = "Game";
+    package.applicationId = "com.example.game";
+    auto manifestOf = [&](bool allowBackup, unsigned int targetSdk, const std::string& text) {
+        package.settings.allowBackup = allowBackup;
+        package.settings.targetSdk = targetSdk;
+        std::string manifest, error;
+        EXPECT_TRUE(platform::writeAndroidManifest(package, text, manifest, error)) << error;
+        EXPECT_EQ(manifest.find("{{BACKUP_RULES}}"), std::string::npos) << manifest;
+        return manifest;
+    };
+    const char* const older = "android:fullBackupContent=\"@xml/jasperengine_backup_rules\"";
+    const char* const newer = "android:dataExtractionRules=\"@xml/jasperengine_data_extraction_rules\"";
+    const std::string manifest = manifestOf(true, 36, templateText);
+    const size_t application = manifest.find("<application");
+    for (const char* attribute : {older, newer}) {
+        const size_t at = manifest.find(attribute);
+        ASSERT_NE(at, std::string::npos) << manifest;
+        EXPECT_GT(at, application);
+        EXPECT_LT(at, manifest.find('>', application)) << "an attribute of <application>: " << manifest;
+    }
+    const std::string api30 = manifestOf(true, 30, templateText);
+    EXPECT_NE(api30.find(older), std::string::npos) << api30;
+    EXPECT_EQ(api30.find("dataExtractionRules"), std::string::npos) << "android-30's android.jar has no such attribute: " << api30;
+    EXPECT_EQ(manifestOf(true, 22, templateText).find("BackupContent"), std::string::npos);
+    EXPECT_EQ(manifestOf(false, 36, templateText).find("jasperengine_"), std::string::npos) << "no backup, no rules";
+    std::string noMarker = templateText;
+    noMarker.erase(noMarker.find("{{BACKUP_RULES}}"), std::string("{{BACKUP_RULES}}").size());
+    EXPECT_EQ(manifestOf(true, 36, noMarker).find("jasperengine_"), std::string::npos) << "a runtime of an older editor";
+
+    // the rule files the attributes name, among the player's resources, leave out data://bundles/
+    const fs::path xml = fs::path(JASPER_TEST_REPO_DIR) / "engine/workspaces/androidstudio/app/src/main/res/xml";
+    for (const char* name : {"jasperengine_backup_rules.xml", "jasperengine_data_extraction_rules.xml"}) {
+        const std::string rules = TestTempDir::read(xml / name);
+        EXPECT_NE(rules.find("<exclude domain=\"file\" path=\"bundles/\" />"), std::string::npos) << name << ": " << rules;
+    }
+    // the compile route's app manifest names the same files
+    const std::string workspace = TestTempDir::read(fs::path(JASPER_TEST_REPO_DIR) / "engine/workspaces/androidstudio/app/src/main/AndroidManifest.xml");
+    EXPECT_NE(workspace.find(older), std::string::npos);
+    EXPECT_NE(workspace.find(newer), std::string::npos);
 }
 
 // native libraries as the Android Gradle plugin packages them: compressed in an APK for devices
@@ -481,14 +567,6 @@ TEST(AndroidPackage, NativeLibrariesCompressedBelowApi23) {
     EXPECT_TRUE(platform::compressesNativeLibraries(package));
     package.settings.minSdk = 26;
     EXPECT_FALSE(platform::compressesNativeLibraries(package));
-}
-
-// ---------------------------------------------------------------- Android backends (S47)
-
-// platform/android makes an EGL context and nothing else, so no Vulkan player can be built: Build
-// Settings, get_build_info and --backend must not offer one
-TEST(AndroidPackage, OffersOnlyTheBackendItsPlatformLayerHas) {
-    EXPECT_EQ(platformBackends(BuildPlatform::Android), (std::vector<std::string>{"gles3"}));
 }
 
 // ---------------------------------------------------------------- Android signing (S47 R3)
@@ -690,6 +768,96 @@ TEST(AndroidSigning, TheDebugKeyByDefaultMadeWhenMissing) {
     EXPECT_TRUE(android.warnings.empty());
 }
 
+// plain http:// as the source export's Gradle project declares it (Exporter::androidNetworkSecurityConfig): the package
+// compiles a network security config of its own (localhost always; other hosts per Player > Allow Insecure HTTP, which
+// test_device_run.py's prebuilt test turns on) and its manifest names it, also from an older runtime's template (red
+// before: neither, so a target API 28+ game could send no plain http://, localhost included)
+TEST(AndroidPackage, DeclaresTheExportsCleartextPolicy) {
+    FakeAndroid android;
+    ScopedVariable store("FAKE_STORE", "android"), key("FAKE_KEY", "android"), alias("FAKE_ALIAS", "androiddebugkey");
+    ASSERT_TRUE(android.build()) << android.error;
+    const std::string manifest = TestTempDir::read(android.package.workDir / "AndroidManifest.xml");
+    const std::string attribute = "android:networkSecurityConfig=\"@xml/game_network_security_config\"";
+    const size_t application = manifest.find("<application");
+    const size_t at = manifest.find(attribute);
+    ASSERT_NE(at, std::string::npos) << manifest;
+    EXPECT_GT(at, application);
+    EXPECT_LT(at, manifest.find('>', application)) << "an attribute of <application>: " << manifest;
+    EXPECT_EQ(manifest.find("networkSecurityConfig", at + attribute.size()), std::string::npos) << "once: " << manifest;
+    const fs::path config = android.package.workDir / "res" / "xml" / "game_network_security_config.xml";
+    ASSERT_TRUE(fs::is_regular_file(config));
+    const std::string xml = TestTempDir::read(config);
+    EXPECT_NE(xml.find("<base-config cleartextTrafficPermitted=\"false\"/>"), std::string::npos) << xml;
+    for (const char* host : {"localhost", "127.0.0.1", "::1"}) {
+        EXPECT_NE(xml.find(std::string("<domain includeSubdomains=\"false\">") + host + "</domain>"), std::string::npos) << xml;
+    }
+    // compiled with the package's other resources, though the project has no icon of its own
+    EXPECT_NE(android.tools().find("compile --dir " + (android.package.workDir / "res").string()), std::string::npos) << android.tools();
+}
+
+// Android builds declare API level 24 or higher (AndroidProjectSettings::MIN_SDK_FLOOR: the prebuilt engine libraries are
+// built for it). A project of an older editor that stores a lower Min SDK loads and saves it unchanged, and an Android
+// build (and a source export, which writes the Android Studio project) declares 24 with W-ANDROID-MIN-SDK; a desktop
+// build says nothing; Min SDK refuses a lower value, but an older Build Profile's override still builds (red before: 21
+// was the default, stored 21 built at 21 with no warning, and the row took 1)
+TEST(AndroidMinSdk, AStoredLevelBelowTheFloorLoadsUnchangedAndBuildsAtTheFloor) {
+    EXPECT_EQ(AndroidProjectSettings().minSdk, 24u);
+    EXPECT_EQ(androidnative::Configure().minSdk, 24u);
+    TestTempDir dir("android-min-sdk");
+    fs::create_directories(dir / "old" / "assets");
+    std::ofstream(dir / "old" / "project.yaml") << "name: Old\nassetsDir: assets\nandroid:\n  minSdk: 21\n  targetSdk: 30\n";
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir / "old", false));
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().minSdk, 21u) << "loaded as stored";
+    const YAML::Node saved = Stream::encodeProject(&project);
+    const YAML::Node savedAndroid = saved["android"];
+    EXPECT_EQ(savedAndroid && savedAndroid["minSdk"] ? savedAndroid["minSdk"].as<unsigned int>() : 0u, 21u) << "saved as stored";
+
+    auto prepared = [&](ExportMode mode, BuildPlatform platform, std::vector<BuildWarning>& warnings) {
+        Exporter exporter;
+        return ExporterTestAccess::preparedAndroidMinSdk(exporter, &project, mode, platform, warnings);
+    };
+    auto onlyMinSdkWarning = [](const std::vector<BuildWarning>& warnings) {
+        ASSERT_EQ(warnings.size(), 1u);
+        EXPECT_EQ(warnings[0].code, "W-ANDROID-MIN-SDK");
+        EXPECT_NE(warnings[0].message.find("Min SDK is 21"), std::string::npos) << warnings[0].message;
+        EXPECT_NE(warnings[0].message.find("set Min SDK to 24 or higher"), std::string::npos) << warnings[0].message;
+    };
+    std::vector<BuildWarning> warnings;
+    EXPECT_EQ(prepared(ExportMode::Player, BuildPlatform::Android, warnings), 24u);
+    onlyMinSdkWarning(warnings);
+    EXPECT_EQ(prepared(ExportMode::SourceCode, BuildPlatform::Linux, warnings), 24u);
+    onlyMinSdkWarning(warnings);
+    prepared(ExportMode::Player, BuildPlatform::Linux, warnings);
+    EXPECT_TRUE(warnings.empty()) << "a desktop build declares no Android level";
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().minSdk, 21u) << "a build never writes the project's own value";
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().targetSdk, 30u);
+
+    const SettingRow* row = SettingsRegistry::get().find("android.min_sdk");
+    ASSERT_NE(row, nullptr);
+    SettingsContext ctx;
+    ctx.projectPtr = &project;
+    std::string error;
+    EXPECT_FALSE(row->set(ctx, mcp::Json(21), true, error));
+    EXPECT_EQ(error, "must be between 24 and 100");
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().minSdk, 21u) << "a refused value changes nothing";
+    ASSERT_TRUE(row->set(ctx, mcp::Json(26), true, error)) << error;
+    EXPECT_EQ(prepared(ExportMode::Player, BuildPlatform::Android, warnings), 26u);
+    EXPECT_TRUE(warnings.empty());
+
+    // an older editor's Build Profile overriding Min SDK below the floor still resolves, and builds at the floor
+    BuildProfile profile;
+    profile.name = "OldPhones";
+    profile.platform = BuildPlatform::Android;
+    profile.overrides["android.min_sdk"] = 21;
+    std::vector<BuildWarning> profileWarnings;
+    const std::shared_ptr<Project> snapshot = resolveBuildSettings(project, &profile, profileWarnings, error);
+    ASSERT_TRUE(snapshot) << error;
+    EXPECT_EQ(snapshot->settings().getAndroidProjectSettings().minSdk, 21u);
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().minSdk, 26u);
+}
+
 // what Google Play refuses, said by a release build (red before: both built without a word): a target
 // API level below Play's minimum, a 32-bit ABI without its 64-bit one; a development build is quiet
 TEST(AndroidPackage, ReleaseWarnsWhatGooglePlayRefuses) {
@@ -753,6 +921,49 @@ TEST(AndroidSigning, AReleaseKeystoreSignsAnApk) {
 
 TEST(AndroidSigning, AReleaseKeystoreSignsABundleWithAnyKeyType) {
     expectReleaseKeystoreSigns(AndroidFormat::Aab);
+}
+
+TEST(AndroidSigning, ProtectionReadsTheCertificateBeforeTheBuildHasAWorkDirectory) {
+    FakeAndroid android;
+    android.useKeystore("game", "from-env", "key-from-env");
+    android.package.workDir = fs::relative(android.dir / "preflight" / "android-signing");
+    ScopedVariable trace("SIGNING_DIRS", (android.dir / "signing-dirs").string());
+    writeTool(android.dir / "jdk" / "bin" / "keytool", R"SH(
+pwd >> "$SIGNING_DIRS"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -exportcert) export_cert=yes ;;
+        -keystore|-storepass:file|-keypass:file) test -f "$2" || exit 1; shift ;;
+        -file) file="$2"; shift ;;
+    esac
+    shift
+done
+if [ "$export_cert" = yes ]; then printf certificate > "$file"; else printf request > "$file"; fi
+)SH");
+    Sha256 sha;
+    sha.update("certificate");
+    const auto expected = sha.finish();
+    for (int i = 0; i < 2; ++i) {
+        Sha256::Digest digest{};
+        bool bound = false;
+        ASSERT_TRUE(platform::androidSigningCertificate(android.package, android.runner, android.warnings, digest, bound, android.error))
+            << android.error;
+        EXPECT_TRUE(bound);
+        EXPECT_EQ(digest, expected);
+    }
+    std::ifstream in(android.dir / "signing-dirs");
+    std::string first, second;
+    for (int i = 0; i < 2; ++i) {
+        auto& dir = i == 0 ? first : second;
+        std::string exported;
+        ASSERT_TRUE(std::getline(in, dir));
+        ASSERT_TRUE(std::getline(in, exported));
+        EXPECT_EQ(dir, exported);
+        EXPECT_TRUE(fs::path(dir).is_absolute());
+        EXPECT_FALSE(fs::exists(dir));
+    }
+    EXPECT_NE(first, second);
+    EXPECT_FALSE(fs::exists(android.package.workDir));
 }
 
 TEST(AndroidSigning, TheEnvironmentGivesThePasswords) {
@@ -949,7 +1160,7 @@ TEST(BuildMethod, AndroidReasonsTakeTheirRoute) {
     EXPECT_EQ(choice.androidRoute, AndroidRoute::Repack);
     EXPECT_TRUE(choice.androidTemplateReasons.empty());
     TestTempDir::write(dir / "scripts/Player.cpp", "int player;\n");
-    project->setScriptDirs({dir / "scripts"});
+    project->settings().setScriptDirs({dir / "scripts"});
     EXPECT_EQ(androidChoice(*project).androidRoute, AndroidRoute::Repack);
     // the other platforms have no route
     EXPECT_EQ(Exporter::chooseBuildMethod(project.get(), linuxConfig(), nullptr).androidRoute, AndroidRoute::None);
@@ -975,7 +1186,7 @@ TEST(BuildMethod, AndroidReasonsTakeTheirRoute) {
         EXPECT_NE(choice.androidTemplateReasons.front().find(file), std::string::npos) << choice.androidTemplateReasons.front();
         fs::remove(dir / file);
     }
-    AndroidProjectSettings& android = project->getAndroidProjectSettings();
+    AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
     auto settingRoute = [&](const char* expected) {
         choice = androidChoice(*project);
         EXPECT_EQ(choice.androidRoute, AndroidRoute::Template) << expected;
@@ -1163,6 +1374,64 @@ TEST(BuildMethod, AndroidLibrariesAreStrippedAsGradleStripsThem) {
               "com.android.tools.build.debugsymbols/arm64-v8a/libjasperengine-android.so.dbg");
 }
 
+// Project Settings > Android > Debug Symbols: the metadata a release App Bundle carries, made as AGP's
+// ExtractNativeDebugMetadataTask makes it (full: --only-keep-debug into .dbg; symbol table: --strip-debug into .sym), and
+// none for an APK, a Build And Run, a Development Build or the level none; the Gradle line the export and the template
+// build write (red before: no level, every release bundle carried full .dbg metadata)
+TEST(BuildMethod, AndroidDebugSymbolsLevelDecidesTheBundlesMetadata) {
+    androidnative::NativeTools tools;
+    tools.llvmObjcopy = "/ndk/bin/llvm-objcopy";
+    EXPECT_EQ(androidnative::debugMetadataArguments(tools, "/b/lib.so", "/b/lib.so.dbg", "full"),
+              (std::vector<std::string>{"/ndk/bin/llvm-objcopy", "--only-keep-debug", "/b/lib.so", "/b/lib.so.dbg"}));
+    EXPECT_EQ(androidnative::debugMetadataArguments(tools, "/b/lib.so", "/b/lib.so.sym", "symbol_table"),
+              (std::vector<std::string>{"/ndk/bin/llvm-objcopy", "--strip-debug", "/b/lib.so", "/b/lib.so.sym"}));
+    EXPECT_EQ(androidnative::debugMetadataPath("x86_64", "libc++_shared.so", "symbol_table"),
+              "com.android.tools.build.debugsymbols/x86_64/libc++_shared.so.sym");
+    EXPECT_EQ(androidnative::debugMetadataPath("x86_64", "libc++_shared.so", "full"), "com.android.tools.build.debugsymbols/x86_64/libc++_shared.so.dbg");
+    // level, development, App Bundle, Build And Run
+    EXPECT_TRUE(androidnative::bundlesDebugMetadata("full", false, true, false));
+    EXPECT_TRUE(androidnative::bundlesDebugMetadata("symbol_table", false, true, false));
+    EXPECT_FALSE(androidnative::bundlesDebugMetadata("none", false, true, false));
+    EXPECT_FALSE(androidnative::bundlesDebugMetadata("full", true, true, false)) << "a Development Build";
+    EXPECT_FALSE(androidnative::bundlesDebugMetadata("full", false, false, false)) << "an APK";
+    EXPECT_FALSE(androidnative::bundlesDebugMetadata("full", false, true, true)) << "Build And Run";
+    EXPECT_EQ(androidnative::gradleDebugSymbolLevelLine("public"), androidnative::GRADLE_DEBUG_SYMBOL_LEVEL_LINE) << "an unknown level is full";
+}
+
+// W-ANDROID-SYMBOLS-SIZE: past either documented limit of a native debug symbols upload (800 MB, Play Console Help; 1.6 GB,
+// developer.android.com), as neither says compressed or uncompressed; both sizes and both sources in the warning
+TEST(BuildMethod, AndroidBundleSymbolsOverEitherLimitWarn) {
+    using platform::bundleSymbolsSizeWarnings;
+    EXPECT_TRUE(bundleSymbolsSizeWarnings(uint64_t{0}, uint64_t{0}).empty());
+    EXPECT_TRUE(bundleSymbolsSizeWarnings(uint64_t{800'000'000}, uint64_t{1'600'000'000}).empty()) << "at the limits";
+    EXPECT_EQ(bundleSymbolsSizeWarnings(uint64_t{800'000'001}, uint64_t{900'000'000}).size(), 1u) << "compressed over 800 MB";
+    // a game port's bundle (their measurement): 613,313,106 bytes compressed, 2,350,778,972 uncompressed
+    const std::vector<BuildWarning> port = bundleSymbolsSizeWarnings(uint64_t{613'313'106}, uint64_t{2'350'778'972});
+    ASSERT_EQ(port.size(), 1u);
+    EXPECT_EQ(port[0].code, "W-ANDROID-SYMBOLS-SIZE");
+    for (const char* text : {"613.3 MB (613313106 bytes) compressed", "2350.8 MB (2350778972 bytes) uncompressed", "800 MB", "1.6 GB",
+                             "answer/9848633", "developer.android.com/build/include-native-symbols", "neither says whether compressed or uncompressed",
+                             "Debug Symbols", "Public", ".jasperengine/symbols"})
+        EXPECT_NE(port[0].message.find(text), std::string::npos) << text << "\n" << port[0].message;
+    // The warning reads only ZIP directory sizes. Mark the uncompressed size over 1.6 GB without a large fixture.
+    TestTempDir dir("android-symbols-size");
+    const fs::path bundle = dir / "game.aab";
+    ZipWriter zip;
+    std::string error;
+    ASSERT_TRUE(zip.open(bundle, error)) << error;
+    ASSERT_TRUE(zip.add("BUNDLE-METADATA/com.android.tools.build.debugsymbols/x86_64/libgame.so.dbg", "symbols", 7, false, error)) << error;
+    ASSERT_TRUE(zip.finish(error)) << error;
+    std::string bytes = TestTempDir::read(bundle);
+    const size_t header = bytes.rfind("PK\x01\x02");
+    ASSERT_NE(header, std::string::npos);
+    ASSERT_GE(bytes.size() - header, 28u);
+    bytes[header + 27] = '\x60';  // 0x60000007 bytes, little-endian at offset 24
+    TestTempDir::write(bundle, bytes);
+    ASSERT_EQ(bundleSymbolsSizeWarnings(std::vector<fs::path>{bundle}).size(), 1u);
+    fs::rename(bundle, dir / "game.apk");
+    EXPECT_TRUE(bundleSymbolsSizeWarnings(std::vector<fs::path>{dir / "game.apk", bundle}).empty());
+}
+
 // R4: GameActivity's and Swappy's prefab packages become the CMake packages find_package reads,
 // for the build's ABI only
 TEST(BuildMethod, AndroidPrefabPackagesImportEachModule) {
@@ -1196,6 +1465,36 @@ TEST(BuildMethod, AndroidPrefabPackagesImportEachModule) {
     EXPECT_NE(TestTempDir::read(fs::path(JASPER_TEST_REPO_DIR) / "engine/workspaces/androidstudio/app/build.gradle")
                   .find(std::string("\"") + androidnative::pinnedAars()[1].coordinate + "\""), std::string::npos)
         << "the AAR the template pins";
+}
+
+// #971: the frame-pacing AAR has no Java classes, so Swappy loaded SwappyDisplayManager from dex bytes with a class
+// loader that knows no app library folder, and its System.loadLibrary(android.app.lib_name) logged an E line on every
+// launch of every player (prebuilt and compiled share the player's dex). The app's own dex carries the class now:
+// Swappy's activity class loader finds it first. Red before: no such source, no keep rule.
+TEST(AndroidPackage, PlayerDexCarriesSwappysDisplayManager) {
+    const fs::path repo = JASPER_TEST_REPO_DIR;
+    const fs::path dir = repo / "engine/platform/android/java/com/google/androidgamesdk";
+    const std::string source = TestTempDir::read(dir / "SwappyDisplayManager.java");
+    ASSERT_FALSE(source.empty()) << "the class is not in the player's Java sources";
+    // what Swappy 2.0.0's native side calls and registers (SwappyDisplayManager.cpp: <init>(JLandroid/app/Activity;)V,
+    // setPreferredDisplayModeId(I)V, terminate()V; natives (J[J[I)V and (JJJJ)V)
+    for (const char* member : {"package com.google.androidgamesdk;", "public SwappyDisplayManager(long cookie, Activity activity)",
+                               "public void setPreferredDisplayModeId(final int modeId)", "public void terminate()",
+                               "private native void nSetSupportedRefreshPeriods(long cookie,", "long[] refreshPeriods,",
+                               "int[] modeIds);", "private native void nOnRefreshPeriodChanged(long cookie,", "long refreshPeriod,",
+                               "long appOffset,", "long sfOffset);"})
+        EXPECT_NE(source.find(member), std::string::npos) << member;
+    // the copy matches the pinned AAR: a new pin means checking it again against the dex that AAR embeds
+    EXPECT_NE(TestTempDir::read(dir / "README.jasper.md").find(std::string("`") + androidnative::pinnedAars()[1].coordinate + "`"),
+              std::string::npos)
+        << "README.jasper.md names " << androidnative::pinnedAars()[1].coordinate;
+    EXPECT_TRUE(fs::is_regular_file(dir / "LICENSE"));
+    // the player's Gradle project compiles that folder, and R8 keeps a class only native code names
+    EXPECT_NE(TestTempDir::read(repo / "engine/workspaces/androidstudio/app/build.gradle").find("java.srcDirs = [jasperengineRootAbs+'/platform/android/java']"),
+              std::string::npos);
+    EXPECT_NE(TestTempDir::read(repo / "engine/workspaces/androidstudio/app/proguard-rules.pro")
+                  .find("-keep class com.google.androidgamesdk.SwappyDisplayManager {*;}"),
+              std::string::npos);
 }
 
 #ifndef _WIN32

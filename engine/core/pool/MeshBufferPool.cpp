@@ -86,7 +86,7 @@ namespace{
             entry->owner = owner;
             entry->context = context;
             const bool made = entry->buffer.createBuffer((unsigned int)key.size, const_cast<void*>(data), key.type, BufferUsage::IMMUTABLE);
-            if (entry->buffer.get().id != SG_INVALID_ID)
+            if (entry->buffer.hasId())
                 aliveBuffers++; // (released counts it down, also when it failed)
             if (!made || (!Engine::isAsyncThread() && !entry->buffer.isCreated()))
                 return false;
@@ -106,7 +106,7 @@ SharedGpuBuffer::~SharedGpuBuffer(){
 
 void MeshBufferPool::released(const SharedGpuBuffer* buffer){
     std::lock_guard<std::recursive_mutex> lock(getMutex());
-    if (buffer->buffer.get().id == SG_INVALID_ID)
+    if (!buffer->buffer.hasId())
         return; // never made
     aliveBuffers--;
     shared_buffers_t& map = getMap();
@@ -171,7 +171,8 @@ bool MeshBufferPool::createRender(Buffer& buffer){
 }
 
 bool MeshBufferPool::holdsSource(const BufferRender& render, const Buffer& buffer){
-    if (!render.shared || !isShareable(buffer))
+    // (one of a lost render context holds nothing: its handle may name another buffer now)
+    if (!render.shared || render.shared->context != SystemRender::getContextId() || !isShareable(buffer))
         return false;
     const GpuBufferShareKey& key = render.shared->key;
     if (!buffer.hasShareSource()){

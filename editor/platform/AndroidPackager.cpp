@@ -12,14 +12,17 @@
 #include "io/AtomicFile.h"
 #include "platform/AndroidTools.h"
 #include "util/FileUtils.h"
+#include "util/Sha256.h"
 #include "util/ZipArchive.h"
 
 #include "json.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <utility>
 
@@ -175,6 +178,70 @@ namespace {
 
 }
 
+bool androidSigningCertificate(const AndroidPackage& input, CommandRunner& runner, std::vector<BuildWarning>& warnings,
+                               std::array<uint8_t, 32>& digest, bool& bound, std::string& error) {
+    bound = false;
+    if (input.keystore.empty()) return true;
+    const AndroidToolchain tools = AndroidTools::discover(input.settings.targetSdk);
+    if (tools.keytool.path.empty()) {
+        error = "keytool is needed to read the keystore's certificate (Protect Content binds the build to it): install a JDK";
+        return false;
+    }
+    // This runs before the export has a target directory. keytool resolves its files
+    // from its working directory, and simultaneous builds must never share them.
+    std::error_code ec;
+    AndroidPackage package = input;
+    package.keystore = fs::absolute(input.keystore, ec);
+    if (ec) {
+        error = "cannot resolve the Android keystore: " + ec.message();
+        return false;
+    }
+    fs::path temp = fs::temp_directory_path(ec);
+    if (!ec) temp = fs::absolute(temp, ec);
+    if (ec) {
+        error = "cannot locate the temporary directory for Android signing: " + ec.message();
+        return false;
+    }
+    package.workDir = io::makeTemporarySiblingPath(temp / "jasper-android-signing");
+    if (!fs::create_directory(package.workDir, ec)) {
+        error = "cannot create a temporary directory for Android signing";
+        return false;
+    }
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove(dir, ignored);
+        }
+    } cleanup{package.workDir};
+    fs::permissions(package.workDir, fs::perms::owner_all, fs::perm_options::replace, ec);
+    if (ec) {
+        error = "cannot make the temporary Android signing directory private: " + ec.message();
+        return false;
+    }
+    SigningKey key;
+    if (!prepareSigningKey(package, tools, runner, warnings, key, error)) return false;
+    const fs::path certificate = package.workDir / ".signing-certificate.der";
+    std::string output;
+    int code = -1;
+    runner.runArgs({tools.keytool.path.string(), "-J-Duser.language=en", "-exportcert", "-keystore", key.keystore.string(), "-alias", key.alias,
+                    "-storepass:file", key.storeSecret.path.string(), "-file", certificate.string()},
+                   package.workDir, [&output](const std::string& line) { output += line + "\n"; }, &code);
+    std::ifstream in(certificate, std::ios::binary);
+    const std::string der = in ? std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()) : std::string();
+    in.close();
+    fs::remove(certificate, ec);
+    if (code != 0 || der.empty()) {
+        error = "keytool cannot export the certificate of key " + key.alias + " in " + key.keystore.string() + " (exit " + std::to_string(code) + "):\n" + output;
+        return false;
+    }
+    Sha256 hash;
+    hash.update(der.data(), der.size());
+    digest = hash.finish();
+    bound = true;
+    return true;
+}
+
 const char* const kAndroidIgnoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~";
 const char* const kAndroidContentPack = "game_content";
 
@@ -216,6 +283,16 @@ std::string describeKeystoreFailure(const std::string& output, const fs::path& k
     return "";
 }
 
+std::string androidBackupRulesAttributes(bool allowBackup, unsigned int targetSdk) {
+    if (!allowBackup) return "";
+    std::string attributes;
+    if (targetSdk >= 23) attributes += "\n        android:fullBackupContent=\"@xml/jasperengine_backup_rules\"";
+    if (targetSdk >= 31) attributes += "\n        android:dataExtractionRules=\"@xml/jasperengine_data_extraction_rules\"";
+    return attributes;
+}
+
+const char* const kAndroidNetworkSecurityConfig = "game_network_security_config";
+
 bool writeAndroidManifest(const AndroidPackage& package, const std::string& templateText, std::string& manifest, std::string& error) {
     manifest = templateText;
     for (const char* marker : {"{{VERSION_CODE}}", "{{VERSION_NAME}}", "{{MIN_SDK}}", "{{TARGET_SDK}}", "{{LABEL}}", "{{PERMISSIONS}}",
@@ -227,14 +304,14 @@ bool writeAndroidManifest(const AndroidPackage& package, const std::string& temp
         }
     }
     std::string permissions;
-    for (const std::string& permission : package.settings.permissions) {
-        const char* name = Exporter::androidPermissionName(permission);
-        if (name) permissions += std::string("    <uses-permission android:name=\"android.permission.") + name + "\" />\n";
-    }
-    // Project Settings > Native Plugins > Android: the permissions by full name, and the raw XML
-    // (code-free: a fragment with tools: merge rules makes the build compile, Exporter NativeNeeds)
-    for (const std::string& permission : package.settings.extraPermissions) {
-        if (permission.find_first_not_of(" \t") == std::string::npos) continue;
+    std::set<std::string> declared;
+    // Project Settings > Native Plugins > Android: the permissions by full name after the package's,
+    // each once, and the raw XML (code-free: a fragment with tools: merge rules makes the build
+    // compile, Exporter NativeNeeds)
+    std::vector<std::string> names = package.permissions;
+    names.insert(names.end(), package.settings.extraPermissions.begin(), package.settings.extraPermissions.end());
+    for (const std::string& permission : names) {
+        if (permission.find_first_not_of(" \t") == std::string::npos || !declared.insert(permission).second) continue;
         permissions += "    <uses-permission android:name=\"" + Exporter::escapeXml(permission) + "\" />\n";
     }
     const std::pair<const char*, const std::string*> fragments[] = {{"android.manifest_xml", &package.settings.manifestXml},
@@ -278,6 +355,8 @@ bool writeAndroidManifest(const AndroidPackage& package, const std::string& temp
     replaceAll(manifest, "{{LABEL}}", Exporter::escapeXml(package.label));
     replaceAll(manifest, "{{PERMISSIONS}}", permissions);
     replaceAll(manifest, "{{ALLOW_BACKUP}}", package.settings.allowBackup ? "true" : "false");
+    // (a runtime of an older editor has no marker, and no rule files)
+    replaceAll(manifest, "{{BACKUP_RULES}}", androidBackupRulesAttributes(package.settings.allowBackup, package.settings.targetSdk));
     // the game's icons (writeAndroidLauncherIcons ic_launcher_game), the round one an attribute of
     // its own after the marker's (a runtime's template has no marker for it)
     replaceAll(manifest, "{{ICON}}", hasIcon ? "@mipmap/ic_launcher_game\"\n        android:roundIcon=\"@mipmap/ic_launcher_game_round" : "@mipmap/ic_launcher");
@@ -285,6 +364,8 @@ bool writeAndroidManifest(const AndroidPackage& package, const std::string& temp
     replaceAll(manifest, "{{ORIENTATION}}", orientation.empty() ? "" : "\n            android:screenOrientation=\"" + orientation + "\"");
     replaceAll(manifest, "{{FULLSCREEN}}", package.settings.fullscreen ? "true" : "false");
     replaceAll(manifest, "{{KEEP_SCREEN_ON}}", package.presentation.keepScreenOn ? "true" : "false");
+    // (a runtime of an older editor has no marker: MainActivity's default, on)
+    replaceAll(manifest, "{{END_PROCESS_ON_QUIT}}", package.settings.endProcessOnQuit ? "true" : "false");
     replaceAll(manifest, "{{TEXTURE_SUPPORT}}", package.astc ? "    <supports-gl-texture android:name=\"GL_KHR_texture_compression_astc_ldr\" />\n" : "");
     replaceAll(manifest, "{{NATIVE_MANIFEST_XML}}", fragment(package.settings.manifestXml, "    "));
     replaceAll(manifest, "{{NATIVE_APPLICATION_XML}}", fragment(package.settings.manifestApplicationXml, "        "));
@@ -300,6 +381,12 @@ bool writeAndroidManifest(const AndroidPackage& package, const std::string& temp
     const size_t application = manifest.find("<application");
     if (application != std::string::npos && manifest.find("android:appCategory") == std::string::npos)
         manifest.insert(application + std::string("<application").size(), "\n        android:appCategory=\"game\"");
+    // plain http:// as the Gradle project declares it (localhost always): without a config a target
+    // API 28+ app may send none, localhost included. Written here, not in the template, so a runtime
+    // of an older editor gets it too
+    if (application != std::string::npos && manifest.find("android:networkSecurityConfig") == std::string::npos)
+        manifest.insert(application + std::string("<application").size(),
+                        std::string("\n        android:networkSecurityConfig=\"@xml/") + kAndroidNetworkSecurityConfig + "\"");
     return true;
 }
 
@@ -335,6 +422,39 @@ std::vector<BuildWarning> googlePlayWarnings(const AndroidProjectSettings& setti
     if (settings.abiArmeabiV7a && !settings.abiArm64V8a) {
         warnings.push_back({"W-ANDROID-64-BIT", "armeabi-v7a without arm64-v8a: Google Play refuses a 32-bit ABI without its 64-bit one; "
                                                 "select arm64-v8a in Project Settings > Android > Architectures"});
+    }
+    return warnings;
+}
+
+std::vector<BuildWarning> bundleSymbolsSizeWarnings(uint64_t compressed, uint64_t uncompressed) {
+    if (compressed <= kPlaySymbolsLimitCompressed && uncompressed <= kPlaySymbolsLimitUncompressed) return {};
+    const auto mb = [](uint64_t bytes) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "%.1f MB (%llu bytes)", static_cast<double>(bytes) / 1e6, static_cast<unsigned long long>(bytes));
+        return std::string(text);
+    };
+    return {{"W-ANDROID-SYMBOLS-SIZE",
+             "the App Bundle's native debug symbols are " + mb(compressed) + " compressed in the bundle and " + mb(uncompressed) +
+                 " uncompressed. The documented limits for a native debug symbols file are 800 MB (Play Console Help, "
+                 "support.google.com/googleplay/android-developer/answer/9848633) and 1.6 GB (developer.android.com/build/include-native-symbols); "
+                 "neither says whether compressed or uncompressed. To upload less, set Project Settings > Player > Android > Debug Symbols "
+                 "to Public (function names only); the build keeps the full symbols in .jasperengine/symbols either way"}};
+}
+
+std::vector<BuildWarning> bundleSymbolsSizeWarnings(const std::vector<fs::path>& packages) {
+    std::vector<BuildWarning> warnings;
+    for (const fs::path& package : packages) {
+        if (package.extension() != ".aab") continue;
+        ZipReader zip;
+        std::string error;
+        if (!zip.open(package, error)) continue;
+        uint64_t compressed = 0, uncompressed = 0;
+        for (const ZipEntryInfo& entry : zip.entries()) {
+            if (entry.directory || entry.name.rfind("BUNDLE-METADATA/com.android.tools.build.debugsymbols/", 0) != 0) continue;
+            compressed += entry.compressedSize;
+            uncompressed += entry.size;
+        }
+        for (BuildWarning& warning : bundleSymbolsSizeWarnings(compressed, uncompressed)) warnings.push_back(std::move(warning));
     }
     return warnings;
 }
@@ -410,19 +530,24 @@ bool buildAndroidPackage(const AndroidPackage& package, CommandRunner& runner, c
         return false;
     }
 
-    // 2. the icons: every density, round and adaptive, compiled into flat files of their own
+    // 2. the icons (every density, round and adaptive) and the network security config the manifest
+    // names, compiled into flat files of their own
     const AndroidProjectSettings& settings = package.settings;
     std::vector<std::string> flats;
     {
         AndroidIcons icons;
         if (!writeAndroidLauncherIcons(settings, package.projectPath, package.workDir / "res", "ic_launcher_game", icons, error)) return false;
-        if (!icons.files.empty()) {
-            const fs::path flatZip = package.workDir / "icons-flat.zip";
-            if (!run(runner, {tools.aapt2.path.string(), "compile", "--dir", (package.workDir / "res").string(), "-o", flatZip.string()},
-                     package.workDir, error))
-                return false;
-            flats.push_back(flatZip.string());
+        const fs::path securityConfig = package.workDir / "res" / "xml" / (std::string(kAndroidNetworkSecurityConfig) + ".xml");
+        fs::create_directories(securityConfig.parent_path(), ec);
+        if (!io::writeFileAtomic(securityConfig, Exporter::androidNetworkSecurityConfig(package.allowInsecureHttp)).ok()) {
+            error = "cannot write " + securityConfig.string();
+            return false;
         }
+        const fs::path flatZip = package.workDir / "res-flat-game.zip";
+        if (!run(runner, {tools.aapt2.path.string(), "compile", "--dir", (package.workDir / "res").string(), "-o", flatZip.string()},
+                 package.workDir, error))
+            return false;
+        flats.push_back(flatZip.string());
     }
     if (cancelled()) {
         error = "Build cancelled";

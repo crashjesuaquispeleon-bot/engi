@@ -8,10 +8,12 @@
 #include "EditorHost.h"
 #include "Engine.h"
 #include "HostServices.h"
+#include "Input.h"
 #include "mcp/McpServer.h"
 #include "util/PlatformRules.h"
 #include "window/DeviceProfiles.h"
 #include "imgui.h"
+#include "project/ProjectSettings.h"
 
 #include <cmath>
 #include <cstdarg>
@@ -125,7 +127,7 @@ sg_swapchain editor::Platform::getSokolSwapchain(){
 }
 
 bool editor::Platform::isTouchDevice(){
-    return project->isSimulateTouch();
+    return project->settings().isSimulateTouch();
 }
 
 void editor::Platform::setClipboardText(const std::string& utf8){
@@ -183,6 +185,13 @@ void editor::Platform::setSimulatedLanguage(const std::string& language){
 
 void editor::Platform::setSimulatedDpi(float dpi){
     simulation.dpi = (std::isfinite(dpi) && dpi > 0.0f) ? dpi : 0.0f;
+}
+
+void editor::Platform::setSimulatedAcceleration(const Vector3& acceleration){
+    if (!std::isfinite(acceleration.x) || !std::isfinite(acceleration.y) || !std::isfinite(acceleration.z)) return;
+    simulation.acceleration = acceleration;
+    if (Input::isAccelerometerActive())
+        Engine::systemAcceleration(acceleration.x, acceleration.y, acceleration.z);
 }
 
 const editor::PlatformSimulation& editor::Platform::getSimulation(){
@@ -348,19 +357,19 @@ bool editor::Platform::playsBuildProfile() const{
 }
 
 std::string editor::Platform::getAppVersion(){
-    return playsBuildProfile() ? System::getApplicationInfo().version : project->getApplicationVersion();
+    return playsBuildProfile() ? System::getApplicationInfo().version : project->settings().getApplicationVersion();
 }
 
 int64_t editor::Platform::getAppBuild(){
-    return (int64_t)project->getApplicationVersionCode();
+    return (int64_t)project->settings().getApplicationVersionCode();
 }
 
 std::string editor::Platform::getAppIdentifier(){
-    return playsBuildProfile() ? System::getApplicationInfo().identifier : project->getApplicationIdentifier();
+    return playsBuildProfile() ? System::getApplicationInfo().identifier : project->settings().getApplicationIdentifier();
 }
 
 std::string editor::Platform::getAppName(){
-    return playsBuildProfile() ? System::getApplicationInfo().name : project->getApplicationName();
+    return playsBuildProfile() ? System::getApplicationInfo().name : project->settings().getApplicationName();
 }
 
 std::string editor::Platform::getOperatingSystem(){
@@ -412,6 +421,10 @@ float editor::Platform::getScreenDpi(){
     return HostServices::screenDpi();
 }
 
+std::string editor::Platform::getKeyLabel(int key){
+    return Backend::keyLabel(key);
+}
+
 float editor::Platform::getRefreshRate(){
     return HostServices::refreshRate();
 }
@@ -442,6 +455,22 @@ void editor::Platform::applyOrientationPolicy(ScreenOrientation requested, uint8
 ScreenOrientation editor::Platform::getScreenOrientation(){
     if (simulation.device) return shownOrientation;
     return System::getScreenOrientation();
+}
+
+bool editor::Platform::hasAccelerometer(){
+    return simulation.device != nullptr;
+}
+
+void editor::Platform::setAccelerometerActive(bool active){
+    // the sensor's first sample: the Tilt's value, unless the Play has one already (send_input's,
+    // kept when the game reads again after a pause in its reads)
+    if (active && simulation.device && !Input::hasAccelerationSample())
+        Engine::systemAcceleration(simulation.acceleration.x, simulation.acceleration.y, simulation.acceleration.z);
+}
+
+int editor::Platform::getDisplayRotation(){
+    // simulated devices are natural-portrait phones and tablets
+    return simulation.device ? PlatformRules::rotationOf(getScreenOrientation()) : 0;
 }
 
 DeviceOrientation editor::Platform::getDeviceOrientation(){

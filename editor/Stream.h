@@ -29,21 +29,19 @@
 #include "render/LineRibbonBuilder.h"
 #include "util/SpriteFrameData.h"
 #include "util/TextEffects.h"
+#include "script/ScriptProperty.h"
+#include "project/ProjectSettingsTypes.h"
+#include "texture/Material.h"
 
 namespace jasperengine{
-    enum class ActionState;
     enum class Collider2DType;
     enum class Collider3DType;
     enum class PivotPreset;
     enum class RigidbodyMotionQuality;
     enum class ScriptType;
     enum class AlphaTweenTarget;
-    enum class AnchorPreset;
-    enum class AudioSourceAttenuation;
-    enum class AudioSourceState;
     enum class CanvasGroupRenderMode;
     enum class FluidOutput;
-    enum class FogType;
     enum class Joint2DType;
     enum class Joint3DType;
     enum class JointAnchorSpace;
@@ -54,14 +52,8 @@ namespace jasperengine{
     enum class LatticeMaskChannel;
     enum class LatticeOutside;
     enum class LatticeStage;
-    enum class LayoutGroupType;
-    enum class LightShading;
-    enum class LightType;
     enum class LineRendererMode : int;
-    enum class ProgressbarType;
     enum class RigidbodyInterpolation;
-    enum class ScrollbarType;
-    enum class UIDocumentRenderMode;
     struct Submesh;
     struct TerrainFoliageLayer;
     struct TerrainSurfaceLayer;
@@ -70,8 +62,16 @@ namespace jasperengine{
     struct TileRectData;
 }
 
+namespace jasperengine::editor::reflect {
+    class Value;
+    struct ComponentDesc;
+}
+
 namespace jasperengine::editor {
+    class Prefab;
     class Workspace;
+    struct PhysicsPlacementSettings;
+    struct SpriteNormalsWindowSettings;
     class StreamTestAccess;
 
     class Stream {
@@ -104,20 +104,8 @@ namespace jasperengine::editor {
         static std::string windingOrderToString(WindingOrder order);
         static WindingOrder stringToWindingOrder(const std::string& str);
 
-        static std::string lightTypeToString(LightType type);
-        static LightType stringToLightType(const std::string& str);
-
-        static std::string fogTypeToString(FogType type);
-        static FogType stringToFogType(const std::string& str);
-
         static std::string lightStateToString(LightState state);
         static LightState stringToLightState(const std::string& str);
-
-        static std::string audioSourceStateToString(AudioSourceState state);
-        static AudioSourceState stringToAudioSourceState(const std::string& str);
-
-        static std::string uiDocumentRenderModeToString(UIDocumentRenderMode mode);
-        static UIDocumentRenderMode stringToUIDocumentRenderMode(const std::string& str);
 
         static FluidOutput stringToFluidOutput(const std::string& str);
         // lattice enums: the lowercase enumerator names (spec §2.0)
@@ -137,9 +125,6 @@ namespace jasperengine::editor {
         static YAML::Node encodeLatticeTrackKeys(const std::vector<std::vector<Vector3>>& keys);
         static std::vector<std::vector<Vector3>> decodeLatticeTrackKeys(const YAML::Node& node);
 
-        static std::string audioSourceAttenuationToString(AudioSourceAttenuation attenuation);
-        static AudioSourceAttenuation stringToAudioSourceAttenuation(const std::string& str);
-
         static std::string uiEventStateToString(UIEventState state);
         static UIEventState stringToUIEventState(const std::string& str);
 
@@ -148,9 +133,6 @@ namespace jasperengine::editor {
 
         static std::string pivotPresetToString(PivotPreset preset);
         static PivotPreset stringToPivotPreset(const std::string& str);
-
-        static std::string anchorPresetToString(AnchorPreset preset);
-        static AnchorPreset stringToAnchorPreset(const std::string& str);
 
         static std::string materialAlphaModeToString(MaterialAlphaMode mode);
         static MaterialAlphaMode stringToMaterialAlphaMode(const std::string& str);
@@ -166,28 +148,14 @@ namespace jasperengine::editor {
         static MaterialDepthTest stringToMaterialDepthTest(const std::string& str);
         static std::string materialLightingToString(MaterialLighting mode);
         static MaterialLighting stringToMaterialLighting(const std::string& str);
-        static std::string lightShadingToString(LightShading shading);
-        static LightShading stringToLightShading(const std::string& str);
-
         static std::string scriptPropertyTypeToString(ScriptPropertyType type);
         static ScriptPropertyType stringToScriptPropertyType(const std::string& str);
-
-        static std::string particleEmitterShapeToString(ParticleEmitterShape shape);
-        static ParticleEmitterShape stringToParticleEmitterShape(const std::string& str);
 
         static std::string scriptTypeToString(ScriptType type);
         static ScriptType stringToScriptType(const std::string& str);
 
-        static std::string layoutGroupTypeToString(LayoutGroupType type);
-        static LayoutGroupType stringToLayoutGroupType(const std::string& str);
         static std::string canvasGroupRenderModeToString(CanvasGroupRenderMode mode);
         static CanvasGroupRenderMode stringToCanvasGroupRenderMode(const std::string& str);
-
-        static std::string scrollbarTypeToString(ScrollbarType type);
-        static ScrollbarType stringToScrollbarType(const std::string& str);
-
-        static std::string progressbarTypeToString(ProgressbarType type);
-        static ProgressbarType stringToProgressbarType(const std::string& str);
 
         static std::string scalingModeToString(Scaling mode);
         static Scaling stringToScalingMode(const std::string& str);
@@ -235,7 +203,7 @@ namespace jasperengine::editor {
             std::vector<Entity>* entities, Project* project, SceneProject* sceneProject,
             std::unordered_map<Entity, Entity>* entityRemap, std::vector<Entity>& allEntities);
         // A Missing Prefab root encoded as a plain GameObject gets back the instance keys it
-        // was loaded with (Project::getMissingPrefab), nothing otherwise
+        // was loaded with (ProjectPrefabs::getMissingPrefab), nothing otherwise
         static void encodeMissingPrefab(YAML::Node& entityNode, Entity entity, const Project* project, const SceneProject* sceneProject);
 
         static YAML::Node encodeScriptProperty(const ScriptProperty& prop);
@@ -279,8 +247,15 @@ namespace jasperengine::editor {
         static YAML::Node encodeVector4(const Vector4& vec);
         static Vector4 decodeVector4(const YAML::Node& node);
 
+        // {x, y, z, w} by name, as Unity writes them: four numbers alone cannot say their order
         static YAML::Node encodeQuaternion(const Quaternion& quat);
-        static Quaternion decodeQuaternion(const YAML::Node& node);
+        // The named form; anything else (four numbers included) is an invalid value: the fallback
+        static Quaternion decodeQuaternion(const YAML::Node& node, const Quaternion& fallback = Quaternion::IDENTITY);
+        // The four numbers [w, x, y, z] of a scene before format 13 or a prefab before version 12:
+        // only their migrations read it
+        static bool decodeQuaternionWXYZ(const YAML::Node& node, Quaternion& out);
+        // What an invalid rotation's issue says it expected (MCP tells its own refusals by it)
+        static const char* const QUATERNION_EXPECTED;
 
         static YAML::Node encodeShaderUniforms(const ShaderUniformValues& uniforms);
         static ShaderUniformValues decodeShaderUniforms(const YAML::Node& node);
@@ -413,6 +388,7 @@ namespace jasperengine::editor {
 
         // GameObject state next to the name: active, tag and layer
         static void encodeEntityState(YAML::Node& entityNode, const Entity entity, const EntityRegistry* registry);
+        static void encodeEntityState(YAML::Node& entityNode, bool active, const std::string& tag, int layer);
         static void decodeEntityState(Entity entity, EntityRegistry* registry, const YAML::Node& entityNode);
 
         // An instance's data relative to its prefab from a node holding it: an instance root
@@ -444,6 +420,10 @@ namespace jasperengine::editor {
         // True when a mesh's geometry is rebuilt on load from its sprite, tilemap, mesh
         // polygon or terrain component, so its buffers and bones must not be serialized.
         static bool isGeneratedMesh(const EntityRegistry* registry, Signature signature);
+        // a generated mesh whose generator also sets its submesh count at every build (a Sprite, a
+        // Mesh Polygon, a Decal Projector, a Terrain): a count set by hand is dropped then. A free
+        // Tilemap's tileset rects and a Spline Extrude's material slots use the count they are given
+        static bool generatorSetsSubmeshes(const EntityRegistry* registry, Signature signature);
         // the submeshes a save writes and the code generates: what the mesh's generator leaves
         // it with, whether or not it ran yet
         static unsigned int savedSubmeshCount(const MeshComponent& mesh, const EntityRegistry* registry, Signature signature);
@@ -505,7 +485,9 @@ namespace jasperengine::editor {
         // Throws std::runtime_error, and writes nothing, when the encode would leave out a GameObject
         // of the scene (SavedEntitiesCheck): a save, an autosave, a Play snapshot never lose one in
         // silence (docs/data-safety.md)
-        static YAML::Node encodeSceneProject(const Project* project, const SceneProject* sceneProject);
+        // With `later`, the GameObjects it takes are empty nodes until its encode()
+        class PlainObjects;
+        static YAML::Node encodeSceneProject(const Project* project, const SceneProject* sceneProject, PlainObjects* later = nullptr);
         // The document Stop restores: with what a frame computes that a file leaves out (the world
         // bounds Stop puts back on the Meshes it keeps instead of decoding them, keepSameMeshes)
         static YAML::Node encodePlaySnapshot(const Project* project, const SceneProject* sceneProject);
@@ -515,6 +497,38 @@ namespace jasperengine::editor {
         class IncompleteSave : public std::runtime_error {
         public:
             using std::runtime_error::runtime_error;
+        };
+
+        // A scene's GameObjects that are plain values, copied as the scene is encoded for the save's
+        // worker to make their nodes (#1456). The copies are all it reads: never the scene, its registry
+        // or the project, which the main thread goes on editing. Plain is a Transform, with a Mesh, a
+        // Model or both or neither, no prefab's member, with nothing kept that this editor could not read:
+        // any other component stays with the main thread until its encode is known to read its own values
+        // alone (a Script's paths, a Text's UI and a joint's bodies read more). A Prefab's never joins: a
+        // Missing Prefab's node is not one encode() may add keys to (encodeMissingPrefab).
+        // What a Mesh's encode asks the scene (is it a model's?) is answered as it is taken, and one that
+        // writes bytes it only points at (an embedded texture's pixels, a model file's) is not taken.
+        // The scene's node is whole only after encode()
+        class PlainObjects {
+        public:
+            PlainObjects();
+            ~PlainObjects();
+            PlainObjects(const PlainObjects&) = delete;
+            PlainObjects& operator=(const PlainObjects&) = delete;
+
+            size_t size() const;
+            // makes the nodes, on any thread, once
+            void encode();
+            // lets the copies go, on the main thread: a Mesh's hold textures and shaders of the GPU
+            void clear();
+
+        private:
+            friend class Stream;
+            struct Object;
+            std::vector<Object> objects;
+
+            // takes a plain GameObject: its node, empty until encode()
+            bool take(Entity entity, const EntityRegistry* registry, YAML::Node& node);
         };
 
         // Is a scene's (or prefab stage's) encode complete? While one lives, the encodes made on its
@@ -546,6 +560,13 @@ namespace jasperengine::editor {
         // prefab stage: ids its prefab handed out once, its nextEntity, are never given to
         // the members of the instances nested in it)
         static void decodeSceneProjectEntities(Project* project, SceneProject* sceneProject, const YAML::Node& node, Entity reservedBelow = NULL_ENTITY);
+        // decodeSceneProjectEntities in steps, a few top-level GameObjects a frame (the cook pass,
+        // #1397): begin, each node of node["entities"] in order, end. The caller holds a
+        // WorldTransformScope on the scene around each call (none open between frames), and clears
+        // reservedEntityIds when a node throws
+        static void beginSceneProjectEntities(SceneProject* sceneProject, const YAML::Node& node, Entity reservedBelow = NULL_ENTITY);
+        static void decodeSceneProjectEntity(Project* project, SceneProject* sceneProject, const YAML::Node& entityNode);
+        static void endSceneProjectEntities(SceneProject* sceneProject);
 
         static YAML::Node encodeEditorCamera(Camera* camera, float zoom = 0.0f, float walkSpeedOffset = 0.0f);
         static void decodeEditorCamera(Camera* camera, const YAML::Node& node, float& zoom, float& walkSpeedOffset);
@@ -583,6 +604,11 @@ namespace jasperengine::editor {
         // RenderSystem derives from the Transform, is not decoded: it gets the node's worldAABB,
         // all the decode would change in it, without the update flags that reload it
         static void decodeComponents(Entity entity, Entity parent, EntityRegistry* registry, const YAML::Node& compNode, bool keepSameMeshes = false);
+        // decodeComponents of one component its GameObject does not have, in its two halves: the
+        // decoded value, and the value (taken) stored with its update flags. A prefab import does
+        // the first once for all the instances of a GameObject (project/PrefabImportTemplates.h)
+        static reflect::Value decodeNewComponent(const reflect::ComponentDesc& desc, Entity entity, EntityRegistry* registry, const YAML::Node& node);
+        static void addDecodedComponent(const reflect::ComponentDesc& desc, Entity entity, Entity parent, EntityRegistry* registry, void* value);
 
         // a Transform by its reflection table (editor/reflect): the components' codecs are their
         // tables (reflect::encode / reflect::decode), these keep the Transform's short form
@@ -597,7 +623,8 @@ namespace jasperengine::editor {
 
         // textureIsAtlas: a Text's UI, whose texture is the font atlas the UISystem publishes once the
         // glyphs are built (a new id at each atlas change): only its sampler settings are written,
-        // and the decode keeps the atlas the live component shows
+        // and the decode keeps the atlas the live component shows; its aabb (the glyphs' box at the
+        // view's raster scale) is not written
         static YAML::Node encodeUIComponent(const UIComponent& ui, bool encodeBuffers = true, bool embedTextureData = true, bool textureIsAtlas = false);
         static UIComponent decodeUIComponent(const YAML::Node& node, const UIComponent* oldUI = nullptr, bool textureIsAtlas = false);
         // A Text's font atlas: only its sampler settings (authored, they outlive each atlas the
@@ -714,9 +741,6 @@ namespace jasperengine::editor {
 
         static YAML::Node encodeRagdollComponent(const RagdollComponent& ragdoll);
         static RagdollComponent decodeRagdollComponent(const YAML::Node& node, const RagdollComponent* oldRagdoll = nullptr);
-
-        static std::string actionStateToString(ActionState state);
-        static ActionState stringToActionState(const std::string& str);
 
         static YAML::Node encodeSpriteAnimationComponent(const SpriteAnimationComponent& spriteanim);
         static SpriteAnimationComponent decodeSpriteAnimationComponent(const YAML::Node& node, const SpriteAnimationComponent* oldSpriteanim = nullptr);

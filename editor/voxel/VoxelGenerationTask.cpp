@@ -38,6 +38,8 @@ namespace {
         const char* typeName() const override { return "VoxelGenerateCmd"; }
         size_t memoryBytes() const override { return sizeof(*this) + state.slots.size() * sizeof(voxel::SlotChange); }
 
+        const std::shared_ptr<VoxelAsset>& asset() const { return state.asset; }
+
     private:
         Scene* sceneOf() const {
             SceneProject* sceneProject = project->getScene(sceneId);
@@ -51,6 +53,11 @@ namespace {
         bool first = true;
     };
 
+}
+
+bool editor::isVoxelGenerateStepOf(const Command& command, const std::string& assetPath) {
+    const VoxelGenerateCmd* step = dynamic_cast<const VoxelGenerateCmd*>(&command);
+    return step && step->asset() && step->asset()->path == assetPath;
 }
 
 VoxelGenerationTask::~VoxelGenerationTask() {
@@ -99,8 +106,10 @@ bool VoxelGenerationTask::poll(VoxelGenerateResult& result) {
     SceneProject* sceneProject = project->getScene(sceneId);
     VoxelGenerateUndo undo;
     if (sceneProject && sceneProject->scene) {
-        result = steps->finish(sceneProject->scene, record ? &undo : nullptr);
-        if (record && result.ok && !result.estimate && !cancelled.load()) {
+        // the stop is read once: a cancel after the worker ended but before this poll wins and applies
+        // nothing; one after it is too late, and what was applied keeps its undo step
+        result = steps->finish(sceneProject->scene, record ? &undo : nullptr, cancelled.load());
+        if (record && result.ok && !result.estimate) {
             CommandHandle::get(sceneId)->addCommandNoMerge(new VoxelGenerateCmd(project, sceneId, target, std::move(undo)));
         }
     } else {

@@ -28,12 +28,32 @@
 
 namespace jasperengine::editor {
 
+    // The roots that relative hints are resolved against, relative to the project ("" = root)
+    struct AssetRoots {
+        std::string assetsDir;
+        std::string luaDir;
+    };
+
     class AssetIndex {
     public:
-        // The roots that relative hints are resolved against, relative to the project ("" = root)
-        struct Roots {
-            std::string assetsDir;
-            std::string luaDir;
+        using Roots = AssetRoots;
+
+        // A path a script builds at runtime ("/ui/icons/" .. name .. ".png"): the textures it may
+        // name start with `prefix` and end with `suffix` (project-relative); never a reference
+        struct RuntimePath {
+            std::string prefix;
+            std::string suffix;
+            uint32_t line = 1;
+            // too short to tell which assets ("/ui/" .. x, an assets-relative name .. ".png"):
+            // find_references ignores it, a Referenced Only build keeps all it can name
+            bool broad = false;
+
+            bool matches(const std::string& projectRelative) const;
+        };
+        // A pattern of a script that matches a path
+        struct RuntimePathMatch {
+            std::string referrerPath;
+            RuntimePath pattern;
         };
 
         // In-memory edges by referrer, replacing the file's edges while it has unsaved edits
@@ -52,6 +72,21 @@ namespace jasperengine::editor {
         // Re-reads the referrers the changes touched (synchronously: one file is cheap)
         void update(const std::vector<AssetDatabase::Change>& changes);
         void updateReferrer(const std::string& projectRelativePath);
+        // A referrer's file read on any thread, then put in place on the main thread: a background
+        // save's worker reads the file it wrote, whose parse was most of the save's end for a large
+        // scene (#1431). The put reads the file again when it changed since, or is not that asset
+        struct ReadFile {
+            std::string path;
+            Guid guid;
+            AssetType type = AssetType::Unknown;
+            bool read = false;
+            uint64_t size = 0;
+            int64_t writeTime = 0;
+            std::vector<DepEdge> edges;
+            std::vector<RuntimePath> runtimePaths;
+        };
+        ReadFile readFile(const std::string& projectRelativePath, AssetType type, const Guid& guid) const;
+        void putReferrer(ReadFile&& file);
 
         // Edges into an asset (by GUID, its sub-assets included; or by path for path edges),
         // following referrers transitively when asked (who uses the material that uses this
@@ -61,9 +96,19 @@ namespace jasperengine::editor {
         std::vector<DepEdge> dependenciesOf(const Guid& referrer, int depth) const;
         // Every edge, the overlay applied (the Missing Assets tracker walks them)
         void forEachEdge(const std::function<void(const DepEdge&)>& visitor) const;
+        // Main thread. Take once for a walk over many referrers. Any entry, even an empty
+        // one, replaces fileEdgesOf for that document during the walk.
+        std::unordered_map<Guid, std::vector<DepEdge>> overlayEdges() const;
         // The edges a referrer's file holds, without the overlay (safe off the main thread:
         // the exporter checks the saved build)
         std::vector<DepEdge> fileEdgesOf(const Guid& referrer) const;
+
+        // A script's runtime-built paths, broad ones included
+        std::vector<RuntimePath> runtimePathsOf(const Guid& referrer) const;
+        // The scripts' runtime-built paths (not the broad ones) that may name `targetPath`, up to `limit`; `total` counts them all
+        std::vector<RuntimePathMatch> runtimePathsTo(const std::string& targetPath, size_t limit, size_t& total) const;
+        // Whether a script's runtime-built path, a broad one included, may name `targetPath`
+        bool anyRuntimePathTo(const std::string& targetPath) const;
 
         // The path of a referrer (project.yaml for projectReferrer())
         std::string referrerPath(const Guid& referrer) const;
@@ -75,7 +120,10 @@ namespace jasperengine::editor {
         // The edges of one file, as the index reads them (the CLI and tests use it too)
         static std::vector<DepEdge> extractFile(const AssetDatabase& database, const std::filesystem::path& projectPath,
                                                 const Roots& roots, const std::string& relativePath, AssetType type,
-                                                const Guid& referrer);
+                                                const Guid& referrer, std::vector<RuntimePath>* runtimePaths = nullptr);
+        // An assets-relative field given a project-relative path ("assets/x"), as a loaded scene takes
+        // it (#998): the edge gets the asset's GUID, or, for a file with none (a video), its path
+        static void followDoubledAssetsDir(const AssetDatabase& database, DepEdge& edge);
         // A hint relative to a base root -> project-relative (and back)
         static std::string toProjectRelative(const Roots& roots, AssetPathBase base, const std::string& hint);
         static std::string fromProjectRelative(const Roots& roots, AssetPathBase base, const std::string& projectRelative);
@@ -88,6 +136,7 @@ namespace jasperengine::editor {
             uint64_t size = 0;
             int64_t writeTime = 0;
             std::vector<DepEdge> edges;
+            std::vector<RuntimePath> runtimePaths;
         };
 
         mutable std::mutex mutex;
@@ -118,7 +167,6 @@ namespace jasperengine::editor {
         void unlinkReverse(const Guid& guid, const Referrer& referrer);
         void replaceReferrer(const Guid& guid, Referrer&& referrer);
         bool readReferrer(const AssetDatabase::AssetInfo& info, Referrer& referrer) const;
-        std::unordered_map<Guid, std::vector<DepEdge>> overlayEdges() const;
         void collectReferences(const Guid& target, const std::string& targetPath,
                                const std::unordered_map<Guid, std::vector<DepEdge>>& memory,
                                std::vector<DepEdge>& out, size_t limit) const;

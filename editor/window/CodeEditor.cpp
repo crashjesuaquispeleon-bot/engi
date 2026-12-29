@@ -5,6 +5,7 @@
 #include "Theme.h"
 #include "component/ScriptComponent.h"
 #include "io/watch/LinkedFolders.h"
+#include "io/watch/FileWatcher.h"
 #include "EditorModal.h"
 
 #include "reload/HotReloadService.h"
@@ -12,24 +13,33 @@
 
 #include "Backend.h"
 #include "AppSettings.h"
+#include "util/ContentHash.h"
 #include "util/FileUtils.h"
 #include "util/ProjectUtils.h"
 #include "Generator.h"
+#include "util/Responsive.h"
 #include "util/ScriptParser.h"
+#include "util/TextFit.h"
 #include "util/Util.h"
 #include "widget/SemanticSuggestions.h"
 #include "command/type/PropertyCmd.h"
 #include "Out.h"
+#include "util/ScriptBreakpoints.h"
+#include "script/LuaBreakpoints.h"
 #include "external/IconsFontAwesome6.h"
 #include "window/vcs/VcsOverlay.h"
 #include "window/vcs/VcsUi.h"
 #include "asset/ExcludedFolders.h"
+#include "project/ProjectScripts.h"
 #include <fstream>
 #include <sstream>
 #include <algorithm>
 #include <regex>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 
@@ -48,6 +58,16 @@ bool readFile(const fs::path& path, std::string& out) {
     out = buffer.str();
 
     return true;
+}
+
+// of the lines: other line endings are no other text, and a save keeps the file's
+uint64_t hashOfText(const std::string& text) {
+    std::string lines;
+    lines.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] != '\r' || i + 1 == text.size() || text[i + 1] != '\n') lines += text[i];
+    }
+    return hashContent64(lines.data(), lines.size());
 }
 
 size_t skipSpaces(const std::string& line, size_t pos) {
@@ -449,7 +469,7 @@ void collectProjectSources(const fs::path& projectPath, const std::unordered_set
 
         // '.jasperengine' holds the engine copy and the generated resources, 'build' the artifacts
         const std::string filename = entry.path().filename().string();
-        if (filename.rfind('.', 0) == 0 || filename == "build" || editor::ExcludedFolders::isExcluded(entry.path())) {
+        if (watch::isExcludedName(filename) || editor::ExcludedFolders::isExcluded(entry.path())) {
             if (entry.is_directory(ec)) it.disable_recursion_pending();
             continue;
         }
@@ -459,7 +479,7 @@ void collectProjectSources(const fs::path& projectPath, const std::unordered_set
 
         std::error_code relEc;
         fs::path relPath = fs::relative(entry.path(), projectPath, relEc);
-        if (relEc || relPath.empty() || openFiles.count(relPath.string())) continue;
+        if (relEc || relPath.empty() || openFiles.count(relPath.generic_string())) continue;
 
         std::string content;
         if (!readFile(entry.path(), content)) continue;
@@ -488,19 +508,20 @@ fs::path editor::CodeEditor::resolveFilepath(const fs::path& relPath) const {
 }
 
 std::string editor::CodeEditor::toRelativePath(const std::string& filepath) const {
+    // a buffer's key, its tab and its window's name: with '/' on every system, as scripts name their files
     fs::path inputPath(filepath);
-    if (inputPath.is_relative()) return filepath;
+    if (inputPath.is_relative()) return inputPath.generic_string();
 
     fs::path projectPath = project->getProjectPath();
     if (!projectPath.empty()) {
         std::error_code ec;
         fs::path relPath = fs::relative(inputPath, projectPath, ec);
         if (!ec && !relPath.empty()) {
-            return relPath.string();
+            return relPath.generic_string();
         }
     }
 
-    return filepath;
+    return inputPath.generic_string();
 }
 
 bool editor::CodeEditor::loadFileContent(EditorInstance& instance) {
@@ -511,8 +532,9 @@ bool editor::CodeEditor::loadFileContent(EditorInstance& instance) {
         if (!readFile(fullPath, content)) return false;
 
         instance.editor->SetText(content);
-        instance.savedUndoIndex = instance.editor->GetUndoIndex();
+        instance.savedTextVersion = instance.editor->GetTextVersion();
         instance.lastWriteTime = fs::last_write_time(fullPath);
+        instance.fileHash = hashOfText(content);
         instance.isModified = false;
 
         return true;
@@ -611,14 +633,43 @@ bool editor::CodeEditor::reloadIfChangedOnDisk(EditorInstance& instance) {
         return true;
     }
 
-    auto it = std::find_if(changedFilesQueue.begin(), changedFilesQueue.end(),
-        [&](const PendingFileChange& change) {
-            return change.filepath == instance.filepath;
-        });
-    if (it == changedFilesQueue.end()) {
-        changedFilesQueue.push_back({instance.filepath, currentWriteTime});
-    }
+    askIfChanged(instance);
     return false;
+}
+
+bool editor::CodeEditor::askIfChanged(EditorInstance& instance) {
+    const fs::path fullPath = resolveFilepath(instance.filepath);
+    std::error_code ec;
+    std::string onDisk;
+    const bool read = readFile(fullPath, onDisk);
+    // (a file that is gone is written again; one that cannot be read is never written over)
+    if (!read && !fs::exists(fullPath, ec)) return false;
+    const uint64_t hash = read ? hashOfText(onDisk) : 0;
+    auto it = std::find_if(changedFilesQueue.begin(), changedFilesQueue.end(),
+        [&](const PendingFileChange& change) { return change.filepath == instance.filepath; });
+    if (read && (hash == instance.fileHash || hash == hashOfText(instance.editor->GetText()))) {
+        if (it != changedFilesQueue.end()) changedFilesQueue.erase(it);
+        return false;
+    }
+    const PendingFileChange change{instance.filepath, fs::last_write_time(fullPath, ec), hash};
+    if (it == changedFilesQueue.end()) changedFilesQueue.push_back(change);
+    else if (it->newHash != hash) *it = change;
+    return true;
+}
+
+std::string editor::CodeEditor::filesChangedOnDisk() const {
+    std::string names;
+    for (const PendingFileChange& change : changedFilesQueue) names += (names.empty() ? "" : ", ") + change.filepath.generic_string();
+    return names;
+}
+
+bool editor::CodeEditor::isFileChangedOnDisk(const std::string& filepath) const {
+    const fs::path key = toRelativePath(filepath);
+    return std::any_of(changedFilesQueue.begin(), changedFilesQueue.end(), [&](const PendingFileChange& change) { return change.filepath == key; });
+}
+
+void editor::CodeEditor::agentToldOfChanges() {
+    for (PendingFileChange& change : changedFilesQueue) change.agentTold = true;
 }
 
 void editor::CodeEditor::onFilesChanged(const std::vector<fs::path>& files, std::vector<std::string>& reloaded, std::vector<std::string>& conflicts) {
@@ -626,7 +677,7 @@ void editor::CodeEditor::onFilesChanged(const std::vector<fs::path>& files, std:
         auto it = editors.find(toRelativePath(file.string()));
         if (it == editors.end() || !it->second.editor) continue;
         EditorInstance& instance = it->second;
-        instance.isModified = instance.editor->GetUndoIndex() != instance.savedUndoIndex;
+        instance.isModified = instance.editor->GetTextVersion() != instance.savedTextVersion;
         if (reloadIfChangedOnDisk(instance)) {
             reloaded.push_back(it->first);
         } else if (std::any_of(changedFilesQueue.begin(), changedFilesQueue.end(),
@@ -649,6 +700,7 @@ void editor::CodeEditor::handleFileChangePopup() {
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 
+    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(responsive::em(18.0f), ImGui::GetMainViewport()->WorkSize.x), 0.0f), ImVec2(responsive::em(34.0f), FLT_MAX));
     if (EditorModal::begin("Files Changed###FilesChanged", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
         std::string changedNames;
         for (const auto& change : changedFilesQueue) {
@@ -657,7 +709,7 @@ void editor::CodeEditor::handleFileChangePopup() {
         EditorModal::message("Modified externally while the code editor has unsaved edits: " + changedNames +
                              ". Do you want to reload the modified files? (yes = take the disk version, no = keep the editor's text)");
         if (changedFilesQueue.size() == 1) {
-            ImGui::Text("The file '%s' has been modified externally.",
+            ImGui::TextWrapped("The file '%s' has been modified externally.",
                 changedFilesQueue[0].filepath.filename().string().c_str());
         } else {
             ImGui::Text("%zu files have been modified externally:", changedFilesQueue.size());
@@ -671,11 +723,11 @@ void editor::CodeEditor::handleFileChangePopup() {
             }
         }
 
-        ImGui::Text("Do you want to reload the modified files?");
-        ImGui::Text("Warning: You have unsaved changes that will be lost.");
+        ImGui::TextWrapped("Do you want to reload the modified files?");
+        ImGui::TextWrapped("Warning: You have unsaved changes that will be lost.");
         ImGui::Separator();
 
-        float buttonWidth = 120.0f;
+        float buttonWidth = editor::Theme::dpi(90.0f);
         float windowWidth = ImGui::GetWindowSize().x;
 
         ImGui::SetCursorPosX((windowWidth - buttonWidth * 2 - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
@@ -699,6 +751,7 @@ void editor::CodeEditor::handleFileChangePopup() {
                 auto it = editors.find(change.filepath.string());
                 if (it != editors.end()) {
                     it->second.lastWriteTime = change.newWriteTime;
+                    it->second.fileHash = change.newHash;
                 }
             }
             changedFilesQueue.clear();
@@ -737,14 +790,14 @@ void editor::CodeEditor::updateScriptPropertiesForPath(const fs::path& relFilepa
 
             for (const auto& scriptEntry : scriptComponent->scripts) {
                 // by resolved file: a Lua entry's path is relative to the Lua directory
-                const bool matchesFile = project->scriptPropertyFile(scriptEntry) == fullPath;
+                const bool matchesFile = project->scripts().scriptPropertyFile(scriptEntry) == fullPath;
                 if (!matchesFile)
                     continue;
 
                 std::vector<ScriptEntry> newScripts = scriptComponent->scripts;
 
                 // Ignore edits that do not change script properties
-                if (project->updateScriptProperties(&sceneProject, entity, newScripts, inMemoryContent, fullPath.string())) {
+                if (project->scripts().updateScriptProperties(&sceneProject, entity, newScripts, inMemoryContent, fullPath.string())) {
                     PropertyCmd<std::vector<ScriptEntry>> propertyCmd(project, sceneProject.id, entity, ComponentType::ScriptComponent, "scripts", newScripts);
                     propertyCmd.execute();
                 }
@@ -814,7 +867,8 @@ void editor::CodeEditor::showSettingsButton() {
 
     if (ImGui::BeginPopup("CodeEditorSettingsPopup")) {
         if (ImGui::BeginTable("code_editor_settings_table", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
-            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, editor::Theme::dpi(120.0f));
+            // the name and its reset arrow whole, in any font
+            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize(ICON_FA_FONT " Font size " ICON_FA_ROTATE_LEFT).x + editor::Theme::dpi(16.0f));
             ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, editor::Theme::dpi(80.0f));
 
             float fontSize = AppSettings::getCodeEditorFontSize();
@@ -1307,7 +1361,7 @@ void editor::CodeEditor::insertCppEntityProperty(EditorInstance& instance, Entit
                 if (scriptComp->scripts[si].headerPath != headerPath.string()) continue;
 
                 std::vector<ScriptEntry> newScripts = scriptComp->scripts;
-                project->updateScriptProperties(&sceneProject, sceneEntity, newScripts, inMemoryContent, resolveFilepath(headerPath).string());
+                project->scripts().updateScriptProperties(&sceneProject, sceneEntity, newScripts, inMemoryContent, resolveFilepath(headerPath).string());
 
                 for (ScriptEntry& newScript : newScripts) {
                     if (!related || newScript.headerPath != headerPath.string()) continue;
@@ -1344,6 +1398,11 @@ void editor::CodeEditor::closeAll() {
 bool editor::CodeEditor::save(EditorInstance& instance) {
     try {
         fs::path fullPath = resolveFilepath(instance.filepath);
+        if (askIfChanged(instance)) {
+            Out::warning("%s was not saved: another program changed it. Take the disk version or keep the editor's text.",
+                         instance.filepath.generic_string().c_str());
+            return false;
+        }
         // a script of a Windows checkout keeps its \r\n; a failed write keeps it as it was on disk
         const io::WriteResult written = DocumentFiles::write(fullPath, FileUtils::withLineEndings(fullPath, instance.editor->GetText()));
         if (!written.ok()) {
@@ -1351,10 +1410,11 @@ bool editor::CodeEditor::save(EditorInstance& instance) {
             return false;
         }
 
-        instance.savedUndoIndex = instance.editor->GetUndoIndex();
+        instance.savedTextVersion = instance.editor->GetTextVersion();
         instance.isModified = false;
         instance.propertyInsertUndoIndex = -1;
         instance.lastWriteTime = fs::last_write_time(fullPath);
+        instance.fileHash = hashOfText(instance.editor->GetText());
 
         updateAllProjectSymbols();
         // what reads the file follows now, as with any change on disk: script properties, Lua
@@ -1388,14 +1448,14 @@ void editor::CodeEditor::saveAll() {
 void editor::CodeEditor::undoLastFocused() {
     if (lastFocused && lastFocused->editor) {
         lastFocused->editor->Undo();
-        lastFocused->isModified = lastFocused->editor->GetUndoIndex() != lastFocused->savedUndoIndex;
+        lastFocused->isModified = lastFocused->editor->GetTextVersion() != lastFocused->savedTextVersion;
     }
 }
 
 void editor::CodeEditor::redoLastFocused() {
     if (lastFocused && lastFocused->editor) {
         lastFocused->editor->Redo();
-        lastFocused->isModified = lastFocused->editor->GetUndoIndex() != lastFocused->savedUndoIndex;
+        lastFocused->isModified = lastFocused->editor->GetTextVersion() != lastFocused->savedTextVersion;
     }
 }
 
@@ -1485,7 +1545,7 @@ std::vector<editor::CodeEditor::BufferState> editor::CodeEditor::getBufferStates
     for (const auto& [key, instance] : editors) {
         BufferState state;
         state.path = key;
-        state.modified = instance.editor && instance.editor->GetUndoIndex() != instance.savedUndoIndex;
+        state.modified = instance.editor && instance.editor->GetTextVersion() != instance.savedTextVersion;
         if (instance.editor) {
             int line = 0, col = 0;
             instance.editor->GetCursorPosition(line, col);
@@ -1511,7 +1571,17 @@ void editor::CodeEditor::syncWithDisk(std::vector<std::string>& reloaded, std::v
 bool editor::CodeEditor::saveFile(const std::string& filepath) {
     auto it = editors.find(toRelativePath(filepath));
     if (it == editors.end()) return false;
-    return save(it->second);
+    // the agent's answer to the change it was told of, when the file is still that one
+    const auto told = std::find_if(changedFilesQueue.begin(), changedFilesQueue.end(),
+        [&](const PendingFileChange& change) { return change.agentTold && change.filepath == it->second.filepath; });
+    if (told != changedFilesQueue.end()) {
+        const uint64_t before = it->second.fileHash;
+        it->second.fileHash = told->newHash;
+        if (save(it->second)) return true;
+        it->second.fileHash = before;
+    } else if (save(it->second)) return true;
+    for (PendingFileChange& change : changedFilesQueue) change.agentTold = change.agentTold || change.filepath == it->second.filepath;
+    return false;
 }
 
 bool editor::CodeEditor::reloadFile(const std::string& filepath) {
@@ -1577,7 +1647,7 @@ void editor::CodeEditor::updateBaselines() {
     }
 }
 
-void editor::CodeEditor::showVcsSegment(EditorInstance& instance) {
+void editor::CodeEditor::showVcsSegment(EditorInstance& instance, float right) {
     const vcs::TextBaseline& baseline = baselines.get(resolveFilepath(instance.filepath).lexically_normal());
     if (baseline.state == vcs::BaselineState::None) return;
     CustomTextEditor& editor = *instance.editor;
@@ -1600,16 +1670,21 @@ void editor::CodeEditor::showVcsSegment(EditorInstance& instance) {
     }
     if (label.empty()) return;
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
+    // cut to its icon where the row has no room for the words; the tooltip has them
+    const std::string words = std::string(ICON_FA_CODE_BRANCH " ") + label;
+    const float at = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x;
+    const bool whole = at + ImGui::CalcTextSize(words.c_str()).x <= right;
+    if (!whole && at + ImGui::CalcTextSize(ICON_FA_CODE_BRANCH).x > right) return;
     ImGui::SameLine();
     const std::string popup = "##vcs_segment_menu";
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-    if (ImGui::SmallButton((std::string(ICON_FA_CODE_BRANCH " ") + label + "##vcs_segment").c_str())) ImGui::OpenPopup(popup.c_str());
-    ImGui::PopStyleVar();
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    if (ImGui::SmallButton(((whole ? words : std::string(ICON_FA_CODE_BRANCH)) + "##vcs_segment").c_str())) ImGui::OpenPopup(popup.c_str());
+    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
     if (ImGui::BeginItemTooltip()) {
+        if (!whole) ImGui::TextUnformatted(label.c_str());
         if (editor.HasDiffBase()) {
             ImGui::Text("%d modified, %d added, %d removed against %s", modified, added, deleted, baseline.revision.c_str());
         } else if (baseline.state == vcs::BaselineState::Failed) {
@@ -1637,6 +1712,29 @@ void editor::CodeEditor::showVcsSegment(EditorInstance& instance) {
     }
 }
 
+// The caret, the change count, the language and the length, as many as fit left of the row's buttons
+void editor::CodeEditor::showStatusSegments(EditorInstance& instance, int line, int column, float reserved) {
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - reserved - ImGui::GetStyle().ItemSpacing.x;
+    char position[64];
+    std::snprintf(position, sizeof(position), "Ln %d, Col %d", line + 1, column + 1);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    const std::string shown = textfit::line(position, std::max(1.0f, right - ImGui::GetCursorScreenPos().x));
+    if (ImGui::SmallButton((shown + "###caret_segment").c_str())) instance.editor->OpenGoToLine();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+    ImGui::SetItemTooltip("%s\nGo To Line (Ctrl+G)", position);
+    showVcsSegment(instance, right);
+    const int count = instance.editor->GetLineCount();
+    const std::string lines = std::to_string(count) + (count == 1 ? " line" : " lines");
+    for (const std::string& text : {std::string(instance.editor->GetLanguageName()), lines}) {
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(text.c_str()).x > right) break;
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", text.c_str());
+    }
+}
+
 void editor::CodeEditor::closeFile(const std::string& filepath) {
     std::string key = toRelativePath(filepath);
     if (auto it = editors.find(key); it != editors.end()) {
@@ -1657,9 +1755,9 @@ bool editor::CodeEditor::isFileOpen(const std::string& filepath) const {
 
 bool editor::CodeEditor::isFileModified(const std::string& filepath) const {
     auto it = editors.find(toRelativePath(filepath));
-    // from the undo position, not the flag show() refreshes: an edit between frames (an MCP
+    // from the text version, not the flag show() refreshes: an edit between frames (an MCP
     // revert_change) counts at once
-    return it != editors.end() && it->second.editor && it->second.editor->GetUndoIndex() != it->second.savedUndoIndex;
+    return it != editors.end() && it->second.editor && it->second.editor->GetTextVersion() != it->second.savedTextVersion;
 }
 
 void editor::CodeEditor::retargetProject(const fs::path& oldProjectPath) {
@@ -1744,6 +1842,124 @@ bool editor::CodeEditor::handleFileRename(const fs::path& oldPath, const fs::pat
     return true;
 }
 
+void editor::CodeEditor::syncBreakpointGutter(EditorInstance& instance) {
+    const bool lua = instance.languageType == SyntaxLanguage::Lua;
+    instance.editor->SetBreakpointGutter(lua);
+    if (!lua || !project) return;
+    const std::string file = ScriptBreakpoints::normalizeFile(ScriptBreakpoints::rootsOf(project), instance.filepath.string());
+    ScriptBreakpoints& breakpoints = project->scripts().getScriptBreakpoints();
+    bool hasAny = false;
+    for (const ScriptBreakpoint& breakpoint : breakpoints.list()) hasAny = hasAny || breakpoint.file == file;
+    const bool edited = instance.codeLinesTextVersion != instance.editor->GetTextVersion();
+    if (hasAny && (edited || instance.breakpointsSeen != breakpoints.revision())) {
+        // the buffer changed (unsaved edits too): its breakpoints follow their lines, and its lines
+        // with code are compiled again; a buffer that does not compile keeps the lines it had
+        const std::string text = instance.editor->GetText();
+        if (edited && breakpoints.follow(file, text)) {
+            breakpoints.apply(ScriptBreakpoints::rootsOf(project));
+            project->saveWorkspaceFile();
+        }
+        if (edited) {
+            std::set<int> lines;
+            std::string error;
+            if (LuaBreakpoints::codeLines(text, "@" + file, lines, error)) instance.codeLines = std::move(lines);
+            instance.codeLinesTextVersion = instance.editor->GetTextVersion();
+        }
+        instance.breakpointsAway.clear();
+        for (const ScriptBreakpoint& breakpoint : breakpoints.list()) {
+            if (breakpoint.file == file && ScriptBreakpoints::followLine(text, breakpoint.line, breakpoint.lineText) != breakpoint.line) {
+                instance.breakpointsAway.insert(breakpoint.id);
+            }
+        }
+        instance.breakpointsSeen = breakpoints.revision();
+    }
+    std::vector<CustomTextEditor::BreakpointMarker> markers;
+    for (const ScriptBreakpoint& breakpoint : breakpoints.list()) {
+        if (breakpoint.file != file) continue;
+        CustomTextEditor::BreakpointMarker marker;
+        marker.line = breakpoint.line - 1;
+        marker.enabled = breakpoint.enabled;
+        marker.logpoint = !breakpoint.logMessage.empty();
+        marker.conditional = !breakpoint.condition.empty() || breakpoint.hitCount > 0;
+        // grey when its line lost its code, or its text is gone from the buffer
+        marker.verified = instance.codeLines.count(breakpoint.line) > 0 && !instance.breakpointsAway.count(breakpoint.id);
+        markers.push_back(marker);
+    }
+    instance.editor->SetBreakpointMarkers(std::move(markers));
+    if (instance.breakpointCallbackSet) return;
+    instance.breakpointCallbackSet = true;
+    // unordered_map nodes keep their address: the instance outlives its editor widget
+    EditorInstance* target = &instance;
+    instance.editor->SetBreakpointCallback([this, target](int line, bool right) {
+        const ScriptBreakpoints::Roots roots = ScriptBreakpoints::rootsOf(project);
+        const std::string clicked = ScriptBreakpoints::normalizeFile(roots, target->filepath.string());
+        if (right) {
+            if (const ScriptBreakpoint* existing = project->scripts().getScriptBreakpoints().find(clicked, line + 1)) {
+                target->breakpointMenuLine = line + 1;
+                target->breakpointDraft = ScriptBreakpointDraft::of(*existing);
+            }
+            return;
+        }
+        std::string error;
+        if (!project->scripts().getScriptBreakpoints().toggle(roots, clicked, line + 1, error)) {
+            target->breakpointMessage = error;
+            target->breakpointMessageTime = ImGui::GetTime();
+            return;
+        }
+        target->breakpointMessage.clear();
+        project->saveWorkspaceFile();
+    });
+}
+
+void editor::CodeEditor::showBreakpointMenu(EditorInstance& instance) {
+    if (instance.breakpointMenuLine > 0) {
+        ImGui::OpenPopup("##BreakpointSettings");
+    }
+    if (!ImGui::BeginPopup("##BreakpointSettings")) return;
+    const ScriptBreakpoints::Roots roots = ScriptBreakpoints::rootsOf(project);
+    const std::string file = ScriptBreakpoints::normalizeFile(roots, instance.filepath.string());
+    const int line = instance.breakpointMenuLine > 0 ? instance.breakpointMenuLine : 0;
+    if (line > 0) {
+        instance.breakpointMenuLine = -line;  // open: keeps the line, opens no more
+    }
+    const int shownLine = std::abs(instance.breakpointMenuLine);
+    ScriptBreakpointDraft& draft = instance.breakpointDraft;
+    ImGui::Text("Breakpoint at line %d", shownLine);
+    ImGui::Separator();
+    ImGui::Checkbox("Enabled", &draft.enabled);
+    // the fields as wide as the screen leaves them beside their labels
+    const float field = std::min(responsive::em(22.0f), ImGui::GetWindowViewport()->WorkSize.x * 0.92f - ImGui::CalcTextSize("Log Message").x -
+                                                            2.0f * ImGui::GetStyle().WindowPadding.x - ImGui::GetStyle().ItemInnerSpacing.x);
+    ImGui::SetNextItemWidth(field);
+    ImGui::InputTextWithHint("Condition", "a Lua expression, e.g. self.health < 10", draft.condition, sizeof(draft.condition));
+    ImGui::SetNextItemWidth(field);
+    ImGui::InputTextWithHint("Log Message", "logs this ({expressions} evaluated) instead of pausing", draft.logMessage, sizeof(draft.logMessage));
+    ImGui::SetNextItemWidth(Theme::dpi(120.0f));
+    ImGui::InputInt("Hit Count", &draft.hitCount);
+    draft.hitCount = std::max(0, draft.hitCount);
+    if (ImGui::Button("Apply")) {
+        std::string error;
+        if (project->scripts().getScriptBreakpoints().set(roots, draft.toBreakpoint(file, shownLine), error)) {
+            project->saveWorkspaceFile();
+            instance.breakpointMessage.clear();
+        } else {
+            instance.breakpointMessage = error;
+            instance.breakpointMessageTime = ImGui::GetTime();
+        }
+        instance.breakpointMenuLine = -1;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) {
+        project->scripts().getScriptBreakpoints().remove(file, shownLine);
+        project->scripts().getScriptBreakpoints().apply(roots);
+        project->saveWorkspaceFile();
+        instance.breakpointMenuLine = -1;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void editor::CodeEditor::show() {
     applyParsedProjectSymbols();
     updateBaselines();
@@ -1762,7 +1978,7 @@ void editor::CodeEditor::show() {
         }
         if (ImGui::Begin(windowTitle.c_str(), &instance.isOpen)) {
 
-            instance.isModified = instance.editor->GetUndoIndex() != instance.savedUndoIndex;
+            instance.isModified = instance.editor->GetTextVersion() != instance.savedTextVersion;
 
             // Undone past a drag-drop property insertion, re-parse from the current content
             if (instance.propertyInsertUndoIndex >= 0 &&
@@ -1781,14 +1997,6 @@ void editor::CodeEditor::show() {
 
             float statusRowY = ImGui::GetCursorPosY();
 
-            ImGui::Text("%6d/%-6d %6d lines  | %s | %s",
-                line + 1,
-                column + 1,
-                instance.editor->GetLineCount(),
-                instance.editor->GetLanguageName(),
-                instance.isModified ? "*" : " ");
-            showVcsSegment(instance);
-
             // Full-height buttons vertically centered on the status row, overlapping the
             // spacing above and below so the row keeps its text-only height
             std::string filepath = instance.filepath.string();
@@ -1798,6 +2006,7 @@ void editor::CodeEditor::show() {
             if (showEvents) {
                 buttonsWidth += ImGui::CalcTextSize(ICON_FA_BOLT).x + framePadding + ImGui::GetStyle().ItemSpacing.x;
             }
+            showStatusSegments(instance, line, column, buttonsWidth);
             float buttonsY = statusRowY - (ImGui::GetFrameHeight() - ImGui::GetTextLineHeight()) * 0.5f;
             ImGui::SameLine(ImGui::GetContentRegionMax().x - buttonsWidth);
             ImGui::SetCursorPosY(buttonsY);
@@ -1809,10 +2018,16 @@ void editor::CodeEditor::show() {
             showSettingsButton();
             ImGui::SetCursorPosY(statusRowY + ImGui::GetTextLineHeightWithSpacing());
 
+            if (!instance.breakpointMessage.empty() && ImGui::GetTime() - instance.breakpointMessageTime < 6.0) {
+                textfit::wrappedColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), instance.breakpointMessage.c_str());
+            }
+            syncBreakpointGutter(instance);
+
             // Font size is em-based like VSCode, ImGui sizes by the line box
             ImGui::PushFont(App::getCodeFont(), AppSettings::getCodeEditorFontSize() * App::codeFontEmScale);
             instance.editor->Render("TextEditor");
             ImGui::PopFont();
+            showBreakpointMenu(instance);
 
             if ((instance.languageType == SyntaxLanguage::Lua || instance.languageType == SyntaxLanguage::Cpp) && ImGui::BeginDragDropTarget()) {
                 bool isCppSource = (instance.languageType == SyntaxLanguage::Cpp) && !Util::isHeaderFile(instance.filepath.string());
@@ -1861,7 +2076,8 @@ void editor::CodeEditor::show() {
             if (fit == editors.end()) return;
 
             if (saveFirst) {
-                save(fit->second);
+                // (not written: the tab keeps the text, and a file another program changed has its own prompt)
+                if (!save(fit->second)) return;
             } else {
                 updateScriptProperties(fit->second);
             }

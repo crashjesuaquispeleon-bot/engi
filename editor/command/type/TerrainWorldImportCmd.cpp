@@ -80,11 +80,15 @@ TerrainWorldRuntime* editor::TerrainWorldImportCmd::runtime(std::string& error) 
 }
 
 bool editor::TerrainWorldImportCmd::put(TerrainWorldRuntime& world, bool after, std::string& error) {
+    auto* source = dynamic_cast<EditorWorldSource*>(&world.source());
+    // (each tile is replaced whole: what a stroke undone a moment ago left of it unsaved goes too, or it would
+    // stay over the file and pass for another program's change of it. The first run saved every edit before)
     auto write = [&](size_t i, bool side, std::string& why) {
         const terraincore::TileCoord tile = tiles[i];
         if (!side && !existed[i]) {
             if (!removeTileFile(folder, tile, why)) return false;
-            world.fileChanged(tile, false);
+            if (source) source->noteTile(tile);
+            world.dropEdits(tile, false);
             return true;
         }
         std::string bytes;
@@ -94,7 +98,8 @@ bool editor::TerrainWorldImportCmd::put(TerrainWorldRuntime& world, bool after, 
             return false;
         }
         if (!writeTileBytes(folder, tile, bytes, why)) return false;
-        world.fileChanged(tile, true);
+        if (source) source->noteTile(tile);
+        world.dropEdits(tile, true);
         return true;
     };
     for (size_t i = 0; i < tiles.size(); i++) {
@@ -132,8 +137,8 @@ bool editor::TerrainWorldImportCmd::apply() {
         return true;
     }
     // the job read the files as they were flushed when it started: an edit since then would be lost
-    std::string why;
-    TerrainWorldFiles::flushWorld(*world, &why);
+    lastError = TerrainWorldFiles::flushBeforeReplacing(*world, tiles);
+    if (!lastError.empty()) return false;
     existed.assign(tiles.size(), 0);
     for (size_t i = 0; i < tiles.size(); i++) {
         const fs::path file = folder / FileUtils::pathFromUtf8(terrainWorldTileName(tiles[i]));
@@ -180,6 +185,22 @@ std::vector<editor::Command::Touched> editor::TerrainWorldImportCmd::touchedPath
     if (folder.empty()) return touched;
     for (const terraincore::TileCoord& tile : tiles) touched.push_back(Touched{folder / FileUtils::pathFromUtf8(terrainWorldTileName(tile)), true});
     return touched;
+}
+
+std::vector<editor::StepFile> editor::TerrainWorldImportCmd::stepFiles(bool) const {
+    // (a stroke since, undone, may have packed the same tile in other bytes: the world knows its files)
+    std::vector<StepFile> files;
+    std::string ignored;
+    TerrainWorldRuntime* world = runtime(ignored);
+    const auto* source = world ? dynamic_cast<const EditorWorldSource*>(&world->source()) : nullptr;
+    for (size_t i = 0; source && i < tiles.size(); i++) {
+        if (!source->tileChanged(tiles[i])) continue;
+        StepFile file;
+        file.path = folder / FileUtils::pathFromUtf8(terrainWorldTileName(tiles[i]));
+        file.changed = true;
+        files.push_back(std::move(file));
+    }
+    return files;
 }
 
 std::string editor::TerrainWorldImportCmd::describe() const {

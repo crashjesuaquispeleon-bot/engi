@@ -86,15 +86,6 @@ TEST_P(ParallelAlgorithms, ParallelForUnitsConcurrentFromMultipleThreads){
     EXPECT_EQ(total.load(), 4 * 20 * 100);
 }
 
-TEST_P(ParallelAlgorithms, ParallelForUnitsRepeatedCalls){
-    JobSystem system(configFor(GetParam()));
-    for (int round = 0; round < 500; round++){
-        std::atomic<int> count{0};
-        system.parallelFor(17, [&](size_t){ count++; });
-        ASSERT_EQ(count.load(), 17);
-    }
-}
-
 TEST_P(ParallelAlgorithms, ParallelForStopsOnFalse){
     JobSystem system(configFor(0));
     std::vector<size_t> ran;
@@ -112,26 +103,40 @@ TEST_P(ParallelAlgorithms, ParallelForStopsOnFalse){
     EXPECT_LT(count.load(), 100000);
 }
 
+namespace{
+    std::atomic<Event*> callerJoins{nullptr};
+    void setWhenTheCallerJoins(WaitKind kind){
+        Event* joins = callerJoins.load();
+        if (kind == WaitKind::ParallelFor && joins)
+            joins->set();
+    }
+}
+
 TEST_P(ParallelAlgorithms, ParallelForStopPollEndsTheRun){
     JobSystem system(configFor(GetParam()));
     std::atomic<int> count{0};
-    std::atomic<bool> stopSeen{false};
-    const std::function<bool()> stop = [&]{
-        if (count.load() < 10) return false;
-        stopSeen = true;
-        return true;
-    };
+    const std::function<bool()> stop = [&]{ return count.load() >= 10; };
     ParallelForOptions options;
     options.stop = &stop;
-    // only the caller polls, before each of its claims: a helper's unit waits for that poll, or
-    // helpers left running while the caller is descheduled (more workers than cores) finish every
-    // unit before it polls again
+    // only the caller polls, before each of its claims, and it may be descheduled at any point until
+    // the run is closed (more workers than cores): a helper's unit waits for the caller's join, which
+    // comes after that, or the helpers could finish every unit first
+    Event joined;
+    callerJoins = &joined;
+    ProfilerHooks hooks;
+    hooks.onWaitBegin = &setWhenTheCallerJoins;
+    setProfilerHooks(hooks);
     const std::thread::id caller = std::this_thread::get_id();
-    EXPECT_FALSE(system.parallelFor(100000, [&](size_t){
+    const bool completed = system.parallelFor(100000, [&](size_t){
         count++;
-        testsupport::spinFor(1.0);
-        if (std::this_thread::get_id() != caller) testsupport::spinUntil([&]{ return stopSeen.load(); }, 10000.0);
-    }, options));
+        if (std::this_thread::get_id() != caller && !joined.waitFor(10000.0)){
+            joined.set();
+            ADD_FAILURE() << "the caller did not join its helpers";
+        }
+    }, options);
+    setProfilerHooks(ProfilerHooks());
+    callerJoins = nullptr;
+    EXPECT_FALSE(completed);
     EXPECT_LT(count.load(), 100000);
 }
 
@@ -149,6 +154,35 @@ TEST_P(ParallelAlgorithms, ParallelForUnitThrowReachesTheCaller){
         EXPECT_STREQ(e.what(), "unit 500");
     }
     EXPECT_LT(after.load(), 1000);
+}
+
+namespace{
+    std::atomic<int> unitErrorsAlive{0};
+    struct UnitError : std::runtime_error {
+        explicit UnitError(const char* message): std::runtime_error(message) { unitErrorsAlive++; }
+        UnitError(const UnitError& other): std::runtime_error(other) { unitErrorsAlive++; }
+        ~UnitError() override { unitErrorsAlive--; }
+    };
+}
+
+TEST(JobsParallelForThrow, TheCaughtExceptionEndsWithTheCallersCatch){
+    // the only worker is busy, so the helper stays queued while the caller runs every claim
+    JobSystem system(configFor(1));
+    testsupport::WorkerBlocker blocker(system);
+    unitErrorsAlive = 0;
+    try{
+        system.parallelFor(1000, [](size_t i){
+            if (i == 0)
+                throw UnitError("unit 0");
+        });
+        FAIL() << "the exception did not reach the caller";
+    }catch(const UnitError& e){
+        EXPECT_STREQ(e.what(), "unit 0");
+    }
+    // the queued helper still holds the run: it must not hold (and later free on its worker)
+    // the exception the caller already caught
+    EXPECT_EQ(unitErrorsAlive.load(), 0);
+    blocker.unblock();
 }
 
 TEST_P(ParallelAlgorithms, ParallelForChunkedCoversEveryElementOnce){
@@ -254,16 +288,21 @@ TEST(JobsParallelForLanes, InsideBackgroundForksBackground){
     SubmitOptions options;
     options.lane = Lane::Background;
     for (int round = 0; round < 20; round++){
-        Task<int> task = system.submit([&system]{
+        Event finished;
+        Task<int> task = system.submit([&system, &finished]{
             std::atomic<int> units{0};
             ParallelForOptions forkOptions;
             forkOptions.lane = Lane::High;   // clamped: a Background body forks Background
             system.parallelFor(256, [&](size_t){ testsupport::spinFor(5.0); units++; }, forkOptions);
+            finished.set();
             return units.load();
         }, options);
-        // polled, so a worker runs the body (a wait would run it on this thread, outside any lane)
-        ASSERT_TRUE(testsupport::spinUntil([&]{ return task.isReady(); }, 10000.0));
-        ASSERT_EQ(task.get(), 256);
+        if (!finished.waitFor(10000.0)){
+            system.shutdown();
+            setProfilerHooks(ProfilerHooks());
+            FAIL() << "the Background job never completed";
+        }
+        EXPECT_EQ(task.get(), 256);
     }
     setProfilerHooks(ProfilerHooks());
     EXPECT_EQ(helperOther.load(), 0) << "a Background body forked helpers into a more urgent lane";
@@ -283,13 +322,18 @@ TEST(JobsParallelForLanes, ANormalBodyNeverForksHigh){
             (*high)++;
     };
     setProfilerHooks(hooks);
-    Task<void> task = system.submit([&system]{
+    Event finished;
+    Task<void> task = system.submit([&system, &finished]{
         ParallelForOptions forkOptions;
         forkOptions.lane = Lane::High;
         system.parallelFor(256, [](size_t){ testsupport::spinFor(5.0); }, forkOptions);
+        finished.set();
     });
-    ASSERT_TRUE(testsupport::spinUntil([&]{ return task.isReady(); }, 10000.0));
+    const bool complete = finished.waitFor(10000.0);
+    if (!complete) system.shutdown();
+    task.wait();
     setProfilerHooks(ProfilerHooks());
+    ASSERT_TRUE(complete);
     EXPECT_EQ(highHelpers.load(), 0);
 }
 

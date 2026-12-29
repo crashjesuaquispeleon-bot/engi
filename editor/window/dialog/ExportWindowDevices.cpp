@@ -12,6 +12,7 @@
 #include "Out.h"
 #include "Project.h"
 #include "Theme.h"
+#include "SettingsCategoryList.h"
 #include "external/IconsFontAwesome6.h"
 #include "mcp/tools/BuildDevices.h"
 #include "platform/DeviceRecords.h"
@@ -21,6 +22,7 @@
 #include "window/EditorModal.h"
 
 #include "imgui.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <chrono>
@@ -83,7 +85,7 @@ void ExportWindow::pollRunDevices(bool force) {
     m_lastDeviceProbe = now;
     m_deviceProbe = std::make_unique<DeviceProbe>();
     m_deviceProbe->platform = platform;
-    const unsigned int minSdk = m_project ? m_project->getAndroidProjectSettings().minSdk : 0;
+    const unsigned int minSdk = m_project ? std::max(m_project->settings().getAndroidProjectSettings().minSdk, AndroidProjectSettings::MIN_SDK_FLOOR) : 0;
     DeviceProbe* probe = m_deviceProbe.get();
     probe->thread = jasperengine::thread::spawnNamed("je-device-probe", [probe, platform, minSdk]() {
         probe->devices = platform::probeDevices(platform, minSdk);
@@ -141,7 +143,7 @@ void ExportWindow::refreshPatchState() {
     ExportConfig config;
     config.platform = platform;
     config.graphicBackend = m_profiles.hasSelection() ? std::string() : playerBackend();
-    config.developmentBuild = m_project->isDevelopmentBuild();
+    config.developmentBuild = m_project->settings().isDevelopmentBuild();
     std::string error;
     const std::shared_ptr<mcp::builddevice::BuildDeploy> deploy = mcp::builddevice::prepare(m_project, config, *device, true, error);
     if (!deploy) {
@@ -156,9 +158,9 @@ void ExportWindow::drawRunDeviceRow() {
     const ShipPlatform platform = runPlatform();
     ImGui::TableNextRow(ImGuiTableRowFlags_None, ImGui::GetFrameHeight());
     ImGui::TableNextColumn();
-    ImGui::AlignTextToFramePadding();
+    if (!settingsui::rowsStacked()) ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Run Device");
-    ImGui::TableNextColumn();
+    settingsui::valueColumn();
     if (!runsOnDevices(platform)) {
         ImGui::AlignTextToFramePadding();
         if (platform == hostBuildPlatform()) ImGui::TextDisabled("This computer");

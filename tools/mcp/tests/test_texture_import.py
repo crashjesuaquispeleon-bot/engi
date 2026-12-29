@@ -5,16 +5,15 @@ normal slot infers `normal`; reimport_textures cooks three families; the report'
 edited on disk goes stale and cooks again (S05).
 
 The project is tools/fixtures/textures (tools/fixtures/textures/generate.py), opened from a copy:
-it has no metas, so the editor infers every texture's settings when it opens it (R2, R30).
+it has no metas, so the editor infers every texture's settings when it opens it and writes down those of
+the textures something uses (R2, R30, Deviations 30): an unused one keeps a meta without them.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import struct
-import time
 import zlib
 from pathlib import Path
 
@@ -51,15 +50,13 @@ def stored_settings(ed: Editor, rel: str) -> dict | None:
     return (data.get("import") or {}).get("textureImporter")
 
 
-async def wait_for(ed: Editor, what: str, predicate, timeout: float = 120.0):
-    deadline = time.monotonic() + timeout
-    while True:
+async def wait_for(ed: Editor, what: str, predicate):
+    for _ in range(600):
         value = await predicate()
         if value:
             return value
-        if time.monotonic() > deadline:
-            ed.fail(f"timed out waiting for {what}")
-        await asyncio.sleep(0.5)
+        await ed.call("wait", frames=5)
+    ed.fail(f"never saw {what}")
 
 
 async def test_tools_hidden_until_enabled(ed: Editor):
@@ -89,6 +86,10 @@ async def test_inference_on_first_open(ed: Editor):
     ed.check_eq(info["inferred"]["type"], "normal")
     ed.check_eq(info["stored"]["type"], "normal")
     ed.check_eq(info["resolved"]["desktop"]["srgb"], False)
+    # nothing uses gradient.png: its inference stays in memory, its meta as S04 wrote it
+    gradient = await ed.call("get_texture_import_settings", path="assets/textures/gradient.png")
+    ed.check_eq(gradient["stored"], None, f"an unused texture's settings are not written: {gradient}")
+    ed.check_eq(gradient["inferred"]["reason"], "no references")
     # the spot mask is CPU-readable (R3), the occlusion map single channel
     mask = await ed.call("get_texture_import_settings", path="assets/textures/ao.png")
     ed.check(mask["inferred"]["cpu_readable"], f"spot mask is CPU-readable: {mask['inferred']}")
@@ -99,7 +100,12 @@ async def test_inference_on_first_open(ed: Editor):
 
 async def test_set_and_undo(ed: Editor):
     ed.require_tools(*TOOLS)
-    before = await ed.call("get_texture_import_settings", path=PHOTO, platform="mobile")
+    # Rock.material's colour inference can commit between the first read and the edit.
+    async def inferred_photo():
+        info = await ed.call("get_texture_import_settings", path=PHOTO, platform="mobile")
+        return info if info["stored"] is not None else None
+
+    before = await wait_for(ed, "the initial import of photo.png", inferred_photo)
     result = await ed.call("set_texture_import_settings", paths=[PHOTO], settings={"max_size": 128, "quality": "high"})
     ed.check_eq(result["updated"], [PHOTO])
     after = await ed.call("get_texture_import_settings", path=PHOTO, platform="mobile")
@@ -117,6 +123,34 @@ async def test_set_and_undo(ed: Editor):
     restored = await ed.call("get_texture_import_settings", path=PHOTO, platform="mobile")
     ed.check_eq(restored["stored"], before["stored"], "undo restores the settings")
     ed.check_eq(restored["resolved"], before["resolved"])
+
+
+async def test_an_edit_keeps_the_inferred_type(ed: Editor):
+    """A texture nothing uses has no stored settings: the first edit of another key writes the inferred
+    type with it. Red before (#1465): an .hdr read as `default` from then on, a BC1 cook clipped at 1.0"""
+    ed.require_tools(*TOOLS)
+    source = (ed.project / "assets/textures/sky.hdr").read_bytes()
+    edits = {"assets/textures/loose_size.hdr": {"settings": {"max_size": 64}},
+             "assets/textures/loose_platform.hdr": {"settings": {"max_size": 64}, "platform": "desktop"}}
+    for path in edits:
+        (ed.project / path).write_bytes(source)
+    await ed.call("sync_files", paths=list(edits))
+    for path, edit in edits.items():
+        before = await ed.call("get_texture_import_settings", path=path, platform="desktop")
+        ed.check_eq(before["stored"], None, f"{path} has no settings yet")
+        await ed.call("set_texture_import_settings", paths=[path], **edit)
+        after = await ed.call("get_texture_import_settings", path=path, platform="desktop")
+        ed.check_eq(stored_settings(ed, path).get("type"), "hdr", f"the type written with {edit}: {after['stored']}")
+        # (cooked_format: what the cook in flight has said so far)
+        was, now = ({k: v for k, v in info["resolved"]["desktop"].items() if k != "cooked_format"} for info in (before, after))
+        ed.check_eq(now, {**was, "max_size": 64}, f"only max_size changes with {edit}")
+    # a type in the call is the caller's
+    path = "assets/textures/loose_size.hdr"
+    await ed.call("undo", scope="project")
+    await ed.call("undo", scope="project")
+    ed.check_eq((await ed.call("get_texture_import_settings", path=path))["stored"], None, "undone")
+    await ed.call("set_texture_import_settings", paths=[path], settings={"type": "default"})
+    ed.check_eq(stored_settings(ed, path)["type"], "default", "the caller's type")
 
 
 async def test_invalid_values(ed: Editor):
@@ -191,5 +225,5 @@ async def test_source_edit_recooks(ed: Editor):
         r = await ed.call("get_texture_cook_report", paths=[PHOTO])
         state = r["textures"][0]["platforms"]["desktop"]
         return state if state["status"] == "cooked" and state["width"] == 64 else None
-    state = await wait_for(ed, "the recook of the edited photo.png", recooked, 300)
+    state = await wait_for(ed, "the recook of the edited photo.png", recooked)
     ed.check(state["disk_bytes"] != before["disk_bytes"] or state["width"] != before["width"], f"{before} -> {state}")

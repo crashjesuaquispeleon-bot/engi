@@ -27,6 +27,13 @@ bool DocumentFiles::readBytes(const fs::path& path, std::string& bytes) {
     return !in.bad();
 }
 
+bool DocumentFiles::holds(const fs::path& path, const std::string& text, const std::function<std::string(const std::string&)>& canonical) {
+    std::string bytes;
+    if (!readBytes(path, bytes))
+        return false;
+    return bytes == text || canonical(bytes) == text;
+}
+
 YAML::Node DocumentFiles::parse(const std::string& bytes, const std::string& displayPath) {
     try {
         return YAML::Load(bytes);
@@ -73,6 +80,7 @@ void DocumentFiles::recordVersionIssues(DocumentKind kind, const MigrationResult
         return;
     }
     if (result.migrated()) {
+        report->repaired = result.versionRead == result.versionCurrent;
         LoadIssue issue;
         issue.kind = LoadIssueKind::Migrated;
         issue.fate = LoadIssueFate::Info;
@@ -104,8 +112,9 @@ std::string DocumentFiles::fileSha1(const fs::path& path) {
     return readBytes(path, bytes) ? sha1(bytes) : std::string();
 }
 
-io::WriteResult DocumentFiles::write(const fs::path& path, const std::string& text) {
+io::WriteResult DocumentFiles::write(const fs::path& path, const std::string& text, std::function<std::error_code()> beforeReplace) {
     io::AtomicWriteOptions options;
+    options.beforeReplace = std::move(beforeReplace);
     options.durability = io::Durability::Document;
     return io::writeFileAtomic(path, text, options);
 }

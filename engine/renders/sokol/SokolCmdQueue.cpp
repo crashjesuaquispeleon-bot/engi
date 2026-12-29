@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <unordered_set>
 
 #include "SokolCmdQueue.h"
@@ -22,6 +24,7 @@ int32_t SokolCmdQueue::m_pending_commands_index = 0;
 int32_t SokolCmdQueue::m_commit_commands_index = 1;
 std::vector<SokolRenderCleanup> SokolCmdQueue::m_cleanups;
 std::mutex SokolCmdQueue::m_cleanups_mutex;
+std::atomic<size_t> SokolCmdQueue::m_waiting_cleanups = 0;
 Semaphore SokolCmdQueue::m_update_semaphore;
 Semaphore SokolCmdQueue::m_render_semaphore;
 std::atomic<bool> SokolCmdQueue::m_flushing = false;
@@ -36,6 +39,7 @@ std::atomic<uint64_t> SokolCmdQueue::m_completed = 0;
 uint64_t SokolCmdQueue::m_backlog_end = 0;
 std::atomic<size_t> SokolCmdQueue::m_deferred = 0;
 std::atomic<uint64_t> SokolCmdQueue::m_last_frame_bytes = 0;
+std::atomic<uint64_t> SokolCmdQueue::m_frame_upload_bytes = 0;
 
 constexpr int32_t INITIAL_NUMBER_OF_COMMANDS = 256;
 constexpr int32_t INITIAL_NUMBER_OF_CLEANUPS = 64;
@@ -66,10 +70,16 @@ void SokolCmdQueue::finish(){
 void SokolCmdQueue::execute_commands()
 {
 	m_frame_index ++;
+	m_frame_upload_bytes.store(0, std::memory_order_relaxed);
 
 	// nothing committed and nothing waiting: no cost
 	if (!m_commited && m_deferred.load(std::memory_order_relaxed) == 0)
 	{
+		// a cleanup is due a frame after the batch it came with, and no other batch may follow
+		if (m_waiting_cleanups.load(std::memory_order_relaxed) > 0)
+		{
+			process_cleanups(m_frame_index);
+		}
 		return;
 	}
 
@@ -201,7 +211,10 @@ void SokolCmdQueue::run_backlog(uint64_t budget)
 	{
 		run_command(command);
 	}
+	// what they uploaded is the GPU's now
+	m_run.clear();
 	m_last_frame_bytes.store(bytes, std::memory_order_relaxed);
+	m_frame_upload_bytes.store(bytes, std::memory_order_relaxed);
 	m_deferred.store(m_backlog.size(), std::memory_order_relaxed);
 	// everything before the first one waiting has run
 	m_completed.store(m_backlog.empty() ? m_backlog_end : m_backlog.front().seq - 1, std::memory_order_release);
@@ -352,6 +365,16 @@ uint64_t SokolCmdQueue::get_last_frame_upload_bytes()
 	return m_last_frame_bytes.load(std::memory_order_relaxed);
 }
 
+bool SokolCmdQueue::take_frame_upload(uint64_t bytes)
+{
+	// as select_commands: the frame's first upload runs whatever its size
+	const uint64_t spent = m_frame_upload_bytes.load(std::memory_order_relaxed);
+	if (spent > 0 && spent + bytes > m_upload_budget.load(std::memory_order_relaxed))
+		return false;
+	m_frame_upload_bytes.store(spent + bytes, std::memory_order_relaxed);
+	return true;
+}
+
 SokolRenderCommand& SokolCmdQueue::push_command(SokolRenderCommand::TYPE::ENUM type)
 {
 	SokolRenderCommand& command = m_commands[m_pending_commands_index].emplace_back(type);
@@ -411,11 +434,35 @@ void SokolCmdQueue::wait_for_flush()
 	}
 }
 
+// The command's own copy of what it uploads. Without the memory for one it reads the caller's: the
+// buffers the engine makes for an upload are freed after the queue (SystemRender::scheduleCleanup)
+void SokolCmdQueue::own_data(SokolRenderCommand& command, sg_range* ranges, size_t count)
+{
+	size_t total = 0;
+	for (size_t i = 0; i < count; i++)
+		total += ranges[i].ptr ? ranges[i].size : 0;
+	if (total == 0)
+		return;
+	command.data = std::shared_ptr<void>(std::malloc(total), std::free);
+	if (!command.data)
+		return;
+	uint8_t* to = static_cast<uint8_t*>(command.data.get());
+	for (size_t i = 0; i < count; i++)
+	{
+		if (!ranges[i].ptr || ranges[i].size == 0)
+			continue;
+		std::memcpy(to, ranges[i].ptr, ranges[i].size);
+		ranges[i].ptr = to;
+		to += ranges[i].size;
+	}
+}
+
 sg_buffer SokolCmdQueue::add_command_make_buffer(const sg_buffer_desc& desc)
 {
 	SokolRenderCommand& command = push_command(SokolRenderCommand::TYPE::MAKE_BUFFER);
 
 	command.make_buffer.desc = desc;
+	own_data(command, &command.make_buffer.desc.data, 1);
 	if (desc.label)
 		std::snprintf(command.allocLabel, sizeof(command.allocLabel), "%s", desc.label);
 #if JASPERENGINE_PROFILER
@@ -434,6 +481,7 @@ sg_image SokolCmdQueue::add_command_make_image(const sg_image_desc& desc)
 	SokolRenderCommand& command = push_command(SokolRenderCommand::TYPE::MAKE_IMAGE);
 
 	command.make_image.desc = desc;
+	own_data(command, command.make_image.desc.data.mip_levels, SG_MAX_MIPMAPS);
 	if (desc.label)
 		std::snprintf(command.allocLabel, sizeof(command.allocLabel), "%s", desc.label);
 #if JASPERENGINE_PROFILER
@@ -547,6 +595,7 @@ void SokolCmdQueue::add_command_update_buffer(sg_buffer buffer, const sg_range& 
 
 	command.update_buffer.buffer = buffer;
 	command.update_buffer.data = data;
+	own_data(command, &command.update_buffer.data, 1);
 }
 
 void SokolCmdQueue::add_command_update_image(sg_image image, const sg_image_data& data)
@@ -555,6 +604,7 @@ void SokolCmdQueue::add_command_update_image(sg_image image, const sg_image_data
 
 	command.update_image.image = image;
 	command.update_image.data = data;
+	own_data(command, command.update_image.data.mip_levels, SG_MAX_MIPMAPS);
 }
 
 void SokolCmdQueue::add_command_begin_pass(const sg_pass& pass)
@@ -585,6 +635,7 @@ void SokolCmdQueue::schedule_cleanup(void (*cleanup_cb)(void* cleanup_data), voi
 	
 	cleanup.frame_index = m_frame_index + 1 + number_of_frames_to_defer;
 	cleanup.token = m_issued.load(std::memory_order_acquire);
+	m_waiting_cleanups.store(m_cleanups.size(), std::memory_order_relaxed);
 }
 
 void SokolCmdQueue::commit_commands()
@@ -629,6 +680,7 @@ void SokolCmdQueue::process_cleanups(int32_t frame_index)
 		});
 		due.assign(m_cleanups.begin(), first_kept);
 		m_cleanups.erase(m_cleanups.begin(), first_kept);
+		m_waiting_cleanups.store(m_cleanups.size(), std::memory_order_relaxed);
 	}
 
 	for (const auto& cleanup : due)

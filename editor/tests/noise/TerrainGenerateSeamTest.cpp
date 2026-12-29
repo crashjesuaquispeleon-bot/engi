@@ -7,10 +7,11 @@
 
 #include <gtest/gtest.h>
 
+#include "TerrainJobFault.h"
 #include "support/EditorTestSupport.h"
 
 #include "AppSettings.h"
-#include "EditorHost.h"
+#include "support/QueuedEditorHost.h"
 #include "Engine.h"
 #include "Project.h"
 #include "command/CommandHandle.h"
@@ -27,13 +28,9 @@
 #include "support/PosixCompat.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -68,42 +65,6 @@ namespace {
         }();
         editor::test::useProjectPaths(project.get());
         return project.get();
-    }
-
-    // The App's side of enqueueMainThreadTask: a task waits for the main loop's next frame, and a post from a
-    // worker wakes the loop. Its frames never drain jobs::postToMain, as an editor that draws no scene does not.
-    struct LoopHost : EditorHost {
-        std::mutex mutex;
-        std::vector<std::function<void()>> tasks;
-        std::atomic<int> wakes{0};
-
-        void enqueueMainThreadTask(std::function<void()> task) override {
-            std::lock_guard<std::mutex> lock(mutex);
-            tasks.push_back(std::move(task));
-            wakes++;
-        }
-        void processMainThreadTasks() override {
-            std::vector<std::function<void()>> now;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                now.swap(tasks);
-            }
-            for (std::function<void()>& task : now) task();
-        }
-    };
-
-    struct HostScope {
-        explicit HostScope(EditorHost& host) { setEditorHost(&host); }
-        ~HostScope() { setEditorHost(nullptr); }
-    };
-
-    // Idle editor frames until called, at most `seconds`
-    void runFramesUntil(LoopHost& host, const bool& called, int seconds) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-        while (!called && std::chrono::steady_clock::now() < deadline) {
-            host.processMainThreadTasks();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
     }
 
     Entity addTerrain(Scene* scene, SceneProject* sceneProject, float terrainSize, float maxHeight) {
@@ -156,8 +117,8 @@ TEST(TerrainGeneration, CreateDialogSeam) {
     CommandHistory* history = CommandHandle::get(sceneId);
     const size_t before = history->position();
 
-    LoopHost host;
-    HostScope scope(host);
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
     bool called = false;
     Entity entity = NULL_ENTITY;
     GenerationResult got;
@@ -166,8 +127,7 @@ TEST(TerrainGeneration, CreateDialogSeam) {
         entity = made;
         got = result;
     }, error)) << error;
-    runFramesUntil(host, called, 120);
-    ASSERT_TRUE(called);
+    ASSERT_TRUE(host.runUntil(called, 120));
     ASSERT_NE(entity, NULL_ENTITY) << got.error;
     EXPECT_TRUE(got.ok) << got.error;
     EXPECT_NE(got.undoName.find(chosen.name), std::string::npos) << got.undoName;
@@ -200,6 +160,9 @@ TEST(TerrainGeneration, CreateDialogSeam) {
     EXPECT_TRUE(history->redo());
     ASSERT_TRUE(scene->isEntityCreated(entity) && scene->findComponent<TerrainComponent>(entity)) << "one redo brings it back";
     EXPECT_EQ(heightBytes(), generated) << "with the generated heights";
+    // the steps' heightmap files are written on the io-write channel (one job at a time): they are
+    // on disk once a job queued after them ran
+    jobs::system().ioWriteChannel().submit([]() {}).wait();
 }
 
 // The Generate section's Preview in an editor that draws nothing else: its result comes back through the editor's
@@ -222,8 +185,8 @@ TEST(TerrainGeneration, PreviewResultReachesAnIdleEditor) {
     request.dryRun = true;
     request.interactive = true;
 
-    LoopHost host;
-    HostScope scope(host);
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
     const std::thread::id mainThread = std::this_thread::get_id();
     bool called = false;
     bool onMain = false;
@@ -234,8 +197,7 @@ TEST(TerrainGeneration, PreviewResultReachesAnIdleEditor) {
         got = result;
     });
     ASSERT_TRUE(run);
-    runFramesUntil(host, called, 10);
-    ASSERT_TRUE(called) << "the result never reached the editor's loop";
+    ASSERT_TRUE(host.runUntil(called, 10)) << "the result never reached the editor's loop";
     EXPECT_TRUE(onMain);
     EXPECT_GE(host.wakes.load(), 1) << "a result posted from the job wakes an idle loop";
     EXPECT_TRUE(got.ok) << got.error;
@@ -262,11 +224,11 @@ TEST(TerrainGeneration, AJobThatThrowsReportsItsError) {
     request.resolution = 33;
     request.dryRun = true;
 
-    LoopHost host;
-    HostScope scope(host);
+    editor::test::QueuedEditorHost host;
+    editor::test::HostScope scope(host);
     struct FaultScope {
-        FaultScope() { TerrainGeneration::setJobFaultForTests([]() { throw std::runtime_error("out of memory"); }); }
-        ~FaultScope() { TerrainGeneration::setJobFaultForTests(nullptr); }
+        FaultScope() { editor::test::terrainJobFault = []() { throw std::runtime_error("out of memory"); }; }
+        ~FaultScope() { editor::test::terrainJobFault = nullptr; }
     } fault;
     bool called = false;
     int calls = 0;
@@ -277,8 +239,7 @@ TEST(TerrainGeneration, AJobThatThrowsReportsItsError) {
         got = result;
     });
     ASSERT_TRUE(run);
-    runFramesUntil(host, called, 10);
-    ASSERT_TRUE(called) << "a job that threw never reported";
+    ASSERT_TRUE(host.runUntil(called, 10)) << "a job that threw never reported";
     host.processMainThreadTasks();
     EXPECT_EQ(calls, 1);
     EXPECT_FALSE(got.ok);

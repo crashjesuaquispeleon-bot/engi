@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "PrefabsWindow.h"
+#include "util/Responsive.h"
+#include "util/TextFit.h"
 #include "window/EditorModal.h"
 #include "Theme.h"
 #include "Backend.h"
@@ -10,14 +12,13 @@
 #include "window/ProjectWindow.h"
 #include "external/IconsFontAwesome6.h"
 #include "util/StringUtils.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cctype>
 
 namespace jasperengine::editor {
 
-static constexpr float prefabsDialogWidth = 820.0f;
-static constexpr float prefabsDialogHeight = 520.0f;
 static constexpr float prefabsDialogButtonWidth = 120.0f;
 static constexpr ImGuiWindowFlags prefabsNoScrollFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
@@ -52,13 +53,13 @@ void PrefabsWindow::open(Project* project) {
     m_missing.clear();
     m_filter[0] = '\0';
 
-    std::map<std::string, PrefabUsage> usage = project->collectPrefabUsage();
+    std::map<std::string, PrefabUsage> usage = project->prefabs().collectPrefabUsage();
     std::set<std::string> listed;
 
-    for (const fs::path& prefabPath : project->findPrefabFiles()) {
+    for (const fs::path& prefabPath : project->prefabs().findPrefabFiles()) {
         PrefabEntry entry;
         entry.path = prefabPath;
-        entry.guid = project->getPrefabGuid(prefabPath);
+        entry.guid = project->prefabs().getPrefabGuid(prefabPath);
         const std::string key = entry.guid.empty() ? "path:" + prefabPath.generic_string() : entry.guid;
         auto found = usage.find(key);
         if (found != usage.end()) {
@@ -76,7 +77,7 @@ void PrefabsWindow::open(Project* project) {
             }
         }
 
-        entry.included = !entry.usedBy.empty() || project->isStandalonePrefab(prefabPath);
+        entry.included = !entry.usedBy.empty() || project->prefabs().isStandalonePrefab(prefabPath);
         m_entries.push_back(std::move(entry));
     }
 
@@ -93,18 +94,9 @@ void PrefabsWindow::show() {
 
     ImGui::OpenPopup("Prefabs##PrefabsModal");
 
-    ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(viewport->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImVec2 size(
-        std::min(Theme::dpi(prefabsDialogWidth), viewport->WorkSize.x * 0.9f),
-        std::min(Theme::dpi(prefabsDialogHeight), viewport->WorkSize.y * 0.9f)
-    );
-    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings |
-                             ImGuiWindowFlags_Modal |
-                             ImGuiWindowFlags_NoResize |
-                             prefabsNoScrollFlags;
+    // resizable; its size is kept with the project's working layout
+    responsive::dialogSize(ImVec2(60.0f, 36.0f), ImVec2(20.0f, 14.0f));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_Modal | prefabsNoScrollFlags;
 
     if (EditorModal::begin("Prefabs##PrefabsModal", &m_isOpen, flags)) {
         if (!m_isOpen) {
@@ -170,11 +162,15 @@ void PrefabsWindow::drawPrefabs() {
     if (ImGui::BeginChild("##PrefabsList", ImVec2(0, listHeight), ImGuiChildFlags_Borders)) {
         if (m_entries.empty() && m_missing.empty()) {
             ImGui::TextDisabled("No Prefab found in this project.");
-        } else if (ImGui::BeginTable("##PrefabsTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV)) {
+        } else if (ImGui::BeginTable("##PrefabsTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Hideable)) {
             ImGui::TableSetupColumn("Prefab", ImGuiTableColumnFlags_WidthStretch, 0.40f);
             ImGui::TableSetupColumn("GUID", ImGuiTableColumnFlags_WidthStretch, 0.14f);
             ImGui::TableSetupColumn("Instances", ImGuiTableColumnFlags_WidthStretch, 0.10f);
             ImGui::TableSetupColumn("Used by", ImGuiTableColumnFlags_WidthStretch, 0.36f);
+            // a narrow window keeps what says which prefab it is and whether it ships
+            const float em = ImGui::GetFontSize();
+            ImGui::TableSetColumnEnabled(1, ImGui::GetWindowWidth() >= em * 40.0f);
+            ImGui::TableSetColumnEnabled(3, ImGui::GetWindowWidth() >= em * 28.0f);
             ImGui::TableHeadersRow();
 
             for (PrefabEntry& entry : m_entries) {
@@ -188,7 +184,10 @@ void PrefabsWindow::drawPrefabs() {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::BeginDisabled(locked);
-                ImGui::Checkbox(entry.path.generic_string().c_str(), &entry.included);
+                bool pathCut = false;
+                const std::string path = entry.path.generic_string();
+                const float pathRoom = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemInnerSpacing.x;
+                ImGui::Checkbox((responsive::middle(path, pathRoom, &pathCut) + "###" + path).c_str(), &entry.included);
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                     ImGui::SetTooltip("%s\n%s", entry.path.generic_string().c_str(),
@@ -323,7 +322,7 @@ void PrefabsWindow::applyPrefabs() {
         }
     }
 
-    m_project->setStandalonePrefabs(std::move(prefabPaths));
+    m_project->prefabs().setStandalonePrefabs(std::move(prefabPaths));
     m_project->saveProject();
 }
 

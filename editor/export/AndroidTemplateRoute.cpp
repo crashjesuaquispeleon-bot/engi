@@ -16,6 +16,7 @@
 #include "platform/AndroidTools.h"
 #include "publish/PayloadValidator.h"
 #include "util/FileUtils.h"
+#include "project/ProjectSettings.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -27,7 +28,7 @@ using namespace jasperengine::editor;
 bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     namespace at = platform::androidtemplate;
     setProgressRaw("Preparing the Android template...", 0.87f);
-    const AndroidProjectSettings& own = settings->getAndroidProjectSettings();
+    const AndroidProjectSettings& own = settings->settings().getAndroidProjectSettings();
     const fs::path engineDir = FileUtils::getEngineDir();
     // R7's inputs, and R1's tools (runAndroidCompile checked them, Gradle among them)
     std::string error;
@@ -35,7 +36,7 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     at::GradleTools tools;
     at::Inputs inputs;
     const bool development = config.buildType == "Debug" || config.developmentBuild;
-    if (!at::templateTools(engineDir, own.targetSdk, versions, &tools, error) || !at::projectInputs(*project, *settings, development, versions, inputs, error)) {
+    if (!at::templateTools(engineDir, own.targetSdk, versions, &tools, error) || !at::projectInputs(*project, *settings, development, versions, inputs, error, true)) {
         setError(error);
         return false;
     }
@@ -59,7 +60,7 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     request.build.tools = tools;
     request.root = at::cacheRoot(project->getProjectInternalPath());
     request.rebuild = config.rebuildAndroidTemplate;
-    const PresentationSettings presentation = settings->getPresentationSettings();
+    const PresentationSettings presentation = settings->settings().getPresentationSettings();
     const std::string label = at::movedSettingValue(*settings, at::SETTING_LABEL);
     request.movedValue = [this](const std::string& setting) { return at::movedSettingValue(*settings, setting); };
     request.build.label = label;
@@ -102,8 +103,8 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     package.presentation = presentation;
     package.label = label;
     package.applicationId = inputs.applicationId;
-    package.versionCode = std::max(1u, settings->getApplicationVersionCode(own.versionCode));
-    package.versionName = settings->getApplicationVersion(own.versionName);
+    package.versionCode = std::max(1u, settings->settings().getApplicationVersionCode(own.versionCode));
+    package.versionName = settings->settings().getApplicationVersion(own.versionName);
     if (package.versionName.empty()) package.versionName = "1.0";
     package.astc = inputs.astc;
     package.contentDir = contentDir;
@@ -113,15 +114,17 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     // a release bundle's native debug metadata of every library the build packages, as AGP extracts it (the engine's
     // comes with the native build; the C++ runtime's is made here, from the NDK's copy before the strip)
     if (!androidDebugMetadata.empty()) {
+        // (at the level the engine's was made at: Project Settings > Android > Debug Symbols)
+        const std::string& level = own.debugSymbols;
         for (const std::string& abi : androidAbis) {
-            const fs::path out = config.targetDir / "android-debug-metadata" / abi / "libc++_shared.so.dbg";
+            const fs::path out = config.targetDir / "android-debug-metadata" / abi / androidnative::debugMetadataFile(androidnative::CXX_SHARED, level);
             fs::create_directories(out.parent_path(), ec);
-            if (!commandRunner.run(androidnative::debugMetadataArguments(*androidTools, androidnative::cxxShared(*androidTools, abi), out),
+            if (!commandRunner.run(androidnative::debugMetadataArguments(*androidTools, androidnative::cxxShared(*androidTools, abi), out, level),
                                    config.targetDir)) {
                 setError(isCancelled() ? "Build cancelled" : "llvm-objcopy failed on the " + abi + " libc++_shared.so");
                 return false;
             }
-            package.bundleMetadata[androidnative::debugMetadataPath(abi, "libc++_shared.so")] = out;
+            package.bundleMetadata[androidnative::debugMetadataPath(abi, androidnative::CXX_SHARED, level)] = out;
         }
     }
     package.projectPath = project->getProjectPath();
@@ -163,7 +166,7 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
         fs::remove_all(unstripped, ec);
         for (const std::string& abi : abis) {
             fs::create_directories(unstripped / abi, ec);
-            fs::copy_file(config.targetDir / "build" / "symbols" / abi / androidnative::LIBRARY, unstripped / abi / androidnative::LIBRARY, ec);
+            fs::copy_file(androidSymbolsDir() / abi / androidnative::LIBRARY, unstripped / abi / androidnative::LIBRARY, ec);
             if (!ec) fs::copy_file(androidnative::cxxShared(*androidTools, abi), unstripped / abi / "libc++_shared.so", ec);
             if (ec) {
                 setError("the full Gradle build's libraries: " + ec.message());
@@ -197,6 +200,7 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     }
     if (!config.androidFullGradle)
         Out::info("Android template repack: %.2f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - repackStarted).count());
+    for (BuildWarning& warning : platform::bundleSymbolsSizeWarnings(outputs)) warnings.push_back(std::move(warning));
     std::set<std::string> warned;
     for (const BuildWarning& warning : warnings)
         if (warned.insert(warning.code + "\n" + warning.message).second) warn(warning.code, warning.message);
@@ -210,6 +214,7 @@ bool Exporter::repackAndroidTemplate(const BuildMethodChoice& choice) {
     target.executable = fs::relative(outputs.front(), stagingDir, ec).generic_string();
     target.flavour = development ? "development" : "release";
     std::vector<std::string> findings;
+    target.protection = protection.get();
     publish::validatePayload(stagingDir, target, findings);
     if (!findings.empty()) {
         setError("The built package does not pass the payload check: " + findings.front());

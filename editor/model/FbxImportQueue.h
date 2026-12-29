@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -51,9 +52,13 @@ namespace jasperengine::editor {
         FbxImportQueue(const FbxImportQueue&) = delete;
         FbxImportQueue& operator=(const FbxImportQueue&) = delete;
 
+        // Why a file is queued: asked for (a load, a reimport, a change, a setting), or only checked
+        // for a change (the open scenes' models, every second): a check is no import until it finds one
+        enum class Cause { Request, Check };
         // Any thread. A file whose last conversion failed is skipped until it changes, unless forced.
-        void request(const std::filesystem::path& fbx, bool force = false);
-        // Queued or converting
+        void request(const std::filesystem::path& fbx, bool force = false, Cause cause = Cause::Request);
+        // Queued or converting, but not while it is only being checked (a check counts once it finds
+        // that the file needs converting; a request counts at once)
         bool isPending(const std::filesystem::path& fbx) const;
         // Its last conversion failed and the FBX has not changed since
         bool hasFailed(const std::filesystem::path& fbx) const;
@@ -84,7 +89,8 @@ namespace jasperengine::editor {
         static bool stampOf(const std::filesystem::path& fbx, Stamp& stamp);
         // the files are in `running`; true when none failed
         bool process(const std::vector<Item>& items);
-        void finish(const std::filesystem::path& fbx, bool converted, bool ok);
+        // `read`: the file as it was when its conversion started, kept with a failure
+        void finish(const std::filesystem::path& fbx, bool converted, bool ok, const std::optional<Stamp>& read = std::nullopt);
         void enter(); // a file joins the queue or the conversions (lock held)
         std::vector<Item> takeQueued(); // lock held
         void runJob();
@@ -94,6 +100,7 @@ namespace jasperengine::editor {
         std::condition_variable ended; // a conversion ended
         std::map<std::filesystem::path, bool> queued;
         std::set<std::filesystem::path> running;
+        std::set<std::filesystem::path> checking; // queued or running only as a check that found nothing yet
         std::map<std::filesystem::path, Stamp> failures;
         Progress counts;
         bool announced = false;

@@ -124,7 +124,7 @@
 #include "math/Vector2.h"
 #include <atomic>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #define JASPERENGINE_INIT \
@@ -356,8 +356,20 @@ namespace jasperengine {
         friend struct EngineTestAccess;
 
         //-----JasperEngine config-----
-        static std::vector<Scene*> scenes;
-        static std::unordered_set<Scene*> oneTimeScenes;
+        // The scene lists and their mutex are never destroyed: a game's global Scene, made before
+        // this class's statics, leaves them in the exit handlers (Scene::~Scene)
+        static std::vector<Scene*>& sceneList();
+        // with whether the editor asked, for a thumbnail or a preview (executePreviewOnce)
+        static std::unordered_map<Scene*, bool>& oneTimeScenes();
+        static void addOneTimeScene(Scene* scene, bool preview);
+        // Scenes taken out of the draw list (a removed layer, a replaced main scene, a retired
+        // one-shot) that may still hold render targets: each drawn frame ticks them until their
+        // RenderSystem gives the targets back (RenderSystem::UNDRAWN_RELEASE_FRAMES). Guarded by
+        // sceneListMutex; empty in a game that never removes a scene.
+        static std::vector<Scene*>& parkedScenes();
+        static void parkSceneLocked(Scene* scene);
+        static void unparkSceneLocked(Scene* scene);
+        static void tickParkedScenes();
 
         static Scene* mainScene;
         
@@ -400,16 +412,27 @@ namespace jasperengine {
         
         static double deltatime;
         static double maxDeltatime;
+        // Time.smoothStartFrames, and the frames of it left since the last scene load
+        static int smoothStartFrames;
+        static int smoothStartFramesLeft;
         // S96 WP-E: the fixed steps a frame may run (0: automatic), and the steps dropped over it
         static int maxFixedStepsPerFrame;
         static uint64_t droppedFixedSteps;
         static bool reportedDroppedFixedSteps;
+        // getScriptFixedDeltatime warned in this Play (or this run of a game)
+        static bool reportedScriptFixedDeltatime;
         static float framerate;
         static double framePeriod;
         static double frameCpuTime;
         static double frameDrawCpuTime;
         static FrameStats frameStats;
         static FrameStats currentFrameStats;
+#ifdef JASPERENGINE_EDITOR
+        // currentFrameStats as the last frame left it
+        static FrameStats drawnFrameStats;
+        static bool isPreview(Scene* scene);
+        static void drawPreviews();
+#endif
         
         static double updateTime;
         // Project Settings > Time > Fixed Timestep, and whether a scene's own step is applied (D-7)
@@ -451,6 +474,12 @@ namespace jasperengine {
         static bool releasingScenesGpu;
         // pauseGameEvents: the editor's Pause (and edit mode), which stops the scheduler's game clocks
         static bool gameEventsPaused;
+        // the frame that runs has counted itself (gameFrames++): false from a frame's start to its count
+        static bool gameFrameCounted;
+        // update-only frames call onDraw too (a replay's Fast Forward: replay-transport-and-benchmark.md R10)
+        static bool drawEventsWithoutDraw;
+        // setGameTimeHeld: the editor's paused Play
+        static bool gameTimeHeld;
 
         static std::atomic<bool> viewLoaded;
         static std::atomic<bool> paused;
@@ -479,6 +508,7 @@ namespace jasperengine {
         // time) a quarter turn waits for its view size (0: none waits)
         static int lastOrientation;
         static double orientationPendingSince;
+        static void refreshOrientation(double (*clockNow)());
         static std::atomic<bool> asyncLoading;
         static bool frameRunning;
         static bool developmentBuild;
@@ -509,7 +539,7 @@ namespace jasperengine {
         // it, so it can still touch scenes/oneTimeScenes while a worker thread is inside
         // executeSceneOnce(). This mutex is what actually guards those two containers.
         // Never block on drawSemaphore while holding it.
-        static std::mutex sceneListMutex;
+        static std::mutex& sceneListMutex();
 
         static Framebuffer* framebuffer;
         // stacked scenes draw here so the frame keeps a single swapchain pass, and so does the
@@ -522,6 +552,12 @@ namespace jasperengine {
         static bool userCaptureFrame;
         // that frame: the composite, or the host's own target (the editor's Game view)
         static bool readUserReportFrame(std::vector<uint8_t>& rgba, int& width, int& height, std::string& error);
+        // the last capture frame's draws left out (their objects made for the window only): its
+        // readers fail with it, so no capture misses objects silently (#1091); empty when none
+        static std::string captureDropError;
+        // an update has run since the frames began drawing into the composite (a frame on the window
+        // ends the stretch): until then a capture frame lacks what loaded for the window
+        static bool compositeUpdated;
 
         static bool transformCoordPos(float& x, float& y);
         // ui-multitouch D6: a pointer ends without a click in the documents and the component
@@ -595,9 +631,16 @@ namespace jasperengine {
         static Scene* getScene();
         static void addSceneLayer(Scene* scene);
         static void executeSceneOnce(Scene* scene);
+#ifdef JASPERENGINE_EDITOR
+        // executeSceneOnce for a scene of the editor's own (a thumbnail, a preview): its draws are
+        // not the game frame's
+        static void executePreviewOnce(Scene* scene);
+#endif
         static void removeScene(Scene* scene);
         static void removeAllSceneLayers(bool removeOneTimeScenes);
         static void removeAllScenes();
+        // a Scene being deleted leaves the parked scenes (Scene::~Scene)
+        static void forgetParkedScene(Scene* scene);
 
         static bool isSceneRunning(Scene* scene);
         // a game whose build can draw a screen transition (S48): objects bake the composite
@@ -613,8 +656,22 @@ namespace jasperengine {
         // every running scene: the main scene and its layers (child scenes), bottom first
         static std::vector<Scene*> getSceneLayers();
 
+        // also ends a game time hold: edit mode and Play's start and stop hold no game time
         static void pauseGameEvents(bool pause);
         static bool areGameEventsPaused();
+        // Whether the running frame has counted itself yet (getTotalGameFrames includes it): a
+        // callback before the count (the input latch's actions and buttons, a scene load at the
+        // frame's start) belongs to the frame about to be counted. True between frames.
+        static bool isGameFrameCounted();
+        // Update-only frames (systemUpdate) still call onDraw while on: a replay's Fast Forward and
+        // its speeds above 1x skip the GPU work, never a callback a script can see (R10)
+        static void setDrawEventsWithoutDraw(bool on);
+        static bool getDrawEventsWithoutDraw();
+        // The editor's paused Play, after pauseGameEvents(true): its frames still update the scenes
+        // (an edit meanwhile shows) and draw, with a game delta of 0, and Time.time, Time.frameCount
+        // and Time.fixedTime hold, so nothing that runs on game time advances and nothing jumps on
+        // Resume; the first frame after the hold is at most one fixed step (a Step's frame)
+        static void setGameTimeHeld(bool held);
         // One frame of the scheduler's Game (scaled), Unscaled and Frames clocks, unless the
         // game is paused, held or its events are (the editor's Pause). True when they ran.
         static bool advanceGameClocks(Scheduler& scheduler, double frameTime);
@@ -712,6 +769,14 @@ namespace jasperengine {
         // no texture is still loading (textures false: whatever the texture loads, as the texture
         // pool's own frame budget asks)
         static bool areScenesLoaded(bool textures = true);
+        // What a capture of loaded content waits for (a screenshot, a game test's capture, a
+        // recording's frame): no shader or pipeline being made, no texture loading, and no shown
+        // texture with a replacement pending (TextureDataPool::getPendingReplacementCount: the
+        // editor's texture cooks, #1001), and no shown image replaced by a load in this frame or
+        // the one before (TextureDataPool::getLoadReplacedFrame: the frame may still draw its old
+        // pixels). Not the
+        // game's own readiness (areScenesLoaded), which starts on the images shown now.
+        static bool isSettledForCapture();
         // what keeps areScenesLoaded() false, for a person: the shaders still building, each
         // scene's objects not loaded yet (a few, then how many more), its HTML UI documents
         static std::string describeNotLoaded();
@@ -848,6 +913,11 @@ namespace jasperengine {
         static float getMaxDeltatime();
         static void setMaxDeltatime(float seconds);
 
+        // Frames after a scene load whose delta is capped at the fixed step (Time.smoothStartFrames;
+        // Project Settings > Time > Smooth Start Frames). 0 (default) off; clamped to [0, 1000]
+        static int getSmoothStartFrames();
+        static void setSmoothStartFrames(int frames);
+
         // The fixed steps one frame may run (Time.maximumFixedStepsPerFrame). 0 (default) is
         // automatic, getFixedStepCap: as many as maxDeltatime lets through, so a frame at time
         // scale 1 drops none. A value above that bound is held at it. Negative values are taken as 0.
@@ -878,6 +948,10 @@ namespace jasperengine {
         // measured frame time (capped by maxDeltatime).
         static void setFixedDeltatime(double seconds);
         static double getFixedDeltatime();
+        // Engine.fixedDeltatime as Lua reads it: the same value, and on the first read of a Play (of a
+        // game's run) one warning that it is not the fixed step. Ports read it as Unity's
+        // Time.fixedDeltaTime and their motion stands still where nothing sets it: in every game (#1033)
+        static double getScriptFixedDeltatime();
 
         // The shader clock (frame.time.x of shaders, the waves of library:water): latched once a
         // frame (at the top of systemDraw for a game, by the editor's loop for it), so every fixed
@@ -941,7 +1015,8 @@ namespace jasperengine {
         static double getRealtimeSinceStartup();
         // Game seconds since the last scene load (SceneManager)
         static double getTimeSinceLevelLoad();
-        // A scene stack was loaded now (SceneManager): getTimeSinceLevelLoad() counts from here
+        // A scene stack was loaded now (SceneManager): getTimeSinceLevelLoad() counts from here, the
+        // next frame's delta is clamped as after a hold, and the smooth start begins
         static void markLevelLoad();
         // True inside a fixed step: onFixedUpdate, the scenes' fixed update (physics) and the
         // coroutines waiting for it
@@ -1083,6 +1158,9 @@ namespace jasperengine {
         // inside releaseScenesGpu: the view stays for the other scenes, so what all the scenes
         // share (RenderSystem's default textures) stays too
         static bool isReleasingScenesGpu();
+        // A scene loaded in a lost context that its loss did not release (Scene::load): released as
+        // releaseScenesGpu does, by the caller that holds the draw lock when it must
+        static void releaseSceneGpuOfLostContext(Scene* scene);
         static void systemShutdown();
 
         // The app goes to the background (pause) and comes back (resume). Idempotent: a
@@ -1096,8 +1174,9 @@ namespace jasperengine {
         // each frame by NativeBridge::update); false at Play stop. Idempotent.
         static void setNativePause(bool held);
         // The app became frontmost and gets input (true), or something covers it: a system
-        // dialog, the notification shade, another window (false). Idempotent; gaining focus
-        // while the OS holds the pause resumes first. Fires onFocus.
+        // dialog, the notification shade, another window (false). Idempotent; a focus gained
+        // while the OS holds the pause does not resume: systemResume brings it after onResume.
+        // Fires onFocus.
         static void systemFocus(bool hasFocus);
         // The platform's window can (not) be seen: minimized, unmapped or hidden by the window
         // manager, fully covered (macOS), a hidden page (web). Desktop platforms then call
@@ -1226,6 +1305,9 @@ namespace jasperengine {
         static void systemGamepadButtonDown(int gamepad, int button);
         static void systemGamepadButtonUp(int gamepad, int button);
         static void systemGamepadAxisMove(int gamepad, int axis, float value);
+        // An accelerometer sample in g, in the device's frame and Unity's convention (face up
+        // (0, 0, -1); PlatformRules::accelerationFromReaction): Input.acceleration's
+        static void systemAcceleration(float x, float y, float z);
         // Back (docs/mcp/guide/html-ui.md "Back and menus"): Android's Back button, Escape and gamepad B
         // downs (not repeats), send_input app: back. An open <select> or modal <dialog> where the key
         // would go closes as today (not a Back); else the top menu document gets a cancelable `back`

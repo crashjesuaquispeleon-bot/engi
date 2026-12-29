@@ -24,6 +24,7 @@
 #include "texture/TexturePrepare.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -56,6 +57,8 @@ namespace jasperengine::editor {
     bool isTextureSource(const std::string& path);
     // Sources only the editor decodes (.tif, .tiff, .psb: S94 F50): a game reads their cooks, never them
     bool isEditorDecodedTexture(const std::string& path);
+    // An .exr: only the editor reads one, a game only its cook
+    bool isExrTexture(const std::string& path);
 
     struct TextureCookState {
         TextureCookStatus status = TextureCookStatus::None;
@@ -84,11 +87,16 @@ namespace jasperengine::editor {
     // What a cook of one texture reads: its sidecar settings (inferred when it has none) and its
     // references. Main thread (the index's overlay of unsaved documents).
     bool gatherTextureInputs(Project& project, const std::string& assetPath, TextureCookInputs& out);
+    // What an edit of one texture's stored settings starts from: its section or, with none, the inferred
+    // settings, which an edit of another key must not lose: a section without a type reads as `default`
+    // (#1465). infer = false: the edit brings the type. Main thread
+    YAML::Node importSettingsToEdit(Project& project, const std::string& assetPath, bool infer = true);
     TextureCookRequest makeTextureCookRequest(const TextureCookInputs& inputs, const TextureProjectSettings& project, TextureFamily family);
     // The project's settings with its TextureStrategy (a cook input, R31)
     TextureProjectSettings textureProjectSettingsOf(const Project& project);
-    // Every texture source of the project, asset-relative (cookable ones only when asked)
-    std::vector<std::string> projectTextureSources(const Project& project, bool cookableOnly);
+    // Every texture source of the project, asset-relative (cookable ones only when asked). The .exr files,
+    // which an export cooks only when something uses them (TextureExport::gather), only withExr
+    std::vector<std::string> projectTextureSources(const Project& project, bool cookableOnly, bool withExr = false);
     // A texture added while Pixel Art Mode is on (S42 R1): its inferred settings written now rather
     // than at its first cook, with pixelArt: true when it infers to sprite or UI, or when nothing
     // uses it yet and it looks like pixel art (looksLikePixelArt). Only an added file gets this:
@@ -106,6 +114,7 @@ namespace jasperengine::editor {
     struct TextureBatchItem {
         std::string assetPath;
         TextureFamily family = TextureFamily::Desktop;
+        bool fileValues = false;        // the version with a float image's own values (TextureCookRequest::fileValues)
         TextureCookResult result;
         bool sourceOnly = false;        // nothing to cook (result.ok, no record)
     };
@@ -145,6 +154,13 @@ namespace jasperengine::editor {
         // whether an open scene reads the texture on the CPU now (its terrains' height and
         // density maps): its cooks are CPU-readable while one does, as an export's are. Main thread.
         bool isReadOnCpu(const std::string& assetPath) const;
+        // The engine found a face of a six-file cube cooked without IBL's CPU copy (CookedTextures::
+        // requireCpuCopy: a sky referenced it after its cook): it is cooked again with the copy.
+        // Any thread; applied by update().
+        void requireCpuCopy(const std::string& assetPath);
+        // whether an open scene's Skybox or Reflection Probe has it as a face of six files: its cooks
+        // carry IBL's CPU copy while one does, as an export's do. Main thread.
+        bool isCubeFaceInOpenScene(const std::string& assetPath) const;
         // stops every queued and running cook (the status bar's cancel)
         void cancelAll();
 
@@ -161,6 +177,16 @@ namespace jasperengine::editor {
         };
         Progress getProgress() const;
         bool isBusy() const;
+        // #1001: the textures shown raw whose cook is queued, cooking, about to cook again or
+        // swapping in (decoded or not yet taken by update()): a capture of loaded content waits for
+        // them (TextureDataPool::getPendingReplacementCount, Engine::isSettledForCapture). A cook of
+        // a texture nobody shows is left out: a project's cook never holds a capture. A failed,
+        // cancelled or vanished cook leaves it; detach() clears it. `describe`: what (8 at most)
+        size_t pendingShownReplacements(std::string* describe = nullptr) const;
+        // a worker is cooking while a shown texture waits for its cook (that one, or one ahead of it):
+        // a wait with a limit counts it as progress (the Recorder), as nothing finishes while a big
+        // texture cooks. False when cooks only wait for a worker
+        bool isCookingForShown() const;
 
         // Blocks (pumping update()) until every cook of these paths × families is terminal, or
         // the timeout passes. Main thread. False on timeout.
@@ -180,6 +206,20 @@ namespace jasperengine::editor {
         // Pixel Art Cleanup recipe; any thread
         bool settingsOf(const std::string& assetPath, TextureImportSettings& out, std::string* pixelCleanupRecipe = nullptr);
 
+        // The inferred settings this project's queue wrote into metas since it was attached (R2:
+        // once per texture, at its first use) and the asset folders they are in. Main thread.
+        struct InferredWrites {
+            int count = 0;
+            int reported = 0;               // said on the Console (one line each time the queue settles)
+            std::set<std::string> folders;  // assets-relative
+            // inferences an earlier rule wrote, written again (#1127): "assets/a.png: sprite -> default"
+            std::vector<std::string> corrections;
+            size_t correctionsReported = 0;
+        };
+        InferredWrites getInferredWrites() const;
+        static std::string inferredWritesMessage(int count, const std::set<std::string>& folders);
+        static std::string inferredCorrectionsMessage(const std::vector<std::string>& corrections);
+
         TextureCookCache& getCache() { return cache; }
         void setMemoryBudget(uint64_t bytes);
         uint64_t getMemoryBudget() const;
@@ -191,12 +231,19 @@ namespace jasperengine::editor {
         static std::vector<TextureFamily> familiesForExport(const std::vector<std::string>& platforms, bool androidEtc2Fallback);
 
     private:
+        friend struct TextureCookQueueTestAccess;
         struct Job;
         struct Entry {
             TextureCookState state;
             int priority = Background;
             uint64_t epoch = 0;             // bumped by invalidate: a finished job of an older epoch is dropped
             bool queued = false;
+            // a cook that failed on a file that changed while it was read was cooked again once by
+            // itself; the next try waits for the watcher (sourceChanged)
+            bool reread = false;
+            // loaded through the raw path and shown so: its cook swaps in where it shows (until the
+            // cook ends: pendingShownReplacements)
+            bool shownRaw = false;
             uint64_t order = 0;
             std::shared_ptr<Job> job;
         };
@@ -210,6 +257,7 @@ namespace jasperengine::editor {
         TextureProjectSettings projectSettings;
         uint64_t memoryBudget = 2ull << 30;
         uint64_t memoryInUse = 0;
+        std::atomic<int> cooksOnWorkers{0};   // cook stages a worker is in now
         std::atomic<int> viewFamily{(int)TextureFamily::Desktop};
         std::atomic<bool> uncompressedDesktopPreviews{false};
 
@@ -226,23 +274,36 @@ namespace jasperengine::editor {
         std::vector<std::string> loaderInbox;   // loaded through the raw path: cook at Loaded priority
         std::vector<std::shared_ptr<Job>> running;
         std::vector<std::shared_ptr<SwapIn>> swaps;
-        std::deque<std::pair<std::string, std::string>> metaWrites;   // assetPath, YAML of inferred settings
+        struct MetaWrite {
+            std::string assetPath;
+            std::string yaml;               // the inferred settings
+            std::string replaces;           // the superseded inference they replace ("" none)
+        };
+        std::deque<MetaWrite> metaWrites;
         std::vector<std::string> cpuRequests;   // found cooked GPU-only by a CPU reader, for update()
+        // cooks that failed on a file still being written, and when they go again (update())
+        std::vector<std::pair<std::pair<std::string, int>, std::chrono::steady_clock::time_point>> rereads;
         std::set<std::string> cpuRecooks;       // their next cook goes CPU-readable
+        std::vector<std::string> copyRequests;  // cube faces found without IBL's CPU copy, for update()
+        std::set<std::string> copyRecooks;      // their next cook carries the copy
         std::set<std::string> cleanupWarned;    // "<asset>|<guard>": said on the Console (S46 R33)
         uint64_t sequence = 0;              // request order among equal priorities
         int progressDone = 0;
         int progressTotal = 0;
         bool scanned = false;               // the whole project queued once the index was ready
+        InferredWrites inferredWrites;
 
         bool cookedEntry(const std::string& assetPath, CookedTextureEntry& out);
         bool processingFor(const std::string& assetPath, TextureProcessing& out);
         void startJobs();
         void collectJobs();
         void startSwap(const std::string& assetPath);
+        void readTerrainMapAgain(const std::string& assetPath);
         void collectSwaps();
         void writeInferredSettings();
+        void reportInferredWrites();
         void applyCpuRequests();
+        void startRereads();
         void scanProject();
         std::filesystem::path absoluteOf(const std::string& assetPath) const;
         std::string assetPathOf(const std::filesystem::path& absolute) const;

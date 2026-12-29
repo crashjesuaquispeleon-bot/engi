@@ -13,9 +13,15 @@
 
 #include "Engine.h"
 #include "Scene.h"
+#include "component/CameraComponent.h"
 #include "object/Camera.h"
+#include "object/Primitive.h"
 #include "object/environment/Skybox.h"
+#include "render/FrameReadback.h"
+#include "render/SystemRender.h"
+#include "sokol/SokolObject.h"
 #include "subsystem/RenderSystem.h"
+#include "texture/TexturePrepare.h"
 
 #include "GpuEnvironment.h"
 #include "LogCapture.h"
@@ -26,8 +32,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace PostColorGpuTest_cpp {
@@ -192,6 +200,222 @@ TEST_F(PostColorGpu, BackgroundTakesTheGrade){
     for (int c = 0; c < 3; c++){
         EXPECT_NEAR((int)tail[centre + c], (int)pass[centre + c], 2) << "channel " << c;
         EXPECT_GT(std::abs((int)tail[centre + c] - 128), 8) << "channel " << c << " is the ungraded background";
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// The Recorder's linear capture (RenderSystem::setFloatSceneCapture, docs/specs/S27-editor-tools.md):
+// the scene as its shaders light it, in half float, whatever the post-processing does with it.
+
+namespace {
+
+    struct FloatCapture {
+        FloatCapture(){ RenderSystem::setFloatSceneCapture(true); }
+        ~FloatCapture(){ RenderSystem::setFloatSceneCapture(false); }
+    };
+
+    // the linear colour of the captured scene at a pixel (rows top first); (-1, -1, -1) without one
+    Vector3 floatScenePixel(Scene& scene, float u, float v){
+        TextureRender* captured = scene.getSystem<RenderSystem>()->getFloatScene();
+        if (!captured)
+            return Vector3(-1.0f, -1.0f, -1.0f);
+        const int width = captured->getWidth(), height = captured->getHeight();
+        std::vector<uint8_t> bytes;
+        std::string error;
+        EXPECT_TRUE(FrameReadback::readTexture(*captured, width, height, 8, bytes, &error)) << error;
+        if (bytes.size() != (size_t)width * height * 8)
+            return Vector3(-1.0f, -1.0f, -1.0f);
+        uint16_t half[4];
+        std::memcpy(half, &bytes[((size_t)(v * height) * width + (size_t)(u * width)) * 8], sizeof(half));
+        return Vector3(std::pow(halfToFloat(half[0]), 2.2f), std::pow(halfToFloat(half[1]), 2.2f), std::pow(halfToFloat(half[2]), 2.2f));
+    }
+
+    // the sky's colour is given in sRGB
+    void setLinearColor(Skybox& sky, float red, float green, float blue){
+        sky.setColor(std::pow(red, 1.0f / 2.2f), std::pow(green, 1.0f / 2.2f), std::pow(blue, 1.0f / 2.2f));
+    }
+
+    std::vector<uint8_t> viewPixels(){
+        Framebuffer& target = GpuEnvironment::target();
+        std::vector<uint8_t> rgba;
+        readTexture(target.getRender().getColorTexture(), (int)target.getWidth(), (int)target.getHeight(), rgba);
+        return rgba;
+    }
+
+}
+
+TEST_F(PostColorGpu, FloatCaptureKeepsWhatIsBrighterThanWhite){
+    JASPER_REQUIRE_GPU();
+    setLinearColor(sky, 6.0f, 0.5f, 0.02f);
+    // in the upper right quarter alone, so an image turned over or mirrored is another one
+    Primitive corner(&scene);
+    corner.createWall(10.0f, 10.0f);
+    corner.setPosition(5.4f, 5.4f, -4.0f);
+    Material material = corner.getMaterial();
+    material.baseColorFactor = Vector4(0.25f, 3.0f, 0.25f, 1.0f);
+    material.lighting = MaterialLighting::NONE;
+    corner.setMaterial(material);
+    // everything the capture leaves out: a curve, exposure, a vignette, and FXAA's uber pass
+    PostProcessingSettings settings = vignette(VignetteFalloff::RADII);
+    settings.tonemap = TonemapMode::ACES;
+    settings.exposure = 1.0f;
+    for (const bool uber : {false, true}){
+        SCOPED_TRACE(uber ? "uber pass" : "in the shaders");
+        settings.fxaaEnabled = uber;
+        scene.setPostProcessing(settings);
+        Scene* current = &scene;
+        const auto loaded = [current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); };
+        ASSERT_TRUE(GpuEnvironment::runFrames(loaded));
+        GpuEnvironment::drawFrames(3);
+        RenderSystem& render = *scene.getSystem<RenderSystem>();
+        const std::vector<uint8_t> graded = viewPixels();
+        const uint32_t targets = render.getSceneInputDetails().viewTargets;
+        ASSERT_EQ(render.getFloatScene(), nullptr);
+        EXPECT_EQ(SokolObject::getFloatVariantCount(), 0u) << "nothing of it is made while it is off";
+        {
+            FloatCapture capture;
+            ASSERT_TRUE(GpuEnvironment::runFrames(loaded));
+            GpuEnvironment::drawFrames(3);
+            EXPECT_EQ(render.getFloatSceneRefusal(), "");
+            for (const float u : {0.5f, 0.02f}){
+                const Vector3 linear = floatScenePixel(scene, u, 0.5f);
+                EXPECT_NEAR(linear.x, 6.0f, 0.03f) << "at " << u;
+                EXPECT_NEAR(linear.y, 0.5f, 0.003f) << "at " << u;
+                EXPECT_NEAR(linear.z, 0.02f, 0.0002f) << "at " << u;
+            }
+            EXPECT_NEAR(floatScenePixel(scene, 0.9f, 0.1f).y, 3.0f, 0.02f) << "top right";
+            EXPECT_NEAR(floatScenePixel(scene, 0.9f, 0.9f).y, 0.5f, 0.003f) << "bottom right";
+            EXPECT_NEAR(floatScenePixel(scene, 0.1f, 0.1f).y, 0.5f, 0.003f) << "top left";
+            // the view shows the same picture, clipped
+            const std::vector<uint8_t> view = viewPixels();
+            ASSERT_EQ(view.size(), graded.size());
+            const size_t middle = (view.size() / 8) * 4 + (size_t)GpuEnvironment::target().getWidth() * 2;
+            EXPECT_EQ((int)view[middle], 255);
+            EXPECT_NEAR((int)view[middle + 1], (int)std::lround(255.0f * std::pow(0.5f, 1.0f / 2.2f)), 1);
+            EXPECT_GT(SokolObject::getFloatVariantCount(), 0u);
+            EXPECT_FALSE(SokolObject::hasFloatVariantFailed());
+            const std::vector<std::string> leftOut = render.getFloatSceneLeftOut();
+            ASSERT_EQ(leftOut.size(), 1u);
+            EXPECT_NE(leftOut[0].find("post-processing"), std::string::npos) << leftOut[0];
+        }
+        // off again: the graded picture, and none of the capture's targets and pipelines
+        ASSERT_TRUE(GpuEnvironment::runFrames(loaded));
+        GpuEnvironment::drawFrames(3);
+        EXPECT_EQ(render.getFloatScene(), nullptr);
+        EXPECT_EQ(SokolObject::getFloatVariantCount(), 0u);
+        EXPECT_EQ(render.getSceneInputDetails().viewTargets, targets);
+        EXPECT_EQ(viewPixels(), graded);
+    }
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(PostColorGpu, FloatCaptureDrawsMultisampled){
+    JASPER_REQUIRE_GPU();
+    if (!SystemRender::getFeatures().msaaRGBA16F || FramebufferRender::getMaxMsaaSamples(4) < 4)
+        GTEST_SKIP() << "no multisampled half-float targets on this device";
+    setLinearColor(sky, 0.25f, 0.25f, 0.25f);
+    Primitive wall(&scene);
+    wall.createWall(2.0f, 2.0f);
+    wall.setPosition(0.0f, 0.0f, -4.0f);
+    wall.setRotation(0.0f, 0.0f, 20.0f);
+    Material material = wall.getMaterial();
+    material.baseColorFactor = Vector4(5.0f, 5.0f, 5.0f, 1.0f);
+    material.lighting = MaterialLighting::NONE;
+    wall.setMaterial(material);
+    PostProcessingSettings settings;
+    settings.msaaSamples = 4;
+    scene.setPostProcessing(settings);
+    FloatCapture capture;
+    Scene* current = &scene;
+    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
+    GpuEnvironment::drawFrames(3);
+    EXPECT_NEAR(floatScenePixel(scene, 0.5f, 0.5f).x, 5.0f, 0.03f);
+    EXPECT_NEAR(floatScenePixel(scene, 0.02f, 0.5f).x, 0.25f, 0.002f);
+    // the samples of an edge resolve to values between the two
+    int between = 0;
+    for (int i = 0; i < 400; i++){
+        const float value = floatScenePixel(scene, 0.25f + 0.25f * (float)i / 400.0f, 0.4f).x;
+        between += value > 0.3f && value < 4.8f;
+    }
+    EXPECT_GT(between, 0);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+TEST_F(PostColorGpu, FloatCaptureRefusesAFixedResolution){
+    JASPER_REQUIRE_GPU();
+    scene.setFixedResolutionSize(320, 180);
+    scene.setFixedResolutionEnabled(true);
+    FloatCapture capture;
+    Scene* current = &scene;
+    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
+    GpuEnvironment::drawFrames(2);
+    RenderSystem& render = *scene.getSystem<RenderSystem>();
+    EXPECT_NE(render.getFloatSceneRefusal().find("Fixed Resolution"), std::string::npos) << render.getFloatSceneRefusal();
+    EXPECT_EQ(render.getFloatScene(), nullptr);
+    const std::vector<uint8_t> view = viewPixels();
+    ASSERT_FALSE(view.empty());
+    EXPECT_EQ((int)view[(view.size() / 8) * 4], 255) << "the view is drawn as without the capture";
+}
+
+// the Recorder's sub-pixel offset: here of whole pixels, so the image is the same one, moved
+TEST_F(PostColorGpu, ProjectionJitterMovesTheImage){
+    JASPER_REQUIRE_GPU();
+    struct Jitter {
+        ~Jitter(){ RenderSystem::setProjectionJitter(Vector2(0.0f, 0.0f)); }
+    } reset;
+    sky.setColor(0.2f, 0.2f, 0.2f);
+    Primitive wall(&scene);
+    wall.createWall(2.0f, 2.0f);
+    wall.setPosition(0.0f, 0.0f, -4.0f);
+    Material material = wall.getMaterial();
+    material.baseColorFactor = Vector4(1.0f, 0.5f, 0.0f, 1.0f);
+    material.lighting = MaterialLighting::NONE;
+    wall.setMaterial(material);
+    Scene* current = &scene;
+    ASSERT_TRUE(GpuEnvironment::runFrames([current](){ return current->getSystem<RenderSystem>()->isAllLoaded(); }));
+    GpuEnvironment::drawFrames(3);
+    const std::vector<uint8_t> still = viewPixels();
+    const int width = (int)GpuEnvironment::target().getWidth(), height = (int)GpuEnvironment::target().getHeight();
+    ASSERT_EQ(still.size(), (size_t)width * height * 4);
+
+    constexpr int kPixels = 8;
+    RenderSystem::setProjectionJitter(Vector2(2.0f * kPixels / (float)width, 0.0f));
+    GpuEnvironment::drawFrames(2);
+    const std::vector<uint8_t> moved = viewPixels();
+    ASSERT_EQ(moved.size(), still.size());
+    int changed = 0, wrong = 0;
+    for (int y = 0; y < height; y++){
+        for (int x = kPixels; x < width; x++){
+            const uint8_t* now = &moved[((size_t)y * width + x) * 4];
+            changed += std::memcmp(now, &still[((size_t)y * width + x) * 4], 3) != 0 ? 1 : 0;
+            wrong += std::memcmp(now, &still[((size_t)y * width + x - kPixels) * 4], 3) != 0 ? 1 : 0;
+        }
+    }
+    EXPECT_GT(changed, height) << "both sides of the wall moved";
+    EXPECT_LE(wrong, height / 8) << "(a sample on an edge may fall to either side)";
+
+    RenderSystem::setProjectionJitter(Vector2(0.0f, 0.0f));
+    GpuEnvironment::drawFrames(2);
+    EXPECT_EQ(viewPixels(), still) << "back where it was, with no camera moved";
+
+    // the main camera changes during a take: the last one keeps no offset, whichever of the two is
+    // updated first
+    Camera second(&scene);
+    second.setType(CameraType::CAMERA_PERSPECTIVE);
+    const auto projectionOf = [this](Camera& of){ return scene.getComponent<CameraComponent>(of.getEntity()).projectionMatrix; };
+    for (const auto& [from, to] : {std::pair<Camera*, Camera*>(&camera, &second), std::pair<Camera*, Camera*>(&second, &camera)}){
+        SCOPED_TRACE(from == &camera ? "to the later camera" : "to the earlier camera");
+        from->activate();
+        GpuEnvironment::drawFrames(2);
+        const Matrix4 before = projectionOf(*from);
+        RenderSystem::setProjectionJitter(Vector2(2.0f * kPixels / (float)width, 0.0f));
+        GpuEnvironment::drawFrames(2);
+        ASSERT_FALSE(projectionOf(*from) == before);
+        to->activate();
+        GpuEnvironment::drawFrames(2);
+        RenderSystem::setProjectionJitter(Vector2(0.0f, 0.0f));
+        GpuEnvironment::drawFrames(2);
+        EXPECT_TRUE(projectionOf(*from) == before);
     }
     EXPECT_NO_ENGINE_ERRORS();
 }

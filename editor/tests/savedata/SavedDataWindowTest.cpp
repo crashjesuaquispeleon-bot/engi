@@ -20,18 +20,17 @@
 #include "window/SavedDataWindow.h"
 
 #include "TempDir.h"
+#include "support/AsyncReceipts.h"
+#include "support/JobsTestUtil.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace SavedDataWindowTest_cpp {
@@ -140,14 +139,14 @@ TEST(SavedDataWindow, UndoRefusedWhenTheSlotChangedSince) {
 TEST(SavedDataWindow, SettingsRoundTripAndOmitDefaults) {
     Project project;
     Stream::decodeProject(&project, YAML::Load("vsync: true\n"), Workspace());
-    EXPECT_TRUE(project.getSaveGameSettings() == SaveGameSettings());
+    EXPECT_TRUE(project.settings().getSaveGameSettings() == SaveGameSettings());
     YAML::Node encoded = YAML::Load(YAML::Dump(Stream::encodeProject(&project)));
     EXPECT_FALSE(encoded["saveGame"]) << "the defaults write no key";
     EXPECT_FALSE(player::PlayerConfig().toJson().contains("saveGame"));
 
     SaveGameSettings changed;
     changed.backups = 5;
-    project.setSaveGameSettings(changed);
+    project.settings().setSaveGameSettings(changed);
     EXPECT_EQ(savegame::settings().backups, 5) << "Play's store takes it at its next write";
     encoded = YAML::Load(YAML::Dump(Stream::encodeProject(&project)));
     ASSERT_TRUE(encoded["saveGame"]);
@@ -156,8 +155,8 @@ TEST(SavedDataWindow, SettingsRoundTripAndOmitDefaults) {
 
     Project loaded;
     Stream::decodeProject(&loaded, YAML::Load("saveGame:\n  backups: 5\n  maxSlotMiB: 200\n"), Workspace());
-    EXPECT_EQ(loaded.getSaveGameSettings().backups, 5);
-    EXPECT_EQ(loaded.getSaveGameSettings().maxSlotMiB, 64) << "a hand-edited value is clamped";
+    EXPECT_EQ(loaded.settings().getSaveGameSettings().backups, 5);
+    EXPECT_EQ(loaded.settings().getSaveGameSettings().maxSlotMiB, 64) << "a hand-edited value is clamped";
 
     player::PlayerConfig config;
     config.saveGame = changed.engineSettings();
@@ -171,10 +170,10 @@ TEST(SavedDataWindow, SettingsRoundTripAndOmitDefaults) {
     SaveGameSettings bigger = changed;
     bigger.maxSlotMiB = 16;
     ASSERT_TRUE(history.addCommand(new SaveGameSettingsCmd(&project, bigger)));
-    EXPECT_EQ(project.getSaveGameSettings().maxSlotMiB, 16);
+    EXPECT_EQ(project.settings().getSaveGameSettings().maxSlotMiB, 16);
     ASSERT_TRUE(history.undo());
-    EXPECT_EQ(project.getSaveGameSettings().maxSlotMiB, 8);
-    project.setSaveGameSettings(SaveGameSettings());
+    EXPECT_EQ(project.settings().getSaveGameSettings().maxSlotMiB, 8);
+    project.settings().setSaveGameSettings(SaveGameSettings());
 }
 
 // Showing a slot reads it, never repairs it: a damaged newest generation stays where it is (the
@@ -232,34 +231,25 @@ TEST(SavedDataWindowSlow, RestoreWhileTheGameWritesIsRefused) {
     SavesOnTempDir env;
     writeSlot(env.store, "slot1", R"({"i":1})");
     writeSlot(env.store, "slot1", R"({"i":2})");
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool entered = false, release = false;
+    ASSERT_FALSE(jobs::system().isSingleThreaded());
+    testsupport::SingleBackgroundSlot background;
+    jobs::Event entered, release;
     io::setAtomicFileFaultInjector([&](std::string_view step, const fs::path& path) -> std::error_code {
         if (step != "write" || path.filename().string().find("slot1.g3") == std::string::npos) return {};
-        std::unique_lock<std::mutex> lock(mutex);
-        entered = true;
-        changed.notify_all();
-        changed.wait_for(lock, std::chrono::seconds(30), [&] { return release; });
+        entered.set();
+        release.wait();
         return {};
     });
     std::string payload;
     savegame::SaveError encodeError;
     ASSERT_TRUE(savegame::fromJson(nlohmann::json::parse(R"({"i":3})"), payload, encodeError));
     ASSERT_TRUE(env.store.write("slot1", "main", payload, savegame::WriteOptions(), nullptr).ok());
-    {
-        // the game's write is on a worker, stopped inside its file write
-        std::unique_lock<std::mutex> lock(mutex);
-        ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered; }));
-    }
+    entered.wait(); // the game's write is on a worker, stopped inside its file write
     CommandHistory history;
     const bool added = history.addCommand(new SaveSlotCmd(SaveSlotCmd::Action::Restore, "slot1", 1));
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        release = true;
-    }
-    changed.notify_all();
-    ASSERT_TRUE(env.store.flush("slot1", std::chrono::seconds(10)).ok());
+    release.set();
+    background.drain();
+    ASSERT_TRUE(env.store.flush("slot1").ok());
     jobs::drainMainQueue();
     io::setAtomicFileFaultInjector(nullptr);
     EXPECT_FALSE(added);

@@ -141,6 +141,8 @@ namespace {
         const uint32_t only[] = {terraincore::TILE_SECTION_OVERVIEW_HEIGHT, terraincore::TILE_SECTION_OVERVIEW_COLOUR, terraincore::TILE_SECTION_EDGE};
         const terraincore::TileCodec codec = terrainWorldDecodeCodec();
         for (const terraincore::WorldTileInfo& info : manifest.tiles) {
+            // the world went: the overview is not wanted
+            if (jobs::cancelRequested()) break;
             std::vector<uint8_t> bytes;
             std::string error;
             if (!AssetIOService::readFile(source.tilePath(info.coord), 0, 0, bytes, error)) continue;
@@ -257,7 +259,10 @@ TerrainWorldRuntime::~TerrainWorldRuntime() {
     // render and collision release what they hold before the streamer goes
     collision.reset();
     render.reset();
-    if (overviewLoading) overviewTask.cancel();
+    if (overviewLoading) {
+        overviewTask.cancel();
+        overviewCancel.cancel();
+    }
 }
 
 bool TerrainWorldRuntime::start(std::string& error) {
@@ -325,6 +330,7 @@ void TerrainWorldRuntime::startOverviewLoad() {
     const std::string path = worldSource->overviewPath();
     const terraincore::WorldManifest manifest = worldManifest;
     std::shared_ptr<TerrainWorldSource> source = worldSource;
+    overviewCancel = jobs::CancelToken();
     // D10: Tag::Asset jobs, so the scene's load wait includes the overview
     if (!path.empty()) {
         const auto decode = [source, manifest](std::vector<uint8_t>&& bytes) -> std::shared_ptr<terraincore::WorldOverview> {
@@ -336,10 +342,12 @@ void TerrainWorldRuntime::startOverviewLoad() {
         request.path = path;
         request.priority = IOPriority::Critical;
         request.name = "terrain-world-overview";
+        request.cancel = overviewCancel;
         overviewTask = AssetIOService::instance().submitRead(request, decode);
     } else if (jobs::hasSystem()) {
         jobs::SubmitOptions options{jobs::Lane::Background, jobs::GateClass::Default, "terrain-world-overview"};
         options.tags = jobs::Tag::Asset;
+        options.cancel = &overviewCancel;
         overviewTask = jobs::submit([source, manifest]() { return assembleOverview(*source, manifest); }, options);
     } else {
         overview = *assembleOverview(*source, manifest);
@@ -427,7 +435,10 @@ void TerrainWorldRuntime::refreshOverview(double now) {
 }
 
 void TerrainWorldRuntime::rebuildOverview(bool wait) {
-    if (overviewLoading) overviewTask.cancel();
+    if (overviewLoading) {
+        overviewTask.cancel();
+        overviewCancel.cancel();
+    }
     overviewLoading = false;
     terraincore::WorldManifest manifest = worldManifest;
     manifest.tiles.clear();
@@ -443,8 +454,10 @@ void TerrainWorldRuntime::rebuildOverview(bool wait) {
         return;
     }
     std::shared_ptr<TerrainWorldSource> source = worldSource;
+    overviewCancel = jobs::CancelToken();
     jobs::SubmitOptions options{jobs::Lane::Background, jobs::GateClass::Default, "terrain-world-overview"};
     options.tags = jobs::Tag::Asset;
+    options.cancel = &overviewCancel;
     overviewTask = jobs::submit([source, manifest]() { return assembleOverview(*source, manifest); }, options);
     overviewLoading = true;
 }
@@ -903,10 +916,45 @@ std::vector<terraincore::TileCoord> TerrainWorldRuntime::takeRemovedFiles() {
     return out;
 }
 
+std::vector<terraincore::TileCoord> TerrainWorldRuntime::editedFiles() const {
+    std::set<uint32_t> keys = dirtyFiles;
+    keys.insert(removedFiles.begin(), removedFiles.end());
+    std::vector<terraincore::TileCoord> out;
+    for (uint32_t key : keys) out.push_back(terraincore::TileCoord::fromKey(key));
+    return out;
+}
+
+std::shared_ptr<const terraincore::WorldTile> TerrainWorldRuntime::fileBase(terraincore::TileCoord tile) const {
+    const auto it = fileBases.find(tile.key());
+    return it == fileBases.end() ? nullptr : it->second;
+}
+
+void TerrainWorldRuntime::keepFileBase(terraincore::TileCoord tile) {
+    if (isPlaying || !worldSource->editable() || fileBases.count(tile.key())) return;
+    std::shared_ptr<const terraincore::WorldTile> base = resident(tile);
+    std::string error;
+    if (!base && worldOccupancy.present(tile)) base = decodeFile(tile, error);
+    fileBases[tile.key()] = std::move(base);
+}
+
+void TerrainWorldRuntime::keepUnwritten(terraincore::TileCoord tile) {
+    (worldOccupancy.present(tile) ? dirtyFiles : removedFiles).insert(tile.key());
+}
+
+void TerrainWorldRuntime::dropEdits(terraincore::TileCoord tile, bool exists) {
+    std::lock_guard<std::recursive_mutex> guard(lock);
+    dirtyFiles.erase(tile.key());
+    removedFiles.erase(tile.key());
+    derivedDirty.erase(tile.key());
+    fileChanged(tile, exists);
+}
+
 void TerrainWorldRuntime::releaseFlushed(terraincore::TileCoord tile) {
     std::lock_guard<std::recursive_mutex> guard(lock);
+    if (dirtyFiles.count(tile.key())) return;
+    fileBases.erase(tile.key());
     const auto it = pinned.find(tile.key());
-    if (it == pinned.end() || dirtyFiles.count(tile.key())) return;
+    if (it == pinned.end()) return;
     // the streamer keeps the data as its own; it may evict it now, unless the brush hovers it
     streamer->replace(tile, it->second);
     if (!hoverPins.count(tile.key())) streamer->pin(tile, false);
@@ -916,7 +964,8 @@ void TerrainWorldRuntime::releaseFlushed(terraincore::TileCoord tile) {
 void TerrainWorldRuntime::fileChanged(terraincore::TileCoord tile, bool exists) {
     std::lock_guard<std::recursive_mutex> guard(lock);
     if (!streamer) return;
-    if (pinned.count(tile.key()) && dirtyFiles.count(tile.key())) return;
+    if (dirtyFiles.count(tile.key()) || removedFiles.count(tile.key())) return;
+    fileBases.erase(tile.key());
     // a flushed edit's pin goes with the data it held; the brush's hover keeps its own
     if (pinned.erase(tile.key()) && !hoverPins.count(tile.key())) streamer->pin(tile, false);
     // the file's data is what the overview takes now, not an earlier edit's
@@ -1000,6 +1049,7 @@ std::shared_ptr<terraincore::WorldTile> TerrainWorldRuntime::writable(terraincor
     if (!mayWrite(coord, nullptr)) return nullptr;
     std::shared_ptr<const terraincore::WorldTile> current = tile(coord);
     if (!current) return nullptr;
+    keepFileBase(coord);
     // the writer's own copy: a job or the streamer's cache keeps the one it holds
     auto copy = std::make_shared<terraincore::WorldTile>(*current);
     pinned[coord.key()] = copy;
@@ -1018,6 +1068,7 @@ bool TerrainWorldRuntime::mayWrite(terraincore::TileCoord coord, std::string* wh
 void TerrainWorldRuntime::add(terraincore::TileCoord coord, std::shared_ptr<terraincore::WorldTile> data) {
     std::lock_guard<std::recursive_mutex> guard(lock);
     if (!data) return;
+    keepFileBase(coord);
     const terraincore::TileMinMax whole = tileNodeMinMax(*data, worldManifest.lattice, worldManifest.lattice.tileLevel(), 0, 0);
     worldOccupancy.setTile(coord, true, whole.min, whole.max);
     pinned[coord.key()] = data;
@@ -1039,6 +1090,7 @@ void TerrainWorldRuntime::restore(terraincore::TileCoord coord, std::shared_ptr<
 
 void TerrainWorldRuntime::remove(terraincore::TileCoord coord) {
     std::lock_guard<std::recursive_mutex> guard(lock);
+    keepFileBase(coord);
     worldOccupancy.setTile(coord, false);
     pinned.erase(coord.key());
     overviewPatches.erase(coord.key());

@@ -22,6 +22,7 @@
 namespace jasperengine::editor {
 
     class Project;
+    struct PrefabStage;
     class EditorHost;
     using mcp::Json;
 
@@ -150,8 +151,22 @@ namespace jasperengine::editor {
         // the file did not load, the open copy then stays
         bool reloadFromDiskNow(uint32_t sceneId, std::string& error);
         void keepMine(uint32_t sceneId);
+        // a save of a scene or prefab stage found its file changed (nothing watches the files, or not yet)
+        void noteExternalChange(uint32_t sceneId) { externallyChangedScenes.insert(sceneId); }
+        // the stage and its file are the same again: nothing to choose
+        void clearExternalChange(uint32_t sceneId) { externallyChangedScenes.erase(sceneId); }
+        // The same choice for a prefab with unsaved changes (ProjectPrefabs::getReplacedPrefabs): one open in
+        // Prefab Mode is answered with its stage
+        void reloadPrefabFromDisk(const std::filesystem::path& prefab);
+        void keepMinePrefab(const std::filesystem::path& prefab);
+        // The same choice for a file beside a scene that holds edits of it (EditedAssetFiles): Reload asks first
+        void reloadAssetFileFromDisk(const std::filesystem::path& file);
+        // The MCP calls that choose for a prefab open in Prefab Mode: "... takes the file"
+        static std::string prefabFileCalls(const Project& project, const PrefabStage& stage);
         void reloadProjectFile();
-        void keepMineProjectFile() { projectFileChanged = false; }
+        void keepMineProjectFile();
+        // a save found it changed (nothing watches the files, or not yet)
+        void noteProjectFileChange() { projectFileChanged = true; }
 
         // S23 registers this (ScriptReloadService): a script changed while a scene plays; true
         // when it is reloaded during Play. Unset (or false), the change waits for Play to stop.
@@ -170,7 +185,8 @@ namespace jasperengine::editor {
         // Starts a reload on a worker. `work` decodes and returns the step that adopts it on
         // the main thread (false + error: it failed, the old one stays; true + error: it was
         // left out on purpose, a warning, no retry); a throw is a failure. A failure is retried
-        // once after 500 ms (a file still being written).
+        // once after 500 ms (a file still being written); one that failed on a file that changed
+        // since apply saw it is said at info, not as a problem: the watcher reports it again.
         using AdoptFn = std::function<bool(std::string& error)>;
         using WorkFn = std::function<AdoptFn()>;
         void startJob(const std::string& kind, const std::filesystem::path& path, WorkFn work, uint64_t texelBytes = 0);
@@ -201,11 +217,23 @@ namespace jasperengine::editor {
         };
         WatcherUi takeWatcherUi(std::chrono::steady_clock::time_point since);
 
+        // #607: the graph files the open project's check read (a file edited while the editor was closed
+        // says what is wrong with it before anything bakes it), and whether it still runs
+        size_t graphFilesScanned() const { return graphScanFiles; }
+        bool graphScanRunning() const { return graphScanDue || graphScan != nullptr; }
+
     private:
         HotReloadService() = default;
 
         // the linked tile maps among `paths` re-import after the frame (S50 R47)
         void reimportLinkedMaps(const std::vector<std::filesystem::path>& paths);
+        // the project-open check of every graph file: started once the project's file list is walked
+        // (none for a project without graph files), read on a worker, its errors adopted here
+        void updateGraphScan();
+        struct GraphScan;
+        bool graphScanDue = false;
+        std::shared_ptr<GraphScan> graphScan;
+        size_t graphScanFiles = 0;
 
         struct Job {
             uint64_t batch = 0;
@@ -218,6 +246,9 @@ namespace jasperengine::editor {
             bool retried = false;
             bool waitingRetry = false;
             uint64_t texelBytes = 0;
+            // the file before the reload read it (apply's stat; none outside an apply)
+            bool hasSeen = false;
+            watch::PathStat seen;
         };
         struct Batch {
             bool log = true;
@@ -291,7 +322,11 @@ namespace jasperengine::editor {
             uint64_t contentHash = 0;   // racy stats only
         };
         void stamp(const std::filesystem::path& path, const Seen* seen, uint64_t sequence);
-        void finishJob(Job& job, bool ok, const std::string& error, double ms, bool warning = false);
+        // what apply() stat'ed of each file before its handlers read them, while it runs (startJob
+        // keeps the file's: a reload that failed on a file still being written says so)
+        const std::map<std::string, Seen>* seenNow = nullptr;
+        // `changed`: it failed on a file that changed since apply saw it (an info line, no problem)
+        void finishJob(Job& job, bool ok, const std::string& error, double ms, bool warning = false, bool changed = false);
         void closeBatchIfDone(uint64_t id);
         void writeBatchLine(const Batch& batch);
         void pushRecord(Record record);

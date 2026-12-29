@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "Backend.h"
+#include "KeyPositions.h"
+#include "AppSettings.h"
+#include "Out.h"
 #include "diag/HangWatchdog.h"
 #include "EditorHost.h"
 #include "EditorFrame.h"
@@ -11,10 +14,14 @@
 #include "WglWorkerContext.h"
 #include "renderer/Renderer.h"
 #include "util/ImePreedit.h"
+#include "util/DoubleClicks.h"
+#include "util/FileUtils.h"
 #include "util/PointerGestures.h"
+#include "util/TextEncoding.h"
 
 #include "Engine.h"
 #include "Input.h"
+#include "KeyCodesWin.h"
 
 #include "imgui_impl_win32.h"
 
@@ -27,6 +34,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
@@ -44,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -52,6 +61,8 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+// (defined in imgui_impl_win32.cpp, in no header)
+ImGuiKey ImGui_ImplWin32_KeyEventToImGuiKey(WPARAM wParam, LPARAM lParam);
 
 using namespace jasperengine;
 using jasperengine::editor::PlatformMenuCallback;
@@ -110,6 +121,7 @@ struct WinBackendData {
     std::function<void()> liveResizeFrame;
     void (*createImGuiWindow)(ImGuiViewport*) = nullptr;
     NativeMenu menu;
+    std::array<bool, 26> physicalLetterKeys{};
     bool nativeLoadingPaint = true;
 
     GamepadWin gamepads;
@@ -465,10 +477,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 WindowWin::updateCursorClip();
                 backend->redrawRequested = true;
                 break;
+            case WM_ACTIVATEAPP:
+                if (!wParam) backend->physicalLetterKeys.fill(false);
+                break;
             case WM_KILLFOCUS: {
                 HWND focused = reinterpret_cast<HWND>(wParam);
                 DWORD processId = 0;
                 if (focused) GetWindowThreadProcessId(focused, &processId);
+                // another window of ours, a file dialog say, may get the key-up; a held key repeats
+                backend->physicalLetterKeys.fill(false);
                 if (processId == GetCurrentProcessId()) {
                     WindowWin::releaseCursorClip();
                     WindowWin::resetRawMouseDelta();
@@ -528,6 +545,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             case WM_MBUTTONUP:
             case WM_XBUTTONDOWN:
             case WM_XBUTTONUP:
+                // a press at its message time: a double click is counted by it, not by the frames that
+                // took the two presses (util/DoubleClicks.h)
+                if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN) {
+                    const int button = message == WM_LBUTTONDOWN ? 0 : message == WM_RBUTTONDOWN ? 1 : message == WM_MBUTTONDOWN ? 2
+                                     : (GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 3 : 4);
+                    // (ImGui's coordinates: the client area's, the screen's with viewports, as imgui_impl_win32 posts them)
+                    POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (ImGui::GetCurrentContext() && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)) ClientToScreen(window, &at);
+                    editor::DoubleClicks::press(button, editor::DoubleClicks::fromMilliseconds(static_cast<uint32_t>(GetMessageTime())),
+                                                static_cast<float>(at.x), static_cast<float>(at.y));
+                }
                 if (!winIsPointerMouseMessage())
                     setNativePenPressure(-1.0f);
                 backend->redrawRequested = true;
@@ -666,6 +694,37 @@ void shutdownWindow() {
     nativeWindowHandle = {};
 }
 
+// Why the editor could not start, written to editor.log and stderr at once and, when the start
+// fails, shown to a user who started it from Explorer: such a process has no stderr, and it ended
+// with no window and only the log's banner
+std::string startupFailure;
+
+void startupError(const std::string& reason) {
+    startupFailure = reason;
+    editor::Out::error("%s", reason.c_str());
+    // once the Console window exists the terminal gets no log lines: an MCP client or a shell
+    // still reads why the editor stopped there
+    if (!editor::Out::consoleSinkId()) {
+        std::fprintf(stderr, "Error: %s\n", reason.c_str());
+        std::fflush(stderr);
+    }
+}
+
+int failStartup() {
+    std::string message = "JasperEngine could not start.\n\n";
+    message += startupFailure.empty() ? std::string("The editor window could not be created.") : startupFailure;
+#if !defined(SOKOL_VULKAN)
+    if (startupFailure.find("OpenGL") != std::string::npos) {
+        message += "\n\nThe editor needs OpenGL 4.1. Install the graphics card maker's driver (NVIDIA, AMD or "
+                   "Intel), not the one Windows Update or a remote desktop session provides.";
+    }
+#endif
+    const std::filesystem::path log = editor::AppSettings::getConfigDirectory() / "editor.log";
+    message += "\n\nDetails: " + editor::FileUtils::pathToUtf8(log);
+    editor::TextEncoding::showErrorWithoutStderr(message);
+    return -1;
+}
+
 // Window-system half of the renderer, see renderer/Renderer.h
 #if defined(SOKOL_VULKAN)
 
@@ -799,13 +858,13 @@ editor::RendererPlatform rendererPlatform() {
     platform.createContext = []() {
         HDC deviceContext = GetDC(backend->window);
         if (!deviceContext) {
-            std::fprintf(stderr, "Error: Could not acquire the OpenGL device context.\n");
+            startupError("Could not acquire the OpenGL device context.");
             return false;
         }
         PIXELFORMATDESCRIPTOR descriptor = pixelFormatDescriptor();
         pixelFormat = ChoosePixelFormat(deviceContext, &descriptor);
         if (!pixelFormat || !SetPixelFormat(deviceContext, pixelFormat, &descriptor)) {
-            std::fprintf(stderr, "Error: No OpenGL pixel format available.\n");
+            startupError("No OpenGL pixel format available.");
             ReleaseDC(backend->window, deviceContext);
             return false;
         }
@@ -814,12 +873,12 @@ editor::RendererPlatform rendererPlatform() {
         // wglCreateContextAttribsARB is only reachable through a current context
         HGLRC legacy = wglCreateContext(deviceContext);
         if (!legacy) {
-            std::fprintf(stderr, "Error: Could not create an OpenGL context.\n");
+            startupError("Could not create an OpenGL context.");
             return false;
         }
         if (!wglMakeCurrent(deviceContext, legacy)) {
             wglDeleteContext(legacy);
-            std::fprintf(stderr, "Error: Could not activate the OpenGL context.\n");
+            startupError("Could not activate the OpenGL context.");
             return false;
         }
         auto createContext = wglProc<CreateContextAttribsProc>(
@@ -852,12 +911,12 @@ editor::RendererPlatform rendererPlatform() {
         wglMakeCurrent(nullptr, nullptr);
         if (!glContext) {
             wglDeleteContext(legacy);
-            std::fprintf(stderr, "Error: Could not create an OpenGL 4.1 core context.\n");
+            startupError("Could not create an OpenGL 4.1 core context.");
             return false;
         }
         wglDeleteContext(legacy);
         if (!wglMakeCurrent(deviceContext, glContext)) {
-            std::fprintf(stderr, "Error: Could not activate the OpenGL 4.1 context.\n");
+            startupError("Could not activate the OpenGL 4.1 context.");
             return false;
         }
         swapIntervalEXT = wglProc<SwapIntervalProc>("wglSwapIntervalEXT");
@@ -921,6 +980,18 @@ unsigned int controlCharForKey(const MSG& message) {
 }
 
 void translateAndDispatch(MSG& message) {
+    // Observe keyboard messages for every editor viewport before the Win32 ImGui backend
+    // translates them to layout-dependent virtual-key letters.
+    if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN ||
+            message.message == WM_KEYUP || message.message == WM_SYSKEYUP) {
+        const int physicalKey = winKeyFromMessage(message.wParam, message.lParam);
+        if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
+            editor::KeyPositions::note(ImGui_ImplWin32_KeyEventToImGuiKey(message.wParam, message.lParam), physicalKey);
+        if (physicalKey >= D_KEY_A && physicalKey <= D_KEY_Z) {
+            backend->physicalLetterKeys[physicalKey - D_KEY_A] =
+                message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN;
+        }
+    }
     unsigned int control = controlCharForKey(message);
     if (!control) {
         TranslateMessage(&message);
@@ -982,23 +1053,25 @@ int editor::Backend::init(int argc, char* argv[]) {
     if (!initializeWindow(initialWidth, initialHeight,
                           app.getInitialWindowMaximized())) {
         shutdownWindow();
-        return -1;
+        return failStartup();
     }
     processMessages(0.0);
 
     if (NFD_Init() != NFD_OKAY) {
-        std::fprintf(stderr, "Error: NFD_Init failed: %s\n", NFD_GetError());
+        startupError(std::string("The file dialogs could not start (NFD_Init): ") + NFD_GetError());
         shutdownWindow();
-        return -1;
+        return failStartup();
     }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    // the user's double-click speed (Control Panel > Mouse), not ImGui's 0.3 s
+    ImGui::GetIO().MouseDoubleClickTime = static_cast<float>(GetDoubleClickTime()) / 1000.0f;
     if (!initImGuiPlatform()) {
         ImGui::DestroyContext();
         NFD_Quit();
         shutdownWindow();
-        return -1;
+        return failStartup();
     }
     ImGuiPlatformIO& platformIO = ImGui::GetPlatformIO();
     backend->createImGuiWindow = platformIO.Platform_CreateWindow;
@@ -1018,7 +1091,7 @@ int editor::Backend::init(int argc, char* argv[]) {
         NFD_Quit();
         backend->renderer.reset();
         shutdownWindow();
-        return -1;
+        return failStartup();
     }
     processMessages(0.0);
 
@@ -1171,6 +1244,15 @@ void editor::Backend::closeWindow() {
     if (!backend) return;
     backend->shouldClose = true;
     if (backend->window) PostMessageW(backend->window, WM_JASPERENGINE_WAKE, 0, 0);
+}
+
+bool editor::Backend::isPhysicalKeyDown(ImGuiKey key) {
+    return backend && key >= ImGuiKey_A && key <= ImGuiKey_Z &&
+        WindowWin::hasFocus() && backend->physicalLetterKeys[key - ImGuiKey_A];
+}
+
+std::string editor::Backend::keyLabel(int key) {
+    return winKeyLabel(key);
 }
 
 float editor::Backend::penPressure() {

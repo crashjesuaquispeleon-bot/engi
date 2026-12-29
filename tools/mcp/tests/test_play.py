@@ -8,6 +8,7 @@ import time
 
 import harness
 from harness import Editor, skip
+from job_result import job_reply
 from htmlui_pixels import decode_png
 
 EDITOR = {"create": True, "name": "Play Contracts"}
@@ -102,8 +103,6 @@ async def test_eval_lua_values_errors_and_timeout(ed: Editor):
         ed.check_eq(value["printed"], ["probe\t42"])
         error = await ed.call_raw("eval_lua", {"code": "error('evaluation-probe')"})
         ed.check(error.is_error and "evaluation-probe" in error.text, error.text)
-        loop = await ed.call_raw("eval_lua", {"code": "while true do end", "timeout_seconds": 0.1})
-        ed.check(loop.is_error and "timed out" in loop.text, loop.text)
         # a coroutine.create the eval made runs on after it without the eval's timeout (#513)
         await ed.call("eval_lua", timeout_seconds=0.1, code=(
             "evalCoRuns, evalCoError = 0, nil "
@@ -111,28 +110,20 @@ async def test_eval_lua_values_errors_and_timeout(ed: Editor):
             "for _ = 1, 20000 do end evalCoRuns = evalCoRuns + 1 coroutine.yield() end end) "
             "Timer.every(0.01, function() local ok, e = coroutine.resume(evalCo) "
             "if not ok then evalCoError = tostring(e) return false end end)"))
-        started = time.monotonic()
-        while time.monotonic() - started < 0.5:
-            await ed.call("wait", frames=5)
-        co = (await ed.call("eval_lua", code="return evalCoError, evalCoRuns"))["values"]
-        ed.check(co[0] is None, f"the coroutine failed after the eval: {co[0]}")
-        ed.check(co[1] >= 5, f"it ran each frame: {co[1]} runs")
-        ed.check_eq((await ed.call("get_play_state"))["state"], "playing",
-                    "an evaluation failure does not crash the running scene")
-    finally:
-        await ed.call("play", action="stop", auto_pause=False, fixed_fps=0)
-
-
-async def test_eval_lua_timeout_names_parameter(ed: Editor):
-    """S98 REQ-24 / AC22: the timeout error says the limit that ran out and names the parameter, its
-    maximum and the route for longer work."""
-    await ed.call("play", action="start", auto_pause=True, fixed_fps=60)
-    try:
+        # S98 REQ-24 / AC22: the expired limit, parameter and route for longer work.
         loop = await ed.call_raw("eval_lua", {"code": "while true do end", "timeout_seconds": 0.2})
         ed.check(loop.is_error, loop.text)
         ed.check("timed out after 0.2 s" in loop.text, f"the limit that ran out: {loop.text}")
         ed.check("timeout_seconds" in loop.text and "60" in loop.text, f"names the parameter and its maximum: {loop.text}")
         ed.check("wait {until}" in loop.text, f"names the route for longer work: {loop.text}")
+        # Play is held. Resume the coroutine after the eval's deadline, with no further eval
+        # (even wait until installs a fresh deadline).
+        await ed.call("wait", frames=10)
+        co = (await ed.call("eval_lua", code="return evalCoError, evalCoRuns"))["values"]
+        ed.check(co[0] is None, f"the coroutine failed after the eval: {co[0]}")
+        ed.check(co[1] >= 5, f"it ran each frame: {co[1]} runs")
+        ed.check_eq((await ed.call("get_play_state"))["state"], "playing",
+                    "an evaluation failure does not crash the running scene")
     finally:
         await ed.call("play", action="stop", auto_pause=False, fixed_fps=0)
 
@@ -164,9 +155,7 @@ async def test_stop_restores_scene(ed: Editor):
     await ed.call("create_entity", name="SessionProbe", type="empty", position=[1, 2, 3])
     started = await ed.call("play", action="start", wait=False, auto_pause=True, fixed_fps=60)
     if "job_id" in started:
-        job = await ed.call("get_job", job_id=started["job_id"])
-        while job["status"] == "running":
-            job = await ed.call("get_job", job_id=started["job_id"])
+        job = (await job_reply(ed, started["job_id"])).structured
         ed.check_eq(job["status"], "succeeded", job)
     try:
         ed.check_eq((await ed.call("get_play_state"))["state"], "playing")
@@ -306,20 +295,26 @@ async def test_scene_camera_timed_move(ed: Editor):
         await ed.call("set_scene_camera", scene=sid, position=[0, 0, 10], target=[0, 0, 0])
         started = time.monotonic()
         move = asyncio.create_task(ed.call_raw("set_scene_camera", {"scene": sid, "orbit": {"yaw": 90}, "duration": 2.0}))
-        await asyncio.sleep(1.0)
-        mid = (await ed.call("set_scene_camera", scene=sid))["camera"]["position"]
+        while True:
+            mid = (await ed.call("set_scene_camera", scene=sid))["camera"]["position"]
+            angle = math.degrees(math.atan2(abs(mid[0]), mid[2]))
+            if angle > 5 or move.done():
+                break
         done = await move
         took = time.monotonic() - started
         ed.check(not done.is_error, done.text)
         x, _, z = done.value["camera"]["position"]
         ed.check(abs(abs(x) - 10) < 0.05 and abs(z) < 0.05, f"a quarter turn at distance 10: {done.value['camera']}")
         ed.check(took >= 2.0, f"the call took the move's 2 s: {took:.2f}")
-        angle = math.degrees(math.atan2(abs(mid[0]), mid[2]))
         ed.check(5 < angle < 85, f"midway the camera was on the way, not at an end: {mid} ({angle:.1f} degrees)")
         ed.check(abs(math.hypot(mid[0], mid[2]) - 10) < 0.1, f"it turned around the target, not across: {mid}")
 
         move = asyncio.create_task(ed.call_raw("set_scene_camera", {"scene": sid, "orbit": {"yaw": 90}, "duration": 5.0}))
-        await asyncio.sleep(0.5)
+        # Interrupt only once the next orbit has moved off the X axis.
+        while not move.done():
+            position = (await ed.call("set_scene_camera", scene=sid))["camera"]["position"]
+            if abs(position[2]) > 0.1:
+                break
         await ed.call("set_scene_camera", scene=sid, position=[0, 3, 8])
         cut = await move
         ed.check(not cut.is_error and cut.value.get("interrupted"), f"the later call cut the move short: {cut.text}")
@@ -535,8 +530,9 @@ async def test_stop_writes_no_scene(ed: Editor):
     await ed.call("save_scene", all=True)
     await ed.call("select_scene", scene=played)
 
-    def scene_hashes() -> dict:
-        return {p.relative_to(ed.project).as_posix(): hashlib.sha1(p.read_bytes()).hexdigest()
+    def scene_files() -> dict:
+        # An atomic save replaces the file even when its contents stay the same.
+        return {p.relative_to(ed.project).as_posix(): (p.stat().st_ino, hashlib.sha1(p.read_bytes()).hexdigest())
                 for p in ed.project.rglob("*.scene") if ".jasperengine" not in p.parts}
 
     warmup = ed.project / "ShaderWarmup.json"
@@ -551,7 +547,7 @@ async def test_stop_writes_no_scene(ed: Editor):
         return [s["name"] for s in info.get("shaders", [])]
 
     ed.check(not any("PBR_CLEARCOAT" in n for n in await build_names()), "no scene draws a clear coat before Play")
-    before = scene_hashes()
+    before = scene_files()
     ed.check({"scenes/StopPlayed.scene", "scenes/StopOther.scene"} <= set(before), f"the scene files: {sorted(before)}")
 
     async def play_once():
@@ -560,20 +556,76 @@ async def test_stop_writes_no_scene(ed: Editor):
         await ed.call("wait", frames=10)
         stopped = await ed.call("play", action="stop", keep_changes="none")
         ed.check_eq(stopped["state"], "stopped", "stop")
-        # what Stop finishes runs on the editor's main thread after the call returns
-        for _ in range(50):
-            if clearcoat_listed():
-                break
-            await ed.call("editor_status")
-        for _ in range(3):
-            await ed.call("editor_status")
+        # A main-thread call follows Stop's queued work. Check for an in-flight save as well (S98).
+        status = await ed.call("editor_status")
+        ed.check(not status["saving"], "Stop did not start a scene save")
 
     await play_once()
     ed.check(clearcoat_listed(), f"ShaderWarmup.json gained the clear coat variant: {warmup.read_text() if warmup.exists() else 'absent'}")
-    ed.check_eq(scene_hashes(), before, "Stop changed no .scene file")
-    listed = warmup.read_bytes()
+    ed.check_eq(scene_files(), before, "Stop changed no .scene file")
+    # Extra JSON whitespace makes even a rewrite with identical keys observable.
+    listed = warmup.read_bytes() + b"\n"
+    warmup.write_bytes(listed)
 
     await play_once()
     ed.check(warmup.read_bytes() == listed, "a second identical Play leaves ShaderWarmup.json as it was")
-    ed.check_eq(scene_hashes(), before, "nor any .scene file")
+    ed.check_eq(scene_files(), before, "nor any .scene file")
     ed.check(any("PBR_CLEARCOAT" in n for n in await build_names()), "the build ships the variant")
+
+
+TILE_OBJ = ("mtllib Tile.mtl\no Tile\nusemtl tile\nv -8 0 8\nv 8 0 8\nv 8 0 -8\nv -8 0 -8\nvt 0 1\nvt 1 1\nvt 1 0\nvt 0 0\n"
+            "vn 0 1 0\nf 1/1/1 2/2/1 3/3/1 4/4/1\n")
+
+
+def tile_png(rgb) -> bytes:
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(rgb) * 8 for _ in range(8))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) +
+            chunk(b"IEND", b""))
+
+
+async def test_stop_leaves_open_scenes_unmodified(ed: Editor):
+    """A scene that is only open while another plays is as it was after Stop: not marked modified, so the
+    next Play start does not write it again (#477 E18; a game's zones after every Stop). Its OBJ tiles (no
+    tangents) link a .material naming its textures by path alone, as a file does: Stop reads the linked
+    files again for every open scene, and a copy with the GUIDs its load resolved is that same material."""
+    for rel, data in {"assets/tiles/Tile.obj": TILE_OBJ.encode(), "assets/tiles/Tile.mtl": b"newmtl tile\nKd 0.8 0.8 0.8\n",
+                      "assets/tiles/base.png": tile_png([200, 180, 150]), "assets/tiles/normal.png": tile_png([128, 128, 255])}.items():
+        (ed.project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ed.project / rel).write_bytes(data)
+    texture = "  textureType: 2D\n  source: path\n  path: {}\n  releaseDataAfterLoad: true\n"
+    (ed.project / "assets/tiles/Tile.material").write_text(
+        "formatVersion: 1\nbaseColorTexture:\n" + texture.format("assets/tiles/base.png") +
+        "normalTexture:\n" + texture.format("assets/tiles/normal.png") + "baseColorTexCoord: 0\nnormalTexCoord: 0\n")
+    await ed.call("sync_files")
+    zone = (await ed.call("create_scene", name="OpenZone", type="3D", path="scenes/OpenZone"))["scene"]["id"]
+    for name in ("TileA", "TileB"):
+        await ed.call("create_entity", scene=zone, type="model", model="assets/tiles/Tile.obj", name=name)
+        await ed.call("link_material", scene=zone, entity=name, material="assets/tiles/Tile.material")
+    played = (await ed.call("create_scene", name="PlayedBoot", type="3D", path="scenes/PlayedBoot"))["scene"]["id"]
+    await ed.call("create_entity", scene=played, type="cube", name="Box")
+    await ed.call("save_scene", all=True)
+    await ed.call("select_scene", scene=played)
+    zone_file = ed.project / "scenes/OpenZone.scene"
+    saved, saved_at = zone_file.read_bytes(), zone_file.stat().st_mtime_ns
+    ed.check(saved.count(b"hasNormalMap: true") == 2, "the tiles' normal map is in the scene")
+
+    async def zone_modified() -> bool:
+        scenes = (await ed.call("list_scenes"))["scenes"]
+        return next(s for s in scenes if s["id"] == zone)["modified"]
+
+    ed.check(not await zone_modified(), "saved: not modified")
+    await ed.call("play", action="start", scene=played)
+    await ed.call("wait", game_seconds=1)
+    await ed.call("play", action="stop", keep_changes="none")
+    for _ in range(3):
+        await ed.call("editor_status")
+    ed.check(not await zone_modified(), "an open scene that did not play is not modified after Stop")
+    await ed.call("play", action="start", scene=played)
+    await ed.call("play", action="stop", keep_changes="none")
+    ed.check(zone_file.read_bytes() == saved and zone_file.stat().st_mtime_ns == saved_at,
+             "nor written by the next Play start: its bytes and its mtime are what its save left")

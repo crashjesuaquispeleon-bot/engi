@@ -6,8 +6,9 @@
 // rectangle, isometric and hexagon Grids; values become per-property overrides; references by name
 // resolve to objects of the same operation, and an unresolved one fails the whole operation; one
 // undo step; Move Existing and Prevent per Level and per scene; the chain; the prefab's placement
-// block in its file (no key without one, a variant using its base's) and its undo. Each test runs a
-// headless project of its own. (AC13's Referenced By and delete-undo part is the field gizmos'.)
+// block in its file (no key without one, a variant using its base's), its undo, and a rewrite the
+// file's time and size do not show. Each test runs a headless project of its own. (AC13's
+// Referenced By and delete-undo part is the field gizmos'.)
 
 #include <gtest/gtest.h>
 
@@ -32,6 +33,8 @@
 #include "tilemap/LevelEdit.h"
 #include "tilemap/ObjectPlacement.h"
 #include "util/Prefab.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectScripts.h"
 
 #include <cmath>
 #include <filesystem>
@@ -136,7 +139,7 @@ namespace {
             if (!files.empty()) {
                 std::vector<ScriptEntry> scripts;
                 for (const std::string& file : files) scripts.push_back(luaEntry(file));
-                project->updateScriptProperties(sceneProject(), entity, scripts);
+                project->scripts().updateScriptProperties(sceneProject(), entity, scripts);
                 ScriptComponent component;
                 component.scripts = scripts;
                 s->addComponent<ScriptComponent>(entity, component);
@@ -292,7 +295,7 @@ TEST_F(ObjectPlacement, ValuesAreOverridesAndReferencesByNameResolveInOneStep) {
     ASSERT_EQ(patrol.items.size(), 2u);
     EXPECT_EQ(std::get<Vector2>(patrol.items[0]), Vector2(0.0f, -16.0f));
     EXPECT_EQ(std::get<Vector2>(patrol.items[1]), Vector2(16.0f, -16.0f));
-    EXPECT_EQ(project->getOverriddenProperties(sceneId, leverEntity, SCRIPT),
+    EXPECT_EQ(project->prefabs().getOverriddenProperties(sceneId, leverEntity, SCRIPT),
               (std::set<std::string>{"scripts[lever].door", "scripts[lever].speed", "scripts[lever].spot", "scripts[lever].patrol"}))
         << "each value is an override of its own property (R47)";
     std::set<std::string> differing;
@@ -435,7 +438,7 @@ TEST_F(ObjectPlacement, ChainLinksEachInstanceToTheOneBefore) {
     const op::PlaceResult more = place({item(node, {3, 0})}, n3);
     ASSERT_TRUE(more.ok());
     EXPECT_EQ(prop(n3, "next")->valueRef<EntityReference>().entity, more.placed[0].entity) << "the session's last one takes the new one";
-    EXPECT_EQ(project->getOverriddenProperties(sceneId, n3, SCRIPT), (std::set<std::string>{"scripts[node].next"}));
+    EXPECT_EQ(project->prefabs().getOverriddenProperties(sceneId, n3, SCRIPT), (std::set<std::string>{"scripts[node].next"}));
     // an explicit value wins over the chain
     const op::PlaceResult given = place({item(node, {0, 5}, {}, {{"next", scene()->getEntityName(grid) + "/" + scene()->getEntityName(layer) + "/" + scene()->getEntityName(n1)}}),
                                          item(node, {1, 5})});
@@ -467,7 +470,7 @@ TEST_F(ObjectPlacement, PlacementBlockInTheFileVariantsAndUndo) {
     EXPECT_EQ(file["version"].as<int>(), Prefab::FILE_VERSION) << "no version bump";
     EXPECT_EQ(op::placementOf(project.get(), plain), block);
     // a save of the prefab for another reason keeps it
-    ASSERT_EQ(project->savePrefabToDisk(plain), SaveResult::Saved);
+    ASSERT_EQ(project->prefabs().savePrefabToDisk(plain), SaveResult::Saved);
     EXPECT_EQ(prefabplacement::fromFile(YAML::Load(readText(root / plain))), block);
 
     const fs::path variant = "prefabs/Plain Variant.prefab";
@@ -493,6 +496,22 @@ TEST_F(ObjectPlacement, PlacementBlockInTheFileVariantsAndUndo) {
     EXPECT_EQ(op::defaultPlacement("prefabs/Coin.prefab"), op::defaultPlacement("other/Coin.prefab"));
     const std::vector<Vector4>& colors = op::placementColors();
     EXPECT_NE(std::find(colors.begin(), colors.end(), op::defaultPlacement("prefabs/Coin.prefab").color), colors.end());
+}
+
+// R49: a block written again within one tick of a coarse file clock (NTFS's) and at the same size
+// is read again, not taken from what the file held before
+TEST_F(ObjectPlacement, PlacementBlockRewrittenInTheSameTickIsReadAgain) {
+    PrefabPlacement block;
+    const fs::path key = makePrefab("Key", {}, block);
+    ASSERT_EQ(op::placementOf(project.get(), key), block);
+    const fs::file_time_type written = fs::last_write_time(root / key);
+    const std::uintmax_t size = fs::file_size(root / key);
+    block.maxPerLevel = 1;
+    std::string error;
+    ASSERT_TRUE(op::setPlacement(project.get(), key, block, "Set Placement", error)) << error;
+    ASSERT_EQ(fs::file_size(root / key), size) << "maxPerLevel 0 and 1 are the same width";
+    fs::last_write_time(root / key, written);
+    EXPECT_EQ(op::placementOf(project.get(), key), block);
 }
 
 }

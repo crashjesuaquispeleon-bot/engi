@@ -3,6 +3,7 @@
 
 #include "pixelart/BitmapFont.h"
 #include "CreateEntityCmd.h"
+#include "preset/Preset.h"
 #include "component/MeshComponent.h"
 #include "component/GridComponent.h"
 #include "component/TilemapLayerComponent.h"
@@ -30,6 +31,7 @@
 #include "component/LightComponent.h"
 #include "component/LocalVolumetricFogComponent.h"
 #include "component/FogZoneComponent.h"
+#include "component/PostProcessingVolumeComponent.h"
 #include "component/DecalProjectorComponent.h"
 #include "object/DecalProjector.h"
 #include "component/LevelComponent.h"
@@ -47,22 +49,26 @@
 #include "component/PositionTweenComponent.h"
 #include "component/ProgressbarComponent.h"
 #include "component/ReflectionProbeComponent.h"
+#include "component/LightProbeGroupComponent.h"
 #include "component/Rigidbody2DComponent.h"
 #include "component/RigidbodyComponent.h"
 #include "component/RotateTracksComponent.h"
 #include "component/RotationTweenComponent.h"
 #include "component/SafeAreaComponent.h"
+#include "component/WorldMarkerComponent.h"
 #include "component/TitleArtRendererComponent.h"
 #include "component/VisualEffectComponent.h"
 #include "subsystem/TitleArtSystem.h"
 #include "component/ScaleTracksComponent.h"
 #include "component/ScaleTweenComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/ShadowCaster2DComponent.h"
 #include "component/SkyboxComponent.h"
 #include "component/SpriteAnimationComponent.h"
 #include "component/SpriteComponent.h"
 #include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/TilemapComponent.h"
 #include "component/TrailRendererComponent.h"
 #include "component/Transform.h"
@@ -89,6 +95,10 @@
 #include "component/VoxelVolumeComponent.h"
 #include "component/TerrainComponent.h"
 #include "particles/LegacyParticleConverter.h"
+#include "model/ModelImportSettings.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
+#include "asset/AssetTypes.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -244,6 +254,7 @@ bool editor::CreateEntityCmd::execute(){
         scene->addComponent<RectTransformComponent>(entity, {});
         scene->addComponent<UIComponent>(entity, {});
         scene->addComponent<ImageComponent>(entity, {});
+        ProjectUtils::setupNewImage(scene->getComponent<ImageComponent>(entity));
 
         RectTransformComponent& layout = scene->getComponent<RectTransformComponent>(entity);
         layout.width = 100;
@@ -258,6 +269,21 @@ bool editor::CreateEntityCmd::execute(){
 
         TextComponent& textComp = scene->getComponent<TextComponent>(entity);
         textComp.text = "Text";
+        textComp.needUpdateText = true;
+
+    }else if (type == EntityCreationType::TEXT_3D){
+
+        // no RectTransform: the Text lays out in the Text Mesh's box, in metres at 1 / Pixels Per Unit
+        scene->addComponent<Transform>(entity, {});
+        scene->addComponent<UIComponent>(entity, {});
+        scene->addComponent<TextComponent>(entity, {});
+        scene->addComponent<TextMeshComponent>(entity, {});
+
+        TextComponent& textComp = scene->getComponent<TextComponent>(entity);
+        textComp.text = "Text";
+        textComp.anchorHorizontal = TextAnchorHorizontal::CENTER;
+        textComp.anchorVertical = TextAnchorVertical::MIDDLE;
+        textComp.horizontalAlignment = TextHorizontalAlignment::CENTER;
         textComp.needUpdateText = true;
 
     }else if (type == EntityCreationType::TEXT_PIXEL){
@@ -280,6 +306,7 @@ bool editor::CreateEntityCmd::execute(){
         scene->addComponent<UIComponent>(entity, {});
         scene->addComponent<ButtonComponent>(entity, {});
         scene->addComponent<ImageComponent>(entity, {});
+        ProjectUtils::setupNewImage(scene->getComponent<ImageComponent>(entity));
 
         RectTransformComponent& layout = scene->getComponent<RectTransformComponent>(entity);
         layout.width = 150;
@@ -444,6 +471,29 @@ bool editor::CreateEntityCmd::execute(){
         layout.anchorPointBottom = 1.0f;
         scene->getComponent<UIComponent>(entity).color = Vector4(1.0f, 1.0f, 1.0f, 0.0f);
 
+    }else if (type == EntityCreationType::SLIDER){
+
+        // Unity's GameObject > UI > Slider: the root has no Image, its children draw
+        scene->addComponent<Transform>(entity, {});
+        scene->addComponent<RectTransformComponent>(entity, {});
+        scene->addComponent<UIComponent>(entity, {});
+        scene->addComponent<SliderComponent>(entity, {});
+
+        const bool vertical = sliderDirection == SliderDirection::BOTTOM_TO_TOP || sliderDirection == SliderDirection::TOP_TO_BOTTOM;
+        RectTransformComponent& layout = scene->getComponent<RectTransformComponent>(entity);
+        layout.width = vertical ? 20 : 160;
+        layout.height = vertical ? 160 : 20;
+
+        SliderComponent& sliderComp = scene->getComponent<SliderComponent>(entity);
+        sliderComp.direction = sliderDirection;
+        for (Entity part : scene->getSystem<UISystem>()->createSliderObjects(entity, sliderComp)){
+            registerChildEntity(part, scene->getComponent<Transform>(part).parent);
+            // its Background, Fill and Handle are Images the editor makes: Unity's (#982)
+            if (ImageComponent* image = scene->findComponent<ImageComponent>(part)){
+                ProjectUtils::setupNewImage(*image);
+            }
+        }
+
     }else if (type == EntityCreationType::INPUT_FIELD){
 
         scene->addComponent<Transform>(entity, {});
@@ -537,6 +587,45 @@ bool editor::CreateEntityCmd::execute(){
         layout.usingAnchors = true;
         scene->addComponent<RectTransformComponent>(entity, layout);
         scene->addComponent<CanvasGroupComponent>(entity, {});
+    }else if (type == EntityCreationType::WORLD_MARKER){
+
+        // a 48 px marker centred on its target (its pivot), with a Canvas Group for the distance
+        // fade and an Arrow above it that turns toward the target while clamped
+        scene->addComponent<Transform>(entity, {});
+        scene->addComponent<RectTransformComponent>(entity, {});
+        scene->addComponent<UIComponent>(entity, {});
+        scene->addComponent<ImageComponent>(entity, {});
+        scene->addComponent<CanvasGroupComponent>(entity, {});
+        scene->addComponent<WorldMarkerComponent>(entity, {});
+        RectTransformComponent& layout = scene->getComponent<RectTransformComponent>(entity);
+        layout.width = 48;
+        layout.height = 48;
+        layout.pivot = Vector2(0.5f, 0.5f);
+        layout.ignoreScissor = true;
+
+        const Entity arrow = scene->createEntity();
+        scene->addComponent<Transform>(arrow, {});
+        scene->addComponent<RectTransformComponent>(arrow, {});
+        scene->addComponent<UIComponent>(arrow, {});
+        scene->addComponent<ImageComponent>(arrow, {});
+        scene->addEntityChild(entity, arrow, false);
+        RectTransformComponent& arrowLayout = scene->getComponent<RectTransformComponent>(arrow);
+        arrowLayout.width = 24;
+        arrowLayout.height = 24;
+        arrowLayout.ignoreScissor = true;
+        // above the marker on the screen, turning about the marker's centre (its pivot there). A UI
+        // camera's layout is y down; a 2D or 3D scene's camera draws its UI y up, so there "above" is +y
+        if (sceneProject->sceneType == SceneType::SCENE_UI){
+            arrowLayout.pivot = Vector2(0.5f, 1.5f);
+            scene->getComponent<Transform>(arrow).position = Vector3(12.0f, -12.0f, 0.0f);
+        }else{
+            arrowLayout.pivot = Vector2(0.5f, -1.0f);
+            scene->getComponent<Transform>(arrow).position = Vector3(12.0f, 48.0f, 0.0f);
+        }
+        scene->setEntityName(arrow, "Arrow");
+        registerChildEntity(arrow, entity);
+        scene->getComponent<WorldMarkerComponent>(entity).arrow = arrow;
+
     }else if (type == EntityCreationType::SAFE_AREA){
 
         scene->addComponent<Transform>(entity, {});
@@ -569,8 +658,8 @@ bool editor::CreateEntityCmd::execute(){
         scene->getComponent<MeshComponent>(entity).receiveLights = false;
 
         SpriteComponent& sprite = scene->getComponent<SpriteComponent>(entity);
-        sprite.width = 100;
-        sprite.height = 100;
+        sprite.width = NEW_SPRITE_SIZE;
+        sprite.height = NEW_SPRITE_SIZE;
         if (type == EntityCreationType::SPRITE_BATCH)
             scene->addComponent<SpriteBatchComponent>(entity, {});
 
@@ -733,6 +822,11 @@ bool editor::CreateEntityCmd::execute(){
         scene->addComponent<Transform>(entity, {});
         scene->addComponent<FogZoneComponent>(entity, {});
 
+    }else if (type == EntityCreationType::POST_PROCESSING_VOLUME){
+
+        scene->addComponent<Transform>(entity, {});
+        scene->addComponent<PostProcessingVolumeComponent>(entity, {});
+
     }else if (type == EntityCreationType::LEVEL){
 
         LevelComponent level;
@@ -770,6 +864,11 @@ bool editor::CreateEntityCmd::execute(){
         scene->addComponent<Transform>(entity, {});
         scene->addComponent<ReflectionProbeComponent>(entity, {});
         updateFlags |= Catalog::getComponentStructuralUpdateFlags(ComponentType::ReflectionProbeComponent);
+
+    }else if (type == EntityCreationType::LIGHT_PROBE_GROUP){
+
+        scene->addComponent<Transform>(entity, {});
+        scene->addComponent<LightProbeGroupComponent>(entity, {});
 
     }else if (type == EntityCreationType::UI_DOCUMENT){
 
@@ -1025,7 +1124,7 @@ bool editor::CreateEntityCmd::execute(){
         scene->addComponent<MeshComponent>(entity, {});
         // Project Settings > Mesh > Preserve Hierarchy for New Models (S94 F44)
         ModelComponent model;
-        model.preserveHierarchy = project->getModelSettings().preserveHierarchyForNewModels;
+        model.preserveHierarchy = project->models().getModelSettings().preserveHierarchyForNewModels;
         scene->addComponent<ModelComponent>(entity, model);
 
     }else if (type == EntityCreationType::PARTICLE_SYSTEM){
@@ -1180,10 +1279,41 @@ bool editor::CreateEntityCmd::execute(){
 
     }
 
+    // a Mesh whose geometry a component generates has, before that first build, the submeshes it
+    // loads with (Stream::savedSubmeshCount): the material set in that window (an MCP call right
+    // after creating it, a texture still loading) is then the mesh's to every reader and every save
+    std::vector<Entity> created = {entity};
+    for (const auto& child : childEntities) created.push_back(child.entity);
+    for (Entity made : created){
+        MeshComponent* mesh = scene->findComponent<MeshComponent>(made);
+        const Signature signature = scene->getSignature(made);
+        if (mesh && Stream::isGeneratedMesh(scene, signature))
+            mesh->numSubmeshes = Stream::savedSubmeshCount(*mesh, scene, signature);
+    }
+
     scene->setEntityName(entity, entityName);
 
     if (parent != NULL_ENTITY){
         scene->addEntityChild(parent, entity, false);
+    }
+
+    // the default presets of the components just made, before the type's own settings
+    if (applyDefaultPresets) {
+        if (!presetsResolved) {
+            presetsResolved = true;
+            for (ComponentType componentType : Catalog::findComponents(scene, entity)) {
+                const DefaultPreset* row = nullptr;
+                std::shared_ptr<const Preset> preset = presets::defaultFor(project, scene, entity, componentType, &row);
+                if (!preset) continue;
+                std::string error;
+                const std::string name = row ? row->path : std::string("default preset");
+                std::unique_ptr<Command> apply(presets::buildApply(project, sceneId, {entity}, *preset, name,
+                                                                   presets::changedFromDefault(scene, entity, componentType), error));
+                if (apply) presetApplies.push_back(std::move(apply));
+                else editor::Out::warning("Preset Manager: %s not applied to \"%s\": %s", name.c_str(), entityName.c_str(), error.c_str());
+            }
+        }
+        for (const std::unique_ptr<Command>& apply : presetApplies) apply->execute();
     }
 
     // Apply all property setters
@@ -1208,9 +1338,9 @@ bool editor::CreateEntityCmd::execute(){
     sceneProject->isModified = true;
 
     if (addToPrefab){
-        project->addEntityToPrefab(sceneId, entity, parent, false);
+        project->prefabs().addEntityToPrefab(sceneId, entity, parent, false);
         for (const auto& child : childEntities){
-            project->addEntityToPrefab(sceneId, child.entity, child.parent, false);
+            project->prefabs().addEntityToPrefab(sceneId, child.entity, child.parent, false);
         }
     }
 
@@ -1228,12 +1358,13 @@ bool editor::CreateEntityCmd::execute(){
 void editor::CreateEntityCmd::undo(){
     SceneProject* sceneProject = project->getScene(sceneId);
 
+    for (auto it = presetApplies.rbegin(); it != presetApplies.rend(); ++it) (*it)->undo();
     if (sceneProject){
         if (addToPrefab){
             for (const auto& child : childEntities){
-                project->removeEntityFromPrefab(sceneId, child.entity, false);
+                project->prefabs().removeEntityFromPrefab(sceneId, child.entity, false);
             }
-            project->removeEntityFromPrefab(sceneId, entity, false);
+            project->prefabs().removeEntityFromPrefab(sceneId, entity, false);
         }
 
         if (wasMainCamera && sceneProject->mainCamera == entity){

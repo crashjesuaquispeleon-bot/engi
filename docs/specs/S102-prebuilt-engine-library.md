@@ -184,7 +184,7 @@ the library is static and links with the game's units into one binary, with no C
   | Web | emsdk 6.0.10, as today | exactly that emsdk version | installs it in `<user-data>/jasperengine/toolchains/emsdk-6.0.10` (`emsdk install/activate 6.0.10`). A user's own emsdk is used for the shared tree only |
   | Windows | MSVC toolset 14.44 (VS 2022 17.14), today's CI toolset (D8), no `/GL` | any MSVC v14x whose `link.exe` is 14.44 or newer (VS 2022 17.14+, VS 2026), `/MT` | checks `cl`/`link` versions; older blocks the build and offers **Update Visual Studio** (R21) |
   | macOS | Xcode 26.1.1 (D9, R19), deployment target 12.0 | Xcode 26.1.1 or newer, or the Command Line Tools for Xcode 26.1.1 or newer | checks `xcodebuild -version`, or `pkgutil --pkg-info=com.apple.pkg.CLTools_Executables` for the Command Line Tools |
-  | iOS | Xcode 26.1.1, deployment target 15.0 | Xcode 26.1.1 or newer, in the exported Xcode project | checks `xcodebuild -version` |
+  | iOS | Xcode 27.0 (R19, deviation (w)), deployment target 15.0 | Xcode 27.0 or newer, in the exported Xcode project | checks `xcodebuild -version` |
   | Linux | the pinned toolchain (R18): one Clang/lld release with a glibc 2.35 sysroot carrying GCC 11's libstdc++, ThinLTO | exactly that toolchain | installs it in `<user-data>/jasperengine/toolchains/linux-x64-clang-<llvm>-r<N>/`, verified by sha256 (R18) |
 - **R9. Android and iOS.** An Android build with native code is made in the editor on this spec's Android archive (S103,
   decided by the user, D8). The exported Android Studio and Xcode projects still link the archive when the NDK and Xcode rules
@@ -278,7 +278,8 @@ the library is static and links with the game's units into one binary, with no C
   Apple ID is used. Each job selects it per step with `DEVELOPER_DIR`, checks that `xcodebuild -version` reads 26.1.1, and
   fails, rather than using another Xcode, when the image no longer has it. Each archive records the Xcode that built it in
   `enginelib-info.json`, and the editor checks the user's Xcode against that record. So if Namespace drops 26.1.1, the floor
-  rises with the next editor release, in a PR that says so, and an installed editor keeps its own floor.
+  rises with the next editor release, in a PR that says so, and an installed editor keeps its own floor. iOS builds with
+  Xcode 27.0 instead (`/Applications/Xcode_27.app`, `XCODE_PIN_FOR=ios`): deviation (w).
 - **R20. Linux players and release builds use the pinned toolchain.** Every Linux player, the Linux archives, AC3 and AC6,
   and the release's Linux game builds compile with R18's toolchain. On a user's machine, the Linux shared tree (the
   fallback) uses R18's toolchain too: a Linux C++ build installs it on demand (R5's toolchain rule). The user's own compiler
@@ -599,7 +600,8 @@ with measurements.
     from the toolchain release and are checked against `tools/toolchains/linux-clang.json`'s sha256 values, as the image
     already checks clangd's.
   - GCC 11 stays in the image as the default compiler. The toolchain is selected by a CMake toolchain file,
-    `engine/cmake/JasperLinuxClang.cmake`, which sets the compiler, `--sysroot`, lld and llvm-ar.
+    `engine/cmake/JasperLinuxClang.cmake`, which sets the compiler, `--sysroot`, GCC's installation in the sysroot's `usr`
+    (`--gcc-toolchain`), lld and llvm-ar.
   - One image keeps one GHCR pull. A separate `linux-clang` image is the alternative if the layer, estimated at 0.5-1 GB
     unpacked, slows the other lanes' pulls.
   - The image's tag changes once, and again with every toolchain revision.
@@ -783,5 +785,60 @@ with measurements.
   `/opt/jasper-toolchains/<name>` has none. So the editor also reads `JASPER_LINUX_TOOLCHAIN_DIR`, the variable
   `engine/cmake/JasperLinuxClang.cmake` reads, and takes the toolchain there when its stamps are the pin's; the
   shards set it whenever they have archives. With it the shards' shared-tree builds use the pinned Clang too (R20).
-  `test_audio_module_compile.py` joins AC8's files that compile locally: it checks that the engine compiled without
+  The local build in `test_compile_without_modules.py` also checks that the engine compiled without
   the sound layer, which every archive variant holds.
+- **(r) A forced Prebuilt binds the iOS app of a source export only when the export is for iOS.** A source export
+  writes the Xcode project whatever its graphics APIs, so a Linux or Android source export forced to Prebuilt (the
+  project's Engine Library, or the nightly MCP shards' `JASPER_ENGINE_LIBRARY=prebuilt` of AC8) failed on the iOS
+  app when no iOS archive was in reach. Without Metal iOS among the export's graphics APIs the iOS app now takes R9's
+  rule as Auto does: it links the archive when it can and compiles the engine otherwise, saying why. An export for iOS
+  still fails with the reasons (R12).
+- **(s) AC6's section sizes: within 1 % or 4 KiB.** The first macOS comparison (nightly-20261205) drew the same frame,
+  exported the same symbols, named the same ld and had `__text` within 0.28 %, but `__TEXT,__eh_frame` was 3,020 bytes
+  prebuilt against 2,228 local (26 %). On arm64 that section holds only the DWARF FDEs of the few functions compact
+  unwind cannot describe (42 against 32 here; 12 archive members carry one), so it moves by whole entries with the
+  codegen differences `__text`'s 1 % already allows. `tools/ci/enginelib_link.py` passes a section within 1 % or
+  4,096 bytes; a section apart by more than both still fails.
+- **(t) R7's Android API level: an archive links into a game of its level or higher (64-bit ABIs).** R7 hashed
+  `toolchain-target <abi> android-<N> <stl>` exactly, so the official android-21 archive refused every game whose minSdk
+  is higher (24 is common: SDKs require it), and those built the whole engine from source. The NDK runs code built for
+  an API level on every higher one; the engine has no `__ANDROID_API__` code of its own, the vendored guards pick paths
+  that still exist at the higher level and change no layout a per-game unit sees, and a real configure of the engine
+  at android-21 and android-24 differs in that line alone. So the game's line becomes the archive's when the ABI and
+  STL are the same, the ABI is arm64-v8a or x86_64 and the game's level is not lower (the NDK stays on its own exact
+  line). 32-bit ABIs stay exact: below API 24 bionic's large-file declarations, which lua, basisu and tinyxml2 compile
+  against, change with the level. Apple's `toolchain-target Darwin|iOS <deployment target>` stays exact: the engine's
+  CMake sets the deployment target itself (12.0, 15.0), so a game's configure never differs there.
+- **(v) Android builds declare minSdk 24, and a 32-bit archive fits from there (owner's decision).** With (t), a minSdk
+  24 game still built the whole engine for armeabi-v7a (a game port: 2,268 steps, 529 s, a 6.6 GiB tree, against 16
+  steps and 14 s for arm64-v8a and x86_64), because the android-21 armv7 archive matches only its own level. So the
+  player, its archives and every Android build declare API level 24 or higher (`AndroidProjectSettings::MIN_SDK_FLOOR`;
+  Project Settings > Android > Min SDK refuses less; a project that stores less loads unchanged and builds at 24 with
+  `W-ANDROID-MIN-SDK`), and a 32-bit archive of android-24 or higher links into a game of its level or higher. That
+  holds because bionic (NDK r28c) declares the large-file functions under `_FILE_OFFSET_BITS=64` (fseeko, ftello,
+  fgetpos, fsetpos, funopen, lockf as their `*64` names) behind one availability guard, 24, and every other
+  `__USE_FILE_OFFSET64` declaration (lseek, pread, pwrite, truncate, ftruncate, mmap, sendfile) at every level, and
+  `off_t` is 64-bit at every level. Measured: the off_t, off64_t and fpos_t declarations of stdio.h, unistd.h,
+  fcntl.h, sys/mman.h, sys/sendfile.h, sys/types.h, sys/stat.h and stdlib.h, preprocessed for armeabi-v7a and x86 at
+  levels 21 to 35, are the same at 21, 22 and 23; 24 adds those nine; from 24 on a level adds only functions it
+  introduces (sync_file_range at 26, copy_file_range at 34), the same two arm64-v8a adds. A 32-bit archive below 24
+  (an older release's) still matches only its own level.
+- **(u) A release build says what the prebuilt library costs, and the nightly holds that cost.** (m)'s size cost reached a
+  game port: on the same commit (nightly-20261215, arm64-v8a, their measurement) its library was 79,691,936 bytes linked
+  against the full archive, 73,896,584 compiled locally with the archive's 16 modules, 70,437,504 with its own 14. Ours, the
+  engine alone: 57,652,024 linked against the archive against 51,856,008 compiled with ThinLTO (+3.48 MB of code that only
+  cross-module optimisation removes, +2.26 MB of unwind and exception tables of the 28,854 functions it keeps out of line).
+  So a Release (not Development) build that linked a prebuilt library carries a note in its result (build_project's
+  `notes`, the Build window, the CLI's `note:` lines; a note, not a warning, so the default route does not fail a project
+  that fails on warnings), written with its build report (`Exporter::writeBuildReport`, every Compile route: desktop, web,
+  Android and the iOS Xcode export): the archive's modules the game does not need, by name, the missing optimisation
+  across the engine (the figure is this one measurement), and Compile Locally with its cost. And the nightly's
+  prebuilt-enginelib-android job links the engine alone against each full archive and holds the stripped library within
+  `tools/ci/enginelib-size-budget.json`'s recorded ratio (plus 2 %) of the same commit's published full player
+  (`tools/ci/enginelib_link.py --size-check`). "auto" stays the prebuilt library for release and Development builds.
+- **(w) iOS builds with Xcode 27.0** (2026-12-21, the owner's choice). App Store Connect accepts iOS and iPadOS
+  builds made with the iOS 27 SDK only, from April 2027 (ITMS-90725, raised on an upload built with the iOS 26.5 SDK).
+  The iOS archives and players, AC3's iOS job and ci.yml's iOS project build use `/Applications/Xcode_27.app` (27.0,
+  the oldest Xcode 27 Namespace's images ship, so any Xcode 27 links the archives), checked by `tools/ci/xcode_pin.sh`
+  with `XCODE_PIN_FOR=ios`. The iOS deployment target stays 15.0 (Xcode 27's iOS SDK accepts 15.0 to 27). macOS keeps
+  Xcode 26.1.1: the images' Command Line Tools are 26.6, and R11's link with them alone needs a floor they meet.

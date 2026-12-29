@@ -65,6 +65,9 @@ namespace jasperengine{
         // runtime: the leaf shape (world-scaled, in the collider's own frame) and its surface
         JPH::ShapeRefC shape = NULL;
         JPH::Ref<JoltSurfaceMaterial> surface;
+        // the surfaces of the parts with a material of their own (a MESH collider's submesh slots,
+        // a HEIGHTFIELD's terrain layers), by part; null where the part takes `surface`
+        std::vector<JPH::Ref<JoltSurfaceMaterial>> partSurfaces;
 #endif
         Vector3 position = Vector3::ZERO;
         Quaternion rotation = Quaternion::IDENTITY;
@@ -98,6 +101,9 @@ namespace jasperengine{
         // a .physicsmaterial asset path ("" = none): friction, bounciness and their combine
         // modes, over the body's material and its legacy friction / restitution
         std::string material;
+        // MESH: a .physicsmaterial per submesh slot (docs/specs/physics-gameplay-volumes.md R19),
+        // slots numbered over the source's mesh nodes in order; "" or past the list: `material`
+        std::vector<std::string> physicsMaterials;
         // also gets this collider's contact callbacks (physics-contacts), none by default
         Entity receiver = NULL_ENTITY;
 
@@ -196,6 +202,9 @@ namespace jasperengine{
         // the velocities the following set: a part stops with them unless a script changed them
         Vector3 followedLinearVelocity;
         Vector3 followedAngularVelocity;
+        // the part of followedLinearVelocity that a followed turn about the origin gives the centre
+        // of mass when the position is not followed (it stops with the turn)
+        Vector3 followedTurnVelocity;
         // pose before the last step, drawn towards the current one
         Vector3 previousPosition;
         Quaternion previousRotation;
@@ -204,6 +213,9 @@ namespace jasperengine{
         bool hasSyncedPose = false;
         Vector3 syncedPosition;
         Quaternion syncedRotation;
+        // and its local pose then: a write before the next transform pass changes it
+        Vector3 syncedLocalPosition;
+        Quaternion syncedLocalRotation;
         // the state of the body it had in another scene (persistence moves a GameObject with
         // its body): the next body made for it starts with these, once
         bool hasPendingVelocity = false;

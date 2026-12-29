@@ -58,14 +58,17 @@ void FbxImportQueue::enter() {
     }
 }
 
-void FbxImportQueue::request(const fs::path& fbx, bool force) {
+void FbxImportQueue::request(const fs::path& fbx, bool force, Cause cause) {
     const fs::path key = fbx.lexically_normal();
     std::lock_guard<std::mutex> lock(mutex);
+    // a request for a file only being checked is pending from now on
+    if (cause == Cause::Request) checking.erase(key);
     // a check of a file converting now would find it current
     if (!force && running.count(key)) return;
     enter();
     auto [it, added] = queued.emplace(key, force);
     it->second = it->second || force;
+    if (added && cause == Cause::Check) checking.insert(key);
     // a file asked for again (a cook polling each frame) is no news for start()
     if (added) requests++;
 }
@@ -73,7 +76,7 @@ void FbxImportQueue::request(const fs::path& fbx, bool force) {
 bool FbxImportQueue::isPending(const fs::path& fbx) const {
     const fs::path key = fbx.lexically_normal();
     std::lock_guard<std::mutex> lock(mutex);
-    return queued.count(key) || running.count(key);
+    return (queued.count(key) || running.count(key)) && !checking.count(key);
 }
 
 bool FbxImportQueue::hasFailed(const fs::path& fbx) const {
@@ -139,6 +142,8 @@ bool FbxImportQueue::convertNow(const fs::path& fbx, bool force) {
     {
         std::unique_lock<std::mutex> lock(mutex);
         ended.wait(lock, [&]() { return running.count(key) == 0; });
+        // converting on this thread is an import, whatever queued it
+        checking.erase(key);
         auto it = queued.find(key);
         if (it != queued.end()) {
             force = force || it->second;
@@ -183,6 +188,11 @@ bool FbxImportQueue::process(const std::vector<Item>& items) {
         }
         Need need = hooks.need(fbx);
         if (force && need == Need::None) need = Need::Update;
+        if (need != Need::None) {
+            // a check that found a change is an import from here on
+            std::lock_guard<std::mutex> lock(mutex);
+            checking.erase(fbx);
+        }
         if (need == Need::None) {
             finish(fbx, false, true);
             continue;
@@ -204,27 +214,30 @@ bool FbxImportQueue::process(const std::vector<Item>& items) {
         if (const int delay = fbxImportDelayMs.load(); delay > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         }
+        // Taken before the conversion reads the file: a file finished while a half of it converted is
+        // not the one that failed, and is tried again
+        Stamp stamp;
+        const std::optional<Stamp> read = stampOf(fbx, stamp) ? std::optional<Stamp>(stamp) : std::nullopt;
         const bool converted = hooks.convert(fbx, force);
         ok = ok && converted;
-        finish(fbx, true, converted);
+        finish(fbx, true, converted, read);
         if (hooks.changed) hooks.changed();
     }
     return ok;
 }
 
-void FbxImportQueue::finish(const fs::path& fbx, bool converted, bool ok) {
-    Stamp stamp;
-    const bool stamped = !ok && converted && stampOf(fbx, stamp);
+void FbxImportQueue::finish(const fs::path& fbx, bool converted, bool ok, const std::optional<Stamp>& read) {
     {
         std::lock_guard<std::mutex> lock(mutex);
         running.erase(fbx);
+        checking.erase(fbx);
         if (converted) {
             counts.done++;
             if (ok) {
                 failures.erase(fbx);
             } else {
                 counts.failed++;
-                if (stamped) failures[fbx] = stamp;
+                if (read) failures[fbx] = *read;
             }
         }
     }

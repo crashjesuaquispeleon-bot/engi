@@ -27,6 +27,7 @@
 namespace jasperengine::editor {
 
     class Project;
+    class MadeFiles;
 
     class AssetOps {
     public:
@@ -51,6 +52,11 @@ namespace jasperengine::editor {
             std::vector<std::string> filesWritten;   // project-relative
             // copy: each .scene copied, by project-relative path of the copy
             std::vector<std::pair<std::string, SceneCopy>> copiedScenes;
+            // a copy from outside the project (an import): the .meta files of a copied folder whose
+            // asset is not in it (Unity's folder metas, orphans), left out (project-relative), and
+            // the Unity .meta files that came with their files: the copies keep their GUIDs
+            std::vector<std::string> metasSkipped;
+            size_t unityMetas = 0;
         };
 
         // The text references into a file or directory that moving or deleting it breaks
@@ -75,8 +81,11 @@ namespace jasperengine::editor {
         static Result copy(Project& project, const std::filesystem::path& from, const std::filesystem::path& to,
                            std::map<std::string, std::string>* copyGuids = nullptr,
                            std::map<std::string, SceneCopy>* copyScenes = nullptr);
-        // Undoes a copy: the copied files and their metas are deleted
-        static Result removeCopy(Project& project, const std::filesystem::path& path);
+        // What a copy to `path` made there, as it is now
+        static MadeFiles copiedFiles(const std::filesystem::path& path);
+        // Undoes a copy: the copied files, their metas and what the editor made of them are deleted.
+        // What was put into a copied folder since stays, in its folder. `error`: what could not be deleted
+        static Result removeCopy(Project& project, const std::filesystem::path& path, const MadeFiles& made);
         // To the project trash (.trash), metas included; trashPath gets where it went
         static Result remove(Project& project, const std::filesystem::path& path, std::filesystem::path& trashPath);
         // Back from the trash: the asset keeps its GUID, so its references resolve again

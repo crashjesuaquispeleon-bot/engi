@@ -16,6 +16,7 @@
 #include "shader/ShaderVariantCompiler.h"
 #include "util/ProjectChecks.h"
 #include "util/Util.h"
+#include "project/ProjectShaders.h"
 
 #include <fstream>
 #include <set>
@@ -54,8 +55,8 @@ bool reload::shaderSourcesReach(Project* project, const std::string& base, int s
     // to its entry point's folder first)
     bool reached = false;
     auto reader = [&](const std::string& relativePath, std::string& content) {
-        const fs::path path = fragmentOnly ? Project::findShaderFile(assetsRoot, projectRoot, relativePath)
-                                           : Project::findShaderFile(projectRoot, assetsRoot, relativePath);
+        const fs::path path = fragmentOnly ? ProjectShaders::findShaderFile(assetsRoot, projectRoot, relativePath)
+                                           : ProjectShaders::findShaderFile(projectRoot, assetsRoot, relativePath);
         if (path.empty() || !readShaderText(path, content)) return false;
         if (changed.count(fs::path(relativePath).lexically_normal().generic_string())) reached = true;
         return true;
@@ -72,11 +73,20 @@ void reload::reloadShaders(Context& ctx, const std::vector<fs::path>& files) {
     for (const fs::path& path : files) {
         const std::string relative = rel(ctx.project, path);
         std::vector<ProjectChecks::ShaderUse> forks = ProjectChecks::shaderForksUsingFiles(project, {relative});
+        std::set<std::string> forkBases;
+        for (const ProjectChecks::ShaderUse& fork : forks) forkBases.insert(shaderForkBase(fork.base));
+        // The file under a name no check below compiles (a closed scene's or a .material's: relative to the
+        // assets, or its two entry points): what was read of it goes now, or the next build ships it
+        const bool include = path.extension() == ".glsl";
+        project->shaders().invalidateCustomShaders([&](const std::string& fork) {
+            const std::string base = shaderForkBase(fork);
+            if (ShaderReference::isBuiltin(base) || forkBases.count(base)) return false;
+            const Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(base);
+            return include || paths.vert == relative || paths.frag == relative;
+        });
         if (forks.empty()) continue;   // nothing uses it
         // the edit may have changed the @property rows: the variant chosen and the manifest
         // check read the file as it is now, not the manifest cached from the last build
-        std::set<std::string> forkBases;
-        for (const ProjectChecks::ShaderUse& fork : forks) forkBases.insert(shaderForkBase(fork.base));
         ShaderManifests::clearForks([&forkBases](const std::string& fork) { return forkBases.count(shaderForkBase(fork)) > 0; });
         std::vector<ShaderKey> keys;
         for (ProjectChecks::ShaderUse& fork : forks) keys.push_back(ProjectChecks::prepareShaderCheck(project, fork));
@@ -126,7 +136,7 @@ void reload::reloadShaders(Context& ctx, const std::vector<fs::path>& files) {
                 if (!ok) return false;
                 std::set<std::string> bases;
                 for (const Built& item : *built) bases.insert(shaderForkBase(item.use.base));
-                project->invalidateCustomShaders([bases](const std::string& fork) { return bases.count(shaderForkBase(fork)) > 0; });
+                project->shaders().invalidateCustomShaders([bases](const std::string& fork) { return bases.count(shaderForkBase(fork)) > 0; });
                 // the scene's next draw finds the new programs built: no fallback frame
                 for (const Built& item : *built) ShaderBuilder::primeCache(item.key, item.data);
                 return true;
@@ -154,7 +164,7 @@ Json reload::shaderProblems(Project* project, const Json& results, const std::ve
     for (const Json& result : results) {
         if (result.value("ok", false)) continue;
         const std::string base = result.value("shader", std::string());
-        const Util::CustomShaderPaths paths = project->resolveCustomShaderFiles(base);
+        const Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(base);
         // the changed file of the fork (else its fragment shader)
         std::string path = paths.frag.empty() ? base : paths.frag;
         for (const std::string& file : changedFiles) {

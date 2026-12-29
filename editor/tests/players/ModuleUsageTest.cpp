@@ -14,11 +14,20 @@
 #include "titleart/render/TitleArtRenderer.h"
 #include "titleart/runtime/TitleArtExportKeys.h"
 #include "TempDir.h"
+#include "Project.h"
+#include "command/CommandHandle.h"
+#include "command/CommandHistory.h"
+#include "command/type/ProjectSettingsValuesCmd.h"
+#include "settings/SettingsRegistry.h"
+#include "Stream.h"
+#include "Workspace.h"
+#include "yaml-cpp/yaml.h"
 #include "player/PlayerModules.h"
 
 #include "Scene.h"
 #include "component/ActionComponent.h"
 #include "component/AudioSnapshotComponent.h"
+#include "component/AmbienceZoneComponent.h"
 #include "component/AudioSourceComponent.h"
 #include "component/BuoyancyComponent.h"
 #include "component/CharacterController2DComponent.h"
@@ -40,6 +49,7 @@
 #include "component/VideoPlayerComponent.h"
 #include "component/VoxelVolumeComponent.h"
 #include "component/TerrainWorldComponent.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
@@ -49,6 +59,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace module_usage_test {
 
@@ -427,8 +438,222 @@ TEST(ModuleUsage, LuaNamesNeedTheirModules) {
     EXPECT_EQ(modules(withLua("local go = GameObject(self.scene, self.entity)\nlocal b = go.getRigidbody")), "physics3d");
     const std::string ui = "local doc = UIDocument(self.scene, self.entity)\n";
     EXPECT_FALSE(withLua(ui + "local duration = 3\nlocal t = {muted = true}").needs("video"));
-    EXPECT_TRUE(withLua(ui + "local d = el.duration").needs("video"));
-    EXPECT_TRUE(withLua(ui + "local d = el['duration']").needs("video"));
+    EXPECT_TRUE(withLua(ui + "local d = el['videoWidth']").needs("video"));
+}
+
+// A game port's iOS build kept video and runtimeshaders for a native plugin's editor mock alone
+// ("Wortise.lua:16: Native", ":34: paused"). Each rule tightened since keeps its real uses: every row
+// a use the module needs (true) or a word that only looks like one (false). With the HTML UI in the
+// project, as the video module comes with it.
+TEST(ModuleUsage, LooseWordsAreNoEvidence) {
+    const std::string ui = "local doc = UIDocument(self.scene, self.entity)\n";
+    struct Row { std::string code; const char* module; bool needed; };
+    const std::vector<Row> rows = {
+        // a media member also bound, always built, elsewhere (FluidSimulation.paused, AudioSource.volume ...)
+        {ui + "local p = s.paused", "video", false},
+        {ui + "local d = tween.duration", "video", false},
+        {ui + "if res.error then end\nsource.volume = 0.5\nclip.loop = true\nself.prefab:load()", "video", false},
+        // the other media members, a <video> made or named in a string, a video file or MIME type (any case)
+        {ui + "local t = el.currentTime", "video", true},
+        {ui + "local w = el.videoWidth", "video", true},
+        {ui + "local ok = el:canPlayType('audio/ogg')", "video", true},
+        {ui + "local v = doc:createElement('VIDEO')", "video", true},
+        {ui + "el.innerHTML = '<Video src=\"a\"></Video>'", "video", true},
+        {ui + "el.src = 'Intro.MP4'", "video", true},
+        {ui + "el.src = 'https://cdn.example.com/clip.webm?v=2'", "video", true},
+        {ui + "local ok = type == 'video/mp4'", "video", true},
+        // a Lua name or a sentence holding the word
+        {ui + "local videoAdReady = true\nself.videoCount = 2", "video", false},
+        {ui + "print('Watch a video ad for a reward')", "video", false},
+        // a Video Player by the API's names only
+        {"local myVideoPlayerSettings = {}", "video", false},
+        {"local v = GameObject(self.scene, self.entity):getVideoPlayer()", "video", true},
+        {"if go:hasVideoPlayer() then end", "video", true},
+        // a member's name counts in a string that is that name, not in a sentence; markup's handlers run as Lua
+        {"print('Game paused: getRigidbody to resume')", "physics3d", false},
+        {"local go = GameObject(self.scene, self.entity)\nlocal b = go['getRigidbody'](go)", "physics3d", true},
+        {"el.innerHTML = '<button onclick=\"go:getRigidbody()\">Go</button>'", "physics3d", true},
+        // the native bridge moves values: reviewed shader-neutral
+        {"Native.emitMock('Wortise', 'event', {type = 'loaded'})", "runtimeshaders", false},
+        {"local c = Native.callAsync('Ads', 'show', {}, function(r) end)\nprint(c.result, c.errorCode, c:isDone())", "runtimeshaders", false},
+        {"local m = Mesh(self.scene)", "runtimeshaders", true},
+    };
+    for (const Row& row : rows) {
+        const ModuleUsage usage = withLua(row.code);
+        EXPECT_EQ(usage.needs(row.module), row.needed) << row.module << " for: " << row.code << " (" << usage.firstEvidence(row.module) << ")";
+    }
+    // the reported mock's lines keep neither video nor runtimeshaders (the HTML UI is the project's, a
+    // UI Document). Its string "event" is still SoundLayer's AudioSource.event by name, as obj["event"]:
+    // the member-name rules of the modules without a second channel stay
+    OneEntity one;
+    one.scene.addComponent<UIDocumentComponent>(one.entity, {});
+    ModuleScan scan = empty();
+    scan.contents.push_back({"scene Main", &one.scene, {one.entity}});
+    scan.luaScripts.push_back({"plugins/native/Wortise/mocks/Wortise.lua",
+                               "local function emit(kind, payload)\n  Native.emitMock(\"Wortise\", \"event\", {type = kind})\nend\n"
+                               "local function state(s)\n  return {slot = s.slot, paused = s.paused, position = s.position}\nend"});
+    const ModuleUsage mock = ModuleUsageDetector::analyze(scan);
+    EXPECT_TRUE(mock.needs("htmlui"));
+    EXPECT_FALSE(mock.needs("video")) << mock.firstEvidence("video");
+    EXPECT_FALSE(mock.needs("runtimeshaders")) << mock.firstEvidence("runtimeshaders");
+    // pinned: the string "event" keeps SoundLayer (a size cost, never a broken game)
+    EXPECT_EQ(mock.firstEvidence("soundlayer"), "plugins/native/Wortise/mocks/Wortise.lua:2: event");
+}
+
+// The scan reads what the export ships (Exporter::shipsProjectFile): a native plugin's mocks/
+// outside the Lua root (the reporter's layout), an editor script and an Exclude From Build match are
+// the editor's (a new project's assets/ and scripts/ folders); in the flat layout (a project.yaml
+// without the keys: the Lua root is the project) the mock ships and is read, and gives neither video
+// nor runtimeshaders
+TEST(ModuleUsage, TheScanReadsWhatTheExportShips) {
+    const std::string mock = "local M = {}\nfunction M.show(s)\n  Native.emitMock('Wortise', 'event', {paused = s.paused})\nend\nreturn M\n";
+    const std::string menu = "---@menu Tools/Rebuild UI\nfunction rebuild() local d = UIDocument(nil, 0) end\n";
+    auto scanned = [](const ModuleScan& scan) {
+        std::set<std::string> paths;
+        for (const ModuleSource& script : scan.luaScripts) paths.insert(script.path);
+        for (const ModuleSource& document : scan.documents) paths.insert(document.path);
+        return paths;
+    };
+    jasperengine::test::TempDir dir;
+    {
+        // written first: the project lists its files when it is made
+        dir.write("Default/plugins/native/Wortise/mocks/Wortise.lua", mock);
+        dir.write("Default/hud.lua", "local doc = UIDocument(self.scene, self.entity)\n");
+        dir.write("Default/Editor/Tools.lua", menu);
+        Project project;
+        project.setSkipProjectLock(true);
+        std::string error;
+        ASSERT_TRUE(project.createProjectAt(dir.path() / "Default", "Default", &error)) << error;
+        project.settings().setAssetsDir(".");
+        project.settings().setLuaDir(".");
+        const ModuleScan scan = ModuleUsageDetector::collect(&project);
+        const std::set<std::string> paths = scanned(scan);
+        EXPECT_TRUE(paths.count("plugins/native/Wortise/mocks/Wortise.lua")) << "the flat layout's Lua root ships it";
+        EXPECT_TRUE(paths.count("hud.lua"));
+        EXPECT_FALSE(paths.count("Editor/Tools.lua")) << "an editor script never ships";
+        const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+        // of the mock, only SoundLayer's "event" by the whole-string rule (deliberately unchanged)
+        for (const ModuleEvidence& evidence : usage.evidence) {
+            if (evidence.where.rfind("plugins/native/", 0) != 0) continue;
+            EXPECT_EQ(evidence.module + ": " + evidence.where + ": " + evidence.what, "soundlayer: plugins/native/Wortise/mocks/Wortise.lua:3: event");
+        }
+        EXPECT_TRUE(usage.needs("soundlayer"));
+        for (SceneProject& scene : project.getScenes()) CommandHandle::remove(scene.id);
+        project.releaseScenes();
+    }
+    {
+        // the HTML UI without a shader-relevant name: a document's video would count
+        dir.write("Port/scripts/hud.lua", "InputActions.bindVirtualStick(el, 'move')\n");
+        dir.write("Port/scripts/dev/cheats.lua", "local m = Mesh(self.scene)\n");
+        dir.write("Port/scripts/Editor/Tools.lua", menu);
+        dir.write("Port/assets/ui/menu.html", "<body><p>Menu</p></body>");
+        dir.write("Port/assets/ui/Editor/Tools.lua", menu);
+        dir.write("Port/docs/intro.html", "<body><video src='intro.webm'></video></body>");
+        dir.write("Port/plugins/native/Wortise/mocks/Wortise.lua", mock);
+        Project project;
+        project.setSkipProjectLock(true);
+        std::string error;
+        ASSERT_TRUE(project.createProjectAt(dir.path() / "Port", "Port", &error)) << error;
+        project.settings().setAssetsDir("assets");
+        project.settings().setLuaDir("scripts");
+        AssetStrippingSettings stripping;
+        stripping.exclude = {"scripts/dev/**"};
+        project.settings().setAssetStripping(stripping);
+        const ModuleScan scan = ModuleUsageDetector::collect(&project);
+        const std::set<std::string> paths = scanned(scan);
+        EXPECT_TRUE(paths.count("scripts/hud.lua"));
+        EXPECT_TRUE(paths.count("assets/ui/menu.html"));
+        for (const char* path : {"plugins/native/Wortise/mocks/Wortise.lua", "scripts/dev/cheats.lua", "scripts/Editor/Tools.lua",
+                                 "assets/ui/Editor/Tools.lua", "docs/intro.html"})
+            EXPECT_FALSE(paths.count(path)) << path << " does not ship";
+        const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+        EXPECT_TRUE(usage.needs("htmlui"));
+        EXPECT_FALSE(usage.needs("runtimeshaders")) << usage.firstEvidence("runtimeshaders");
+        EXPECT_FALSE(usage.needs("video")) << usage.firstEvidence("video");
+        for (SceneProject& scene : project.getScenes()) CommandHandle::remove(scene.id);
+        project.releaseScenes();
+    }
+}
+
+// Project Settings > Player > Always Include Modules (S34 Deviation (o)): a listed module is kept with
+// nothing reaching it, and says why; video brings the HTML UI that plays it
+TEST(ModuleUsage, AlwaysIncludedModulesAreKept) {
+    ModuleScan scan = empty();
+    EXPECT_EQ(modules(ModuleUsageDetector::analyze(scan)), "");
+    scan.alwaysIncludeModules = {"physics2d", "video"};
+    const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+    EXPECT_EQ(modules(usage), "htmlui video physics2d");
+    EXPECT_EQ(usage.firstEvidence("physics2d"), "Project Settings > Player: always included by the project's settings");
+    EXPECT_EQ(usage.firstEvidence("video"), "Project Settings > Player: always included by the project's settings");
+}
+
+// the list as a build reads it: an id that names no module, and one its project switch turns off, are
+// not kept and each says why (the build warns W-ALWAYS-INCLUDE-MODULE)
+TEST(ModuleUsage, AlwaysIncludeSaysWhatItCannotKeep) {
+    Project project;
+    project.settings().setPhysics3DEnabled(false);
+    project.settings().setAlwaysIncludeModules({"video", "warp", "physics3d", "video"});
+    ModuleScan scan;
+    ModuleUsageDetector::alwaysIncluded(scan, project, project);
+    EXPECT_EQ(scan.alwaysIncludeModules, std::vector<std::string>({"video"}));
+    ASSERT_EQ(scan.alwaysIncludeProblems.size(), 2u);
+    EXPECT_NE(scan.alwaysIncludeProblems[0].find("\"warp\" is no engine module (htmlui, video,"), std::string::npos) << scan.alwaysIncludeProblems[0];
+    EXPECT_EQ(scan.alwaysIncludeProblems[1], "Always Include Modules: physics3d is not kept: Project Settings > Physics > 3D Physics is off");
+}
+
+// export.alwaysIncludeModules: an old project.yaml has none and saves as it was; an unknown id is kept as
+// written; player.always_include_modules refuses a new unknown id and is one step of the project history
+TEST(ModuleUsage, AlwaysIncludeModulesSettingAndFile) {
+    jasperengine::test::TempDir dir;
+    Project project;
+    project.setSkipProjectLock(true);
+    std::string error;
+    ASSERT_TRUE(project.createProjectAt(dir.path() / "Game", "Game", &error)) << error;
+    const std::string before = YAML::Dump(Stream::encodeProject(&project));
+    EXPECT_EQ(before.find("alwaysIncludeModules"), std::string::npos) << before;
+    {
+        Project old;
+        Stream::decodeProject(&old, YAML::Load(before), Workspace());
+        EXPECT_TRUE(old.settings().getAlwaysIncludeModules().empty()) << "a project.yaml without the key lists none";
+    }
+    // the file with an unknown id (a newer editor's module, a typo): kept, said by the build
+    YAML::Node withUnknown = YAML::Load(before);
+    withUnknown["export"]["alwaysIncludeModules"] = std::vector<std::string>{"video", "warp"};
+    {
+        Project loaded;
+        Stream::decodeProject(&loaded, withUnknown, Workspace());
+        EXPECT_EQ(loaded.settings().getAlwaysIncludeModules(), std::vector<std::string>({"video", "warp"}));
+        EXPECT_NE(YAML::Dump(Stream::encodeProject(&loaded)).find("warp"), std::string::npos) << "written back as read";
+    }
+
+    SettingsContext ctx;
+    ctx.projectPtr = &project;
+    const SettingRow* row = SettingsRegistry::get().find("player.always_include_modules");
+    ASSERT_NE(row, nullptr);
+    EXPECT_FALSE(row->set(ctx, mcp::Json::array({"video", "warp"}), true, error));
+    EXPECT_NE(error.find("\"warp\" is no engine module; the ids: htmlui, video,"), std::string::npos) << error;
+    EXPECT_TRUE(project.settings().getAlwaysIncludeModules().empty()) << "nothing applied";
+    ASSERT_TRUE(row->set(ctx, mcp::Json::array({"video", "video", "physics2d"}), true, error)) << error;
+    EXPECT_EQ(project.settings().getAlwaysIncludeModules(), std::vector<std::string>({"video", "physics2d"}));
+    EXPECT_EQ(row->get(ctx), mcp::Json::array({"video", "physics2d"}));
+    EXPECT_NE(YAML::Dump(Stream::encodeProject(&project)).find("alwaysIncludeModules"), std::string::npos);
+
+    // the Project Settings checklist: one undoable step per toggle
+    auto* command = new ProjectSettingsValuesCmd(&project, {{"player.always_include_modules", mcp::Json::array({"video", "physics2d", "htmlui"})}},
+                                                 "Always Include HTML UI");
+    command->setNoMerge();
+    ASSERT_TRUE(project.getProjectCommandHistory()->addCommand(command));
+    EXPECT_EQ(project.settings().getAlwaysIncludeModules(), std::vector<std::string>({"video", "physics2d", "htmlui"}));
+    ASSERT_TRUE(project.getProjectCommandHistory()->undo());
+    EXPECT_EQ(project.settings().getAlwaysIncludeModules(), std::vector<std::string>({"video", "physics2d"}));
+    ASSERT_TRUE(project.getProjectCommandHistory()->redo());
+    EXPECT_EQ(project.settings().getAlwaysIncludeModules(), std::vector<std::string>({"video", "physics2d", "htmlui"}));
+
+    // emptied, the file is byte for byte what it was
+    ASSERT_TRUE(row->set(ctx, mcp::Json::array(), true, error)) << error;
+    EXPECT_EQ(YAML::Dump(Stream::encodeProject(&project)), before);
+    for (SceneProject& scene : project.getScenes()) CommandHandle::remove(scene.id);
+    project.releaseScenes();
 }
 
 TEST(ModuleUsage, DynamicAccessNeedsEveryModule) {
@@ -447,8 +672,14 @@ TEST(ModuleUsage, DynamicAccessNeedsEveryModule) {
                              "local load = 1", "local function load() end", "function load() end"}) {
         EXPECT_EQ(modules(withLua(code)), "") << code;
     }
+    // the identifier _G, not the letters: a string or a comment holding them reaches nothing (a game
+    // port's child("_G"), the suffix of an entity's name, kept seven modules)
+    for (const char* code : {"local e = self.go:child(\"_G\")", "local s = \"x_G\"", "local t = '_ENV'", "-- uses _G for nothing\nlocal x = 1"}) {
+        EXPECT_EQ(modules(withLua(code)), "") << code;
+    }
     // while a value, a comparison and an assignment's right side still reach anything
-    for (const char* code : {"local t = { a = load }", "local t = { x, load == f }", "local t = { load }", "local f = debug"}) {
+    for (const char* code : {"local t = { a = load }", "local t = { x, load == f }", "local t = { load }", "local f = debug",
+                             "local v = rawget(_G, name)", "local g = _G", "local g = require \"_ENV\""}) {
         EXPECT_EQ(modules(withLua(code)), every) << code;
     }
 }
@@ -459,6 +690,117 @@ TEST(ModuleUsage, CppScriptsNeedEveryModule) {
     const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
     EXPECT_EQ(modules(usage), "htmlui video runtimeshaders physics3d physics2d noise voxel terrainworld terrainedit dialogue inputscripts vfx");
     EXPECT_NE(usage.firstEvidence("htmlui").find("scripts/Player.cpp"), std::string::npos);
+}
+
+// content bundles (content-bundles.md, Deviations): a bundle signing key (the build has bundles: R7)
+// or Protect Content (its content pack only the module reads) needs the bundles module, named; a
+// script calling Bundles does not (the names stay as stubs that answer not_available)
+TEST(ModuleUsage, BundlesNeedASigningKeyOrProtectContent) {
+    EXPECT_FALSE(withLua("for _, b in ipairs(Bundles.list()) do print(b.name) end").needs("bundles"));
+    ModuleScan scan = empty();
+    scan.bundleSigningKey = true;
+    ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+    EXPECT_EQ(modules(usage), "bundles");
+    EXPECT_EQ(usage.firstEvidence("bundles"), "Build Settings > Bundles: the project has a bundle signing key");
+    scan = empty();
+    scan.protectContent = true;
+    usage = ModuleUsageDetector::analyze(scan);
+    EXPECT_EQ(modules(usage), "bundles");
+    EXPECT_EQ(usage.firstEvidence("bundles"), "Project Settings > Player > Build: Protect Content");
+    // the full, ui and core variants carry it, and lite3d and lite2d have a twin with it
+    for (const PlayerVariant& variant : PlayerRuntimes::variants()) {
+        const bool has = std::find(variant.modules.begin(), variant.modules.end(), "bundles") != variant.modules.end();
+        const bool twin = variant.name == "lite3d-bundles" || variant.name == "lite2d-bundles";
+        EXPECT_EQ(has, variant.name == "full" || variant.name == "ui" || variant.name == "core" || twin) << variant.name;
+    }
+}
+
+// content-bundles.md, Deviations: a 2D or light 3D game with bundles takes the lite variant with the
+// module (685 KiB more) rather than core (13.6 MB more); without that runtime installed, the next one
+// that has the module; a game without bundles still takes plain lite2d
+TEST(PlayerVariants, ABundlesGameTakesTheLiteVariantWithTheModule) {
+    EXPECT_EQ(PlayerRuntimes::variantFor({"physics2d", "navigation", "bundles"}).name, "lite2d-bundles");
+    EXPECT_EQ(PlayerRuntimes::variantFor({"physics3d", "navigation", "bundles"}).name, "lite3d-bundles");
+    // of the two with as many modules, the later (smaller) one
+    EXPECT_EQ(PlayerRuntimes::variantFor({"bundles"}).name, "lite2d-bundles");
+    EXPECT_EQ(PlayerRuntimes::variantFor({"physics2d", "navigation"}).name, "lite2d");
+    EXPECT_EQ(PlayerRuntimes::variantFor({"physics3d"}).name, "lite3d");
+    EXPECT_EQ(PlayerRuntimes::variantFor({"voxel", "bundles"}).name, "core");
+
+    // every release runtime installed, each its variant's modules, larger as variants.json lists them
+    // (the measured order: core 50.9 MB, lite3d-bundles, lite2d-bundles 37.3, lite3d, lite2d 36.6)
+    std::vector<PlayerInfo> installed;
+    uint64_t bytes = 100;
+    for (const PlayerVariant& variant : PlayerRuntimes::variants()) {
+        PlayerInfo info;
+        info.id = PlayerRuntimes::runtimeId("linux", "x64", "glcore", false, variant.suffix);
+        info.features = variant.modules;
+        info.shippedBytes = bytes--;
+        installed.push_back(info);
+    }
+    auto without = [&](const std::string& suffix) {
+        std::vector<PlayerInfo> out;
+        for (const PlayerInfo& info : installed)
+            if (info.id != PlayerRuntimes::runtimeId("linux", "x64", "glcore", false, suffix)) out.push_back(info);
+        return out;
+    };
+    const std::vector<std::string> game2D = {"physics2d", "navigation", "bundles"};
+    EXPECT_EQ(PlayerRuntimes::smallestWith(installed, game2D)->id, "linux-x64-glcore-release-lite2d-bundles");
+    EXPECT_EQ(PlayerRuntimes::smallestWith(without("lite2d-bundles"), game2D)->id, "linux-x64-glcore-release-core")
+        << "lite3d-bundles has no 2D physics: the next with the module is core";
+    EXPECT_EQ(PlayerRuntimes::smallestWith(installed, {"physics2d", "navigation"})->id, "linux-x64-glcore-release-lite2d");
+    EXPECT_EQ(PlayerRuntimes::smallestWith(installed, {"physics3d", "bundles"})->id, "linux-x64-glcore-release-lite3d-bundles");
+}
+
+// content-bundles.md, Deviations (S34 D5's review of the download flow): Http's requests, downloads
+// and responses, Bundles and SaveGame cannot ask for a variant the cook did not build, so a game that
+// downloads and mounts its bundles keeps a player without the runtime shader compiler; a texture from
+// a URL can (a filled texture slot selects a variant), so Http.getTexture and textureData still count
+TEST(ModuleUsage, ABundleDownloadFlowIsShaderNeutral) {
+    const ModuleUsage flow = withLua(
+        "local Menu = {}\n"
+        "function Menu:start()\n"
+        "    Http.get('https://example.com/bundles.jcatalog', function(res)\n"
+        "        if not res.ok then print(res.status, res.errorCode, res.error) return end\n"
+        "        local rows, err = Bundles.compare(res.body)\n"
+        "        local path = Bundles.directory .. 'minigame.jbundle'\n"
+        "        local request = Http.download('https://example.com/minigame.jbundle', path, function(response)\n"
+        "            print(response.file, response.bytesReceived, response:header('etag'))\n"
+        "            Bundles.mount(path, {}, function(result, e) SceneManager.loadScene('Mini') end)\n"
+        "        end)\n"
+        "        print(request.progress, request:isDone())\n"
+        "        SaveGame.write('slot1', {seen = true})\n"
+        "    end)\n"
+        "end\n"
+        "return Menu\n");
+    EXPECT_FALSE(flow.needs("runtimeshaders")) << flow.firstEvidence("runtimeshaders");
+    const ModuleUsage texture = withLua("Http.getTexture('https://example.com/a.png', function(res) print(res.ok) end)");
+    EXPECT_TRUE(texture.needs("runtimeshaders"));
+    EXPECT_NE(texture.firstEvidence("runtimeshaders").find("getTexture"), std::string::npos) << texture.firstEvidence("runtimeshaders");
+    const ModuleUsage data = withLua("Http.get('https://example.com/a.png', function(res) local t = res.textureData end)");
+    EXPECT_TRUE(data.needs("runtimeshaders"));
+    EXPECT_NE(data.firstEvidence("runtimeshaders").find("textureData"), std::string::npos) << data.firstEvidence("runtimeshaders");
+}
+
+TEST(ModuleUsage, MultiplayerAndStreamingKeepTheLightweightPlayers) {
+    for (const char* script : {
+        "local s = WebSocket.connect('wss://game.example/play')\n"
+        "s.onOpen = function(socket) socket:sendBinary('ready') end\n"
+        "s.onMessage = function(bytes) print(bytes, s.handshakeStatus, s:getStats()) end",
+        "local link = Udp.connect('game.example', 5000)\n"
+        "local peer = Network.peer(link, {onOpen = function(p) p:send(1, 'ready', true) end})\n"
+        "print(Network.capabilities(), Network.localNetworkPermission(), Network.time(), Network.getStats())",
+        "local stream = Tcp.connect('game.example', 5001)\n"
+        "local session = WebTransport.connect('https://game.example/play')",
+        "local jar = Http.newCookieJar()\n"
+        "local call = Http.get('https://game.example/events', {cookieJar = jar, onEvent = function(e) print(e.data) end},\n"
+        "    function(r) print(r.attempts, r.headerList, r:headerValues('x-id')) end)\n"
+        "print(call.attempts, Http.getStats(), Http.encodeMultipart({{name = 'level', data = '1'}}))"
+    }) {
+        const ModuleUsage usage = withLua(script);
+        EXPECT_FALSE(usage.needs("runtimeshaders")) << usage.firstEvidence("runtimeshaders");
+        EXPECT_EQ(PlayerRuntimes::variantFor(usage.list()).suffix, "lite2d") << modules(usage);
+    }
 }
 
 TEST(ModuleUsage, StripEngineCodeOffNeedsEveryModule) {
@@ -525,6 +867,24 @@ TEST(ModuleUsage, PhysicsDebugDrawingNeedsRuntimeShaders) {
     EXPECT_FALSE(withLua("local hit = Physics.raycast(self.scene, Ray(Vector3(0, 0, 0), Vector3(0, 1, 0)))").needs("runtimeshaders"));
 }
 
+// script-debugging R29 (AC7): Debug.draw* draw a LineRenderer's lines, as Physics.debugDraw does,
+// when the build has Debug Draw on; Debug.breakPlay, clear and drawEnabled reach no shader
+TEST(ModuleUsage, DebugDrawNeedsRuntimeShaders) {
+    EXPECT_TRUE(withLua("Debug.drawLine(a, b)").needs("runtimeshaders"));
+    EXPECT_TRUE(withLua("Debug.drawWireSphere(self.target, 1)").needs("runtimeshaders"));
+    EXPECT_TRUE(withLua("Debug.drawText(p, 'hp')").needs("runtimeshaders"));
+    EXPECT_FALSE(withLua("Debug.breakPlay()").needs("runtimeshaders"));
+    EXPECT_FALSE(withLua("if Debug.drawEnabled then Debug.clear() end").needs("runtimeshaders"));
+    ModuleScan scan = empty();
+    scan.debugDrawInBuilds = false;
+    scan.luaScripts.push_back({"lua/gizmos.lua", "Debug.drawLine(a, b)\nDebug.drawRay(a, b)\nDebug.drawWireBox(a, b)"});
+    EXPECT_FALSE(ModuleUsageDetector::analyze(scan).needs("runtimeshaders")) << "Debug Draw off in the build";
+    scan.debugDrawInBuilds = true;
+    const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+    EXPECT_TRUE(usage.needs("runtimeshaders"));
+    EXPECT_EQ(usage.firstEvidence("runtimeshaders"), "lua/gizmos.lua:1: drawLine");
+}
+
 // spatial-queries AC23: the query debug draw draws lines (runtimeshaders); the queries need no
 // runtime shaders, and reach the physics modules exactly as Physics.raycast / Physics2D.raycast do
 // (functions bound only in builds with that backend)
@@ -547,6 +907,19 @@ TEST(ModuleUsage, PhysicsQueryDebugNeedsRuntimeShaders) {
     // drawn-object overlaps need no runtime shaders (the scan matches member names, so their names,
     // shared with Physics.overlapSphere / overlapBox, also keep the physics module: the safe side)
     EXPECT_FALSE(withLua("local seen = MeshRaycast.overlapSphere(self.scene, Vector3(0, 0, 0), 8)").needs("runtimeshaders"));
+}
+
+TEST(ModuleUsage, CookedCortaoSwitchesDoNotRequireRuntimeShaders) {
+    const std::string switches =
+        "local s = self.scene\ns.ssaoEnabled = true\ns.ssaoMethod = SSAOMethod.CORTAO\ns.ssaoQuality = SSAOQuality.HIGH\n"
+        "s.ssaoCombine = SSAOCombine.MINIMUM\ns.ssaoBentNormals = true\ns.ssaoDepthPyramid = true\ns.ssaoTemporal = true\n"
+        "s.ssaoHalfResolution = true\ns.ssaoRadius = 0.5\ns.ssaoIntensity = 1\ns.ssaoBias = 0.025\ns.ssaoDebug = false\n";
+    const ModuleUsage usage = withLua(switches);
+    EXPECT_FALSE(usage.needs("runtimeshaders")) << usage.firstEvidence("runtimeshaders");
+
+    // Unknown drawing objects and dynamic access can still need uncooked variants.
+    EXPECT_TRUE(withLua(switches + "local m = Mesh(s)").needs("runtimeshaders"));
+    EXPECT_TRUE(withLua(switches + "local fn = _G[name]").needs("runtimeshaders"));
 }
 
 TEST(ModuleUsage, RuntimeShadersFollowShaderRelevantNames) {
@@ -739,7 +1112,7 @@ TEST(PlayerVariants, TheSmallestVariantHoldingTheModules) {
     EXPECT_EQ(PlayerRuntimes::variantFor({"htmlui", "video", "voxel"}).name, "full");
     for (const PlayerVariant& variant : variants) {
         const bool has = std::find(variant.modules.begin(), variant.modules.end(), "voxel") != variant.modules.end();
-        EXPECT_EQ(has, variant.name != "lite3d" && variant.name != "lite2d") << variant.name;
+        EXPECT_EQ(has, variant.name.rfind("lite", 0) != 0) << variant.name;
     }
     for (const PlayerVariant& variant : variants)
         for (const std::string& module : variant.modules)
@@ -770,7 +1143,7 @@ TEST(PlayerVariants, TerrainWorldInFullUiAndCore) {
     EXPECT_EQ(PlayerRuntimes::variantFor({"htmlui", "video", "terrainworld"}).name, "full");
     for (const PlayerVariant& variant : PlayerRuntimes::variants()) {
         const bool has = std::find(variant.modules.begin(), variant.modules.end(), "terrainworld") != variant.modules.end();
-        EXPECT_EQ(has, variant.name != "lite3d" && variant.name != "lite2d") << variant.name;
+        EXPECT_EQ(has, variant.name.rfind("lite", 0) != 0) << variant.name;
     }
 }
 
@@ -831,6 +1204,25 @@ TEST(ModuleUsageSoundLayer, LuaNamesFromTheBindingsNeedIt) {
     ModuleScan plain;
     plain.luaScripts.push_back({"scripts/a.lua", "local s = AudioSource(self.scene, self.entity); s:play()"});
     EXPECT_FALSE(ModuleUsageDetector::analyze(plain).needs("soundlayer"));
+}
+
+// docs/specs/ambience-zones.md R17, AC16: an Ambience Zone, and its Lua names
+TEST(ModuleUsageSoundLayer, AnAmbienceZoneNeedsIt) {
+    Scene scene;
+    const Entity zone = scene.createEntity();
+    scene.setEntityName(zone, "Forest");
+    scene.addComponent<AmbienceZoneComponent>(zone, AmbienceZoneComponent());
+    ModuleScan scan;
+    scan.contents.push_back({"scene Main", &scene, {zone}});
+    const ModuleUsage usage = ModuleUsageDetector::analyze(scan);
+    EXPECT_TRUE(usage.needs("soundlayer"));
+    EXPECT_NE(usage.firstEvidence("soundlayer").find("Ambience Zone Forest"), std::string::npos) << usage.firstEvidence("soundlayer");
+    for (const char* code : {"Audio.setAmbience(nil)", "local a = Audio.getAmbience()", "local z = self:getAmbienceZone()",
+                             "local s = AmbienceZoneShape.BOX"}) {
+        ModuleScan lua;
+        lua.luaScripts.push_back({"scripts/a.lua", code});
+        EXPECT_TRUE(ModuleUsageDetector::analyze(lua).needs("soundlayer")) << code;
+    }
 }
 
 // docs/specs/S40-timeline-audio.md 6.6: clips with audio cues and the legacy timeline's audio and snapshot actions

@@ -78,6 +78,12 @@ option(JASPERENGINE_VFX "Compile the Visual Effect system that plays .vfx effect
 # A player leaves it out when its project uses none of them; its sources then compile to nothing
 # and core/input/InputScriptsOff.cpp answers the engine
 option(JASPERENGINE_INPUT_SCRIPTS "Compile input scripts, the input recorder and their Lua API" ON)
+# Content bundles and Protect Content (S34 module bundles; content-bundles.md, Deviations): the
+# bundle runtime, the pack version 2 reader, the content key vault, signatures and the cipher
+# (Monocypher). A player leaves it out when its project has no bundle signing key and no Protect
+# Content; its sources then compile to nothing and core/bundle/BundlesOff.cpp answers the engine
+# and Lua (not_available)
+option(JASPERENGINE_BUNDLES "Compile content bundles, Protect Content's reader and their Lua API" ON)
 option(JASPERENGINE_NOISE_ALL_BACKENDS "Build the noise kernels' Scalar back end beside Native (editor and tests)" OFF)
 # The HTML/CSS UI (UI Document components, their Lua API, anime, widgets, effects, the on-screen
 # controls: RmlUi, lexbor, ThorVG, msdfgen, the Lucide icons) and its <video> (dav1d, Opus,
@@ -427,6 +433,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         # game.json and the cooked scenes and prefabs (S98 D1): the content root is the assets' folder
         if(EXISTS "${PROJECT_ROOT}/content")
             set(EM_PRELOAD_FILES "${EM_PRELOAD_FILES} --preload-file \"${EM_PRELOAD_ROOT}/content@/\"")
+        endif()
+        # content-bundles R50: a protected build's one encrypted pack, found at the content root
+        if(EXISTS "${PROJECT_ROOT}/protected/content.jpak")
+            set(EM_PRELOAD_FILES "${EM_PRELOAD_FILES} --preload-file \"${EM_PRELOAD_ROOT}/protected/content.jpak@/content.jpak\"")
         endif()
 
         list(APPEND PLATFORM_SOURCE
@@ -925,11 +935,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
             "-framework AudioToolbox"
             "-framework CoreGraphics"
             "-framework CoreMedia"
+            "-framework CoreMotion"
             "-framework CoreVideo"
             "-framework Foundation"
             "-framework GameController"
             "-framework Metal"
             "-framework MetalKit"
+            "-framework Network"
             "-framework QuartzCore"
             "-framework UIKit"
         )
@@ -1119,7 +1131,7 @@ include_directories(SYSTEM libs/bcdec)
 # EXPORTED_FUNCTIONS. A release build's own backtraces give module offsets, which its split
 # symbols resolve.
 set(jasperengineShippedGame OFF)
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT JASPERENGINE_TESTS AND NOT JASPERENGINE_SHARED
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT JASPERENGINE_TESTS AND NOT JASPERENGINE_HTMLUI_TESTS AND NOT JASPERENGINE_SHARED
    AND "${JASPERENGINE_SANITIZE}" STREQUAL "" AND NOT EMSCRIPTEN AND CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
     set(jasperengineShippedGame ON)
 endif()
@@ -1284,6 +1296,8 @@ endif()
 # and the tests; native games never load Basis files) and, in the editor tree only
 # (JASPERENGINE_TEXTURE_ENCODERS, set by the root CMakeLists), the encoders of the cook
 add_subdirectory(libs/zstd)
+# Content bundles' signatures, cipher and derivations (core/bundle/BundleCrypto.h)
+add_subdirectory(libs/monocypher)
 if(EMSCRIPTEN OR JASPERENGINE_SHARED OR JASPERENGINE_TESTS)
     set(JASPERENGINE_BASIS_TRANSCODER_DEFAULT ON)
 else()
@@ -1353,6 +1367,21 @@ else()
     set(JASPERENGINE_TEST_RUNNER_DEFAULT OFF)
 endif()
 option(JASPERENGINE_TEST_RUNNER "Compile the project test runner (--run-tests)" ${JASPERENGINE_TEST_RUNNER_DEFAULT})
+# A diagnostic of draws that read past their buffers (renders/sokol/SokolDrawRangeCheck.h, issue #347):
+# off, nothing of it is compiled. The environment variable of the same name, when set, decides at
+# every configure, so the game an editor configures (an exported Compile build) inherits it
+option(JASPERENGINE_DRAW_RANGE_CHECK "Check every draw's vertex, index and instance ranges against its buffers and log the ones that read past" OFF)
+if(NOT "$ENV{JASPERENGINE_DRAW_RANGE_CHECK}" STREQUAL "")
+    set(JASPERENGINE_DRAW_RANGE_CHECK "$ENV{JASPERENGINE_DRAW_RANGE_CHECK}" CACHE BOOL "" FORCE)
+endif()
+if(JASPERENGINE_DRAW_RANGE_CHECK)
+    message(STATUS "JasperEngine: draw range check ON")
+endif()
+# The remote console (core/debug/RemoteConsole, docs/specs/console-variables-and-remote-console.md D6):
+# where the profiler is on by default (the editor, the unit tests, Debug and Development Builds); a
+# release player compiles none of it, and its sites to nothing
+option(JASPERENGINE_REMOTE_CONSOLE "Compile the remote console (console lines from the editor into a running development build)"
+    ${JASPERENGINE_PROFILER_DEFAULT})
 # Tracy remote profiling of a running development game (desktop and Android, libs/tracy)
 option(JASPERENGINE_TRACY "Send the profiler's zones, frames and plots to Tracy" OFF)
 if(JASPERENGINE_TRACY)
@@ -1441,7 +1470,7 @@ endif()
 foreach(lib IN ITEMS
     sokol lua stb soloud tinyobjloader tinygltf tinyxml2
     harfbuzz sheenbidi meshoptimizer lunasvg ${JASPERENGINE_HTMLUI_LIBS} ${JASPERENGINE_TITLE_ART_LIBS}
-    ${jasperengineQuietVideoLibs} ${JASPERENGINE_PHYSICS_LIBS} ${JASPERENGINE_TEXTURE_LIBS})
+    ${jasperengineQuietVideoLibs} ${JASPERENGINE_PHYSICS_LIBS} ${JASPERENGINE_TEXTURE_LIBS} monocypher)
     target_compile_options(${lib} PRIVATE ${EXTERNAL_WARNING_FLAG})
 endforeach()
 if(JASPERENGINE_NAVIGATION)
@@ -1524,6 +1553,19 @@ set(JASPERENGINE_SRCS
     core/EngineTime.cpp
     core/EngineTextEntry.cpp
     core/PlatformConfig.cpp
+    core/bundle/BundleCatalog.cpp
+    core/bundle/BundleCatalogFile.cpp
+    core/bundle/BundleContentCipher.cpp
+    core/bundle/BundleContentLayer.cpp
+    core/bundle/BundleManifest.cpp
+    core/bundle/BundlePlayHost.cpp
+    core/bundle/BundleRuntime.cpp
+    core/bundle/Bundles.cpp
+    core/bundle/BundleSources.cpp
+    core/bundle/BundleState.cpp
+    core/bundle/BundleTable.cpp
+    core/bundle/BundlesOff.cpp
+    core/bundle/ContentKeyVault.cpp
     core/player/ContentManifest.cpp
     core/player/DevelopmentContent.cpp
     core/player/Launch.cpp
@@ -1551,6 +1593,10 @@ set(JASPERENGINE_SRCS
     core/audio/AudioMixer.cpp
     core/audio/AudioMixerIO.cpp
     core/audio/AudioTap.cpp
+    core/audio/Microphone.cpp
+    core/audio/MicrophoneBuffer.cpp
+    core/audio/MicrophoneDevice.cpp
+    core/audio/PitchShiftFilter.cpp
     core/audio/SoloudEngineFile.cpp
     core/audio/SourceEffects.cpp
     core/audio/TruePeak.cpp
@@ -1592,6 +1638,9 @@ set(JASPERENGINE_SRCS
     core/log/sinks/AppleLogSink.cpp
     core/debug/ConsoleCommands.cpp
     core/debug/DebugOverlay.cpp
+    core/debug/DebugDraw.cpp
+    core/debug/PlayBreak.cpp
+    core/debug/EventTrace.cpp
     core/debug/DebugOverlayResources.cpp
     core/debug/DebugStats.cpp
     core/debug/ProcessMemory.cpp
@@ -1639,6 +1688,8 @@ set(JASPERENGINE_SRCS
     core/animation/AnimatorPose.cpp
     core/animation/AnimatorRetarget.cpp
     core/animation/AnimatorRig.cpp
+    core/animation/ModelWear.cpp
+    core/animation/SpringBones.cpp
     core/animation/RootMotion.cpp
     core/animation/BlendTree.cpp
     core/animation/VertexAnimatorRuntime.cpp
@@ -1696,6 +1747,8 @@ set(JASPERENGINE_SRCS
     core/lighting/LightEffects.cpp
     core/lighting/LightPatterns.cpp
     core/lighting/LightPresets.cpp
+    # light probes at run time (docs/specs/baked-probes-and-indirect.md R17)
+    core/lighting/LightProbes.cpp
     core/picking/BinnedSah.cpp
     core/picking/MeshBvh.cpp
     core/picking/MeshBvhSimd_avx2.cpp
@@ -1801,11 +1854,14 @@ set(JASPERENGINE_SRCS
     core/graph/Graph.cpp
     core/graph/GraphRegistry.cpp
     core/io/AssetIOService.cpp
+    core/io/ContentReads.cpp
     core/io/Data.cpp
     core/io/File.cpp
     core/io/FileData.cpp
     core/io/JPak.cpp
+    core/bundle/BundlePack.cpp
     core/io/FileUtils.cpp
+    core/io/ContentFiles.cpp
     core/io/ResourcePack.cpp
     core/io/StrippedAssets.cpp
     core/io/watch/ExpectedWriteLedger.cpp
@@ -1827,7 +1883,13 @@ set(JASPERENGINE_SRCS
     core/manager/SceneManager.cpp
     core/native/NativeBridge.cpp
     core/net/Http.cpp
+    core/net/Http1.cpp
     core/net/HttpUtil.cpp
+    core/net/HttpCookies.cpp
+    core/net/HttpStreaming.cpp
+    core/net/Network.cpp
+    core/net/SocketNative.cpp
+    core/net/WebSocketCodec.cpp
     core/io/UserSettings.cpp
     core/io/AtomicFile.cpp
     core/io/ScopedFileLock.cpp
@@ -1860,6 +1922,7 @@ set(JASPERENGINE_SRCS
     core/object/SortingGroup.cpp
     core/object/Outline.cpp
     core/object/DecalProjector.cpp
+    core/object/ui/WorldMarker.cpp
     core/object/VisualEffect.cpp
     core/object/SpriteSkin.cpp
     core/object/tilemap/Grid.cpp
@@ -1869,6 +1932,7 @@ set(JASPERENGINE_SRCS
     core/object/CullingGroup.cpp
     core/object/SimulationCulling.cpp
     core/object/Light2D.cpp
+    core/object/TextMesh.cpp
     core/object/LineRenderer.cpp
     core/object/TrailRenderer.cpp
     core/object/Mesh.cpp
@@ -1878,6 +1942,7 @@ set(JASPERENGINE_SRCS
     core/object/FluidSimulation.cpp
     core/object/Lattice.cpp
     core/object/Model.cpp
+    core/object/SpringBones.cpp
     core/object/PoseAnimator.cpp
     core/object/AnimationPlayer.cpp
     core/object/VertexAnimator.cpp
@@ -1899,6 +1964,7 @@ set(JASPERENGINE_SRCS
     core/object/environment/Fog.cpp
     core/object/environment/LocalVolumetricFog.cpp
     core/object/environment/FogZone.cpp
+    core/object/environment/PostProcessingVolume.cpp
     core/object/environment/ReflectionProbe.cpp
     core/object/environment/Skybox.cpp
     core/object/environment/Water.cpp
@@ -1920,6 +1986,7 @@ set(JASPERENGINE_SRCS
     core/object/ui/Polygon.cpp
     core/object/ui/Scrollbar.cpp
     core/object/ui/Progressbar.cpp
+    core/object/ui/Slider.cpp
     core/object/ui/Text.cpp
     core/object/ui/InputField.cpp
     core/object/ui/RectTransform.cpp
@@ -1955,6 +2022,9 @@ set(JASPERENGINE_SRCS
     core/physics/ConvexDecomposition.cpp
     core/physics/JoltShapeBuilder.cpp
     core/physics/JoltTerrainRefresh.cpp
+    core/physics/LaunchSolver.cpp
+    core/physics/PhysicsSurfaces.cpp
+    core/physics/PhysicsVolumes.cpp
     core/physics/PhysicsDebugLines.cpp
     core/physics/PhysicsMaterial.cpp
     core/physics/PhysicsQueries2D.cpp
@@ -1972,9 +2042,13 @@ set(JASPERENGINE_SRCS
     core/render/AtmospherePresets.cpp
     core/render/FogProfile.cpp
     core/render/FogResolve.cpp
+    core/render/PostProcessingProfile.cpp
+    core/render/PostProcessingResolve.cpp
+    core/render/RuntimeDecals.cpp
     core/render/AtmosphereQuality.cpp
     core/render/BufferRender.cpp
     core/render/CameraRender.cpp
+    core/render/CortaoRenderer.cpp
     core/render/DynamicResolutionController.cpp
     core/render/CpuSkin.cpp
     core/render/FramebufferRender.cpp
@@ -1983,6 +2057,8 @@ set(JASPERENGINE_SRCS
     core/render/LineRibbonBuilder.cpp
     core/render/LodFade.cpp
     core/render/ObjectRender.cpp
+    core/render/RenderCost.cpp
+    core/render/ShaderBinaryCache.cpp
     core/render/ShaderRender.cpp
     core/render/SSRProbeSlots.cpp
     core/render/SystemRender.cpp
@@ -2006,6 +2082,9 @@ set(JASPERENGINE_SRCS
     core/script/LuaFunctionBase.cpp
     core/script/LuaJson.cpp
     core/script/LuaWatchdog.cpp
+    core/script/LuaHooks.cpp
+    core/script/LuaBreakpoints.cpp
+    core/script/LuaValueSummary.cpp
     core/script/LuaReload.cpp
     core/script/LuaScript.cpp
     core/script/ScriptBase.cpp
@@ -2021,6 +2100,7 @@ set(JASPERENGINE_SRCS
     core/script/binding/ActionClassesLua.cpp
     core/script/binding/CoreClassesLua.cpp
     core/script/binding/PhysicsQueryLua.cpp
+    core/script/binding/BundleClassesLua.cpp
     core/script/binding/CrashClassesLua.cpp
     core/script/binding/DataAssetClassesLua.cpp
     core/script/binding/LocalizationClassesLua.cpp
@@ -2033,13 +2113,22 @@ set(JASPERENGINE_SRCS
     core/script/binding/MathClassesLua.cpp
     core/script/binding/NativeClassesLua.cpp
     core/script/binding/NetClassesLua.cpp
+    core/script/binding/NetLuaValues.cpp
+    core/script/binding/SocketClassesLua.cpp
     core/script/binding/ParticleClassesLua.cpp
     core/script/binding/FoliageLua.cpp
     core/script/binding/GameObjectClassesLua.cpp
+    core/script/binding/GameObjectClassesLua2Meshes.cpp
+    core/script/binding/GameObjectClassesLua3Ui.cpp
+    core/script/binding/GameObjectClassesLua4Animation.cpp
+    core/script/binding/GameObjectClassesLua5Physics.cpp
     core/script/binding/TitleArtClassesLua.cpp
     core/script/binding/ProfilerClassesLua.cpp
+    core/script/binding/DebugClassesLua.cpp
     core/script/binding/GameplayClassesLua.cpp
     core/script/binding/PhysicsQueriesLua.cpp
+    core/script/binding/PhysicsLaunchLua.cpp
+    core/script/binding/PhysicsVolumesLua.cpp
     core/script/binding/SplineClassesLua.cpp
     core/script/binding/TerrainClassesLua.cpp
     core/script/binding/VertexColorClassesLua.cpp
@@ -2047,8 +2136,10 @@ set(JASPERENGINE_SRCS
     core/script/binding/SortingClassesLua.cpp
     core/script/binding/OutlineLua.cpp
     core/script/binding/DecalProjectorLua.cpp
+    core/script/binding/WorldMarkerLua.cpp
     core/script/binding/VisualEffectLua.cpp
     core/script/binding/SpriteSkinLua.cpp
+    core/script/binding/SpringBonesLua.cpp
     # S94 Property Overrides (MaterialPropertyBlock)
     core/script/binding/MaterialPropertyBlockLua.cpp
     core/script/binding/HitStopClassesLua.cpp
@@ -2069,6 +2160,7 @@ set(JASPERENGINE_SRCS
     core/script/binding/HtmlUIAnimeLua.cpp
     core/script/binding/CoroutineClassesLua.cpp
     core/script/binding/ScriptClassesLua.cpp
+    core/script/binding/ComponentWrappersLua.cpp
     core/shader/RuntimeShaderCompiler.cpp
     core/shader/ShaderData.cpp
     core/shader/ShaderDataSerializer.cpp
@@ -2104,6 +2196,7 @@ set(JASPERENGINE_SRCS
     core/subsystem/MeshSystemTerrainEdit.cpp
     core/subsystem/MeshSystemDecal.cpp
     core/subsystem/LatticeSystem.cpp
+    core/subsystem/SpringBonesSystem.cpp
     core/subsystem/VertexColorScene.cpp
     core/object/VertexColors.cpp
     core/subsystem/VertexColorRenderer.cpp
@@ -2144,6 +2237,7 @@ set(JASPERENGINE_SRCS
     core/subsystem/RenderSystemSpriteBatch.cpp
     core/subsystem/UISystem.cpp
     core/subsystem/UISystemPointer.cpp
+    core/subsystem/UISystemWorldMarker.cpp
     core/subsystem/UISystemNavigation.cpp
     core/subsystem/UISystemBitmapText.cpp
     core/subsystem/GamepadCursor.cpp
@@ -2186,6 +2280,7 @@ set(JASPERENGINE_SRCS
     core/profiler/EngineProfiling.cpp
     core/profiler/FrameTimes.cpp
     core/profiler/GpuMemory.cpp
+    core/profiler/LoadTiming.cpp
     core/profiler/PerfSampler.cpp
     core/profiler/Profiler.cpp
     core/profiler/ThreadCpuClock.cpp
@@ -2205,6 +2300,7 @@ set(JASPERENGINE_SRCS
     core/util/ContentHash.cpp
     core/util/CubeLut.cpp
     core/util/DecalGeometry.cpp
+    core/util/OffscreenIndicator.cpp
     core/util/FontFace.cpp
     core/util/FontRegistry.cpp
     core/util/FrameLimiter.cpp
@@ -2217,6 +2313,7 @@ set(JASPERENGINE_SRCS
     core/util/NumberText.cpp
     core/util/PostColorLut.cpp
     core/util/Scheduler.cpp
+    core/util/Sha1Digest.cpp
     core/util/Sha256.cpp
     core/util/STBText.cpp
     core/util/TextAlignment.cpp
@@ -2241,17 +2338,17 @@ set(JASPERENGINE_SRCS
 # list above, which the Xcode workspace mirrors (tools/xcode_sync_engine.py): its engine targets
 # compile platform/apple/HttpBackendApple.mm instead.
 if(EMSCRIPTEN)
-    set(JASPERENGINE_HTTP_BACKEND platform/emscripten/HttpBackendWeb.cpp)
+    set(JASPERENGINE_HTTP_BACKEND platform/emscripten/HttpBackendWeb.cpp platform/emscripten/SocketWeb.cpp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
-    set(JASPERENGINE_HTTP_BACKEND platform/android/HttpBackendAndroid.cpp)
+    set(JASPERENGINE_HTTP_BACKEND platform/android/HttpBackendAndroid.cpp platform/android/SocketTlsAndroid.cpp)
 elseif(WIN32)
-    set(JASPERENGINE_HTTP_BACKEND platform/win/HttpBackendWin.cpp)
+    set(JASPERENGINE_HTTP_BACKEND platform/win/HttpBackendWin.cpp platform/win/SocketTlsWin.cpp)
 elseif(APPLE)
-    set(JASPERENGINE_HTTP_BACKEND platform/apple/HttpBackendApple.mm)
-    set_source_files_properties(platform/apple/HttpBackendApple.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set(JASPERENGINE_HTTP_BACKEND platform/apple/HttpBackendApple.mm platform/apple/SocketTlsApple.mm)
+    set_source_files_properties(platform/apple/HttpBackendApple.mm platform/apple/SocketTlsApple.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 else()
     # Linux and FreeBSD: the system libcurl through dlopen
-    set(JASPERENGINE_HTTP_BACKEND core/net/HttpBackendCurl.cpp)
+    set(JASPERENGINE_HTTP_BACKEND core/net/HttpBackendCurl.cpp core/net/SocketTlsCurl.cpp)
 endif()
 list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_HTTP_BACKEND})
 
@@ -2295,6 +2392,21 @@ else()
     set(JASPERENGINE_NATIVE_PLATFORM core/native/NativePlatformNone.cpp)
 endif()
 list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_NATIVE_PLATFORM})
+# The microphone's platform layer (core/audio/MicrophoneBackend.h): each platform's permission, the
+# browser's getUserMedia on the Web, miniaudio's capture device elsewhere. Outside JASPERENGINE_SRCS
+# like the HTTP backend: the Xcode workspace compiles the Apple file (tools/xcode_sync_engine.py).
+if(EMSCRIPTEN)
+    set(JASPERENGINE_MICROPHONE platform/emscripten/MicrophoneWeb.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(JASPERENGINE_MICROPHONE platform/android/MicrophoneAndroid.cpp)
+elseif(APPLE)
+    set(JASPERENGINE_MICROPHONE platform/apple/MicrophoneApple.mm)
+    set_source_files_properties(platform/apple/MicrophoneApple.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+else()
+    # Windows, Linux and FreeBSD: no permission API
+    set(JASPERENGINE_MICROPHONE core/audio/MicrophoneDesktop.cpp)
+endif()
+list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_MICROPHONE})
 
 # The video module (docs/specs/S34-player-size.md R1): <video>, its decoders and its Lua API
 if(NOT JASPERENGINE_VIDEO)
@@ -2359,11 +2471,17 @@ include(core/vertexcolor/VertexColorSources.cmake)
 list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_VERTEXCOLOR_SRCS})
 # always there: with the module off it is the plain terrain query (T6 R45)
 list(APPEND JASPERENGINE_SRCS core/object/voxel/GroundQuery.cpp)
+if(JASPERENGINE_TESTS AND NOT JASPERENGINE_BUNDLES)
+    message(FATAL_ERROR "JASPERENGINE_TESTS needs JASPERENGINE_BUNDLES: the core tests test the bundle runtime")
+endif()
 if(JASPERENGINE_TEST_RUNNER AND NOT JASPERENGINE_INPUT_SCRIPTS)
     message(FATAL_ERROR "JASPERENGINE_TEST_RUNNER needs JASPERENGINE_INPUT_SCRIPTS: replay cases run input scripts")
 endif()
+if(JASPERENGINE_REMOTE_CONSOLE)
+    list(APPEND JASPERENGINE_SRCS core/debug/RemoteConsole.cpp)
+endif()
 if(JASPERENGINE_TEST_RUNNER)
-    list(APPEND JASPERENGINE_SRCS core/test/TestOptions.cpp core/test/TestResults.cpp core/test/TestRunner.cpp core/test/TestScan.cpp
+    list(APPEND JASPERENGINE_SRCS core/test/ReplayTimings.cpp core/test/TestOptions.cpp core/test/TestResults.cpp core/test/TestRunner.cpp core/test/TestScan.cpp
                                   core/player/PlayerTests.cpp)
 endif()
 # Navigation (S19): navmeshes, crowds, grids, the NavigationSystem and its Lua objects
@@ -2400,6 +2518,13 @@ list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_TILEMAP_SRCS})
 # Levels and Level Worlds (S106)
 include(core/level/LevelSources.cmake)
 list(APPEND JASPERENGINE_SRCS ${JASPERENGINE_LEVEL_SRCS})
+# Content bundles' cryptography (docs/specs/content-bundles.md R27, R51, R61): verification, the
+# cipher, the derivations and the APK certificate reader in every build; signing and key creation
+# only in the editor's engine and the tests, so no game can link them
+list(APPEND JASPERENGINE_SRCS core/bundle/BundleCrypto.cpp core/bundle/ApkSignature.cpp)
+if(JASPERENGINE_SHARED OR JASPERENGINE_TESTS)
+    list(APPEND JASPERENGINE_SRCS core/bundle/BundleSigning.cpp)
+endif()
 if(JASPERENGINE_HTMLUI)
     include(libs/lucide/lucide.cmake)
 endif()
@@ -2444,6 +2569,7 @@ set(RENDER_SOKOL_SRC
     renders/sokol/SokolPassRecorder.cpp
     renders/sokol/SokolTraceHub.cpp
     renders/sokol/SokolVramTracker.cpp
+    renders/sokol/SokolDrawRangeCheck.cpp
 )
 
 # The engine build a C++ script library must be made for (ToolchainFingerprint.h): the
@@ -2503,12 +2629,27 @@ endif()
 # The clip pool's test seams (pool/AnimationClipPoolTesting.h) exist only in builds with the unit
 # tests (JASPERENGINE_TESTS): the define stays on the two sources, so a shipped engine has none of it
 if(JASPERENGINE_TESTS)
+    # Freeze the calling thread's rate limits, load timeouts and player deadlines in the unit tests.
+    set_property(SOURCE core/log/Logger.cpp core/manager/SceneManager.cpp core/player/RunControl.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS JASPERENGINE_TEST_CLOCKS)
     set_property(SOURCE core/pool/AnimationClipPool.cpp core/animation/ModelSubClips.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS JASPERENGINE_ANIM_TEST_HOOKS)
     # the editor's Draw Modes (render/ViewDrawMode.h), which the GPU suites draw: on the sources that
-    # draw them (the headers declare the same whatever the define)
+    # draw them and the compiler that builds the material channel modes' variant (the headers
+    # declare the same whatever the define)
     set_property(SOURCE core/subsystem/RenderSystem.cpp core/subsystem/RenderSystemBatch.cpp core/subsystem/RenderSystemBakedLighting.cpp renders/sokol/SokolObject.cpp
+                        core/shader/ShaderVariantCompiler.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS JASPERENGINE_VIEW_DRAW_MODES)
+    set_property(SOURCE core/debug/RemoteConsole.cpp core/diag/HangStackCapture.cpp core/diag/UserReport.cpp
+                        core/io/AssetIOService.cpp core/io/AtomicFile.cpp core/io/watch/FileWatchService.cpp
+                        core/io/watch/backends/FsEventsBackend.cpp core/io/watch/backends/PollingBackend.cpp
+                        core/io/watch/backends/InotifyBackend.cpp core/io/watch/backends/RdcwBackend.cpp
+                        core/media/GrowingFileReader.cpp
+                        core/memory/HeapTrim.cpp core/native/NativeBridge.cpp core/net/Http.cpp core/net/HttpBackendCurl.cpp core/net/SocketNative.cpp
+                        core/physics/ConvexDecomposition.cpp core/pool/SoundPool.cpp core/pool/TextureDataPool.cpp core/profiler/LoadTiming.cpp core/save/SaveGameStore.cpp
+                        core/titleanim/TitleAnimSampling.cpp core/titleart/effects/TfxPrograms.cpp core/titleart/three_d/TitleCooked3D.cpp
+                        renders/sokol/SokolAsyncCreate.cpp renders/sokol/SokolObject.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS JASPERENGINE_TEST_RECEIPTS)
     # the test_tint GPU quirk (the equivalence checks' red control): its catalogue entry and its lever
     set_property(SOURCE core/device/GpuQuirks.cpp renders/sokol/SokolCamera.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS JASPERENGINE_GPU_QUIRK_TEST_HOOKS)
@@ -2591,6 +2732,10 @@ jasperengine_skip_unity_build(
         core/pool/VertexAnimationPool.cpp
         core/pose/HumanoidMap.cpp
         core/script/binding/GameObjectClassesLua.cpp
+        core/script/binding/GameObjectClassesLua2Meshes.cpp
+        core/script/binding/GameObjectClassesLua3Ui.cpp
+        core/script/binding/GameObjectClassesLua4Animation.cpp
+        core/script/binding/GameObjectClassesLua5Physics.cpp
         core/script/binding/IOClassesLua.cpp
         core/script/binding/NativeClassesLua.cpp
         core/script/binding/NetClassesLua.cpp
@@ -2636,16 +2781,19 @@ target_compile_definitions(jasperengine
         JASPERENGINE_BACKEND_TIME=$<OR:$<BOOL:${JASPERENGINE_TESTS}>,$<BOOL:${JASPERENGINE_HTMLUI_TESTS}>>
         JASPERENGINE_AUDIO_CAPTURE=$<BOOL:${JASPERENGINE_AUDIO_CAPTURE}>
         JASPERENGINE_DEVELOPMENT_BUILD=$<OR:$<BOOL:${JASPERENGINE_DEVELOPMENT_BUILD}>,$<CONFIG:Debug>>
+        JASPERENGINE_REMOTE_CONSOLE=$<BOOL:${JASPERENGINE_REMOTE_CONSOLE}>
         # missing-translation capture (game-ui-localization.md D8): where the profiler is on by default
         # (the editor, Development Builds, Debug, the unit tests) and in the HTML UI tests
         JASPERENGINE_L10N_CAPTURE=$<OR:$<BOOL:${JASPERENGINE_PROFILER_DEFAULT}>,$<BOOL:${JASPERENGINE_HTMLUI_TESTS}>>
         JASPERENGINE_TRACY=$<BOOL:${JASPERENGINE_TRACY}>
+        JASPERENGINE_DRAW_RANGE_CHECK=$<BOOL:${JASPERENGINE_DRAW_RANGE_CHECK}>
         JASPERENGINE_NAVIGATION=$<BOOL:${JASPERENGINE_NAVIGATION}>
         JASPERENGINE_TERRAIN_WORLD=$<BOOL:${JASPERENGINE_TERRAIN_WORLD}>
         JASPERENGINE_SOUND_LAYER=$<BOOL:${JASPERENGINE_SOUND_LAYER}>
         JASPERENGINE_DIALOGUE=$<BOOL:${JASPERENGINE_DIALOGUE}>
         JASPERENGINE_VFX=$<BOOL:${JASPERENGINE_VFX}>
         JASPERENGINE_INPUT_SCRIPTS=$<BOOL:${JASPERENGINE_INPUT_SCRIPTS}>
+        JASPERENGINE_BUNDLES=$<BOOL:${JASPERENGINE_BUNDLES}>
         JASPERENGINE_NOISE=$<BOOL:${JASPERENGINE_NOISE}>
         JASPERENGINE_HTMLUI=$<BOOL:${JASPERENGINE_HTMLUI}>
         JASPERENGINE_VOXEL=$<BOOL:${JASPERENGINE_VOXEL}>
@@ -2693,8 +2841,10 @@ if(WIN32)
     # mfplat.dll and mfreadwrite.dll are loaded at run time (Windows N editions lack them without
     # the Media Feature Pack, platform/win/MediaFoundationBackend.cpp); mfuuid is static GUIDs
     target_link_libraries(jasperengine PRIVATE winhttp iphlpapi mfuuid ole32)
+    # Client sockets, Schannel and the OS generator for WebSocket masks.
+    target_link_libraries(jasperengine PRIVATE ws2_32 secur32 crypt32 bcrypt)
 elseif(APPLE)
-    target_link_libraries(jasperengine PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
+    target_link_libraries(jasperengine PRIVATE "-framework Foundation" "-framework Network" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
     # NDK media (API 21; the API 28 custom data source is looked up with dlsym)
     target_link_libraries(jasperengine PRIVATE mediandk)
@@ -2723,6 +2873,7 @@ target_link_libraries(
     ${JASPERENGINE_HTMLUI_LIBS} ${JASPERENGINE_VIDEO_LIBS} zstd_decompress
     ${JASPERENGINE_PHYSICS_LIBS}
 )
+target_link_libraries(jasperengine PRIVATE monocypher)
 if(JASPERENGINE_TITLE_ART_LIBS)
     target_link_libraries(jasperengine PRIVATE ${JASPERENGINE_TITLE_ART_LIBS})
 endif()
@@ -2812,6 +2963,25 @@ endif()
 if(NOT MSVC)
     set_source_files_properties(core/audio/AudioEffects.cpp PROPERTIES COMPILE_OPTIONS "-Os")
 endif()
+# The Pitch Shifter's loop runs per sample on every shifted voice or group: it keeps the default
+# optimisation. No contraction, so that its splice search picks the same lag on every CPU.
+if(NOT MSVC)
+    set_source_files_properties(core/audio/PitchShiftFilter.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+# The bundles module's cold code (content-bundles.md, Deviations: what the module costs): what runs
+# at start, at a mount, a compare and a state write (the manifests', catalogs' and state's JSON, the
+# sources' checks, the API) is built for size. What a read runs stays at the build's level: the
+# table's lookups and build (R35), the content layer, the pack reader, the cipher, Monocypher
+if(NOT MSVC)
+    set_source_files_properties(core/bundle/BundleCatalog.cpp core/bundle/BundleCatalogFile.cpp core/bundle/BundleManifest.cpp
+        core/bundle/BundleRuntime.cpp core/bundle/Bundles.cpp core/bundle/BundleSources.cpp core/bundle/BundleState.cpp
+        core/bundle/BundlePlayHost.cpp core/bundle/ContentKeyVault.cpp core/script/binding/BundleClassesLua.cpp
+        PROPERTIES COMPILE_OPTIONS "-Os")
+    # ... and the code only it reaches in a player: When Mounted's hot reload of Lua and its change
+    # detection over the game's settings (PlayerConfig's JSON, which every player also reads once at
+    # start)
+    set_source_files_properties(core/script/LuaReload.cpp core/player/PlayerConfig.cpp PROPERTIES COMPILE_OPTIONS "-Os")
+endif()
 # the cooked-texture runtime the web downloads, optimised for size there like the Basis
 # transcoder (spec S14 R21): its hot loops are the transcoder's and Zstandard's
 if(EMSCRIPTEN)
@@ -2828,6 +2998,7 @@ file(GLOB_RECURSE JASPERENGINE_SHADERLIB_LIBRARY_FILES CONFIGURE_DEPENDS
     ${JASPERENGINE_SOURCE_GLOB}/shaderlib/library/*.vert
     ${JASPERENGINE_SOURCE_GLOB}/shaderlib/library/*.frag
 )
+jasperengine_file_list(JASPERENGINE_SHADERLIB_LIBRARY_LIST ${JASPERENGINE_SHADERLIB_MANIFESTS_HEADER}.files ${JASPERENGINE_SHADERLIB_LIBRARY_FILES})
 add_custom_command(
     OUTPUT ${JASPERENGINE_SHADERLIB_MANIFESTS_HEADER}
     COMMAND ${CMAKE_COMMAND}
@@ -2835,7 +3006,7 @@ add_custom_command(
             -DOUTPUT=${JASPERENGINE_SHADERLIB_MANIFESTS_HEADER}
             -DMANIFESTS=ON
             -P ${CMAKE_CURRENT_SOURCE_DIR}/libs/shadercompiler/embed_shaderlib.cmake
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libs/shadercompiler/embed_shaderlib.cmake ${JASPERENGINE_SHADERLIB_LIBRARY_FILES}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libs/shadercompiler/embed_shaderlib.cmake ${JASPERENGINE_SHADERLIB_LIBRARY_FILES} ${JASPERENGINE_SHADERLIB_LIBRARY_LIST}
     COMMENT "Embedding the library shader manifests"
 )
 target_sources(jasperengine PRIVATE ${JASPERENGINE_SHADERLIB_MANIFESTS_HEADER})
@@ -2861,13 +3032,14 @@ if(JASPERENGINE_RUNTIME_SHADERS)
         ${JASPERENGINE_SOURCE_GLOB}/shaderlib/*.vert
         ${JASPERENGINE_SOURCE_GLOB}/shaderlib/*.frag
     )
+    jasperengine_file_list(JASPERENGINE_SHADERLIB_LIST ${JASPERENGINE_SHADERLIB_HEADER}.files ${JASPERENGINE_SHADERLIB_FILES})
     add_custom_command(
         OUTPUT ${JASPERENGINE_SHADERLIB_HEADER}
         COMMAND ${CMAKE_COMMAND}
                 -DSHADERLIB_DIR=${CMAKE_CURRENT_SOURCE_DIR}/shaderlib
                 -DOUTPUT=${JASPERENGINE_SHADERLIB_HEADER}
                 -P ${JASPERENGINE_EMBED_SHADERLIB}
-        DEPENDS ${JASPERENGINE_EMBED_SHADERLIB} ${JASPERENGINE_SHADERLIB_FILES}
+        DEPENDS ${JASPERENGINE_EMBED_SHADERLIB} ${JASPERENGINE_SHADERLIB_FILES} ${JASPERENGINE_SHADERLIB_LIST}
         COMMENT "Embedding the engine shader library"
     )
     target_sources(jasperengine PRIVATE ${JASPERENGINE_SHADERLIB_HEADER})
@@ -2914,6 +3086,8 @@ if(JASPERENGINE_SHARED)
         # the texture decoders (hidden visibility too: ZSTD_*, basist::, astcenc_*); the editor links
         # its own zstd, basisu encoder and astcenc
         target_link_options(jasperengine PRIVATE "LINKER:--exclude-libs,libzstd_decompress.a:libbasisu_transcoder.a:libastcenc.a")
+        # the bundle cryptography (hidden visibility too: crypto_*)
+        target_link_options(jasperengine PRIVATE "LINKER:--exclude-libs,libmonocypher.a")
         # and what engine code instantiates over RmlUi types (see the script; ELF only)
         if(NOT WIN32)
             target_link_options(jasperengine PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libs/rmlui/hidden-symbols.map")
@@ -3053,8 +3227,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                     ${JASPERENGINE_ROOT}/platform/linux/LinuxInputRouter.cpp ${JASPERENGINE_ROOT}/platform/linux/SystemLinux.cpp
                     ${JASPERENGINE_ROOT}/platform/linux/HostServicesLinux.cpp)
     endif()
-    # the shipped binary stripped, its debug information in symbols/ (JASPERENGINE_SPLIT_SYMBOLS)
     get_target_property(jasperengineAppType ${APP_NAME} TYPE)
+    # docs/specs/content-bundles.md R60: ld64 exports every default-visibility symbol of an executable (a
+    # vendored API's visibility attribute, the type information of a std template), where an ELF
+    # executable exports only what a library it links looks up and a Windows one nothing without
+    # dllexport: a release game exports the Mach header alone, which dyld looks up
+    if(APPLE AND JASPERENGINE_RELEASE_LINK AND jasperengineAppType STREQUAL "EXECUTABLE")
+        target_link_options(${APP_NAME} PRIVATE "LINKER:-exported_symbol,__mh_execute_header")
+    endif()
+    # the shipped binary stripped, its debug information in symbols/ (JASPERENGINE_SPLIT_SYMBOLS)
     if(JASPERENGINE_SPLIT_SYMBOLS AND NOT ANDROID AND jasperengineAppType STREQUAL "EXECUTABLE")
         set(jasperengineSymbols "${CMAKE_BINARY_DIR}/symbols")
         if(MSVC)
@@ -3187,7 +3368,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         # the page (--shell-file) is read at link time too
         set(EM_PRELOAD_DEPENDS ${PLATFORM_ROOT}/web/shell.html)
-        foreach(preloadDir assets lua content)
+        foreach(preloadDir assets lua content protected)
             if(EXISTS "${PROJECT_ROOT}/${preloadDir}")
                 jasperengine_glob_escape(preloadGlob "${PROJECT_ROOT}/${preloadDir}")
                 file(GLOB_RECURSE preloadFiles CONFIGURE_DEPENDS "${preloadGlob}/*")

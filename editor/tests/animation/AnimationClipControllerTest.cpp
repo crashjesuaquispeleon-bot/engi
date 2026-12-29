@@ -63,10 +63,13 @@
 #include "component/LightComponent.h"
 #include "component/OutlineComponent.h"
 #include "component/ProgressbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/RectTransformComponent.h"
 #include "component/ScriptComponent.h"
 #include "component/SkyboxComponent.h"
 #include "component/SpriteComponent.h"
+#include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "component/TitleArtRendererComponent.h"
 #include "component/UIComponent.h"
 #include "component/VisualEffectComponent.h"
@@ -82,6 +85,8 @@
 #include "subsystem/RenderSystem.h"
 
 #include "support/PosixCompat.h"
+#include "support/QueuedEditorHost.h"
+#include "project/ProjectPrefabs.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -401,7 +406,7 @@ namespace {
 
         void SetUp() override {
             ASSERT_TRUE(headless().ready);
-            setEditorHost(&host);
+            editor::test::useEditorHost(&host);
             fs::remove_all(assets() / "anim");
             fs::remove_all(assets() / "pose");
             writeClip("anim/arm.anim", armClip());
@@ -413,7 +418,7 @@ namespace {
 
         void TearDown() override {
             AnimationClipController::release(project());
-            setEditorHost(nullptr);
+            editor::test::useEditorHost(nullptr);
         }
 
         AnimationClipController& controller() { return AnimationClipController::shared(project()); }
@@ -1644,10 +1649,10 @@ TEST_F(AnimationClipControllerTest, PrefabRevertAndItsUndoDuringThePreviewKeepTh
     fs::remove(assets() / "prefabs" / "ArmHero.prefab", ec);
     history->addCommandNoMerge(new CreatePrefabCmd(project(), s.id, fs::path("assets") / "prefabs" / "ArmHero.prefab",
                                                    Stream::encodeEntity(s.hero, s.scene, project(), s.sceneProject)));
-    ASSERT_TRUE(project()->isPrefabInstanceRoot(s.id, s.hero));
+    ASSERT_TRUE(project()->prefabs().isPrefabInstanceRoot(s.id, s.hero));
     // an override of the Arm's position (6, 6, 6) over the prefab's (5, 5, 5)
     ASSERT_TRUE(history->addCommand(new PropertyCmd<Vector3>(project(), s.id, s.arm, ComponentType::Transform, "position", Vector3(6, 6, 6))));
-    ASSERT_TRUE(project()->getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
+    ASSERT_TRUE(project()->prefabs().getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
 
     AnimationClipController& c = controller();
     std::string error;
@@ -1658,7 +1663,7 @@ TEST_F(AnimationClipControllerTest, PrefabRevertAndItsUndoDuringThePreviewKeepTh
                                                           ComponentType::Transform, {"position"})));
     EXPECT_FALSE(c.isPreviewing()) << "the revert stopped the preview first";
     expectNear(s.transform(s.arm).position, Vector3(5, 5, 5), "reverted to the prefab's value");
-    EXPECT_FALSE(project()->getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
+    EXPECT_FALSE(project()->prefabs().getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
     c.stopPreview();
     expectNear(s.transform(s.arm).position, Vector3(5, 5, 5), "a stop writes nothing back");
 
@@ -1668,7 +1673,7 @@ TEST_F(AnimationClipControllerTest, PrefabRevertAndItsUndoDuringThePreviewKeepTh
     ASSERT_TRUE(history->undo());
     EXPECT_FALSE(c.isPreviewing()) << "the undo stopped the preview first";
     expectNear(s.transform(s.arm).position, Vector3(6, 6, 6), "the override is back");
-    EXPECT_TRUE(project()->getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
+    EXPECT_TRUE(project()->prefabs().getOverriddenProperties(s.id, s.arm, ComponentType::Transform).count("position"));
     c.stopPreview();
     expectNear(s.transform(s.arm).position, Vector3(6, 6, 6), "and stays");
 }
@@ -2031,6 +2036,7 @@ TEST(PropertyRegistryCatalog, EveryRowIsACatalogPropertyOfACompatibleType){
     scene.addComponent<RectTransformComponent>(e, {});
     scene.addComponent<CanvasGroupComponent>(e, {});
     scene.addComponent<ProgressbarComponent>(e, {});
+    scene.addComponent<SliderComponent>(e, {});
     MeshComponent mesh;
     mesh.numSubmeshes = 1;
     // the submesh itself: a read of one the mesh does not hold names nothing (mesh-memory)
@@ -2049,6 +2055,8 @@ TEST(PropertyRegistryCatalog, EveryRowIsACatalogPropertyOfACompatibleType){
     scene.addComponent<OutlineComponent>(e, {});
     // the Visual Effect's rows (VFX): its time, the field a clip scrubs
     scene.addComponent<VisualEffectComponent>(e, {});
+    // S107 R23's rows: the Text Mesh's box, scale, sort priority and fog
+    scene.addComponent<TextMeshComponent>(e, {});
     size_t checked = 0;
     for (const anim::AnimatableProperty& row : anim::animatableProperties()){
         const std::string component = row.component;
@@ -2203,6 +2211,48 @@ TEST_F(AnimationClipControllerTest, AddPropertyListsAndNamesUiProperties) {
     EXPECT_FALSE(c.addPropertyTrack("Panel", "ui", "color.a", nullptr, &error)) << "already animated";
     EXPECT_FALSE(c.addPropertyTrack("Panel", "light", "intensity", nullptr, &error)) << "no Light on Panel";
     EXPECT_FALSE(s.sceneProject->isModified);
+}
+
+// S107 R23: Add Property (and get_animation list_properties) offers a Text Mesh's fields under its
+// Inspector names, and Add Property keys their current value
+TEST_F(AnimationClipControllerTest, AddPropertyListsTextMeshProperties) {
+    ClipScene s = clipScene();
+    const Entity sign = addObject(s, "Sign", s.hero, Vector3(0, 0, 0));
+    s.scene->addComponent<UIComponent>(sign, {});
+    s.scene->addComponent<TextComponent>(sign, {});
+    TextMeshComponent textMesh;
+    textMesh.pixelsPerUnit = 40.0f;
+    s.scene->addComponent<TextMeshComponent>(sign, textMesh);
+    const std::vector<anim::AnimatablePropertyInfo> listed = anim::listAnimatableProperties(s.scene, sign);
+    auto find = [&](const std::string& property) -> const anim::AnimatablePropertyInfo* {
+        for (const anim::AnimatablePropertyInfo& info : listed){
+            if (info.component == "textmesh" && info.property == property) return &info;
+        }
+        return nullptr;
+    };
+    const std::vector<std::pair<std::string, std::string>> rows = {{"enabled", "Enabled"}, {"pixelsPerUnit", "Pixels Per Unit"},
+                                                                   {"width", "Width"}, {"height", "Height"},
+                                                                   {"sortPriority", "Sort Priority"}, {"receiveFog", "Receive Fog"}};
+    for (const auto& row : rows){
+        const anim::AnimatablePropertyInfo* info = find(row.first);
+        ASSERT_TRUE(info) << "textmesh." << row.first << " is listed";
+        EXPECT_EQ(info->label, row.second);
+    }
+    EXPECT_EQ(find("receiveFog")->kind, PropertyKind::Bool);
+    EXPECT_TRUE(find("sortPriority")->discrete) << "a draw order steps";
+    EXPECT_FALSE(find("width")->discrete) << "a box size interpolates and rounds, as a RectTransform's";
+    EXPECT_EQ(ClipPropertyNames::groupLabel(s.scene, sign, "textmesh"), "Text Mesh");
+    std::string component, property, error;
+    ASSERT_TRUE(ClipPropertyNames::resolve("Text Mesh", "pixelsPerUnit", component, property, error)) << error;
+    EXPECT_EQ(component, "textmesh") << "the Inspector name resolves to the Catalog key";
+
+    AnimationClipController& c = controller();
+    ASSERT_TRUE(c.bindRoot(s.id, s.hero, &error)) << error;
+    size_t track = 0;
+    ASSERT_TRUE(c.addPropertyTrack("Sign", "textmesh", "pixelsPerUnit", &track, &error)) << error;
+    const ClipTrackData& added = c.getDocument()->data().tracks[track];
+    ASSERT_EQ(added.keys.size(), 1u);
+    EXPECT_FLOAT_EQ(added.keys[0].value[0], 40.0f);
 }
 
 TEST_F(AnimationClipControllerTest, RecordKeysPropertiesInKeySpaceAndThePreviewRestores) {

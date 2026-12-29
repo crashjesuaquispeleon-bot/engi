@@ -13,6 +13,7 @@
 #include "command/type/EntityNameCmd.h"
 #include "command/type/RevertFilesCmd.h"
 #include "vcs/VcsEditorOps.h"
+#include "util/AssetDatabase.h"
 
 namespace RevertFilesCmdTest_cpp {
 
@@ -134,11 +135,36 @@ TEST_F(RevertFilesTest, UndoRedo) {
     EXPECT_EQ(readFile(dir / "assets/hero.png.meta"), headMeta);
     EXPECT_EQ(readFile(dir / "Main Scene.scene"), headScene);
 
-    // the backups go with the project
+    // the GUID the editor writes into HEAD's scene is not another program's change
+    project->getAssetDatabase().refresh();
+    ASSERT_NE(readFile(dir / "Main Scene.scene"), headScene);
+    ASSERT_TRUE(project->getProjectCommandHistory()->undo()) << project->getProjectCommandHistory()->lastRefusal();
+    EXPECT_EQ(readFile(dir / "Main Scene.scene"), modifiedScene);
+    ASSERT_TRUE(project->getProjectCommandHistory()->redo()) << project->getProjectCommandHistory()->lastRefusal();
+
+    // an undo leaves what another program wrote since (#1640)
+    writeFile(dir / "assets/hero.png", "png of another program");
+    const std::vector<StepFile> listed = history->top()->cmd->stepFiles(true);
+    ASSERT_EQ(listed.size(), 1u) << "only the changed one, and none of the copies in memory";
+    EXPECT_TRUE(listed[0].changed && !listed[0].left && !listed[0].next);
+    EXPECT_FALSE(project->getProjectCommandHistory()->undo());
+    EXPECT_NE(project->getProjectCommandHistory()->lastRefusal().find("\"assets/hero.png\""), std::string::npos)
+        << project->getProjectCommandHistory()->lastRefusal();
+    EXPECT_EQ(readFile(dir / "assets/hero.png"), "png of another program");
+    EXPECT_EQ(readFile(dir / "Main Scene.scene"), headScene);
+
+    // Check eviction before the project-wide cleanup can hide a leaked command backup.
+    project->getProjectCommandHistory()->clear();
+    CommandHistory::flushReleased();
+    EXPECT_FALSE(fs::exists(backup));
+
+    // Closing also removes backups left outside history by an interrupted revert.
+    const fs::path backupRoot = project->getVcsBackupDir();
+    ASSERT_TRUE(fs::create_directories(backup));
     for (SceneProject& open : project->getScenes()) CommandHandle::remove(open.id);
     project->releaseScenes();
     EXPECT_FALSE(fs::exists(backup));
-    EXPECT_FALSE(fs::exists(project->getVcsBackupDir()));
+    EXPECT_FALSE(fs::exists(backupRoot));
 }
 
 TEST_F(RevertFilesTest, NewFilesAndFailuresPushNothing) {

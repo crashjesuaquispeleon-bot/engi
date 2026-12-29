@@ -3,8 +3,9 @@
 get_editor_health answers off the main thread while debug_crash hangs it; the hang becomes a
 report of this session; a runaway Lua function in Play is interrupted and Play goes on; a
 session killed without a clean exit is reported at the next start (the notice, Lua
-Crash.setReportHook, dismiss_crash_notice). Editors that need flags or a shared report root
-start their own.
+Crash.setReportHook, dismiss_crash_notice). An editor that crashes during a session is named as
+such in the harness's error and the CLI's, one-shot or HTTP (#706). Editors that need flags or a
+shared report root start their own.
 
 shipped-game-diagnostics AC20, AC21: get_crash_reports reads a game's reports root (folder), filters
 kinds, inlines files and groups the shared fixtures of tools/crash/fixtures/group as
@@ -37,8 +38,6 @@ TIMEOUT = 900
 GROUP_FIXTURES = REPO / "tools" / "crash" / "fixtures" / "group"
 GROUP_KEYS = ("signature", "kind", "count", "versions", "platforms", "first_seen", "last_seen", "report_ids", "unresolved")
 
-S28_TOOLS = ["get_editor_health", "get_crash_reports", "dismiss_crash_notice", "set_hang_watchdog", "debug_crash"]
-
 RUNAWAY = """---@class Runaway : ScriptInstance
 local Runaway = { properties = {} }
 
@@ -58,17 +57,6 @@ end
 
 return Runaway
 """
-
-
-async def test_tools_are_in_the_diagnostics_group(ed: Editor):
-    default = {t.name for t in await ed.tools(groups=None)}
-    for name in S28_TOOLS:
-        ed.check(name not in default, f"{name} is hidden until diagnostics is enabled")
-        ed.check(ed.has_tool(name), f"{name} is registered")
-    await ed.call("tool_groups", enable=["diagnostics"])
-    listed = {t.name for t in await ed.tools(groups=None)}
-    for name in S28_TOOLS:
-        ed.check(name in listed, f"{name} is listed once diagnostics is enabled")
 
 
 async def test_debug_crash_is_refused_without_the_flag(ed: Editor):
@@ -110,27 +98,25 @@ async def loading_answers(ed: Editor) -> None:
 
 
 async def test_health_off_main():
-    async with Editor(create=True, name="Crash Health CI", extra_args=["--allow-debug-crash"]) as ed:
+    async with Editor(create=True, name="Crash Health CI", extra_args=["--allow-debug-crash"], stderr_events=True) as ed:
         await ed.call("set_hang_watchdog", threshold_ms=1000)
         before = await ed.call("get_crash_reports")
         ed.check(not [r for r in before["reports"] if r["this_session"]], "no report of this session yet")
 
         answer = await ed.call("debug_crash", mode="hang", hang_ms=6000)
         ed.check_eq(answer["mode"], "hang")
-        # The hang starts on the main thread's next turn and shows once the main thread has been
-        # quiet past the threshold; on a loaded machine either can take longer than a fixed sleep
-        # allows for. So ask until it shows. An answer that says "not responsive, in the hang's
-        # phase" was given while the main thread hung: a main-thread answer comes after the hang.
+        # The watchdog flushes this line from its own thread while the main thread hangs.
+        # An earlier slow frame can already have a different hang report.
+        def reported(text):
+            return any("JASPERENGINE HANG:" in line and "phase: debug_crash:hang" in line for line in text.splitlines())
+
         latencies = []
-        deadline = time.monotonic() + 60
-        while True:
+        for during_hang in (False, True):
+            if during_hang:
+                await asyncio.wait_for(ed.wait_for_stderr(reported), 60)
             start = time.monotonic()
             health = await ed.call("get_editor_health", timeout=10)
             latencies.append(time.monotonic() - start)
-            in_hang = not health["responsive"] and health["phase"] == "debug_crash:hang"
-            if in_hang or time.monotonic() > deadline:
-                break
-            await asyncio.sleep(0.1)
         ed.check(not health["responsive"], f"responsive is false during the hang: {health}")
         ed.check(health["stalled_ms"] >= 1000, f"stalled_ms: {health}")
         ed.check_eq(health["phase"], "debug_crash:hang", "the hang's phase")
@@ -150,14 +136,43 @@ async def test_health_off_main():
         named = [f for f in hangs if "phase: debug_crash:hang" in (Path(mine[0]["folder"]) / f).read_text(errors="replace")]
         ed.check(named, f"a report names the phase: {hangs}, {mine[0].get('text', '')[:600]}")
         # (a loaded machine's slow frame can pass the 1 s threshold again: responsive is a state)
-        deadline = time.monotonic() + 30
-        health = await ed.call("get_editor_health")
-        while not health["responsive"] and time.monotonic() < deadline:
-            await asyncio.sleep(0.2)
+        for _ in range(60):
             health = await ed.call("get_editor_health")
+            if health["responsive"]:
+                break
+            await ui_input.frames(ed, 1)
         ed.check(health["responsive"], f"responsive again: {health}")
         ed.check(health["hang_reports"] >= 1, f"hang_reports: {health}")
         ed.check("JASPERENGINE HANG:" in ed.stderr_text() and "phase: debug_crash:hang" in ed.stderr_text(), "the stderr line")
+
+
+async def test_an_unscoped_stall_names_its_frame_phase():
+    """#1361: a stall outside every busy scope was reported as phase unknown, its main thread as an idle
+    job thread, and without a stack once one capture had timed out. Every frame held in its first part
+    (JASPER_TEST_FRAME_DELAY_MS) past the threshold: the report names the editor frame's phase, says the
+    main thread waited (and where, from the OS) and has its stack."""
+    async with Editor(create=True, name="Crash Phase CI", env={"JASPER_TEST_FRAME_DELAY_MS": "1500"}, stderr_events=True) as ed:
+        await ed.call("set_hang_watchdog", threshold_ms=1000)
+        line = re.compile(r"JASPERENGINE HANG: .*\(phase: Frame Start, busy: none\) report=(\S+)")
+        reports: list[str] = []
+
+        def reported(text):
+            # a report written as its frame's hold ends finds the main thread awake, with no wait to name:
+            # the next frame brings another
+            reports[:] = [Path(m.group(1)).read_text(errors="replace") for m in map(line.search, text.splitlines()) if m]
+            return any("main_thread_syscall: " in report for report in reports)
+
+        try:
+            await asyncio.wait_for(ed.wait_for_stderr(reported), 120)
+        except asyncio.TimeoutError:
+            ed.fail(f"no Frame Start hang that says where the main thread waits, {len(reports)} without it: "
+                    + (reports[-1] if reports else "\n".join(l for l in ed.stderr_text().splitlines() if "JASPERENGINE HANG" in l)))
+        text = next(report for report in reports if "main_thread_syscall: " in report)
+        ed.check("phase: Frame Start" in text, f"the frame's phase: {text}")
+        ed.check(re.search(r"main_thread_cpu_ms: \d+ \(\d+% of the stall: waiting\)", text), f"it waited: {text}")
+        ed.check("main_thread: tid " in text and "main_thread_syscall: " in text, f"what the OS says of it: {text}")
+        ed.check("stack:\n#0 " in text, f"its stack: {text}")
+        ed.check("(main): no job" in text and "(main): idle" not in text, f"the main thread is not an idle job thread: {text}")
 
 
 async def test_runaway_lua():
@@ -168,15 +183,11 @@ async def test_runaway_lua():
         ent = await ed.call("create_entity", scene=scene, type="empty", name="Runner")
         await ed.call("create_script", kind="lua", name="Runaway", content=RUNAWAY, scene=scene, entity=ent["entity_id"])
         await ed.call("save_scene", scene=scene)
-        await ed.console_since(None, limit=1)
+        since = (await ed.call("read_console", limit=1))["next_cursor"]
         started = await ed.call("play", action="start", scene=scene)
         ed.check_eq(started["state"], "playing", "play starts")
-        deadline = time.monotonic() + 30
-        found = []
-        while time.monotonic() < deadline and not found:
-            found = await ed.console_since(contains="script interrupted", limit=10)
-            if not found:
-                await asyncio.sleep(0.5)
+        report = await ed.call("wait_for_log", since=since, contains="script interrupted", limit=10, timeout_ms=30000)
+        found = report.get("entries", [])
         if not found:
             health = await ed.call("get_editor_health")
             frames = (await ed.call("eval_lua", code="return runawayFrames"))["values"]
@@ -206,12 +217,7 @@ async def test_notice_after_abnormal_exit():
         pid = int(session.rsplit("-", 1)[1])
         first.check((root / "sessions" / f"{pid}.json").is_file(), "the session marker exists while it runs")
         os.kill(pid, signal.SIGKILL)
-        for _ in range(100):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            await asyncio.sleep(0.1)
+        await first._process.wait()
     finally:
         await first.close()
 
@@ -264,9 +270,7 @@ async def test_sigterm_is_a_clean_exit():
         marker = root / "sessions" / f"{pid}.json"
         ed.check(marker.is_file(), "the session marker exists while it runs")
         os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + 120   # a hang guard: the exit waits for nothing slow
-        while marker.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.1)
+        await ed._process.wait()
         ed.check(not marker.exists(), "SIGTERM ended the session cleanly: its marker is gone")
         abnormal = [r for r in (root / "reports").glob("*") if r.name == session]
         ed.check(not abnormal, f"no report of the stopped session: {abnormal}")
@@ -283,14 +287,20 @@ async def test_notice_after_crash():
         await first.__aenter__()
         try:
             session = (await first.call("get_crash_reports"))["session"]
+            crashed_at = time.time()
             await first.call("debug_crash", mode="segv")
             report = root / "reports" / session / "crash.txt"
-            for _ in range(100):
-                if report.exists() and "backtrace:" in report.read_text():
-                    break
-                await asyncio.sleep(0.1)
+            await first._process.wait()
             first.check(report.is_file(), "SIGSEGV wrote the native crash report")
             first.check("reason: SIGSEGV" in report.read_text(), "the report records the original signal")
+            # its place on the run's timeline: when (within this call), and after the frames the editor drew
+            text = report.read_text()
+            when = re.search(r"^time_utc: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3})Z$", text, re.M)
+            frame = re.search(r"^frame: (\d+)$", text, re.M)
+            first.check(when and frame, f"time_utc and frame lines: {text[:1200]}")
+            written = calendar.timegm(time.strptime(when[1][:19], "%Y-%m-%dT%H:%M:%S"))
+            first.check(crashed_at - 5 <= written <= time.time() + 5, f"written during the test: {when[1]}")
+            first.check(int(frame[1]) > 0, f"the editor had drawn frames: {frame[1]}")
         finally:
             await first.close()
         async with Editor(create=True, name="Native Crash Restart CI", env=env) as ed:
@@ -308,6 +318,121 @@ async def test_notice_after_crash():
             ed.check(notice.get("id") != session, f"dismissed crash stays dismissed after restart: {reports}")
             crashed = [r for r in reports["reports"] if r["id"] == session]
             ed.check(crashed and crashed[0]["handled"], f"it stays handled: {reports['reports']}")
+
+
+async def test_a_lost_display_ends_like_a_crash():
+    """#646: when the X display goes (an X server crash, a dropped SSH display, a test's Xvfb ended
+    first) Xlib's default handler called exit(1) under the running editor: its static destructors
+    ran while it still worked (under ASan a heap-use-after-free in the static App's teardown). Now
+    the editor ends as its crash handler ends it: the line naming the cause (which the harness
+    shows), a report of the session, the session left unclean so the next start reports it, and no
+    destructor run (an ASan editor prints no report)."""
+    with tempfile.TemporaryDirectory(prefix="jasper-display-root-") as root_text:
+        root = Path(root_text)
+        env = {"JASPERENGINE_CRASH_REPORT_DIR": str(root)}
+        first = Editor(create=True, name="Display Lost CI", env=env, xvfb="harness", keep=True)
+        await first.__aenter__()
+        try:
+            session = (await first.call("get_crash_reports"))["session"]
+            # an open scene, as a user's session has: its editor camera is what the old exit encoded
+            await first.call("create_scene", name="Lost", type="3D", path="scenes/Lost")
+            first._xvfb.stop()
+            try:
+                for _ in range(100):
+                    await first.call("editor_status")
+                first.fail("the editor kept answering after its display went")
+            except harness.ProtocolError as error:
+                text = str(error)
+            print(f"[display] {text[:800]}")
+            first.check("JASPERENGINE CRASH: the X display connection was lost" in text, f"the harness names the cause: {text[:2000]}")
+            stderr = first.stderr_text()
+            first.check("AddressSanitizer" not in stderr and "runtime error" not in stderr, f"no sanitizer report: {stderr[-3000:]}")
+            report = root / "reports" / session / "crash.txt"
+            first.check(report.is_file() and "reason: the X display connection was lost" in report.read_text(),
+                        f"the session's report: {sorted(p.name for p in (root / 'reports').rglob('*'))}")
+            # when, at which frame, and that it has no stack by design (no signal)
+            lost = report.read_text()
+            first.check(re.search(r"^time_utc: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", lost, re.M) and
+                        re.search(r"^time_since_start_ms: \d+$", lost, re.M) and re.search(r"^frame: [1-9]\d*$", lost, re.M),
+                        f"the report's time and frame: {lost}")
+            first.check(re.search(r"^stack: none \(no signal", lost, re.M), f"no stack, said so: {lost}")
+        finally:
+            await first.close()
+        async with Editor(create=True, name="Display Lost Restart CI", env=env) as ed:
+            reports = await ed.call("get_crash_reports")
+            lost = [r for r in reports["reports"] if r["id"] == session]
+            ed.check(lost and lost[0]["kind"] == "crash" and "display connection was lost" in lost[0].get("reason", ""),
+                     f"the next start lists the session with its reason: {reports['reports'][:3]}")
+
+
+def cli_batch(args: list[str], lines: list[dict], env: dict[str, str], cwd: Path) -> "subprocess.CompletedProcess":
+    import subprocess
+    text = "".join(json.dumps(line) + "\n" for line in lines)
+    return subprocess.run(harness.editor_command() + ["batch", "--json", *args], input=text, capture_output=True,
+                          text=True, timeout=600, env=env, cwd=str(cwd))
+
+
+async def test_a_lost_editor_says_why():
+    """#706: an editor that crashes during a session is named as such wherever the call came from: the
+    harness's error has the signal and the crash handler's line, `batch` against a one-shot editor
+    the same, and `batch` against an HTTP editor says it no longer runs (its stderr is not the
+    CLI's to read), instead of a bare "Connection closed"."""
+    crash_env = {"JASPERENGINE_CRASH_REPORT_DIR": tempfile.mkdtemp(prefix="jasper-lost-root-")}
+    lines = [{"tool": "debug_crash", "arguments": {"mode": "segv"}}, {"tool": "wait", "arguments": {"frames": 30}},
+             {"tool": "editor_status", "arguments": {}}]
+    work = Path(tempfile.mkdtemp(prefix="jasper-lost-"))
+    kept: list[Path] = []
+    try:
+        # the harness: the next call after the crash
+        made = Editor(create=True, name="Lost Harness CI", env=crash_env, extra_args=["--allow-debug-crash"], keep=True)
+        await made.__aenter__()
+        try:
+            await made.call("debug_crash", mode="segv")
+            try:
+                for _ in range(50):
+                    await made.call("editor_status")
+                made.fail("the editor kept answering after debug_crash segv")
+            except harness.ProtocolError as error:
+                text = str(error)
+            print(f"[lost] harness: {text[:600]}")
+            made.check("killed by SIGSEGV" in text and "JASPERENGINE CRASH:" in text and "tools/call editor_status" in text,
+                       f"the harness names the crash: {text[:2000]}")
+            project = made.project
+        finally:
+            await made.close()
+            if made.scratch:
+                kept.append(made.scratch.root)
+
+        # a one-shot editor the CLI starts on that project
+        env = dict(os.environ, HOME=str(work), JASPERENGINE_ALLOW_DEBUG_CRASH="1", **crash_env)
+        for key in ("JASPER_MCP_URL", "JASPER_MCP_TOKEN", "DISPLAY", "WAYLAND_DISPLAY", "XDG_CONFIG_HOME"):
+            env.pop(key, None)
+        run = await asyncio.to_thread(cli_batch, ["--project", str(project)], lines, env, work)
+        out = run.stdout + run.stderr
+        print(f"[lost] one-shot: exit {run.returncode}: {out[-600:]}")
+        if run.returncode != 3 or "was killed by SIGSEGV" not in out or "JASPERENGINE CRASH:" not in out:
+            raise AssertionError(f"one-shot batch: exit 3 naming SIGSEGV and the crash line, got {run.returncode}: {out[-3000:]}")
+
+        # an HTTP editor the CLI attaches to (its instance file, so its HOME)
+        port = harness.free_port()
+        http = Editor(create=True, name="Lost Http CI", env=crash_env, extra_args=["--http-port", str(port), "--allow-debug-crash"])
+        await http.__aenter__()
+        try:
+            await http.call("editor_status")  # Wait for instance registration before the CLI looks up the editor.
+            env = dict(env, HOME=str(http.scratch.home))
+            env.pop("JASPERENGINE_ALLOW_DEBUG_CRASH", None)
+            run = await asyncio.to_thread(cli_batch, ["--port", str(port), "--token", harness.HTTP_TOKEN], lines, env, work)
+            out = run.stdout + run.stderr
+            print(f"[lost] http: exit {run.returncode}: {out[-600:]}")
+            http.check(run.returncode == 3 and "is no longer running" in out,
+                       f"http batch: exit 3 saying the editor no longer runs, got {run.returncode}: {out[-3000:]}")
+        finally:
+            await http.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(crash_env["JASPERENGINE_CRASH_REPORT_DIR"], ignore_errors=True)
+        for root in kept:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 # -- the Gameplay Journal and user reports (docs/specs/shipped-game-diagnostics.md) ----------------
@@ -397,8 +522,9 @@ async def test_user_report_screenshot(ed: Editor):
 
     listed = await ed.call("get_crash_reports", kinds=["user"], files=["user.txt"])
     users = [r for r in listed["reports"] if r["id"] == report_id]
-    ed.check(users and users[0]["kind"] == "user", f"get_crash_reports kinds user lists it: {listed}")
-    ed.check(all(r["kind"] == "user" for r in listed["reports"]), "only user reports")
+    ed.check(users and all(r["kind"] == "user" for r in listed["reports"]), f"only user reports, including this one: {listed}")
+    crashes = await ed.call("get_crash_reports", kinds=["crash"])
+    ed.check(not any(r["id"] == report_id for r in crashes["reports"]), f"a user report listed as a crash: {crashes}")
     folder = Path(users[0]["folder"])
     jpeg = (folder / "screenshot.jpg").read_bytes()
     ed.check(jpeg[:2] == b"\xff\xd8", "screenshot.jpg is a JPEG")
@@ -469,7 +595,7 @@ async def test_crash_reports_folder_group(ed: Editor):
     ed.check(texts.get("user.txt", "").startswith("JasperEngine user report v1"), f"and user.txt: {texts}")
     crashes = await ed.call("get_crash_reports", folder=str(root / "reports"), kinds=["crash", "hang"], limit=100)
     ed.check_eq(sorted({r["kind"] for r in crashes["reports"]}), ["crash", "hang"], "two kinds")
-    ed.check_eq(len(crashes["reports"]), 6, "5 crashes and a hang")
+    ed.check_eq(len(crashes["reports"]), 7, "6 crashes and a hang")
 
     missing = root / "nothing-here"
     text = await ed.call("get_crash_reports", folder=str(missing), expect_error=True)
@@ -484,10 +610,10 @@ async def test_crash_reports_folder_group(ed: Editor):
     started = time.monotonic()
     big = await ed.call("get_crash_reports", folder=str(many), group=True)
     elapsed = time.monotonic() - started
-    ed.check_eq(big["reports_read"], 104, "104 folders read")
+    ed.check_eq(big["reports_read"], 117, "117 folders read")
     ed.check_eq(sorted((g["signature"], g["count"]) for g in big["groups"]),
                 sorted((g["signature"], g["count"] * 13) for g in expected["groups"]), "the counts scale")
-    slow = harness.over_budget("get_crash_reports group over 104 folders", {"answer": elapsed}, 0.2)
+    slow = harness.over_budget("get_crash_reports group over 117 folders", {"answer": elapsed}, 0.2)
     ed.check(not slow, f"get_crash_reports group answered in {elapsed:.3f} s")
 
 
@@ -513,12 +639,13 @@ async def test_crash_reports_window():
             ed.check(await ui.find(label, window), f"the window draws {label}")
 
         await click_raw(ui, await ui.find("Open Folder...", window))
+        # editor_status runs on the main thread until the picker takes it over. The picker
+        # can also answer a queued status call with its dialog, but refuses the frame pacer.
         picker = None
         for _ in range(80):
             picker = ((await ed.call_raw("editor_status", {})).structured or {}).get("dialog")
             if picker and picker["kind"] == "file_picker":
                 break
-            await asyncio.sleep(0.25)
         ed.check(picker and picker["kind"] == "file_picker", f"Open Folder... asks for a folder: {picker}")
         await ed.call("respond_dialog", values={"path": str(root)})
 

@@ -41,6 +41,20 @@ it is a text input), `SetMouseCursor(ImGuiMouseCursor_ResizeEW)` before the fram
 `ImGuiDragCursor.*` in `jasperengine-editor-tests` fails without it.
 
 
+## Texts cut to their box, for the layout audit
+
+A combo's value, a number or a button's label wider than its box is cut on the CPU, so the draw list
+does not show it. `imgui.cpp`, `RenderTextClippedEx()`: with `IMGUI_ENABLE_TEST_ENGINE` and
+`TestEngineHookItems` set, a text wider than its clip box calls `ImGuiTestEngineHook_TextCut`
+(`editor/util/UiItemLocator.cpp` hands it to `editor/util/UiLayoutAudit.h`). Declared in `imgui.cpp`.
+`UiLayoutAudit.AValueCutByItsBoxIsFound` fails without it.
+
+## Long tooltips wrap
+
+`imgui.cpp`, `SetTooltipV()` (so `SetTooltip` and `SetItemTooltip` too): the text wraps at 36 ems, less
+on a screen narrower than that; it ran off the screen on one line.
+`Responsive.ALongTooltipWrapsOnTheScreen` fails without it.
+
 ## Display-text translation (editor language)
 
 So the editor can show its menus and windows in Spanish without changing a call site

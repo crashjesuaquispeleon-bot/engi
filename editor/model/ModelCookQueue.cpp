@@ -14,6 +14,8 @@
 #include "util/FbxImporter.h"
 #include "util/FileUtils.h"
 #include "vertexcolor/VertexColorProject.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectModels.h"
 
 #include <algorithm>
 #include <cctype>
@@ -53,7 +55,13 @@ bool editor::isModelSource(const std::string& path){
     return ModelCooker::isCookableModel(path);
 }
 
-std::vector<std::string> editor::projectModelSources(const Project& project){
+bool editor::isObjModel(const std::string& path){
+    std::string extension = fs::path(path).extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+    return extension == ".obj";
+}
+
+std::vector<std::string> editor::projectModelSources(const Project& project, bool withObj){
     std::vector<std::string> paths;
     const fs::path assets = project.getAssetsPath().lexically_normal();
     // an earlier export left in the project ships nothing, its cooks neither (Exporter: W-EXPORT-FOLDER-SKIPPED)
@@ -67,7 +75,7 @@ std::vector<std::string> editor::projectModelSources(const Project& project){
         const std::string relative = (project.getProjectPath() / info.path).lexically_normal().lexically_relative(assets).generic_string();
         if (relative.empty() || relative == "." || relative.rfind("..", 0) == 0)
             return;
-        if (isModelSource(relative))
+        if (isModelSource(relative) || (withObj && isObjModel(relative)))
             paths.push_back(relative);
     });
     std::sort(paths.begin(), paths.end());
@@ -97,7 +105,7 @@ bool editor::gatherModelCookRequest(Project& project, const std::string& assetPa
         error = assetPath + ": its model import settings cannot be read: " + error;
         return false;
     }
-    out.settings = settings.resolve(family, project.getModelSettings());
+    out.settings = settings.resolve(family, project.models().getModelSettings());
     out.blended = ModelUsageIndex::get().usageOf(assetPath).blended();
     // V1 R9: the saved documents' paint, and the open scenes' not saved yet
     out.painted = ModelUsageIndex::get().usageOf(assetPath).painted();
@@ -107,20 +115,20 @@ bool editor::gatherModelCookRequest(Project& project, const std::string& assetPa
         // an FBX cooks from its import, made now if it is missing or old; the main thread only
         // queues it (S98 REQ-32)
         if (getEditorHost().isMainThread()){
-            const Project::ModelImport import = project.requestModelImport(absolute);
-            if (import == Project::ModelImport::Pending){
+            const ProjectModels::ModelImport import = project.models().requestModelImport(absolute);
+            if (import == ProjectModels::ModelImport::Pending){
                 error = assetPath + " is still importing: try again once editor_status lists no model_import job";
                 return false;
             }
-            if (import == Project::ModelImport::Failed){
+            if (import == ProjectModels::ModelImport::Failed){
                 error = assetPath + " could not be imported (the FBX importer's error is in the Console)";
                 return false;
             }
-        }else if (!project.importFbxModel(absolute)){
+        }else if (!project.models().importFbxModel(absolute)){
             error = assetPath + " could not be imported (the FBX importer's error is in the Console)";
             return false;
         }
-        out.source = project.getImportedModelPath(absolute);
+        out.source = project.models().getImportedModelPath(absolute);
     }else{
         out.source = absolute;
     }
@@ -161,6 +169,9 @@ void ModelCookQueue::attach(Project* newProject){
         std::lock_guard<std::mutex> lock(mutex);
         entries.clear();
         reloads.clear();
+        geometryChanges.clear();
+        waitNoted.clear();
+        newWaits.clear();
         progressDone = progressTotal = 0;
         scanned = false;
     }
@@ -168,7 +179,7 @@ void ModelCookQueue::attach(Project* newProject){
     if (!project)
         return;
     cache.open(project->getProjectInternalPath() / "cache" / "models" / "v1",
-               (uint64_t)std::max(project->getModelSettings().cacheSizeMB, 64) << 20);
+               (uint64_t)std::max(project->models().getModelSettings().cacheSizeMB, 64) << 20);
     CookedModels::setProvider([this](const std::string& assetPath, CookedModelEntry& out){
         return cookedEntry(assetPath, out);
     });
@@ -204,9 +215,20 @@ bool ModelCookQueue::cookedEntry(const std::string& assetPath, CookedModelEntry&
         return false;
     const ModelCookState& state = it->second.state;
     // the file must still be what was cooked (a save the watcher has not delivered yet)
-    std::error_code ec;
-    if ((uint64_t)fs::file_size(state.sourceFile, ec) != state.sourceSize || ec || fileTime(state.sourceFile) != state.sourceTime)
+    if (!sourceIsCooked(state))
         return false;
+    if (!artifactIsThere(state)){
+        // the cache dropped it for its size limit (ModelCookCache::sweep), or someone deleted it: the
+        // source loads, and it cooks again
+        Entry& entry = it->second;
+        entry.state.status = ModelCookStatus::Queued;
+        if (!entry.queued){
+            entry.queued = true;
+            progressTotal++;
+        }
+        entry.order = sequence++;
+        return false;
+    }
     out = CookedModelEntry();
     out.file = cache.artifactPath(state.record.key).string();
     out.bytes = state.record.diskBytes;
@@ -214,6 +236,66 @@ bool ModelCookQueue::cookedEntry(const std::string& assetPath, CookedModelEntry&
     // the editor always keeps the CPU copy (picking, colliders, bakes)
     out.keepCpuData = true;
     return true;
+}
+
+bool ModelCookQueue::waitsForCook(const std::string& assetPath){
+    if (!project || !isModelSource(assetPath))
+        return false;
+    bool recook = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find({assetPath, (int)ModelFamily::Desktop});
+        if (it != entries.end() && !it->second.queued && !it->second.job){
+            const ModelCookState& state = it->second.state;
+            // landed and current (its cooked file loads), failed or not cookable (the source loads, as
+            // it did), or cancelled (status bar; a stale cook not queued again): the gate opens. A cook
+            // whose source changed since (a reimport the watcher has not reported yet) or whose file is
+            // gone from the cache comes again first.
+            if (state.status != ModelCookStatus::Cooked || state.stale || (sourceIsCooked(state) && artifactIsThere(state)))
+                return false;
+            recook = true;
+        }else if (it != entries.end() &&
+                  (it->second.state.status == ModelCookStatus::Failed || it->second.state.status == ModelCookStatus::Source)){
+            return false;
+        }
+    }
+    auto known = geometryChanges.find(assetPath);
+    if (known == geometryChanges.end()){
+        // what the cook does to the vertices: a scale, or a lossy quantization of the positions
+        ModelImportSettings settings;
+        bool changes = false;
+        if (modelSettingsOf(*project, assetPath, settings, nullptr)){
+            const ResolvedModelSettings resolved = settings.resolve(ModelFamily::Desktop, project->models().getModelSettings());
+            changes = resolved.scaleFactor != 1.0f || resolved.meshCompression == MeshCompression::Low ||
+                      resolved.meshCompression == MeshCompression::Medium || resolved.meshCompression == MeshCompression::High;
+        }
+        known = geometryChanges.emplace(assetPath, changes).first;
+    }
+    if (!known->second)
+        return false;
+    if (recook)
+        invalidate(assetPath);
+    // first in the queue: a cached cook comes back within its frame or two
+    request(assetPath, ModelFamily::Desktop, Selected);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find({assetPath, (int)ModelFamily::Desktop});
+        if (it == entries.end() || (!it->second.queued && !it->second.job))
+            return false;
+    }
+    if (waitNoted.insert(assetPath).second)
+        newWaits.push_back(assetPath);
+    return true;
+}
+
+bool ModelCookQueue::sourceIsCooked(const ModelCookState& state){
+    std::error_code ec;
+    return (uint64_t)fs::file_size(state.sourceFile, ec) == state.sourceSize && !ec && fileTime(state.sourceFile) == state.sourceTime;
+}
+
+bool ModelCookQueue::artifactIsThere(const ModelCookState& state) const{
+    std::error_code ec;
+    return fs::is_regular_file(cache.artifactPath(state.record.key), ec);
 }
 
 void ModelCookQueue::request(const std::string& assetPath, ModelFamily family, int priority){
@@ -259,6 +341,7 @@ void ModelCookQueue::requestAll(const std::vector<ModelFamily>& families, int pr
 }
 
 void ModelCookQueue::invalidate(const std::string& assetPath){
+    geometryChanges.erase(assetPath);   // its settings may have changed
     std::lock_guard<std::mutex> lock(mutex);
     for (auto& [key, entry] : entries){
         if (key.first != assetPath)
@@ -318,7 +401,7 @@ void ModelCookQueue::settingsChanged(const std::string& assetPath){
 void ModelCookQueue::projectSettingsChanged(){
     if (!project)
         return;
-    cache.setCap((uint64_t)std::max(project->getModelSettings().cacheSizeMB, 64) << 20);
+    cache.setCap((uint64_t)std::max(project->models().getModelSettings().cacheSizeMB, 64) << 20);
     invalidateAll();
 }
 
@@ -369,6 +452,11 @@ bool ModelCookQueue::update(){
     collectJobs();
     startJobs();
     reloadShown();
+    // the models that started waiting for their cook (waitsForCook), in one line
+    if (!newWaits.empty()){
+        Out::info("%zu model(s) wait for their import cook before they show (first: %s)", newWaits.size(), newWaits.front().c_str());
+        newWaits.clear();
+    }
     return isBusy();
 }
 
@@ -465,7 +553,7 @@ void ModelCookQueue::startJobs(){
     for (const auto& key : candidates){
         // an FBX whose import runs stays queued: it cooks once the import lands
         const fs::path source = (project->getAssetsPath() / FileUtils::pathFromUtf8(key.first)).lexically_normal();
-        if (FbxImporter::isFbxFile(source) && project->requestModelImport(source) == Project::ModelImport::Pending)
+        if (FbxImporter::isFbxFile(source) && project->models().requestModelImport(source) == ProjectModels::ModelImport::Pending)
             continue;
         auto job = std::make_shared<Job>();
         job->assetPath = key.first;

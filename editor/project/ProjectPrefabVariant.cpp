@@ -13,6 +13,7 @@
 // model and the export go through them.
 
 #include "Project.h"
+#include "project/ProjectImpl.h"
 #include "component/PrefabComponent.h"
 #include "ProjectPrefabInternal.h"
 #include "Out.h"
@@ -30,7 +31,7 @@ using namespace jasperengine;
 
 // ---- Levels ----
 
-editor::Prefab::Instance* editor::Project::findInstanceAt(SceneProject* sceneProject, Entity root, const std::filesystem::path& path,
+editor::Prefab::Instance* editor::ProjectPrefabs::findInstanceAt(SceneProject* sceneProject, Entity root, const std::filesystem::path& path,
         std::filesystem::path* resolved) {
     if (path.empty()) {
         return findInstanceRootedAt(sceneProject, root, resolved);
@@ -46,12 +47,12 @@ editor::Prefab::Instance* editor::Project::findInstanceAt(SceneProject* scenePro
     return instance;
 }
 
-const editor::Prefab::Instance* editor::Project::findInstanceAt(const SceneProject* sceneProject, Entity root, const std::filesystem::path& path,
+const editor::Prefab::Instance* editor::ProjectPrefabs::findInstanceAt(const SceneProject* sceneProject, Entity root, const std::filesystem::path& path,
         std::filesystem::path* resolved) const {
-    return const_cast<Project*>(this)->findInstanceAt(const_cast<SceneProject*>(sceneProject), root, path, resolved);
+    return const_cast<Project*>(&facade())->prefabs().findInstanceAt(const_cast<SceneProject*>(sceneProject), root, path, resolved);
 }
 
-std::filesystem::path editor::Project::instancePathAt(const Prefab& holder, Entity registryEntity) const {
+std::filesystem::path editor::ProjectPrefabs::instancePathAt(const Prefab& holder, Entity registryEntity) const {
     if (!holder.registry || registryEntity == NULL_ENTITY || !holder.registry->isEntityCreated(registryEntity)) {
         return std::filesystem::path();
     }
@@ -59,7 +60,7 @@ std::filesystem::path editor::Project::instancePathAt(const Prefab& holder, Enti
     return component ? std::filesystem::path(component->path) : std::filesystem::path();
 }
 
-std::vector<editor::PrefabInstanceLevel> editor::Project::getInstanceLevels(SceneProject* sceneProject, Entity root) {
+std::vector<editor::PrefabInstanceLevel> editor::ProjectPrefabs::getInstanceLevels(SceneProject* sceneProject, Entity root) {
     std::vector<PrefabInstanceLevel> levels;
     std::filesystem::path path;
     Prefab::Instance* instance = findInstanceRootedAt(sceneProject, root, &path);
@@ -79,7 +80,7 @@ std::vector<editor::PrefabInstanceLevel> editor::Project::getInstanceLevels(Scen
     return levels;
 }
 
-std::vector<editor::NestedInstanceLevel> editor::Project::getNestedInstanceLevels(SceneProject* sceneProject, const std::filesystem::path& path,
+std::vector<editor::NestedInstanceLevel> editor::ProjectPrefabs::getNestedInstanceLevels(SceneProject* sceneProject, const std::filesystem::path& path,
         const Prefab::Instance& instance) {
     std::vector<NestedInstanceLevel> nested;
     Prefab* prefab = getPrefab(path);
@@ -115,12 +116,12 @@ std::vector<editor::NestedInstanceLevel> editor::Project::getNestedInstanceLevel
     return nested;
 }
 
-std::vector<editor::NestedInstanceLevel> editor::Project::getNestedInstanceLevels(const SceneProject* sceneProject, const std::filesystem::path& path,
+std::vector<editor::NestedInstanceLevel> editor::ProjectPrefabs::getNestedInstanceLevels(const SceneProject* sceneProject, const std::filesystem::path& path,
         const Prefab::Instance& instance) const {
-    return const_cast<Project*>(this)->getNestedInstanceLevels(const_cast<SceneProject*>(sceneProject), path, instance);
+    return const_cast<Project*>(&facade())->prefabs().getNestedInstanceLevels(const_cast<SceneProject*>(sceneProject), path, instance);
 }
 
-bool editor::Project::findPrefabHolder(SceneProject* sceneProject, Entity root, const std::filesystem::path& path, PrefabHolderLink& link) {
+bool editor::ProjectPrefabs::findPrefabHolder(SceneProject* sceneProject, Entity root, const std::filesystem::path& path, PrefabHolderLink& link) {
     link = PrefabHolderLink();
     if (!sceneProject || root == NULL_ENTITY) {
         return false;
@@ -140,7 +141,7 @@ bool editor::Project::findPrefabHolder(SceneProject* sceneProject, Entity root, 
         }
     }
     // The instance the root is a member of (a nested root)
-    for (auto& [otherPath, other] : prefabAssets) {
+    for (auto& [otherPath, other] : impl->prefabAssets) {
         auto sceneIt = other.instances.find(sceneProject->id);
         if (sceneIt == other.instances.end()) {
             continue;
@@ -161,7 +162,7 @@ bool editor::Project::findPrefabHolder(SceneProject* sceneProject, Entity root, 
     return false;
 }
 
-Entity editor::Project::prefabLevelKey(Entity root, size_t depth) {
+Entity editor::ProjectPrefabs::prefabLevelKey(Entity root, size_t depth) {
     if (depth == 0) {
         return root;
     }
@@ -170,7 +171,7 @@ Entity editor::Project::prefabLevelKey(Entity root, size_t depth) {
 
 // ---- Bases ----
 
-std::filesystem::path editor::Project::getVariantBasePath(const Prefab& prefab) {
+std::filesystem::path editor::ProjectPrefabs::getVariantBasePath(const Prefab& prefab) {
     const PrefabComponent* component = prefab.getBaseComponent();
     if (!component) {
         return std::filesystem::path();
@@ -182,19 +183,19 @@ std::filesystem::path editor::Project::getVariantBasePath(const Prefab& prefab) 
     return base.path;
 }
 
-std::filesystem::path editor::Project::getPrefabBasePath(const std::filesystem::path& filepath) {
+std::filesystem::path editor::ProjectPrefabs::getPrefabBasePath(const std::filesystem::path& filepath) {
     Prefab* prefab = loadPrefabAsset(filepath);
     return prefab ? getVariantBasePath(*prefab) : std::filesystem::path();
 }
 
-bool editor::Project::isPrefabVariant(const std::filesystem::path& filepath) {
+bool editor::ProjectPrefabs::isPrefabVariant(const std::filesystem::path& filepath) {
     if (const Prefab* prefab = getPrefab(filepath); prefab && prefab->registry) {
         return prefab->isVariant();
     }
     return !getPrefabFileBase(filepath).empty();
 }
 
-std::vector<std::filesystem::path> editor::Project::getPrefabVariantChain(const std::filesystem::path& filepath, bool* broken) {
+std::vector<std::filesystem::path> editor::ProjectPrefabs::getPrefabVariantChain(const std::filesystem::path& filepath, bool* broken) {
     std::vector<std::filesystem::path> chain;
     if (broken) {
         *broken = false;
@@ -226,11 +227,11 @@ std::vector<std::filesystem::path> editor::Project::getPrefabVariantChain(const 
     return chain;
 }
 
-std::filesystem::path editor::Project::getPrefabFileBase(const std::filesystem::path& filepath) {
-    if (filepath.empty() || projectPath.empty()) {
+std::filesystem::path editor::ProjectPrefabs::getPrefabFileBase(const std::filesystem::path& filepath) {
+    if (filepath.empty() || impl->projectPath.empty()) {
         return std::filesystem::path();
     }
-    std::filesystem::path relative = filepath.is_absolute() ? normalizeToProjectRelative(filepath) : filepath.lexically_normal();
+    std::filesystem::path relative = filepath.is_absolute() ? facade().normalizeToProjectRelative(filepath) : filepath.lexically_normal();
     if (relative.empty()) {
         return std::filesystem::path();
     }
@@ -240,17 +241,17 @@ std::filesystem::path editor::Project::getPrefabFileBase(const std::filesystem::
         if (!component) {
             return std::filesystem::path();
         }
-        const std::filesystem::path resolved = !component->guid.empty() ? assetDatabase.getPath(component->guid) : std::filesystem::path();
+        const std::filesystem::path resolved = !component->guid.empty() ? impl->assetDatabase.getPath(component->guid) : std::filesystem::path();
         return resolved.empty() ? std::filesystem::path(component->path) : resolved;
     }
     const auto now = std::chrono::steady_clock::now();
-    PrefabBaseCache& entry = prefabBaseCache[relative];
+    Project::Impl::PrefabBaseCache& entry = impl->prefabBaseCache[relative];
     if (entry.checked != std::chrono::steady_clock::time_point{} && now - entry.checked < std::chrono::seconds(1)) {
-        const std::filesystem::path resolved = !entry.baseGuid.empty() ? assetDatabase.getPath(entry.baseGuid) : std::filesystem::path();
+        const std::filesystem::path resolved = !entry.baseGuid.empty() ? impl->assetDatabase.getPath(entry.baseGuid) : std::filesystem::path();
         return resolved.empty() ? entry.basePath : resolved;
     }
     entry.checked = now;
-    const std::filesystem::path fullPath = getProjectPath() / relative;
+    const std::filesystem::path fullPath = facade().getProjectPath() / relative;
     std::error_code timeError;
     std::error_code sizeError;
     const auto writeTime = std::filesystem::last_write_time(fullPath, timeError);
@@ -266,7 +267,7 @@ std::filesystem::path editor::Project::getPrefabFileBase(const std::filesystem::
         entry.baseGuid.clear();
         entry.basePath.clear();
         try {
-            const YAML::Node node = loadPrefabFile(fullPath);
+            const YAML::Node node = impl->loadPrefabFile(fullPath);
             const Prefab::FileHeader header = Prefab::readHeader(node);
             const YAML::Node members = node.IsMap() ? node["members"] : YAML::Node();
             YAML::Node rootNode;
@@ -292,15 +293,15 @@ std::filesystem::path editor::Project::getPrefabFileBase(const std::filesystem::
             // not a prefab this can read: no base
         }
     }
-    const std::filesystem::path resolved = !entry.baseGuid.empty() ? assetDatabase.getPath(entry.baseGuid) : std::filesystem::path();
+    const std::filesystem::path resolved = !entry.baseGuid.empty() ? impl->assetDatabase.getPath(entry.baseGuid) : std::filesystem::path();
     return resolved.empty() ? entry.basePath : resolved;
 }
 
-std::vector<std::filesystem::path> editor::Project::findPrefabVariantsOf(const std::filesystem::path& filepath) {
+std::vector<std::filesystem::path> editor::ProjectPrefabs::findPrefabVariantsOf(const std::filesystem::path& filepath) {
     std::vector<std::filesystem::path> variants;
     const std::filesystem::path key = filepath.lexically_normal();
     for (const std::filesystem::path& file : findPrefabFiles()) {
-        const std::filesystem::path relative = file.is_absolute() ? normalizeToProjectRelative(file) : file;
+        const std::filesystem::path relative = file.is_absolute() ? facade().normalizeToProjectRelative(file) : file;
         if (relative.lexically_normal() == key) {
             continue;
         }
@@ -315,21 +316,21 @@ std::vector<std::filesystem::path> editor::Project::findPrefabVariantsOf(const s
 
 // ---- Create ----
 
-bool editor::Project::canCreatePrefabVariant(uint32_t sceneId, Entity root, std::string* reason) const {
+bool editor::ProjectPrefabs::canCreatePrefabVariant(uint32_t sceneId, Entity root, std::string* reason) const {
     auto fail = [reason](const char* message) {
         if (reason) {
             *reason = message;
         }
         return false;
     };
-    const SceneProject* sceneProject = getScene(sceneId);
+    const SceneProject* sceneProject = facade().getScene(sceneId);
     if (!sceneProject || !sceneProject->scene || root == NULL_ENTITY || !sceneProject->scene->isEntityCreated(root)) {
         return fail("No GameObject");
     }
     if (isMissingPrefab(sceneId, root)) {
         return fail("The Prefab of this instance is missing");
     }
-    if (!const_cast<Project*>(this)->findInstanceRootedAt(const_cast<SceneProject*>(sceneProject), root)) {
+    if (!const_cast<Project*>(&facade())->prefabs().findInstanceRootedAt(const_cast<SceneProject*>(sceneProject), root)) {
         return fail("Not the root of a Prefab instance");
     }
     // a nested instance belongs to its prefab (as in Unity, which makes variants of instance
@@ -341,12 +342,12 @@ bool editor::Project::canCreatePrefabVariant(uint32_t sceneId, Entity root, std:
     return true;
 }
 
-bool editor::Project::createPrefabVariant(uint32_t sceneId, const std::filesystem::path& filepath, Entity root, const std::string& guid) {
+bool editor::ProjectPrefabs::createPrefabVariant(uint32_t sceneId, const std::filesystem::path& filepath, Entity root, const std::string& guid) {
     if (!filepath.is_relative() || !Util::isPrefabFile(filepath.string())) {
         Out::error("Prefab Variant path must be a project-relative .prefab: %s", filepath.string().c_str());
         return false;
     }
-    if (prefabAssets.count(filepath)) {
+    if (impl->prefabAssets.count(filepath)) {
         Out::error("Prefab already exists at %s", filepath.string().c_str());
         return false;
     }
@@ -355,7 +356,7 @@ bool editor::Project::createPrefabVariant(uint32_t sceneId, const std::filesyste
         Out::error("Cannot create a Prefab Variant at %s: %s", filepath.string().c_str(), reason.c_str());
         return false;
     }
-    SceneProject* sceneProject = getScene(sceneId);
+    SceneProject* sceneProject = facade().getScene(sceneId);
     Scene* scene = sceneProject->scene;
     std::filesystem::path basePath;
     findInstanceRootedAt(sceneProject, root, &basePath);
@@ -400,10 +401,10 @@ bool editor::Project::createPrefabVariant(uint32_t sceneId, const std::filesyste
     variant.nestedInstances[variant.root] = layer;
 
     std::string assetGuid = guid;
-    if (!AssetDatabase::isGuid(assetGuid) || !assetDatabase.getPath(assetGuid).empty()) {
+    if (!AssetDatabase::isGuid(assetGuid) || !impl->assetDatabase.getPath(assetGuid).empty()) {
         do {
             assetGuid = AssetDatabase::generateGuid();
-        } while (!assetDatabase.getPath(assetGuid).empty());
+        } while (!impl->assetDatabase.getPath(assetGuid).empty());
     }
 
     Prefab::Instance instance;
@@ -412,7 +413,7 @@ bool editor::Project::createPrefabVariant(uint32_t sceneId, const std::filesyste
     instance.rootRegistryEntity = variant.root;
     variant.instances[sceneId].push_back(std::move(instance));
 
-    auto [it, inserted] = prefabAssets.emplace(filepath, std::move(variant));
+    auto [it, inserted] = impl->prefabAssets.emplace(filepath, std::move(variant));
     Prefab& prefab = it->second;
 
     // The instance root is an instance of the variant now (its outermost level)
@@ -438,29 +439,29 @@ bool editor::Project::createPrefabVariant(uint32_t sceneId, const std::filesyste
     }
     overrideOutsideReferences(sceneId, root);
 
-    assetDatabase.registerAsset(filepath, assetGuid);
+    impl->assetDatabase.registerAsset(filepath, assetGuid);
     savePrefabToDisk(filepath);
     // the instance as the variant makes it (same ids): what it shows does not change
     refreshPrefabInstances(filepath);
-    updateScenePrefabs(sceneProject);
+    impl->updateScenePrefabs(sceneProject);
     sceneProject->isModified = true;
     sceneProject->structureVersion++;
     Out::info("Created Prefab Variant of '%s' at '%s'", basePath.generic_string().c_str(), filepath.generic_string().c_str());
     return true;
 }
 
-bool editor::Project::removePrefabVariantInstance(uint32_t sceneId, const std::filesystem::path& filepath, Entity root, const YAML::Node& rootNode) {
-    SceneProject* sceneProject = getScene(sceneId);
+bool editor::ProjectPrefabs::removePrefabVariantInstance(uint32_t sceneId, const std::filesystem::path& filepath, Entity root, const YAML::Node& rootNode) {
+    SceneProject* sceneProject = facade().getScene(sceneId);
     if (!sceneProject || !sceneProject->scene || !rootNode || !rootNode.IsMap()) {
         return false;
     }
     Scene* scene = sceneProject->scene;
     // The variant goes (its other instances, made since, become instances of the base: the
     // root's node says which), the root names the base again and is rebuilt from its node
-    auto it = prefabAssets.find(filepath);
-    if (it != prefabAssets.end()) {
+    auto it = impl->prefabAssets.find(filepath);
+    if (it != impl->prefabAssets.end()) {
         for (auto& [otherSceneId, instances] : it->second.instances) {
-            SceneProject* other = getScene(otherSceneId);
+            SceneProject* other = facade().getScene(otherSceneId);
             for (const Prefab::Instance& instance : instances) {
                 if (other && other->scene && (otherSceneId != sceneId || instance.rootEntity != root)) {
                     Out::warning("Prefab Variant %s removed: its instance '%s' keeps its GameObjects", filepath.string().c_str(),
@@ -471,7 +472,7 @@ bool editor::Project::removePrefabVariantInstance(uint32_t sceneId, const std::f
         if (it->second.registry) {
             it->second.registry->clear();
         }
-        prefabAssets.erase(it);
+        impl->prefabAssets.erase(it);
     }
     const std::string prefabKey = Catalog::getComponentName(ComponentType::PrefabComponent, true);
     const YAML::Node components = rootNode["components"];
@@ -484,18 +485,18 @@ bool editor::Project::removePrefabVariantInstance(uint32_t sceneId, const std::f
         }
     }
     const bool rebuilt = reimportPrefabInstance(sceneProject, root, rootNode);
-    updateScenePrefabs(sceneProject);
+    impl->updateScenePrefabs(sceneProject);
     sceneProject->structureVersion++;
     return rebuilt;
 }
 
-bool editor::Project::createPrefabVariantAsset(const std::filesystem::path& base, const std::filesystem::path& filepath, const std::string& guid) {
+bool editor::ProjectPrefabs::createPrefabVariantAsset(const std::filesystem::path& base, const std::filesystem::path& filepath, const std::string& guid) {
     if (!filepath.is_relative() || !Util::isPrefabFile(filepath.string())) {
         Out::error("Prefab Variant path must be a project-relative .prefab: %s", filepath.string().c_str());
         return false;
     }
     std::error_code ec;
-    if (prefabAssets.count(filepath) || std::filesystem::exists(getProjectPath() / filepath, ec)) {
+    if (impl->prefabAssets.count(filepath) || std::filesystem::exists(facade().getProjectPath() / filepath, ec)) {
         Out::error("A file already exists at %s", filepath.string().c_str());
         return false;
     }
@@ -537,7 +538,7 @@ bool editor::Project::createPrefabVariantAsset(const std::filesystem::path& base
     std::unordered_map<Entity, Entity> none;
     for (ComponentType type : Catalog::findComponents(variant.registry.get(), variant.root)) {
         if (type != ComponentType::PrefabComponent) {
-            remapEntityPropertiesInComponent(variant.registry.get(), variant.root, type, {}, none);
+            Project::remapEntityPropertiesInComponent(variant.registry.get(), variant.root, type, {}, none);
         }
     }
     PrefabComponent link;
@@ -554,16 +555,16 @@ bool editor::Project::createPrefabVariantAsset(const std::filesystem::path& base
     variant.nestedInstances[variant.root] = layer;
 
     std::string assetGuid = guid;
-    if (!AssetDatabase::isGuid(assetGuid) || !assetDatabase.getPath(assetGuid).empty()) {
+    if (!AssetDatabase::isGuid(assetGuid) || !impl->assetDatabase.getPath(assetGuid).empty()) {
         do {
             assetGuid = AssetDatabase::generateGuid();
-        } while (!assetDatabase.getPath(assetGuid).empty());
+        } while (!impl->assetDatabase.getPath(assetGuid).empty());
     }
-    prefabAssets.emplace(filepath, std::move(variant));
-    assetDatabase.registerAsset(filepath, assetGuid);
+    impl->prefabAssets.emplace(filepath, std::move(variant));
+    impl->assetDatabase.registerAsset(filepath, assetGuid);
     savePrefabToDisk(filepath);
     if (Prefab* saved = getPrefab(filepath); saved && saved->isModified) {
-        prefabAssets.erase(filepath);
+        impl->prefabAssets.erase(filepath);
         return false;
     }
     Out::info("Created Prefab Variant of '%s' at '%s'", base.generic_string().c_str(), filepath.generic_string().c_str());

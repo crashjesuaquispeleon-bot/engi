@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "DebugSettingsCmd.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
 
 using namespace jasperengine;
 
@@ -12,14 +14,14 @@ editor::DebugSettingsCmd::DebugSettingsCmd(Project* project, const DebugSettings
 bool editor::DebugSettingsCmd::apply(const DebugSettings& settings){
     // project.yaml is written from memory: a refused save puts the previous settings back, so memory
     // and the file never disagree (the history drops a command whose execute failed)
-    const DebugSettings previous = project->getDebugSettings();
-    project->setDebugSettings(settings);
+    const DebugSettings previous = project->settings().getDebugSettings();
+    project->settings().setDebugSettings(settings);
     if (!project->getProjectPath().empty() && !project->saveProjectFile()){
-        project->setDebugSettings(previous);
+        project->settings().setDebugSettings(previous);
         return false;
     }
     // the standalone build's main.cpp bakes them in
-    project->markGeneratedSourcesDirty();
+    project->cook().markGeneratedSourcesDirty();
     return true;
 }
 

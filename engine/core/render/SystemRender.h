@@ -10,6 +10,7 @@
 #include "texture/TextureFormat.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -50,6 +51,8 @@ namespace jasperengine{
         static void setup();
         // a new id each setup: a GPU handle made before means nothing after it
         static uint64_t getContextId();
+        // the counter getContextId reads (isCurrentRenderContext reads it inline)
+        static const std::atomic<uint64_t>& getContextCounter();
 
         // GPU objects of a kind alive now, and the most there can be
         static int getResourcesInUse(GpuResourceKind kind);
@@ -83,6 +86,12 @@ namespace jasperengine{
         static uint64_t getStreamBytesLimit();
         static bool hasStreamStagingLimit();
         static uint64_t getStreamSkippedUploads();
+#if JASPERENGINE_DRAW_RANGE_CHECK
+        // (the draw range diagnostic, sokol/SokolDrawRangeCheck.h) the draws and uploads that read past
+        // their buffers so far, and the entity whose draws follow (named in the log)
+        static uint64_t getDrawRangeViolations();
+        static void setDrawRangeOwner(uint32_t entity, const std::string& name);
+#endif
         // the frame's descriptor sets in Vulkan's per-frame descriptor buffer against
         // Engine::GpuResourceLimits::descriptorBytes (0 on the other backends): the last
         // committed frame's bytes, the most a frame needed, the limit, whether the draws past
@@ -99,6 +108,9 @@ namespace jasperengine{
         // uploads at most (QualityResolver::uploadBudgetBytes), a monotonic token of everything
         // queued so far and whether it has all run, and the commands left for a later frame
         static void setUploadBudget(uint64_t bytes);
+        // a texture made now on the main thread (Texture::BudgetedUploads): false when this
+        // frame's uploads already spent the budget
+        static bool takeFrameUploadBudget(uint64_t bytes);
         static uint64_t getUploadBudget();
         static uint64_t getUploadToken();
         static bool isUploadTokenComplete(uint64_t token);
@@ -107,6 +119,13 @@ namespace jasperengine{
         static void commit();
         // frames committed so far: work that may run once per frame keys on it
         static uint64_t getFrameCount();
+        static void setFrameCountForTesting(uint64_t count);
+        // The frames of Engine::runFrame that drew, from 1: one for all of a frame's commits (the editor
+        // commits its other views, and with Vulkan its window, on their own). What was seen last frame is
+        // asked with it. In Play that is the game's frame; in Edit mode each visible scene draws in one of
+        // its own, so a scene's last draw can be some frames old
+        static uint64_t getDrawnFrameCount();
+        static void beginFrame();   // Engine::runFrame
         // cached on the first call after setup (defaults before it)
         static const RenderFeatures& getFeatures();
         // whether the swapchain's depth buffer has a stencil plane: every platform asks for one,
@@ -160,8 +179,10 @@ namespace jasperengine{
 
         // ---- diagnostics (spec S15): what the editor and MCP read, never sokol directly
 
-        // the view the commits from now draw: FRAME_STATS_FRAME for the game frame
-        // (Engine::systemDraw), the view id for Engine::drawView
+        // what the editor draws outside the game frame and its views: thumbnails, previews, its window
+        static constexpr uint32_t EDITOR_DRAWS = 0xFFFFFFFEu;
+        // the view the passes and commits from now draw: FRAME_STATS_FRAME for the game frame
+        // (Engine::systemDraw), the view id for Engine::drawView, EDITOR_DRAWS between them
         static void setViewTag(uint32_t tag);
         static uint32_t getViewTag();
         // a view's counters in the newest frame that drew it (draw calls, instances and
@@ -183,6 +204,10 @@ namespace jasperengine{
         static std::string getDriverVersion();
         // per-draw records in the pass lists from now (a capture, the Frame Debugger)
         static void setDrawListEnabled(bool enabled);
+        // ... or for `frames` frames from now, whatever the switch above says: each consumer of draw
+        // records (the Frame Debugger, get_gpu_passes and get_render_stats top_objects, the Render
+        // Cost Draw Mode, the Profiler's Objects list) renews its own lease, so none stops another's
+        static void leaseDrawList(uint32_t frames);
 
         // GPU timing (sokol_gpu_timer.h) runs while a consumer holds it or a lease runs;
         // off, no query object is issued
@@ -201,7 +226,10 @@ namespace jasperengine{
         // the Frame Debugger's preview of one attachment of a pass (one-shot: the next frame's
         // matching pass is copied into the preview texture, or refused with a reason)
         static void requestPassPreview(const PassPreviewRequest& request);
+        static bool isPassPreviewRequested();
         static void cancelPassPreview();
+        // A shared preview consumer only cancels its own pending selection.
+        static void cancelPassPreview(const PassPreviewRequest& expected);
         static PassPreviewResult getPassPreview();
         static TextureRender* getPassPreviewTexture();
         static FramebufferRender* getPassPreviewTarget();
@@ -213,6 +241,13 @@ namespace jasperengine{
         static void updateGpuCreation();
         static GpuCreationStats getGpuCreationStats();
         static bool isGpuCreationIdle();
+        // the frames from now are hidden under a screen transition's cover: shaders and pipelines
+        // are published within this budget (ms; 0: visible, the Main Thread Budget)
+        static void setGpuCreationCoveredBudget(double ms);
+        // the compiled-shader cache (Project Settings > Graphics > Shader Creation > Cache Compiled
+        // Shaders): its state, and a clear of its entries (the next launch compiles what it loaded)
+        static ShaderCacheInfo getShaderCacheInfo();
+        static void clearShaderCache();
         // updates until idle or the timeout (tests, the benchmark): true when idle
         static bool waitGpuCreationIdle(double timeoutMs);
         // the GPU is a software rasterizer (llvmpipe, softpipe, SwiftShader): what is drawn costs
@@ -242,6 +277,11 @@ namespace jasperengine{
         static uint32_t getShaderHandleId(ShaderRender* shader);
 
         static void scheduleCleanup(void (*cleanupFunc)(void* cleanupData), void* cleanupData, int32_t numFramesToDefer = 0);
+        // cleanupFunc runs once every command queued so far, from any thread, has run (at once when
+        // none waits). The queue has its own copy of what it uploads (SokolRenderCommand::data)
+        static void scheduleCleanupAfterQueue(void (*cleanupFunc)(void* cleanupData), void* cleanupData);
+        // cleanupFunc runs after a later frame's queue, never now: a cleanup that has to try again
+        static void scheduleCleanupLater(void (*cleanupFunc)(void* cleanupData), void* cleanupData);
         static void addQueueCommand(void (*custom_cb)(void* custom_data), void* custom_data);
     };
 }

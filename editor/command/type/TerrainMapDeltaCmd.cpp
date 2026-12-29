@@ -11,7 +11,10 @@
 #include "pool/TextureDataPool.h"
 #include "terrain/EditorTerrainStore.h"
 #include "terrain/TerrainBytes.h"
+#include "subsystem/TerrainWorldRuntime.h"
+#include "subsystem/TerrainWorldSystem.h"
 #include "terrainworld/TerrainWorldEditor.h"
+#include "terrainworld/TerrainWorldFiles.h"
 
 #include <algorithm>
 #include <cstring>
@@ -102,6 +105,11 @@ std::string editor::TerrainMapDeltaCmd::refusal() const {
     TerrainComponent* terrain = sceneProject && sceneProject->scene ? sceneProject->scene->findComponent<TerrainComponent>(entity) : nullptr;
     // T4 R30: a World's maps are its tiles, which only this history writes in the editor
     if (terrain && terrain->world) return std::string();
+    // the tiles it made and its large edits go back on the World's store only
+    const bool madeTiles = std::any_of(undoHooks.begin(), undoHooks.end(), [](const auto& hook) { return !hook->madeTiles().empty(); });
+    if (madeTiles || !largeEdits.empty()) {
+        return "The Terrain World this step edited is not running: turn its component on (the Console says why it did not start), then try again.";
+    }
     for (const MapDelta& delta : maps) {
         Texture* texture = terrain ? terrainMapTexture(*terrain, delta.map) : nullptr;
         const std::string name = delta.path.empty() ? delta.id : delta.path;
@@ -126,6 +134,14 @@ std::string editor::TerrainMapDeltaCmd::undoRefusal() const {
 std::string editor::TerrainMapDeltaCmd::redoRefusal() const {
     const std::string why = Command::redoRefusal();
     return why.empty() ? refusal() : why;
+}
+
+void editor::TerrainMapDeltaCmd::onStore(const std::function<void(terraincore::TerrainMapStore&)>& run) {
+    SceneProject* sceneProject = project ? project->getScene(sceneId) : nullptr;
+    TerrainComponent* terrain = sceneProject && sceneProject->scene ? sceneProject->scene->findComponent<TerrainComponent>(entity) : nullptr;
+    if (!terrain) return;
+    EditorTerrainStore store(project, sceneId, sceneProject->scene, entity, *terrain);
+    run(store);
 }
 
 void editor::TerrainMapDeltaCmd::applyXor(bool makesTiles) {
@@ -169,15 +185,15 @@ bool editor::TerrainMapDeltaCmd::execute() {
         // the map already holds it: only the next redo has work to do
         applied = false;
     } else {
-        for (const auto& edit : largeEdits) {
-            edit->redo();
-        }
+        onStore([&](terraincore::TerrainMapStore& store) {
+            for (const auto& edit : largeEdits) edit->redo(store);
+        });
         // the hooks of this step so far: one the first application adds has nothing to redo yet
         const std::vector<std::shared_ptr<terraincore::TerrainStoreUndoHook>> hooks = undoHooks;
         applyXor(!replayed);
-        for (const auto& hook : hooks) {
-            hook->redo();
-        }
+        onStore([&](terraincore::TerrainMapStore& store) {
+            for (const auto& hook : hooks) hook->redo(store);
+        });
     }
     replayed = true;
     // Painting writes the map's file, an asset like Unity's TerrainData: no override, and every
@@ -189,13 +205,13 @@ bool editor::TerrainMapDeltaCmd::execute() {
 void editor::TerrainMapDeltaCmd::undo() {
     SceneProject* sceneProject = project ? project->getScene(sceneId) : nullptr;
     if (!sceneProject) return;
-    for (auto it = undoHooks.rbegin(); it != undoHooks.rend(); ++it) {
-        (*it)->undo();
-    }
+    onStore([&](terraincore::TerrainMapStore& store) {
+        for (auto it = undoHooks.rbegin(); it != undoHooks.rend(); ++it) (*it)->undo(store);
+    });
     applyXor(false);
-    for (auto it = largeEdits.rbegin(); it != largeEdits.rend(); ++it) {
-        (*it)->undo();
-    }
+    onStore([&](terraincore::TerrainMapStore& store) {
+        for (auto it = largeEdits.rbegin(); it != largeEdits.rend(); ++it) (*it)->undo(store);
+    });
     sceneProject->isModified = wasModified;
 }
 
@@ -206,6 +222,112 @@ std::vector<editor::Command::Touched> editor::TerrainMapDeltaCmd::touchedPaths(b
         if (!delta.path.empty()) touched.push_back({project->resolveAssetPath(delta.path), false});
     }
     return touched;
+}
+
+std::vector<editor::StepFile> editor::TerrainMapDeltaCmd::stepFiles(bool) const {
+    std::vector<StepFile> files;
+    SceneProject* sceneProject = project ? project->getScene(sceneId) : nullptr;
+    TerrainWorldSystem* system = sceneProject && sceneProject->scene ? sceneProject->scene->findSystem<TerrainWorldSystem>().get() : nullptr;
+    TerrainWorldRuntime* world = system ? system->getRuntime(entity) : nullptr;
+    const auto* source = world && world->started() && !world->playing() ? dynamic_cast<const EditorWorldSource*>(&world->source()) : nullptr;
+    if (!source) return files;
+    for (const terraincore::WorldTileInfo& tile : world->manifest().tiles) {
+        if (!reachesTile(world->store(), tile.coord) || !worldTileHasOthersChange(*world, *source, tile.coord)) continue;
+        StepFile file;
+        file.path = source->folder() / terrainWorldTileName(tile.coord);
+        file.changed = true;
+        files.push_back(std::move(file));
+    }
+    return files;
+}
+
+bool editor::TerrainMapDeltaCmd::reachesTile(const terraincore::TiledMapStore& world, terraincore::TileCoord coord) const {
+    for (const MapDelta& delta : maps) {
+        const terraincore::TexelRect held = world.tileRect(delta.map, coord);
+        // (a height's gutter holds its neighbours' samples)
+        const terraincore::TexelRect reach{held.x - 1, held.y - 1, held.w + 2, held.h + 2};
+        for (const Tile& tile : delta.tiles) {
+            if (!intersect(deltaTileRect(tile.x, tile.y, delta.bounds), reach).empty()) return true;
+        }
+    }
+    // (a stroke that ended where it began holds the tiles it made and no delta)
+    return std::any_of(undoHooks.begin(), undoHooks.end(), [&](const auto& hook) {
+        const std::span<const terraincore::TileCoord> made = hook->madeTiles();
+        return std::find(made.begin(), made.end(), coord) != made.end();
+    });
+}
+
+void editor::TerrainStepSamples::add(terraincore::MapId map, int x, int y) {
+    blocks[{static_cast<int>(map.kind), map.index, x >> 6, y >> 6}].set(static_cast<size_t>((y & 63) * 64 + (x & 63)));
+}
+
+bool editor::TerrainStepSamples::holds(terraincore::MapId map, int x, int y) const {
+    const auto it = blocks.find({static_cast<int>(map.kind), map.index, x >> 6, y >> 6});
+    return it != blocks.end() && it->second.test(static_cast<size_t>((y & 63) * 64 + (x & 63)));
+}
+
+bool editor::TerrainStepSamples::reaches(terraincore::MapKind kind, const terraincore::TexelRect& rect) const {
+    for (const auto& [key, samples] : blocks) {
+        if (std::get<0>(key) != static_cast<int>(kind)) continue;
+        const int left = std::get<2>(key) * 64;
+        const int top = std::get<3>(key) * 64;
+        const terraincore::TexelRect common = intersect(terraincore::TexelRect{left, top, 64, 64}, rect);
+        for (int y = common.y; y < common.bottom(); y++) {
+            for (int x = common.x; x < common.right(); x++) {
+                if (samples.test(static_cast<size_t>((y - top) * 64 + (x - left)))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void editor::TerrainMapDeltaCmd::forEachSample(const terraincore::TiledMapStore& world, const std::function<bool(terraincore::MapId, int, int)>& visit) const {
+    std::vector<uint8_t> xored;
+    for (const MapDelta& delta : maps) {
+        const size_t stride = static_cast<size_t>(bytesPerTexel(world.format(delta.map)));
+        for (const Tile& tile : delta.tiles) {
+            const terraincore::TexelRect rect = deltaTileRect(tile.x, tile.y, delta.bounds);
+            xored.resize(static_cast<size_t>(rect.area()) * stride);
+            if (!unpackTerrainBytes(tile.bytes, xored)) continue;
+            for (size_t i = 0; i < static_cast<size_t>(rect.area()); i++) {
+                const auto first = xored.begin() + static_cast<std::ptrdiff_t>(i * stride);
+                if (std::all_of(first, first + static_cast<std::ptrdiff_t>(stride), [](uint8_t byte) { return byte == 0; })) continue;
+                const int column = static_cast<int>(i % static_cast<size_t>(rect.w));
+                const int row = static_cast<int>(i / static_cast<size_t>(rect.w));
+                if (!visit(delta.map, rect.x + column, rect.y + row)) return;
+            }
+        }
+    }
+}
+
+void editor::TerrainMapDeltaCmd::addSamples(const terraincore::TiledMapStore& world, TerrainStepSamples& samples) const {
+    forEachSample(world, [&samples](terraincore::MapId map, int x, int y) {
+        samples.add(map, x, y);
+        return true;
+    });
+    for (const auto& hook : undoHooks) {
+        for (const terraincore::TileCoord tile : hook->madeTiles()) samples.addTile(tile);
+    }
+}
+
+bool editor::TerrainMapDeltaCmd::sharesSamples(const terraincore::TiledMapStore& world, const TerrainStepSamples& samples) const {
+    if (samples.empty()) return false;
+    for (const terraincore::TileCoord tile : samples.tiles()) {
+        if (reachesTile(world, tile)) return true;
+    }
+    for (const auto& hook : undoHooks) {
+        for (const terraincore::TileCoord tile : hook->madeTiles()) {
+            for (const terraincore::MapKind kind : {terraincore::MapKind::Height, terraincore::MapKind::Blend, terraincore::MapKind::Hole, terraincore::MapKind::Density}) {
+                if (samples.reaches(kind, world.tileRect(terraincore::MapId{kind, 0}, tile))) return true;
+            }
+        }
+    }
+    bool shares = false;
+    forEachSample(world, [&](terraincore::MapId map, int x, int y) {
+        shares = samples.holds(map, x, y);
+        return !shares;
+    });
+    return shares;
 }
 
 std::string editor::TerrainMapDeltaCmd::describe() const {

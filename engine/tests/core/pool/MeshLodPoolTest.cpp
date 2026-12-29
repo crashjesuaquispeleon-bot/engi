@@ -14,6 +14,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+
+namespace jasperengine {
+
+    struct MeshLodPoolTestAccess {
+        static jobs::TaskRef pending(uint64_t key){
+            std::lock_guard<std::mutex> lock(MeshLodPool::getMutex());
+            const auto& builds = MeshLodPool::getMap();
+            const auto it = builds.find(key);
+            if (it == builds.end()) return {};
+            return it->second.task;
+        }
+    };
+
+}
 
 namespace MeshLodPoolTest_cpp {
 
@@ -297,6 +312,23 @@ TEST(MeshLodPool, PrefilledLevelsNeedNoBuild){
     EXPECT_FALSE(MeshLodPool::has(refused)) << "nobody holds it";
     data.reset();
     MeshLodPool::clearUnused();
+}
+
+// Levels a submesh took and let go are nobody's: the worker that built them lets go of its task a
+// moment after it finished, and clearUnused right then still drops them (the SoundPool flake, #1191)
+TEST(MeshLodPool, LevelsTakenFromABuildAreNotHeldByIt){
+    const uint64_t key = MeshLodPool::hash(0, "held-by-its-build", 17);
+    MeshLodPool::build(key, sphere(16, 12, false));
+    // the worker that has not let go yet: a second handle of the build
+    jobs::TaskRef late = MeshLodPoolTestAccess::pending(key);
+    ASSERT_TRUE(late.isValid());
+    ASSERT_TRUE(MeshLodPool::wait(key));
+    std::shared_ptr<MeshLodData> levels = MeshLodPool::get(key);
+    ASSERT_TRUE(levels);
+    EXPECT_EQ(levels.use_count(), 2) << "the pool's entry and this submesh";
+    levels.reset();
+    MeshLodPool::clearUnused();
+    EXPECT_FALSE(MeshLodPool::has(key)) << "nobody holds them";
 }
 
 namespace {

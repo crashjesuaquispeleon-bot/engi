@@ -5,6 +5,7 @@
 #include "command/CommandNames.h"
 
 #include "Catalog.h"
+#include "project/ProjectPrefabs.h"
 
 #include <string>
 
@@ -93,7 +94,7 @@ bool editor::SplineEditCmd::execute(){
     if (oldState.closed != newState.closed) changed.push_back("closed");
     if (oldState.upAxis != newState.upAxis) changed.push_back("upAxis");
     if (!changed.empty()){
-        project->recordPrefabEdit(sceneId, entity, ComponentType::SplineComponent, changed);
+        project->prefabs().recordPrefabEdit(sceneId, entity, ComponentType::SplineComponent, changed);
     }
 
     Catalog::markChanged(scene, entity, ComponentType::SplineComponent);

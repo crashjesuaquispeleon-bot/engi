@@ -6,6 +6,7 @@
 // BuildPickCandidates (Apps/Editor/Source/Picking/PickRootResolver.cpp), Copyright (c) 2026
 // Gamecrafters Guild Limited and contributors, MIT License (NOTICE.md).
 
+#include "project/ProjectImpl.h"
 #include "ScenePicker.h"
 #include "component/AudioSourceComponent.h"
 #include "component/Light2DComponent.h"
@@ -114,7 +115,7 @@ Entity ScenePicker::pickRoot(uint32_t sceneId, Entity exact, const ScenePickRequ
     }
     Scene* scene = sceneProject->scene;
     // in Prefab Mode the prefab being edited is the whole stage, never a pick root
-    const PrefabStage* stage = project->getPrefabStage(sceneId);
+    const PrefabStage* stage = project->prefabs().getPrefabStage(sceneId);
     const Entity stageRoot = stage ? stage->root : NULL_ENTITY;
 
     // O(depth): every prefab instance root (nested ones outward) and model root above it,
@@ -122,7 +123,7 @@ Entity ScenePicker::pickRoot(uint32_t sceneId, Entity exact, const ScenePickRequ
     Entity root = exact;
     Entity entity = exact;
     for (size_t depth = 0; entity != NULL_ENTITY && depth < 4096; depth++){
-        if (entity != stageRoot && (project->isPrefabInstanceRoot(sceneId, entity) || scene->findComponent<ModelComponent>(entity))){
+        if (entity != stageRoot && (project->prefabs().isPrefabInstanceRoot(sceneId, entity) || scene->findComponent<ModelComponent>(entity))){
             root = entity;
         }
         const Transform* transform = scene->findComponent<Transform>(entity);
@@ -149,7 +150,7 @@ std::vector<Entity> ScenePicker::intermediateRoots(uint32_t sceneId, Entity root
     const Transform* transform = scene->findComponent<Transform>(exact);
     Entity entity = transform ? transform->parent : NULL_ENTITY;
     for (size_t depth = 0; entity != NULL_ENTITY && entity != root && depth < 4096; depth++){
-        if (project->isPrefabInstanceRoot(sceneId, entity)){
+        if (project->prefabs().isPrefabInstanceRoot(sceneId, entity)){
             roots.push_back(entity);
         }
         const Transform* parent = scene->findComponent<Transform>(entity);
@@ -171,7 +172,7 @@ PickFilter ScenePicker::makeFilter(const SceneProject* layerScene, const ScenePr
         filter.hitBackfaces = viewScene->displaySettings.disableFaceCulling;
     }
     auto pickable = std::make_shared<std::unordered_set<Entity>>();
-    const std::vector<Entity> entities = project->getPickableEntities(layerScene);
+    const std::vector<Entity> entities = project->impl->getPickableEntities(layerScene);
     pickable->insert(entities.begin(), entities.end());
     // what a spline builds is picked as its GameObject (pickedEntity)
     std::shared_ptr<SplineSystem> splines = layerScene->scene ? layerScene->scene->findSystem<SplineSystem>() : nullptr;
@@ -228,7 +229,7 @@ void ScenePicker::pickLayer(const Project::SceneViewLayer& layer, SceneProject* 
                 continue;
             }
             float t;
-            if (!rayEntersBox(ray, project->getEntityWorldAABB(scene, entity, sizeScene), t)){
+            if (!rayEntersBox(ray, project->impl->getEntityWorldAABB(scene, entity, sizeScene), t)){
                 continue;
             }
             PickHit hit;
@@ -294,7 +295,7 @@ ScenePickResult ScenePicker::pick(uint32_t viewSceneId, const ScenePickRequest& 
         iconFilter.layerMask = viewScene->viewState.layerFilter.pickable & viewScene->viewState.layerFilter.visible;
         iconFilter.excludeEditorFlags = EDITOR_HIDDEN | EDITOR_PICK_LOCKED;
         auto pickable = std::make_shared<std::unordered_set<Entity>>();
-        const std::vector<Entity> entities = project->getPickableEntities(viewScene);
+        const std::vector<Entity> entities = project->impl->getPickableEntities(viewScene);
         pickable->insert(entities.begin(), entities.end());
         Scene* iconScene = viewScene->scene;
         iconFilter.accept = [pickable, iconScene](Entity entity){
@@ -498,7 +499,7 @@ Entity ScenePicker::bestOnRay(const std::vector<Entity>& entities, Scene* scene,
             continue;
         }
         float t;
-        if (rayEntersBox(ray, project->getEntityWorldAABB(scene, entity, sizeScene), t)){
+        if (rayEntersBox(ray, project->impl->getEntityWorldAABB(scene, entity, sizeScene), t)){
             consider(entity, t);
         }
     }

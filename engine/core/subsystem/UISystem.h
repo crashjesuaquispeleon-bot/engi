@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -31,6 +32,14 @@ namespace jasperengine{
         bool interactable = true;       // AND of the interactable flags
         bool blocksRaycasts = true;     // AND of the blocksRaycasts flags
         Entity group = NULL_ENTITY;     // the nearest group of the chain, NULL_ENTITY without one
+    };
+
+    // The box a text is laid out in, in text units (UI units): a UI Text's RectTransform width and
+    // height. In and out: a size the Text does not fix becomes its content's (S107: a Text Mesh
+    // keeps its box without a RectTransform)
+    struct JASPERENGINE_API TextBox{
+        unsigned int width = 0;
+        unsigned int height = 0;
     };
 
     // Work done by UISystem::syncCanvasGroups since the last reset (tests, budgets)
@@ -74,10 +83,10 @@ namespace jasperengine{
         Entity hover = NULL_ENTITY;
         Entity buttonPressed = NULL_ENTITY;   // a Button this pointer holds pressed
         Entity panelGesture = NULL_ENTITY;    // a Panel this pointer moves or resizes
-        Entity scrollbar = NULL_ENTITY;       // a Scrollbar this pointer drags
+        Entity trackDrag = NULL_ENTITY;       // a Scrollbar or a Slider this pointer drags
         Entity inputFieldSelecting = NULL_ENTITY;
         bool legacyDragging = false;
-        bool internalGesture = false;         // panel move / resize, scrollbar: no legacy drag, no click
+        bool internalGesture = false;         // panel move / resize, scrollbar, slider: no legacy drag, no click
         Vector2 panelSizeAcc = Vector2(0, 0); // float to int accumulation of a resize
         Entity control = NULL_ENTITY;         // the on-screen control this pointer holds
         // an On-Screen Button (pressWhenPointerEnters) a finger that holds another control (or
@@ -94,7 +103,7 @@ namespace jasperengine{
         // with a Transform)
         ComponentId uiId, rectTransformId, imageId, transformId;
         ComponentId buttonId, panelId, scrollbarId, progressbarId, inputFieldId, textId;
-        ComponentId canvasGroupId, pointsId, actionId, onScreenStickId, onScreenButtonId, touchAreaId;
+        ComponentId canvasGroupId, pointsId, actionId, onScreenStickId, onScreenButtonId, touchAreaId, textMeshId;
 
         // ---- the EventSystem (UISystemPointer.cpp)
         std::map<int, UIPointerState> pointers;
@@ -111,8 +120,14 @@ namespace jasperengine{
         double lastClickTime; // monotonic wall-clock seconds (Engine::getSystemTime)
 
         static bool reducedMotion;
+        // the project's Default Font (#984): a path, "" for the engine font; failed after it could
+        // not be loaded (until it is set again); the generation Texts compare to follow a change
+        static std::string defaultFont;
+        static bool defaultFontFailed;
+        static uint64_t defaultFontGeneration;
 
         bool textEffectsHeld = false;
+        bool textEffectsPaused = false;
         double lastTextEffectsTime = 0.0;
 
         // Text Effects after the layout: time, the glyphs from their base, events
@@ -130,6 +145,18 @@ namespace jasperengine{
         float storedReferenceWidth = 0.0f;
         float storedReferenceHeight = 0.0f;
         int storedLayoutDepth = 0;
+        // a pushed stored layout lays the Safe Area panels out without the screen's insets: they
+        // are the device's, not data (the panel drives those fields at run time)
+        bool neutralSafeArea = false;
+        bool storedLayoutMoved = false;
+        // the Canvas Scaler factor the stored layout's Texts are measured at (0 = the view's), and the
+        // view's sizes of the Texts sized to their content a pushed stored layout measured again
+        float storedTextScale = 0.0f;
+        struct ViewTextSize { Entity entity; unsigned int width; unsigned int height; unsigned long buildCount; };
+        std::vector<ViewTextSize> viewTextSizes;
+        bool applyStoredTextSizes();
+        void restoreViewTextSizes();
+        bool hasInsetSafeAreaPanel();
         void relayoutForReference();
 
         bool pendingImages; // an image waited for its texture in the last update
@@ -184,6 +211,11 @@ namespace jasperengine{
         Entity raycastHit(const Vector2& point, Entity* panelHit = nullptr) const;
 
         void createOrUpdateUiComponent(RectTransformComponent& layout, Entity entity, Signature signature);
+        // what a Text takes before its layout, in a canvas or a Text Mesh: the localized message,
+        // the Default Font and a Text Effect's vertex colours
+        void prepareText(Entity entity, TextComponent& text, UIComponent& ui);
+        // S107: the Text Meshes, laid out in their own box with the world raster (no RectTransform)
+        void updateTextMeshes();
         void getPanelEdges(const PanelComponent& panel, const RectTransformComponent& layout, const Transform& transform, const RectTransformComponent& headerlayout,  Rect& edgeRight, Rect& edgeRightBottom, Rect& edgeBottom, Rect& edgeLeftBottom, Rect& edgeLeft);
         Rect fitOnPanel(Rect uiRect, Entity parentPanel);
         void calculateUIAABB(UIComponent& ui);
@@ -198,22 +230,22 @@ namespace jasperengine{
         std::string getFontTextureId(const TextComponent& text) const;
         bool isFontAtlasStale(const TextComponent& text) const;
         void syncFontAtlas(TextComponent& text, UIComponent& ui);
-        bool loadFontAtlas(TextComponent& text, UIComponent& ui, RectTransformComponent& layout);
-        void createText(TextComponent& text, UIComponent& ui, RectTransformComponent& layout);
+        bool loadFontAtlas(TextComponent& text, UIComponent& ui);
+        void createText(TextComponent& text, UIComponent& ui, TextBox& box);
         // the anchor, clip, visible characters and indices of a text's glyph quads (pivotStep > 0:
         // a bitmap text's font pixel, the anchor offsets stay whole font pixels)
         // S93 R37 Auto Size: the size whose layout fits the fixed box (Text::autoFontSize); true
         // when the loaded atlas is of another size
-        bool fitTextAutoSize(TextComponent& text, const RectTransformComponent& layout);
+        bool fitTextAutoSize(TextComponent& text, const TextBox& box);
         // a bitmap font's fit: a whole multiple of its native size
-        unsigned int fitBitmapTextAutoSize(const TextComponent& text, const RectTransformComponent& layout) const;
+        unsigned int fitBitmapTextAutoSize(const TextComponent& text, const TextBox& box) const;
         // S93 R37: the lines in the box by the Text's alignment (before the anchor places the box)
-        void alignTextGlyphs(TextComponent& text, UIComponent& ui, const RectTransformComponent& layout, float ascent, float pivotStep);
-        void finishTextGeometry(TextComponent& text, UIComponent& ui, RectTransformComponent& layout, float ascent, float capHeight,
+        void alignTextGlyphs(TextComponent& text, UIComponent& ui, const TextBox& box, float ascent, float pivotStep);
+        void finishTextGeometry(TextComponent& text, UIComponent& ui, const TextBox& box, float ascent, float capHeight,
                                 float xHeight, float pivotStep, bool fillColors, std::vector<uint16_t>& indices);
         // bitmap fonts (S51, UISystemBitmapText.cpp)
         bool loadBitmapFont(TextComponent& text, UIComponent& ui);
-        void createBitmapText(TextComponent& text, UIComponent& ui, RectTransformComponent& layout);
+        void createBitmapText(TextComponent& text, UIComponent& ui, TextBox& box);
         // per frame: a reloaded font, a new scale or style, a recycled cache page, a new colour
         void updateBitmapText(TextComponent& text, UIComponent& ui);
 
@@ -223,6 +255,10 @@ namespace jasperengine{
         // writes what the transition owns for the current state; animate eases colour and scale
         // over fadeDuration (the Transform's scale is written by the update only)
         void applyButtonVisual(Entity entity, ButtonComponent& button, UIComponent& ui, bool animate);
+        // Sprite Swap: the state's texture when it is ready, else the Normal one until it is
+        void applyButtonTexture(Entity entity, ButtonComponent& button, UIComponent& ui);
+        // the Buttons whose state texture was still loading: shown once it is; nothing when none waits
+        void updateButtonTextureLoads();
         void updateButton(Entity entity, ButtonComponent& button, ImageComponent& img, UIComponent& ui, RectTransformComponent& layout);
         // the running colour and scale fades (UI clock); nothing when none runs
         void updateButtonTransitions();
@@ -243,6 +279,7 @@ namespace jasperengine{
         // the selected GameObject was destroyed (onComponentRemoved): the history is asked next
         bool selectionDestroyed = false;
         std::vector<Entity> transitioningButtons;
+        std::vector<Entity> buttonsAwaitingTexture;
         // the editor's edit mode: no selection, no scale
         bool editMode = false;
 
@@ -265,6 +302,9 @@ namespace jasperengine{
 
         //Scrollbar
         void updateScrollbar(ScrollbarComponent& scrollbar, RectTransformComponent& layout);
+
+        //Slider: the Fill's and the Handle's anchors along its axis, the value clamped (no callback)
+        void updateSlider(SliderComponent& slider);
 
         //Progressbar
         void updateProgressbar(Entity entity, ProgressbarComponent& progressbar, ImageComponent& img, UIComponent& ui, RectTransformComponent& layout);
@@ -322,11 +362,16 @@ namespace jasperengine{
         void validatePointers();
         // the end of a press: release (true) or cancel; then the touch's exit and its state
         void endPress(int pointerId, bool released);
+        // a primary press not on a focused element takes its keyboard focus (hit: the pressed one)
+        void pressElsewhereTakesFocus(Entity hit);
         void legacyPointerDown(UIPointerState& state);
         void legacyPointerMove(UIPointerState& state, CursorType& cursor);
         void legacyPointerUp(UIPointerState& state, bool released, bool overWidget);
         void callLegacy(FunctionSubscribe<void(float, float)> UIComponent::* event, Entity entity, const UIPointerState& state);
         void applyScrollbarPointerPosition(Entity entity, float x, float y);
+        // a press on a Slider: the drag starts, from the Handle's grab point or jumping to the pointer
+        void startSliderDrag(Entity entity, float x, float y);
+        void applySliderPointerPosition(Entity entity, float x, float y);
         bool isWidgetGestureOwned(Entity entity, int exceptPointer) const;
 
         // ---- on-screen controls (UISystemPointer.cpp)
@@ -360,6 +405,11 @@ namespace jasperengine{
         // a Safe Area component's anchors: the safe area relative to its anchor reference
         void applySafeArea(SafeAreaComponent& safeArea, RectTransformComponent& layout, const Transform& transform);
         void changeFlipY(UIComponent& ui, CameraComponent& camera);
+        // the scene camera's kind the flipped geometry was built for (-1: none yet; 0: a UI
+        // camera; 1: another): a scene drawn through cameras of both kinds in turn (the editor's
+        // Scene view and the Game view of a scene with no camera of its own) builds it again
+        int builtCameraFlip = -1;
+        void rebuildForCameraFlip();
 
         void destroyText(TextComponent& text);
         void destroyButton(ButtonComponent& button);
@@ -373,6 +423,8 @@ namespace jasperengine{
         // the atlas a text needs now: its raster scale (Canvas Scaler) and, with an outline or a
         // shadow, an SDF padding
         STBTextOptions getTextOptions(const TextComponent& text) const;
+        // the same at another Canvas Scaler factor
+        STBTextOptions getTextOptions(const TextComponent& text, float canvasScale) const;
         std::string getFontId(const TextComponent& text) const;
         std::string getFontId(const TextComponent& text, const STBTextOptions& options) const;
         // An anchored element's offset is measured in its nearest layout parent's space,
@@ -396,12 +448,17 @@ namespace jasperengine{
         // canvas), when the view lays it out at another (the Game view's game canvas); 0 = the
         // view's. While a stored layout is pushed (nested pushes count once) the scene is laid
         // out at it, so what is written, copied or read as the scene's values does not depend
-        // on the view; the pop lays it out at the view's again. Main thread only.
-        void setStoredReferenceSize(float width, float height);
+        // on the view; the pop lays it out at the view's again. textScale: the Canvas Scaler
+        // factor there, which a Text sized to its content (no anchors) is measured at while the
+        // stored layout is pushed (#1139; 0 = the view's). Main thread only.
+        void setStoredReferenceSize(float width, float height, float textScale = 0.0f);
         void pushStoredLayout();
         void popStoredLayout();
         // the stored reference differs from the view's: a pushed stored layout moves things
         bool hasViewOnlyLayout() const;
+        // that, or a Safe Area panel the screen's insets move: a pushed stored layout lays it out
+        // without them
+        bool storedLayoutDiffers(){ return hasViewOnlyLayout() || hasInsetSafeAreaPanel(); }
         Vector2 getStoredReferenceSize() const { return Vector2(storedReferenceWidth, storedReferenceHeight); }
         Vector2 getViewReferenceSize() const { return Vector2(viewReferenceWidth, viewReferenceHeight); }
         // The anchor offsets that place a custom-anchored element (usingAnchors, no preset) with its
@@ -410,11 +467,15 @@ namespace jasperengine{
         // canvas it was made at (an editor drag in a view whose canvas differs from the stored one)
         void anchorOffsetsForRect(Entity entity, const Vector3& localPosition, const Vector2& size,
                                   int& left, int& top, int& right, int& bottom);
-        // pushStoredLayout for a scope (nothing without a system)
+        // pushStoredLayout for a scope (nothing without a system); end() pops it before the scope ends
         class StoredLayout {
         public:
             explicit StoredLayout(UISystem* owner): system(owner) { if (system) system->pushStoredLayout(); }
-            ~StoredLayout() { if (system) system->popStoredLayout(); }
+            ~StoredLayout() { end(); }
+            void end() {
+                if (system) system->popStoredLayout();
+                system = nullptr;
+            }
             StoredLayout(const StoredLayout&) = delete;
             StoredLayout& operator=(const StoredLayout&) = delete;
         private:
@@ -439,9 +500,22 @@ namespace jasperengine{
         static void setReducedMotion(bool reducedMotion);
         static bool isReducedMotion();
 
+        // Project Settings > UI > Default Font, UI.defaultFont (#984): the TrueType/OpenType font of
+        // every Text that names none (after the game language's font, game-ui-localization R14).
+        // Global, "" (default) the engine font; a change reaches every Text without a font
+        static void setDefaultFont(const std::string& path);
+        static const std::string& getDefaultFont();
+        // the default unless it failed to load ("" then)
+        static std::string getUsableDefaultFont();
+        static uint64_t getDefaultFontGeneration();
+
         // the editor's edit mode: Text Effects hold still unless the Inspector previews them
         void setTextEffectsHeld(bool held);
         bool isTextEffectsHeld() const;
+        // the editor's paused Play: Text Effects keep the pose they have (their clocks stop, scaled
+        // and unscaled alike) and go on from it when unpaused; a step unpauses for its one frame
+        void setTextEffectsPaused(bool paused);
+        bool isTextEffectsPaused() const;
 
         bool isInputFieldFocused();
         // the soft keyboard a component InputField asks for: its Keyboard Type, Character Limit and
@@ -453,6 +527,19 @@ namespace jasperengine{
         // the editor's edit mode and Play pause (Project::pauseEngineScene): Select On Enable and
         // pointer selection wait, scale transitions do not apply
         void setEditMode(bool editMode);
+
+        // The World Markers (UISystemWorldMarker.cpp; indicators-camera-avoidance-stick-response
+        // R10): each enabled one of Play placed over its target as its camera sees it now, clamped
+        // or hidden off screen, its Arrow turned, its alpha and Lifetime stepped by dt (game
+        // seconds). Engine::runFrame calls it after every scene's update and the late transform
+        // pass; without markers it is one empty check
+        void updateWorldMarkers(float dt);
+    private:
+        // the World Markers' hides (root -> what it hid) and their same-frame matrices
+        std::unordered_map<Entity, std::vector<Entity>> markerHidden;
+        void setMarkerBranchVisible(Entity root, bool visible);
+        void propagateMarkerBranch(Entity root);
+    public:
 
         // ---- Selectables (ui-components spec 6.4): Unity's EventSystem.currentSelectedGameObject
         Entity getSelected() const;
@@ -517,9 +604,15 @@ namespace jasperengine{
         // right and middle button), a finger its fingerId; positions in canvas px. Each returns
         // whether the UI consumed the event (the pointer pressed a UI element).
         bool eventOnPointerDown(int pointerId, int button, float x, float y, bool touch);
+        // a press the UI of a scene drawn above took (Engine's press walk, #1009): for this
+        // scene's UI a press elsewhere (the focus and a selection go), no element pressed
+        void eventOnPointerDownCovered(int pointerId, int button, bool touch);
         bool eventOnPointerUp(int pointerId, int button, float x, float y, bool touch);
         // the mouse moves -1 (and its other held buttons); a finger its own state
-        bool eventOnPointerMove(int pointerId, float x, float y, bool touch);
+        bool eventOnPointerMove(int pointerId, float x, float y, bool touch) { return eventOnPointerMove(pointerId, x, y, touch, false); }
+        // covered: the pointer is over the UI of a scene drawn above (Engine's move walk), so it is
+        // over nothing here: hover leaves, a held press goes on (drags), the cursor is not set
+        bool eventOnPointerMove(int pointerId, float x, float y, bool touch, bool covered);
         // a touch cancelled, focus loss: the press ends without a click (D6)
         bool eventOnPointerCancel(int pointerId);
         // the mouse left the window: its hover goes (the press stays)
@@ -583,10 +676,16 @@ namespace jasperengine{
         bool createOrUpdateImage(ImageComponent& img, UIComponent& ui, RectTransformComponent& layout);
         // the canvas scale or the outline/shadow asks for another atlas: flags its rebuild
         void checkTextAtlasOptions(TextComponent& text, UIComponent& ui);
+        // a UI Text: its RectTransform's width and height are the box
         bool createOrUpdateText(TextComponent& text, UIComponent& ui, RectTransformComponent& layout);
+        bool createOrUpdateText(TextComponent& text, UIComponent& ui, TextBox& box);
         // Text:updateLayout (S94 F25): the glyphs and the box size now, only when the text is dirty;
         // without a camera yet the box is measured and the glyphs built again once there is one
         bool updateTextLayout(TextComponent& text, UIComponent& ui, RectTransformComponent& layout);
+        bool updateTextLayout(TextComponent& text, UIComponent& ui, TextBox& box);
+        // a Text Mesh laid out now in its box, its bounds in metres (each frame's update, and
+        // TextMesh:updateLayout); false when it is not one (or a RectTransform makes it a UI Text)
+        bool updateTextMesh(Entity entity);
         // the Anchor along x: the share of the text's box left of its origin (0 left, 0.5 centre, 1 right)
         static float textAnchorX(const TextComponent& text);
 
@@ -596,6 +695,17 @@ namespace jasperengine{
         void createScrollbarObjects(Entity entity, ScrollbarComponent& scrollbar);
         void createProgressbarObjects(Entity entity, ProgressbarComponent& progressbar);
         void createInputFieldObjects(Entity entity, InputFieldComponent& inputfield);
+        // the children GameObject > UI > Slider makes (Background, Fill Area > Fill, Handle Slide
+        // Area > Handle), laid out along the slider's direction; the references it lacks only.
+        // The entities made, parents first
+        std::vector<Entity> createSliderObjects(Entity entity, SliderComponent& slider);
+
+        // Unity's Slider.Set: the value clamped (rounded with Whole Numbers); onValueChanged once
+        // when it changed and `sendCallback` (Slider.value; not setValueWithoutNotify). True when it changed
+        bool setSliderValue(Entity entity, float value, bool sendCallback);
+        static float clampSliderValue(const SliderComponent& slider, float value);
+        // the value from 0 (minValue) to 1 (maxValue); 0 when they are equal
+        static float getSliderNormalizedValue(const SliderComponent& slider);
 
         void load() override;
         void draw() override;

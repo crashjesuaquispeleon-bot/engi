@@ -1,5 +1,5 @@
-"""The `meshes` group over MCP (docs/specs/S53-model-import-cook.md AC10): the tools are hidden
-until the group is on; inspect_models reads every model from its header and cook record; a dry run
+"""The `meshes` group over MCP (docs/specs/S53-model-import-cook.md AC10):
+inspect_models reads every model from its header and cook record; a dry run
 writes nothing and predicts exactly what the applied settings cook; set_model_import_settings is one
 undo step and a cook job (wait false returns a job id); bad settings name the valid keys and write
 nothing; setting is refused while playing; check_render_budgets fails (isError, so `call` exits 1)
@@ -14,17 +14,16 @@ function of this file).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import struct
 import subprocess
-import time
 from pathlib import Path
 
 import yaml
 
 import harness
-from harness import Editor, tool_meta
+from harness import Editor
+from job_result import job_reply
 from model_fixture import grid_glb
 
 REPO = Path(__file__).resolve().parents[3]
@@ -57,17 +56,6 @@ async def cooked(ed: Editor, rel: str, platform: str = "desktop") -> dict:
     model = result["models"][0]
     ed.check_eq(model["status"], "cooked", f"{rel} cooked: {model}")
     return model
-
-
-async def test_tools_hidden_until_enabled(ed: Editor):
-    ed.require_tools(*TOOLS)
-    default = {t.name for t in await ed.tools(groups=None)}
-    ed.check(not default & set(TOOLS), f"meshes tools listed by default: {sorted(default & set(TOOLS))}")
-    await ed.call("tool_groups", enable=["meshes"])
-    listed = {t.name for t in await ed.tools(groups=None)}
-    ed.check(set(TOOLS) <= listed, "meshes tools listed once the group is on")
-    for name in TOOLS:
-        ed.check_eq(tool_meta(ed.tool(name)).get("jasper/group"), "meshes", f"{name} group")
 
 
 async def test_inspect_reads_every_model(ed: Editor):
@@ -135,14 +123,7 @@ async def test_job_and_refused_while_playing(ed: Editor):
     await add_grid(ed)
     started = await ed.call("set_model_import_settings", paths=[GRID], settings={"optimize_mesh": "vertex_order"}, wait=False)
     ed.check("job_id" in started, f"wait false returns a job: {started}")
-    deadline = time.monotonic() + 300
-    while True:
-        job = await ed.call("get_job", job_id=started["job_id"])
-        if job["status"] != "running":
-            break
-        if time.monotonic() > deadline:
-            ed.fail("the cook job did not finish")
-        await asyncio.sleep(0.5)
+    job = (await job_reply(ed, started["job_id"])).structured
     ed.check_eq(job["status"], "succeeded", f"the cook job: {job}")
     await ed.call("undo", scope="project")
     await ed.call("play", action="start", scene="Main")
@@ -180,7 +161,9 @@ def cooked_attributes(ed: Editor, model: dict) -> list:
     glb = (ed.project / ".jasperengine" / "cache" / "models" / "v1" / key[:2] / (key + ".glb")).read_bytes()
     length = struct.unpack("<I", glb[12:16])[0]
     gltf = json.loads(glb[20:20 + length])
-    return [sorted(p["attributes"]) for m in gltf["meshes"] for p in m["primitives"]]
+    attributes = [sorted(p["attributes"]) for m in gltf["meshes"] for p in m["primitives"]]
+    ed.check(attributes, "the cook contains a mesh primitive")
+    return attributes
 
 
 async def test_lightmap_uv_finding_fix_works_verbatim(ed: Editor):
@@ -188,23 +171,25 @@ async def test_lightmap_uv_finding_fix_works_verbatim(ed: Editor):
     MCP and through the CLI's schema check, and the recooked model has a second UV set"""
     ed.require_tools(*TOOLS)
     model = "assets/models/panel.gltf"
-    before = await cooked(ed, model)
-    ed.check(all("TEXCOORD_1" not in a for a in cooked_attributes(ed, before)), "the panel has no second UV set")
     # a scene of its own: the panel placed, contributing, under a Mixed light
     scene = (await ed.call("create_scene", name="Lightmapped", type="3D"))["scene"]["id"]
     await ed.call("select_scene", scene=scene)
+    # On a fresh editor the model cook queue attaches after the first frame's MCP calls.
+    before = await cooked(ed, model)
+    ed.check(all("TEXCOORD_1" not in a for a in cooked_attributes(ed, before)), "the panel has no second UV set")
     made = await ed.call("set_model", scene=scene, create={"name": "Panel"}, path=model)
     node = (await ed.call("get_model_info", scene=scene, entity=made["model"]["id"]))["mesh_nodes"][0]
     ed.check(node["drawn_by"] is not None, f"the panel's mesh has a GameObject: {node}")
     await ed.call("set_properties", scene=scene, entity=node["drawn_by"]["id"], values={"mesh": {"contributeBakedLighting": True}})
     lamp = (await ed.call("create_entity", scene=scene, type="point_light", name="Lamp", position=[0, 2, 0]))["entity_id"]
     await ed.call("set_properties", scene=scene, entity=lamp, values={"light": {"bakeMode": "mixed", "range": 8}})
+    await ed.screenshot("scene", max_width=64)
     info = await ed.call("get_lighting_info", scene=scene)
     missing = [f for f in info["findings"] if f["code"] == "mesh_missing_lightmap_uv"]
     expected = {"tool": "set_model_import_settings", "arguments": {"paths": [model], "settings": {"generate_lightmap_uvs": True}}}
-    if missing:
-        fix = missing[0]["fix"]
-        ed.check_eq({"tool": fix["tool"], "arguments": fix["arguments"]}, expected, "the finding's fix")
+    ed.check(missing, f"the panel needs lightmap UVs: {info['findings']}")
+    fix = missing[0]["fix"]
+    ed.check_eq({"tool": fix["tool"], "arguments": fix["arguments"]}, expected, "the finding's fix")
     # the call as the finding writes it passes the CLI's schema check (it validates nested keys before any editor)
     work = ed.project.parent / "cli-lightmap"
     work.mkdir(exist_ok=True)
@@ -213,23 +198,25 @@ async def test_lightmap_uv_finding_fix_works_verbatim(ed: Editor):
                                                      "--settings", json.dumps({"generate_lightmap_uvs": True})],
                          cwd=str(work), capture_output=True, text=True, timeout=60)
     ed.check_eq(dry.returncode, 0, f"the CLI takes generate_lightmap_uvs: {dry.stdout} {dry.stderr}")
-    applied = await ed.call(expected["tool"], expected["arguments"], timeout=600)
+    applied = await ed.call(fix["tool"], fix["arguments"], timeout=600)
     ed.check_eq(applied["updated"], [model])
     after = applied["models"][0]
     ed.check_eq(after["cook"]["status"], "cooked", f"recooked: {after['cook']}")
     ed.check(all("TEXCOORD_1" in a for a in cooked_attributes(ed, after)), f"a second UV set: {cooked_attributes(ed, after)}")
     report = (await ed.call("inspect_models", paths=[model]))["models"][0]
     ed.check_eq(report["settings"]["resolved"]["generate_lightmap_uvs"], True, "inspect_models shows it")
-    # the scene shows the recook once its model reloads
-    deadline = time.monotonic() + 120
-    while True:
-        info = await ed.call("get_lighting_info", scene=scene)
-        left = [f for f in info["findings"] if f["code"] == "mesh_missing_lightmap_uv"]
-        if not left:
+    # The cook schedules a reload before the renderer can use the new mesh.
+    for _ in range(600):
+        if not (await ed.call("editor_status"))["file_watcher"]["reloading"]:
             break
-        if time.monotonic() > deadline:
-            ed.fail(f"mesh_missing_lightmap_uv stays after the fix: {left}")
-        await asyncio.sleep(0.2)
+    else:
+        ed.fail("the panel did not finish reloading")
+    await ed.screenshot("scene", max_width=64)
+    panel = await ed.call("get_entity", scene=scene, entity=node["drawn_by"]["id"], components=["mesh"])
+    ed.check(panel["components"]["mesh"]["contributeBakedLighting"], "the reloaded panel still contributes")
+    info = await ed.call("get_lighting_info", scene=scene)
+    left = [f for f in info["findings"] if f["code"] == "mesh_missing_lightmap_uv"]
+    ed.check_eq(left, [], "lightmap UVs after applying the offered fix")
     await ed.call("undo", scope="project")
 
 
@@ -271,3 +258,34 @@ async def test_load_findings(ed: Editor):
     found = model["load_diagnostics"]
     ed.check(any(d["severity"] == "error" and d["extension"] == "VENDOR_required_test" and not d["cook_fixes"] for d in found),
              f"load_diagnostics: {found}")
+
+
+async def test_obj_models_get_the_open_surface_check(ed: Editor):
+    """#585's gap: an OBJ is never cooked, so its open edges were never checked. inspect_models reads it
+    from the file: a box without its top is a hole (a warning that says where), a card is open by
+    design (information); an OBJ still has no settings to set or dry run."""
+    ed.require_tools(*TOOLS)
+    pillar, card = "assets/models/kit_pillar.obj", "assets/models/kit_card.obj"
+    (ed.project / pillar).write_text(
+        "o Pillar\nv 0 0 0\nv 1 0 0\nv 1 4 0\nv 0 4 0\nv 0 0 1\nv 1 0 1\nv 1 4 1\nv 0 4 1\n"
+        "f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 1 5 8 4\n")
+    (ed.project / card).write_text(
+        "o Card\nv -1 0 0\nv 1 0 0\nv 1 2 0\nv -1 2 0\nv 0 0 -1\nv 0 0 1\nv 0 2 1\nv 0 2 -1\nf 1 2 3 4\nf 5 6 7 8\n")
+    await ed.call("sync_files", paths=[pillar, card])
+    r = await ed.call("inspect_models", paths=[pillar, card])
+    models = {m["path"]: m for m in r["models"]}
+    ed.check_eq(models[pillar]["status"], "source", "an OBJ loads from its file")
+    ed.check_eq(models[pillar]["triangles"], 10, "its triangles as the loader draws them")
+    ed.check_eq([(i["code"], i["severity"]) for i in models[pillar]["issues"]], [("mesh-open-edges", "warning")],
+                f"the hole and nothing about cooks: {models[pillar]['issues']}")
+    ed.check_in("4 open edges in 1 loop, at its top (y 4)", models[pillar]["issues"][0]["message"])
+    ed.check("settings" not in models[pillar], "no import settings")
+    ed.check_eq([(i["code"], i["severity"]) for i in models[card]["issues"]], [("mesh-open-edges", "info")],
+                f"a card is open by design: {models[card]['issues']}")
+    ed.check(r["totals"]["warnings"] >= 1, f"the warning counts: {r['totals']}")
+    everything = await ed.call("inspect_models", limit=500)
+    ed.check({pillar, card} <= {m["path"] for m in everything["models"]}, "every model lists the OBJ files too")
+    message = await ed.call("set_model_import_settings", paths=[pillar], settings={"weld_vertices": False}, expect_error=True)
+    ed.check("is an OBJ model" in message, message)
+    message = await ed.call("inspect_models", paths=[pillar], settings={"weld_vertices": False}, expect_error=True)
+    ed.check("is an OBJ model" in message, message)

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import re
-import time
 
 from harness import Editor
 
@@ -29,27 +28,34 @@ async def status(ed: Editor, sid: int) -> dict:
     return await ed.call("get_post_processing_status", scene=sid)
 
 
-async def run_until(ed: Editor, sid: int, ok, seconds: float) -> tuple[dict, float, float]:
-    """Polls the status (frames keep running) until ok(status), for at most `seconds` of the controller's
-    time: the frames' periods, each capped at 0.25 s as the renderer caps the controller's delta
-    (a loaded test machine drawing a frame in 0.4 s gives the controller 0.25 s of it)."""
-    start = time.monotonic()
-    controller = 0.0
-    got = await status(ed, sid)
-    while not ok(got) and controller < seconds:
-        before = time.monotonic()
-        await ed.call("wait", frames=3)
-        period = (time.monotonic() - before) / 3
-        controller += 3 * min(period, 0.25)
-        got = await status(ed, sid)
-    return got, controller, time.monotonic() - start
-
-
 async def wait_for(ed: Editor, sid: int, what: str, ok, seconds: float) -> tuple[dict, float]:
-    got, controller, elapsed = await run_until(ed, sid, ok, seconds)
-    ed.check(ok(got), f"{what} within {seconds} s (after {controller:.2f} s of controller time, {elapsed:.2f} s wall): "
+    # In this unscaled game with variable frames, Play and the renderer both
+    # cap each frame at 0.25 s. Use the session clock, including frames between calls.
+    start = (await ed.call("get_play_state"))["time"]["game_time"]
+    elapsed = 0.0
+    got = await status(ed, sid)
+    while not ok(got) and elapsed < seconds:
+        tick = await ed.call("wait", game_seconds=0.05, console_limit=0)
+        advanced = tick["time"]["game_time"] - start
+        ed.check(advanced > elapsed, f"{what}: Play stopped advancing ({tick['reason']})")
+        elapsed = advanced
+        got = await status(ed, sid)
+    ed.check(ok(got), f"{what} within {seconds} s (after {elapsed:.2f} s of game time): "
                       f"scene {got['scene_id']}, playing {got['playing']}, {got['dynamic_resolution']}")
-    return got, controller
+    return got, elapsed
+
+
+async def wait_status(ed: Editor, sid: int, what: str, ok, frames: int = 300) -> dict:
+    # The renderer applies new settings once their uber variant is built. That build runs in the
+    # background for several frames; the cap only guards against a hang.
+    got = await status(ed, sid)
+    for _ in range(frames):
+        if ok(got):
+            return got
+        await ed.call("wait", frames=1)
+        got = await status(ed, sid)
+    ed.check(ok(got), f"{what} within {frames} frames: {got}")
+    return got
 
 
 def source_sizes(ed: Editor, start: int) -> list[tuple[int, int]]:
@@ -70,6 +76,9 @@ async def test_dynamic_resolution_in_play(ed: Editor):
     listed = await ed.call("list_scenes")
     sid = listed["selected_scene_id"]
     await ed.call("create_entity", scene=sid, name="Ball", type="sphere")
+    # a camera of its own, at the Scene view's start pose (no-camera spec)
+    await ed.call("create_entity", scene=sid, type="camera", name="Main Camera", position=[10, 4, 10], select=False,
+                  values={"camera": {"target": [0, 0, 0], "near": 0.3, "far": 4000}})
 
     # off by default: nothing runs, the settings' scale applies
     got = await status(ed, sid)
@@ -84,12 +93,14 @@ async def test_dynamic_resolution_in_play(ed: Editor):
 
     # edit mode: never runs, never changes the scale (a pin is held for Play)
     await ed.call("set_post_processing_debug", scene=sid, fake_gpu_ms=40)
+    def edit_mode(s):
+        return s["dynamic_resolution"]["running"] is False and s["dynamic_resolution"]["idle"] == "edit mode" and \
+            s["render_scale_applied"] == 1.0
+    await wait_status(ed, sid, "edit mode at scale 1", edit_mode)
     for _ in range(5):
-        await ed.call("wait", frames=10)
+        await ed.call("wait", frames=2)
         got = await status(ed, sid)
-        ed.check(got["dynamic_resolution"]["running"] is False and got["dynamic_resolution"]["idle"] == "edit mode" and
-                 got["render_scale_applied"] == 1.0,
-                 f"edit mode keeps scale 1: {got['dynamic_resolution']}")
+        ed.check(edit_mode(got), f"edit mode keeps scale 1: {got['dynamic_resolution']}")
     await ed.call("set_post_processing_debug", scene=sid, fake_gpu_ms=None)
 
     # the game draws in the Game view (the frame's own view while playing)
@@ -97,7 +108,6 @@ async def test_dynamic_resolution_in_play(ed: Editor):
     await ed.call("play", action="start", scene=sid)
     await ed.call("focus_window", window="game")
     try:
-        await ed.call("wait", frames=30)
         got, _ = await wait_for(ed, sid, "running", lambda s: s["dynamic_resolution"]["running"], 5)
         ed.check_eq(got["dynamic_resolution"]["max_scale"], 1.0)
         ed.check(abs(got["dynamic_resolution"]["target_ms"] - 1000 / 60) < 0.01, f"target {got['dynamic_resolution']}")
@@ -106,7 +116,7 @@ async def test_dynamic_resolution_in_play(ed: Editor):
         # scale since Play began: the step below starts from the same place everywhere
         await ed.call("set_post_processing_debug", scene=sid, fake_gpu_ms=5)
         await wait_for(ed, sid, "max scale before the heavy GPU", lambda s: abs(s["dynamic_resolution"]["scale"] - 1.0) < 1e-3, 10.0)
-        await run_until(ed, sid, lambda s: False, 1.0)
+        await ed.call("wait", game_seconds=1.0, console_limit=0)
 
         # a heavy GPU (40 ms at a 16.7 ms target): the GPU law drops to the min scale fast and stays there,
         # still over the target. (A pinned time ignores the scale, which the response fit would read as a
@@ -135,16 +145,16 @@ async def test_dynamic_resolution_in_play(ed: Editor):
         start = log_length(ed)
         full = source_sizes(ed, start - 400 if start > 400 else 0)
         await ed.call("set_post_processing_debug", scene=sid, force_render_scale=0.5)
-        await ed.call("wait", frames=20)
+        # The override is immediate. The pass log below waits for the rendered result.
         got = await status(ed, sid)
         ed.check_eq(got["render_scale_applied"], 0.5)
         ed.check(got["dynamic_resolution"]["overridden"] is True, "pinned")
-        half = []
-        deadline = time.time() + 20
-        while time.time() < deadline and not half:
+        # A log batch drained after the pin can still contain full-size frames.
+        for _ in range(120):
             half = source_sizes(ed, start)[-5:]
-            if not half:
-                await ed.call("wait", frames=10)
+            if not full or (half and half[-1] != full[-1]):
+                break
+            await ed.call("wait", frames=10)
         ed.check(full and half, f"frame stats show the bloom prefilter ({len(full)}, {len(half)} lines)")
         if full and half:
             (fw, fh), (hw, hh) = full[-1], half[-1]
@@ -153,11 +163,11 @@ async def test_dynamic_resolution_in_play(ed: Editor):
         await ed.call("play", action="stop")
 
     # stopped: the pins are released, edit mode draws at the settings' scale
-    await ed.call("wait", frames=10)
-    got = await status(ed, sid)
-    ed.check(got["render_scale_applied"] == 1.0 and got["dynamic_resolution"]["overridden"] is False,
-             f"Play's end releases the pin: {got}")
-    ed.check(got["debug"]["force_render_scale"] is None and got["debug"]["fake_gpu_ms"] is None, f"pins cleared: {got['debug']}")
+    # The first edit-mode render clears the pins.
+    await wait_status(ed, sid, "Play's end releases the pins",
+                      lambda s: s["dynamic_resolution"]["idle"] == "edit mode" and s["render_scale_applied"] == 1.0 and
+                      s["dynamic_resolution"]["overridden"] is False and s["debug"]["force_render_scale"] is None and
+                      s["debug"]["fake_gpu_ms"] is None)
 
     # a pin needs a number or null
     await ed.check_error("set_post_processing_debug", scene=sid, force_render_scale=0.25, contains="0.5")

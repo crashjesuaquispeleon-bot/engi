@@ -29,6 +29,21 @@ session and leaves phase and occupancy reporting active. On Windows, the faultin
 at most eight seconds for the prestarted writer; a blocked DbgHelp/loader lock cannot prevent
 OS exception handling. A busy DbgHelp lock yields a text report with saved PC/SP and no dump.
 
+**The other threads (Linux desktop).** Once `crash.txt`, `log-tail.txt`, `journal.txt` and the log's
+FATAL block are written, the fatal handler appends every other thread's stack to `crash.txt`: so a
+heap corruption caught in one thread shows what the others (the job workers, a GPU driver's
+threads) were doing, and a failure in this part loses nothing written before it. The threads come
+from `/proc/self/task` through raw syscalls (the heap may be corrupt: nothing is allocated); each is
+asked with `SIGRTMIN+6` to write its frames into a preallocated slot of its own (a late answer
+cannot overwrite another thread's), at most 100 ms each and 1.5 s for all, well inside the eight
+seconds another faulting thread waits. A thread made by `thread::spawnNamed` answers on its
+alternate stack; a foreign one (Mesa's) on its own stack, where the handler only unwinds. A thread
+that blocks signals (Mesa blocks them in its threads), does not answer in time, or faulted too and
+waits for this report is listed without frames: with its state and, when not asked, where it
+waits (`/proc/<tid>/syscall`, its PC as a frame). When a library has a handler on `SIGRTMIN+6`,
+threads are listed without stacks. macOS, Android, iOS and Windows report the faulting thread
+only (no `/proc`; Android's unwinder and Windows' minidump are left as they are).
+
 `JASPERENGINE_CRASH_CORE=1` raises the POSIX core limit to its hard limit at installation.
 Linux reports include `/proc/self/maps` and the core pattern (or a `coredumpctl` hint). Apple
 reports record the main module UUID; use the matching dSYM and the authoritative OS `.ips`.
@@ -68,10 +83,27 @@ abnormal exit.
 `JASPERENGINE_CRASH_REPORT_DIR` overrides the root (tests, CI).
 
 `crash.txt` keys: `product, version, build_id, platform, backend, reason, signal | exception_code,
-fault_address, thread, pc, sp, time_since_start_ms, session`, then frames as
-`#N <module>+0x<offset> [<symbol>]`, then the module list. Readers accept v1 and ignore keys they
-do not know. A hang report has `stalled_ms, threshold_ms, phase, busy_scopes, frame,
-last_frame_ms, play_state, scene, lua` (in a Lua phase), `stack`, and what each job thread runs.
+fault_address, thread, pc, sp, time_since_start_ms, time_utc, frame, session`, then frames as
+`#N <module>+0x<offset> [<symbol>]`, then the module list. `time_utc` is when the report was
+written (ISO 8601 UTC to the millisecond, `2026-12-07T09:41:05.123Z`) and `frame` the engine's
+drawn frame then (0 before the first): with `time_since_start_ms` they place a report on a run's
+timeline. The fatal handlers format them without allocating (`clock_gettime` / `GetSystemTimeAsFileTime`);
+the frame is one relaxed atomic store a frame. A report written without a signal (the editor's lost X
+display) says `stack: none (no signal: ...)` instead of frames. Readers accept v1 and ignore keys
+they do not know. A Linux desktop `crash.txt` then has `threads: <count>` and per other thread
+`--- thread <tid> <name> (state <R|S|D|...>)[: <why it has no frames>]`, its frames, and for one not
+asked `syscall: <nr> <args> <sp> <pc>` (or `running`): grouping and the editor's signature read
+the crash's frames only (up to `threads:`), `symbolicate.py` names the other threads' frames too
+(`--json`: `threads`). A hang report has `stalled_ms, threshold_ms, phase, busy_scopes, time_utc,
+time_since_start_ms, frame, last_frame_ms, play_state, scene, lua` (in a Lua phase),
+`main_thread_cpu_ms` (the main thread's CPU time since its last beat, and whether that is computing
+or waiting), on Linux `main_thread` (its state, kernel wait and whether it masks the capture signal),
+`main_thread_syscall` and `main_thread_pc` (where it waits in the kernel, read from `/proc` without
+its help), `stack`, and what each job thread runs (the main thread: `no job`). The editor frame
+names its phases (`Frame Start`, `Scene Views`, `Main-Thread Tasks`, `Editor UI`, `Editor Render`,
+`Present/Wait`), so a stall outside every busy scope still has one. A stack capture the main thread
+does not answer in 250 ms is withdrawn and tried again on a later report (1, 2, 4 ... 16 reports
+apart while they keep timing out), never turned off for the session.
 
 **Sessions.** Each run writes `sessions/<pid>.json` and removes it on a clean exit. At the next
 start, a marker whose process is gone means that session ended abnormally: with `crash.txt` it
@@ -210,8 +242,8 @@ Crash.cancelReport()                     -- the form's Cancel
 
 - `Crash.beginReport(fn [, {maxWidth, maxBytes}])` draws the next frame offscreen and reads it
   (nothing is drawn offscreen otherwise); while shaders or pipelines are still being made, it reads
-  a later frame, for up to 30 frames, then `fn(false, "screenshot_unavailable: shaders still
-  building")`. A job scales it to at most 1280 px wide and encodes a JPEG at quality 80, then 70,
+  a later frame. After 30 frames and 2 seconds of that, `fn(false, "screenshot_unavailable: shaders
+  still building")`. A job scales it to at most 1280 px wide and encodes a JPEG at quality 80, then 70,
   60, 50, 40 until it fits 600 KiB (else once at half the width, else no screenshot,
   `screenshot_too_large`); the web encodes on the main thread in the frame after.
 - `Crash.createReport{note, category, fields, screenshot, logTail, done}` writes
@@ -307,6 +339,39 @@ Similar**), filtered by **Kinds** and a search, with the selected report's Repor
 Tail, Device and Screenshot. **Mark Handled** writes `handled` (a group: every report in it);
 **Copy Symbolicate Command** copies the command above for the selection, with the **Symbols
 Folder...** chosen there. Both follow the cases of `tools/crash/fixtures/group/expected.json`.
+
+## GPU crashes: the draw range check
+
+A crash inside the graphics driver (a fault in its code, a device lost, garbage triangles) can come
+from a draw that reads past a buffer: more vertices, indices or instances than the bound buffers
+hold, an upload larger than its buffer or image, a skinned vertex naming a joint past its palette, a
+uniform block applied shorter than the shader declares it. The draw range check finds those before
+the driver sees them. It is a build option, off by default; off, none of it is compiled.
+
+```bash
+# the editor and the unit tests (tools/build.sh passes the variable into the image)
+JASPERENGINE_DRAW_RANGE_CHECK=ON tools/build.sh linux
+# a game the editor builds with Compile: set it in the editor's environment; the engine must be
+# compiled from source (not the prebuilt engine library): the configure prints
+# "-- JasperEngine: draw range check ON"
+JASPERENGINE_DRAW_RANGE_CHECK=ON jasperengine-editor ...
+```
+
+The build records each buffer's size and index bytes, each pipeline's vertex layout and each image's
+size through sokol's trace hooks, and checks every draw and upload against them. What it writes
+(the log; on Android also logcat, at once, so a process that dies on the next call still leaves it):
+
+- `Draw range check: on` at start: the option is compiled in.
+- `[DrawRangeCheck] #n ...`: a violation, with the buffer and pipeline labels, the slot's inputs
+  and the pipeline's whole layout, the pass and the entity (and model file) drawn last. The first
+  8 in full, then a count. `SystemRender::getDrawRangeViolations()` counts them all.
+- `[DrawRangeCheck] scene '<name>' 2 s into the load: ...` and `... when the load stalled: ...`:
+  the first 40 resources not loaded yet, each with its load state.
+- A heartbeat line a second: frames, draws and violations so far (how far a crashing run got).
+
+`JASPERENGINE_DRAW_RANGE_SKIP=1` at run time skips each violating draw: whether the crash goes with
+it. The check costs a hash lookup per draw and a copy of every index buffer: a diagnostic build,
+not a shipping one.
 
 ## Agents (MCP)
 

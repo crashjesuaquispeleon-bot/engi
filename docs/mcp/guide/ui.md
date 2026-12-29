@@ -1,11 +1,17 @@
 # Native UI (`jasper://docs/ui`)
 
-The component UI (Image, Text, Button, Panel, Scrollbar, Progressbar, InputField, Layout Group:
+The component UI (Image, Text, Button, Panel, Scrollbar, Slider, Progressbar, InputField, Layout Group:
 Unity's uGUI) built with `create_ui` or GameObject > UI. Layout rules: the `create_ui` and
 `set_rect_layout` tool descriptions. Here: Canvas Group, Buttons (states, transitions, keyboard,
-gamepad and TV navigation), UI scaling (Canvas Scaler), text outline and shadow, text effects,
-particles in the UI. The HTML/CSS UI is a separate system (`jasper://docs/html-ui`)
+gamepad and TV navigation), UI scaling (Canvas Scaler), fitting text to its box, text in the 3D
+world, text outline and shadow, text effects, particles in the UI. The HTML/CSS UI is a separate system (`jasper://docs/html-ui`)
 that shares the Canvas Scaler and has `text-effect` and `<particle-system>`.
+
+Across scenes (a UI scene over a level, the persistent scene over both) a press and the mouse's
+hover go to what is drawn on top: the UI of the later scene layer, documents or component UI.
+What blocks them is what blocks them inside a scene and from the game: any active, visible Image
+(transparent too) unless it ignores events or a Canvas Group stops raycasts; a GameObject
+without an Image lets the press through.
 
 ## Canvas Group
 
@@ -15,7 +21,7 @@ is on and every descendant.
 | Field | Effect |
 |---|---|
 | `alpha` (0-1) | multiplied into every UI element's draw alpha; nested groups multiply. The elements' own colours are unchanged (`Image.color` reads back as set) |
-| `interactable` | false: Buttons (no press, no click, the disabled look), Input Fields (no focus; a focused one loses it), Scrollbars (no drag) and Panels (no move, resize or bring-to-front) stop reacting. Plain pointer callbacks (`ui.onClick` of an Image) still fire, as Unity's EventTrigger |
+| `interactable` | false: Buttons (no press, no click, the disabled look), Input Fields (no focus; a focused one loses it), Scrollbars and Sliders (no drag) and Panels (no move, resize or bring-to-front) stop reacting. Plain pointer callbacks (`ui.onClick` of an Image) still fire, as Unity's EventTrigger |
 | `blocksRaycasts` | false: pointers go through the elements below to whatever is behind |
 | `ignoreParentGroups` | the groups above stop counting |
 | `renderMode` | `PER_ELEMENT` (Unity) or `FLATTEN` (CSS opacity), below |
@@ -127,16 +133,79 @@ and `Engine.scalingMode` at runtime update the cameras at once and fire `onCanva
 Android TV's remote centre key arrives as `KEY_ENTER`. Navigation is opt-in: nothing changes until
 a Button is selected.
 
+## Sliders and Scrollbars
+
+**Slider** (Unity's UI Slider; component key `slider`; Lua and C++ `Slider`): `create_ui` type `slider`
+(`value`, `min`, `max`, `whole_numbers`, `direction`), `create_entity type=slider` or GameObject > UI >
+Slider make it with Unity's children: Background, Fill Area > Fill, Handle Slide Area > Handle (plain
+Images: restyle or resize them). The Slider writes only the anchors of its `fillRect` and `handleRect`
+along `direction` (`left_to_right`, `right_to_left`, `bottom_to_top`, `top_to_bottom`). Make a vertical
+slider with its direction (`create_ui`): setting `direction` later does not turn the children.
+
+| Field | Effect |
+|---|---|
+| `value` | between `minValue` and `maxValue`; `wholeNumbers` rounds it |
+| `minValue`, `maxValue` | the range (Lua `normalizedValue` is the value from 0 to 1) |
+| `interactable` | false: no drag (a Canvas Group can also turn it off) |
+
+How the value is set, and whether `onValueChanged(value)` fires:
+- Lua `slider.value = v`, `slider.normalizedValue`, `slider.minValue` / `maxValue` / `wholeNumbers`:
+  clamped at once; `onValueChanged` once when the value changed. A handler that sets the value again
+  stops when the value is equal (Unity's rule).
+- Lua `slider:setValueWithoutNotify(v)`: clamped, no `onValueChanged`.
+- A mouse or finger drag: `onValueChanged` once per change. A press on the track jumps the value
+  there; a press on the Handle drags it from where it was taken.
+- `set_properties`, `set_runtime_property`, the Inspector, animation clips and `SliderComponent.value`
+  from a script: clamped at the next UI update, no `onValueChanged`.
+
+Listen with Lua `slider:getSliderComponent().onValueChanged:add(tag, fn)` or C++
+`REGISTER_SLIDER_EVENT(onValueChanged, method)`. The whole Slider rect takes the press: on phones keep
+a horizontal slider at least 44 px tall (vertical: 44 px wide); the Handle may be larger than the
+track. Not in the Slider: keyboard and gamepad navigation (only Buttons are navigation targets) and
+Handle state tints (tint it yourself when `interactable` changes).
+
+**Scrollbar value.** `step` is the bar's position along its track, 0 (top or left) to 1; `barSize` is
+the bar's share of the track (0 to 1). Lua `Scrollbar(scene, entity).step = v`,
+`ScrollbarComponent.step` and `set_properties` all move the bar at the next UI update:
+`needUpdateScrollbar` is internal, never set it. `onChange(step)` fires on a drag, not when a script
+or a tool sets `step`. A Progressbar's `value` (0 to 1) works the same way.
+
 ## Clipping and anchors
 
-- An Image clips its children to its rect (inside its patch margins), except a Button's label. A
-  child that must reach outside sets `recttransform.ignoreScissor: true` (Ignore Scissor). An
+- Two Image fields decide what its 9-patch margins do to its children:
+  `image.childrenInsideMargins` (Children Inside Margins) lays them out against the rect inside the
+  margins, and `image.clipChildren` (Clip Children) cuts them to it. A Button never cuts its
+  children, so it has no Clip Children.
+  - An Image or Button made by GameObject > UI, Add Component, `create_entity` or `create_ui` has
+    both false, as in Unity: children are laid out against the whole rect and draw past its edge.
+  - A Panel, Input Field, Progress Bar or Scrollbar keeps both true (body, text and fill inside
+    the frame), and so does every Image a scene or prefab saved before held.
+  - An Image made from Lua (`Image(scene)`) also starts with both true, so old scripts lay out as
+    before. `image.childrenInsideMargins = false; image.clipChildren = false` makes it Unity's.
+  - Turn them off on an existing Image with `set_properties {"image": {"childrenInsideMargins": false,
+    "clipChildren": false}}`.
+- `recttransform.ignoreScissor: true` (Ignore Scissor) on a child skips its parent Image's margins
+  for both its layout and its clip, and it also drops the clip of every ancestor (a scrolled panel
+  above). To let one child overflow a 9-patch, prefer turning the Image's two fields off. An
   On-Screen Stick's `Background` and `Handle` have it from GameObject > UI and `create_entity`, so
-  the knob at full tilt is whole; a stick made before keeps its clipped knob until set.
+  the knob at full tilt is whole; a scene or prefab saved before scene format 13 gets it on load.
+- `image.pixelsPerUnitMultiplier` (Pixels Per Unit Multiplier, default 1, at least 0.01): the
+  patch margins cut the texture as they are and draw on screen divided by it (2 halves the
+  corners, 0.5 doubles them). Children's margins and the clip follow the drawn size. A rect
+  smaller than its two corners draws them overlapping, as before.
+  - A Unity port puts sprite Pixels Per Unit / Canvas Reference Pixels Per Unit x Unity's
+    multiplier here. This is derived from Unity's manual (Image.pixelsPerUnitMultiplier;
+    CanvasScaler's Reference Pixels Per Unit: a sprite at that PPU draws one pixel per UI unit).
+    A sprite at PPU 100 under the default 100 with multiplier 1 is 1.
 - A RectTransform with an `anchorPreset` other than `none` places its anchor points and offsets
   itself at every layout. `set_properties` writing `anchorPoint*` or `anchorOffset*` turns the preset
   to `none` in the same undo step, so they hold; with a preset other than `none` in the same call it
   is refused. `set_rect_layout` (anchor, size, position, margins) sets them together.
+- Without `usingAnchors` (Use Anchors) a RectTransform recomputes its anchor offsets from its position
+  every frame. `set_properties` and `create_ui`'s `properties` writing `anchorPoint*` or
+  `anchorOffset*` turn it on in the same step; with `usingAnchors: false` in the same call they are
+  refused, and so is a `create_ui` node giving both `layout` and anchor fields. Lua's RectTransform
+  sizes and offsets take any number and round it to the nearest whole unit (`100 / 3` is 33).
 
 ## Keyboard, gamepad and TV navigation
 
@@ -226,8 +295,8 @@ scaler.screenMatchMode = ScreenMatchMode.Expand
 -- next frame: scaler.canvasSize is the UI size (1920 x 1440 on a 4:3 screen), scaler.appliedScaleFactor the scale
 ```
 
-Rules: RectTransform sizes, positions and anchors are UI units; pointer events reach the UI in UI
-units (`UI.canvasToUI(scene, point)` / `UI.uiToCanvas(scene, point)` convert game canvas pixels,
+Rules: RectTransform sizes, positions and anchors are UI units; the hit tests and the legacy `(x, y)` callbacks are in UI units, `PointerEventData`'s
+`position`/`delta` in canvas px and its `uiPosition`/`uiDelta` in UI units (`UI.canvasToUI(scene, point)` / `UI.uiToCanvas(scene, point)` convert game canvas pixels,
 e.g. `Input.getMousePosition()`, to and from a scene's UI units); `Engine.onViewChanged` fires
 after the new scale is computed (rotation, resize); safe-area insets do not change the scale
 (Unity); the scale comes from the game's view rect (letterbox bars excluded). Text is rasterized
@@ -257,8 +326,8 @@ arguments change it. They are editor preferences, not undoable, and not saved wi
   shows the cooked textures of `desktop`, `mobile`, `android_etc2` or `web`.
 - `atmosphere_quality`: the preview's Atmosphere Quality (`project` = the project's desktop tier;
   jasper://docs/atmosphere); `physics_debug` (collider and joint wireframes in Play) and
-  `physics_debug_contacts` (jasper://docs/physics); `network: "offline"` makes Http to any host
-  but localhost fail with `offline`, also while playing (jasper://docs/networking);
+  `physics_debug_contacts` (jasper://docs/physics); `network: "offline"` makes HTTP requests
+  and sockets outside localhost fail with `offline` in Play (jasper://docs/networking),
   `maximize_on_play`, `show_stats`.
 
 ## Which canvas a UI number is for
@@ -268,6 +337,21 @@ Width), but a UI element's values are its layout at the project canvas: what the
 Tools that read or write values (`get_entity`, `set_properties`, `set_transform`, `create_ui`,
 `set_rect_layout`) use that layout and return `layout_canvas`; tools about what is on screen
 (`screenshot`, `inspect_ui`, `assert_ui`) use the view's and return its `canvas` or `viewport`.
+
+## Default font
+
+Project Settings > UI > Default Font (`set_project_settings {"values": {"ui.default_font":
+"fonts/Title.ttf"}}`, assets-relative; `""` the engine font) is the font of every Text whose
+`font` is empty. The order is the Text's own font, then the game language's font
+(Localization), then the Default Font, then the engine font. Every open scene follows a change
+at once, without becoming modified, and builds ship the file even when no Text names it.
+
+- It takes a TrueType or OpenType font; a bitmap font is named on each Text.
+- A Default Font that cannot be loaded (deleted outside the editor) logs one warning, and Texts
+  use the engine font.
+- A move in the Project window updates the setting.
+- Lua `UI.defaultFont` reads it and changes it for the running game (not saved).
+- HTML UI documents keep their CSS `font-family`.
 
 ## Input Field text in any language
 
@@ -290,6 +374,28 @@ of its lowercase letters (the font's cap and x heights). To centre a number on a
 camera draws y down, so there Top and Bottom swap on screen. `fontSizeUnit: em` measures
 `fontSize` as the em square (CSS, TMP: about 10% larger glyphs than the default `pixel_height`).
 In Lua, `text.width` and `text.height` are final right after `text.text = ...`.
+
+## Fit text to its box (Best Fit, Auto Size)
+
+When a title or label is cut off, or changes with the language: Auto Size, Unity's Best Fit and
+TMP's Auto Size. The Text draws at the largest whole font size from `fontSizeMin` to `fontSizeMax`
+that fits its fixed box. Give it the box with `set_rect_layout {size}` (it fixes the Text's Width
+and Height), then `set_properties {text: {autoSize: true, fontSizeMin: 18, fontSizeMax: 72}}`.
+Inspector: Text > Auto Size; Lua `text.autoSize`, `text.effectiveFontSize` the size it fitted.
+
+## Text in the 3D world
+
+A Text is a UI element laid out in canvas pixels, in a 3D scene too. Text placed and sized in the
+world (signs, labels, price tags; Unity's TextMesh and TextMesh Pro 3D) is a Text Mesh:
+`create_entity {type: "text_3d"}`, Lua `TextMesh(scene)`. Its Text fields keep their names and
+their text units; `textmesh.pixelsPerUnit` (100) turns them into metres, so Font Size 20 is 0.2 m.
+`textmesh.width` and `height` are the box that `fixedWidth` and `fixedHeight` use; `create_entity`
+and `get_entity` give the laid-out box as `text_size` (text units) and `world_size` (metres, before
+the Transform's scale). The Transform's
+`billboard` turns it to the camera. It draws unlit with the transparent objects, fogged, and takes
+no pointer events: clickable or rich-layout world UI is a UI Document with `render_mode: "world"`
+(`jasper://docs/html-ui`, World Space documents). On low-tier mobile and web keep at most 50 in view
+(one draw each, two with an outline or a shadow).
 
 ## Text outline and shadow
 
@@ -349,6 +455,33 @@ gradient with Mix Add is a Wave layer (amplitude `0.3 x A` em, duration T, phase
 Gradient layer (duration T, spread r, mix add, its stops); Grow and Unfold map one to one (duration,
 spread = ratio, amplitude A); Sketch is Shake (amplitude `0.1 x A`); Repeat is `loop`, AutoPlay `autoPlay`, ForWords
 `forWords`. TMP Effect runs on unscaled time, as the default here.
+
+## World Marker (objective markers, nameplates, pings)
+
+A World Marker (component `worldmarker`, GameObject > UI > World Marker, `create_ui` type
+`world_marker` with `marker {target, target_point, world_offset, camera, offscreen, padding,
+fade_by_distance, fade_start, fade_end, lifetime}`) keeps its Rect Transform's pivot over a world
+target, each frame of Play after the cameras moved. It goes in a UI scene (a HUD scene attached to
+the gameplay scene): the world is the target's scene, or the main scene for a point. Off screen or
+behind the camera, Off-screen **Hide** hides it (nameplates, health bars); **Clamp to Edge** and **Clamp
+to Ellipse** keep it on the Safe Area's edge less Padding (UI units), on the side the target is, with
+its **Arrow** child turned toward the target (shown only while clamped; its art points up). **Fade By
+Distance** drives the GameObject's Canvas Group alpha from 1 at Fade Start to 0 at Fade End (world
+units). **Lifetime** (game seconds) destroys it: a ping. While enabled it owns its Transform's x and y
+(its anchors are turned off). In a scene drawn through a perspective camera it holds and warns once.
+
+A scene file can name a Target of its own scene only; a HUD scene's marker gets a gameplay object
+from Lua: `marker.target = enemy` (any scene). `get_runtime_entity` shows `worldmarker.runtime`
+{on_screen, clamped, behind, screen_position (canvas px), arrow_angle (degrees clockwise from up),
+distance, alpha, age}; move the camera (`set_runtime_property`) and read it to check a marker.
+
+```lua
+local marker = self.object:getWorldMarker()
+marker.target = enemy                       -- a GameObject of the gameplay scene
+if marker.isClamped then print(marker.arrowAngle) end
+-- a 3-second ping at a point of the main scene, copied from a hidden template marker
+WorldMarker.spawn(pingTemplate, hitPoint, {lifetime = 3})
+```
 
 ## Particles in the UI
 

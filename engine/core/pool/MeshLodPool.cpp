@@ -357,9 +357,12 @@ std::shared_ptr<MeshLodData> MeshLodPool::get(uint64_t key){
     }
     MeshLodEntry& entry = it->second;
     if (!entry.data){
+        // taken out of the job, not copied: the worker lets go of the task a moment after it reads
+        // finished, and a copy left in it would hold the levels past clearUnused
+        std::shared_ptr<MeshLodData> built;
+        if (entry.task.status() == jobs::TaskStatus::Completed) built = std::move(entry.task.get());
         // a build that failed or was cancelled settles to no levels: nothing waits for it forever
-        entry.data = (entry.task.status() == jobs::TaskStatus::Completed && entry.task.get())
-            ? entry.task.get() : std::make_shared<MeshLodData>();
+        entry.data = built ? std::move(built) : std::make_shared<MeshLodData>();
         entry.task.reset();
     }
     return entry.data;
@@ -543,6 +546,7 @@ std::shared_ptr<MeshLodData> MeshLodPool::buildLevels(const MeshLodSource& sourc
             }
         }
 
+        data->vertexEnd = std::max(data->vertexEnd, *std::max_element(levelIndices.begin(), levelIndices.end()) + 1);
         data->numLevels = l + 1;
         previousCount = count;
         previousError = error;
@@ -606,6 +610,7 @@ std::shared_ptr<MeshLodData> MeshLodPool::readGltfLevels(const tinygltf::Model& 
             const size_t index = readGltfIndex(bytes.data() + begin + i * stride, component);
             if (index >= vertexCount || (indexSize == 2 && index > 0xFFFF))
                 return nullptr;
+            data->vertexEnd = std::max(data->vertexEnd, (unsigned int)index + 1);
             if (indexSize == 4){
                 const uint32_t v = (uint32_t)index;
                 std::memcpy(data->indices.data() + offset + i * 4, &v, 4);

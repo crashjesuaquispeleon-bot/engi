@@ -12,12 +12,15 @@
 #include "AppSettings.h"
 #include "Backend.h"
 #include "Engine.h"
+#include "profiler/LoadTiming.h"
 #include "window/PlayInput.h"
+#include "util/DoubleClicks.h"
 #include "util/PointerGestures.h"
 #include "Log.h"
 #include "Platform.h"
 
 #include "window/EditorModal.h"
+#include "window/vcs/VcsUi.h"
 #include "util/UiLayoutAudit.h"
 
 #include "imgui.h"
@@ -25,6 +28,8 @@
 #include "profiler/Profile.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -124,6 +129,13 @@ bool EditorFrame::detectActivity(bool& redrawRequested){
 bool EditorFrame::run(EditorFrameState& state){
     // the editor's heartbeat: every loop iteration and Windows live-resize frame comes here
     diag::heartbeat();
+    // what a stall outside every busy scope was in (hang reports, get_editor_health, the toast)
+    std::optional<diag::PhaseScope> phase;
+    auto enterPhase = [&phase](const char* label) {
+        phase.reset();
+        phase.emplace(label);
+    };
+    enterPhase("Frame Start");
     Project* project = app->getProject();
     const bool playSessionActive = project->isPlaySessionActive();
 
@@ -195,12 +207,21 @@ bool EditorFrame::run(EditorFrameState& state){
         Engine::updateGpuCreation();
     }
 
+    // JASPER_TEST_FRAME_DELAY_MS: every frame takes this much longer, so a test holds the editor's
+    // frames slow (a double click across slow frames, util/DoubleClicks.h)
+    static const int testFrameDelayMs = [] {
+        const char* value = std::getenv("JASPER_TEST_FRAME_DELAY_MS");
+        return value ? std::max(0, std::atoi(value)) : 0;
+    }();
+    if (testFrameDelayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(testFrameDelayMs));
     renderer->newFrame();
     platformNewFrame();
     // the system's CJK and emoji fonts join the editor's fonts between frames, once found
     app->applySystemFonts();
     PointerGestures::beginFrame();
     ImGui::NewFrame();
+    // the clicks this frame took, counted by the OS's times (a double click across slow frames)
+    DoubleClicks::apply(ImGui::GetIO());
 
     // the frames after a scene opened or the game started do known long work (until the end of
     // this frame)
@@ -210,6 +231,7 @@ bool EditorFrame::run(EditorFrameState& state){
         if (!busyLabel.empty()) busyFrame.emplace(busyLabel, 30'000);
     }
 
+    enterPhase(frameReady ? "Scene Views" : "Main-Thread Tasks");
     if (frameReady){
         JE_PROFILE_SCOPE("Scene Views");
         app->engineRender();
@@ -222,6 +244,7 @@ bool EditorFrame::run(EditorFrameState& state){
             app->runHiddenGameFrame();
     }
 
+    enterPhase("Editor UI");
     {
         JE_PROFILE_SCOPE("Editor UI");
         app->show();
@@ -229,13 +252,33 @@ bool EditorFrame::run(EditorFrameState& state){
     }
     // the windows are still active: the top-most modal is what MCP sees until the next frame
     EditorModal::endFrame();
-    if (EditorModal::wantsFrame()) app->requestRedraw();
+    if (EditorModal::wantsFrame() || (app->getVcsUi() && app->getVcsUi()->wantsFrame())) app->requestRedraw();
 
     const bool activity = detectActivity(state.redrawRequested);
     if (activity){
         lastActivityTime = frameMonotonicSeconds();
     }
 
+    // A request would wake this loop. Report transitions and CPU sample boundaries to passive observers.
+    static const bool reportIdle = std::getenv("JASPER_TEST_REPORT_IDLE") != nullptr;
+    if (reportIdle){
+        static bool wasIdle = false;
+        static int sampleLoops = 0;
+        const bool idle = !activity && !renderRequested && !state.minimized;
+        if (idle != wasIdle){
+            wasIdle = idle;
+            std::fprintf(stderr, "JASPER_TEST_EDITOR: %s\n", idle ? "idle" : "active");
+            std::fflush(stderr);
+        }
+        // A redraw loop can prevent the editor from ever entering idle.
+        if (++sampleLoops == 60){
+            sampleLoops = 0;
+            std::fprintf(stderr, "JASPER_TEST_EDITOR: %s sample\n", idle ? "idle" : "active");
+            std::fflush(stderr);
+        }
+    }
+
+    enterPhase("Editor Render");
     bool frameSubmitted = false;
     {
         // the editor's own rendering: CPU time only (its renderer is not sokol's)
@@ -254,11 +297,15 @@ bool EditorFrame::run(EditorFrameState& state){
     if (frameReady){
         FrameTimes::endFrameWork();
     }
+    enterPhase("Present/Wait");
     if (frameSubmitted){
         JE_PROFILE_SCOPE("Present/Wait");
         renderer->present();
+        // a load's first frame: the Game view's frame shown in the window (docs/specs/profiler-attribution.md R13)
+        loadtiming::onFramePresented();
     }
     renderer->purgeTextures();
+    phase.reset();
     // a frame that drew (the editor window, or only its views: headless, minimized)
     if (frameReady || renderRequested){
         app->recordFrameTime((frameMonotonicSeconds() - frameStart) * 1000.0);

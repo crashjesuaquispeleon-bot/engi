@@ -1,4 +1,4 @@
-# Editor tools for agents: colours, curves, templates, recording
+# Editor tools for agents: colours, curves, templates, recording, presets, Scene Check
 
 Served as `jasper://docs/editor-tools`. The user documentation is `docs/editor/color-picker.md`,
 `curves.md`, `project-hub.md` and `recorder.md`; the design is
@@ -67,8 +67,20 @@ exactly 1/fps per frame (frame k is game time k/fps; `Time.time`, `Time.frameCou
 shader clock start at 0 with Play, so two takes of a scene see the same clocks) and writes:
 
 - `format: "png"`: a sequence `Recordings/<Scene>_<Take>/frame_0000.png...` (no FFmpeg needed);
+- `"exr"`: the same sequence as OpenEXR files, linear half float, for grading and compositing: the
+  scene before exposure, tone mapping and every full-screen effect. `left_out` in the result lists what
+  this scene has that the files do not (post-processing, SSR, overlay UI documents...): tell the user.
+  Fixed Resolution, a Pixel Perfect Camera or a main camera drawing to a texture fail the call: use png.
 - `"mp4"` (H.264) or `"mov"` (ProRes 422 HQ): through the user's FFmpeg (`JASPER_FFMPEG`,
   Preferences > External Tools, or PATH). Without one the call fails saying so: use png.
+  `encoder: "h264_nvenc"` encodes an mp4 on an NVIDIA card (default `auto`: libx264 first); one that
+  does not work on this computer fails the call, which names the others. `constant_quality` is its
+  CRF / CQ; `chroma: "444"` keeps the colour of thin lines.
+
+`samples: 16` runs 16 game frames for each frame written and averages in linear light those of the
+`shutter` (0.5: the first half): motion blur. `jitter: true` also moves the camera by parts of a pixel:
+clean edges. The take is about 16 times as long, and a script that counts frames instead of adding
+`Engine.deltatime` runs 16 times as fast. `fps` goes to 240 for a movie, 3840 for a sequence.
 
 `frames` or `seconds`, from `start_frame` (0 = Play's first frame); `width`/`height` (default:
 the Recorder window's resolution); `audio: true` mixes the game's sound in (from Play's start
@@ -95,7 +107,28 @@ clock origin. `anime`'s `clock = "game"` follows the fixed scaled game delta. Re
 mid-Play preserves the current UI origin; finishing releases the UI clock at its last
 recorded time so playback continues smoothly, or restores a clock that was already pinned.
 
-From a shell: `jasperengine-editor call --project P --wait-job record_game --frames 90 --format mp4 --output out.mp4`.
+From a shell: `jasperengine-editor call --project P record_game --frames 90 --format mp4 --output out.mp4`.
 
 Check a recording by reading back a frame (`view_asset` on a PNG) or the sidecar's frame count;
 don't compare movie bytes (encoders differ).
+
+## Presets and default presets
+
+A **Preset** (`.preset`) holds one component's values. `copy_component {save_preset: "Presets/Sun.preset", exclude: [...]}`
+saves one (GameObject references are left out, asset references kept); `paste_component {preset, exclude}` applies it to
+GameObjects that have that component, as one undo step, and lists the properties it `changed`. A GameObject without the
+component fails naming the preset's component: `add_component` first. Excluded properties keep each GameObject's value.
+
+Default presets are the Preset Manager's rows, `set_project_settings {"values": {"editor.preset_manager": [{component,
+preset, filter}]}}`: `add_component` and `create_entity` apply the first row of each component whose `filter` (a name glob)
+matches, in the same undo step (`presets_applied` in the result); what a `create_entity` type sets itself (a point light's
+type) stays. Edit a preset by saving it again from a GameObject, or with `write_file` (YAML: `preset: {component,
+excluded, values}`).
+
+## Scene Check
+
+`check_level` without `entity` checks the whole scene (Window > General > Scene Check for people): dead and unset
+references, missing assets, stacked duplicates (same parent, components, values, children and transform), zero scales;
+`empty_objects` when listed. `fix: ["all"]` previews, `output: true` applies as one undo step. A copy that something
+references, or that sits inside a prefab instance, is reported but not fixed (`cant_fix` says what to do). Rules and the
+tilemap checks: `jasper://docs/tilemaps`.

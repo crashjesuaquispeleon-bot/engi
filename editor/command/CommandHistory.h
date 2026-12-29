@@ -11,7 +11,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -60,6 +62,9 @@ namespace jasperengine::editor{
     struct UndoEntry{
         std::unique_ptr<Command> cmd;
         EntryInfo info;
+        // The history's position with this step as the newest applied one. Increases along the history
+        // and stays the step's own, so a mark holds when a step before it leaves (dropSteps)
+        size_t position = 0;
 
         const std::string& name() const { return cmd->name(); }
     };
@@ -115,7 +120,8 @@ namespace jasperengine::editor{
     private:
         std::vector<UndoEntry> list;
         size_t index = 0;           // entries below are applied, from it on the redo tail
-        size_t trimmedCount = 0;    // entries trimmed off the front: positions are absolute
+        size_t trimmedCount = 0;    // the position of the newest step trimmed off the front (0: none)
+        size_t droppedPosition = 0; // the highest one of a step dropSteps took: the next step goes after it
         size_t sceneId = 0;
         size_t heldBytes = 0;       // EntryInfo::bytes of everything held (list + set aside)
 
@@ -141,7 +147,15 @@ namespace jasperengine::editor{
         };
         std::vector<TrimHold> trimHolds;
 
-        size_t undoFloor() const { return inPlaySession ? playFloor - trimmedCount : 0; }
+        // Who changed the document since markSaved (undoEditorKey -> whoLabel; edit-time steps,
+        // their undos and redos)
+        std::map<std::string, std::string> changedBy;
+
+        size_t undoFloor() const { return inPlaySession ? stepsUpTo(playFloor) : 0; }
+        // How many of the steps held are at `position` or before it: the index of the first one after it
+        size_t stepsUpTo(size_t position) const;
+        // Puts a tail that was set aside back at the end of the list
+        void appendTail(std::vector<UndoEntry>& tail);
         bool beforeMutating();
         void recordEntry(std::unique_ptr<Command> cmd, const SelectionState& before, bool hasSelection);
         void captureName(UndoEntry& entry) const;
@@ -154,7 +168,7 @@ namespace jasperengine::editor{
         void commitInteractive(uint64_t serial, bool warnForgotten = false);
         void cancelInteractive(uint64_t serial);
         void fold(size_t localStart, const std::string& label, bool keepSingle);
-        void notifyModified(bool structural, bool selectionOnly = false) const;
+        void notifyModified(bool structural, bool selectionOnly = false);
 
         static void releaseCommand(std::unique_ptr<Command> cmd, size_t bytes);
         static void releaseNow(std::unique_ptr<Command> cmd, size_t bytes);
@@ -186,6 +200,14 @@ namespace jasperengine::editor{
         // in the file, the redo tail is not, and the newest applied step stops merging with the
         // next one
         void markSaved();
+        // Who changed the document since it was last saved (markSaved), by undoEditorKey, with a
+        // name for messages: Play start saves only the scenes its MCP client alone changed (#598).
+        // A document modified outside the history (a load migration) has no entry for that.
+        const std::map<std::string, std::string>& changedSinceSave() const { return changedBy; }
+        // Why the unsaved changes are not `who`'s alone: empty when they are, "others_changes"
+        // (someone else changed it too), "untracked" (no change recorded: it was modified outside
+        // the history). `names` gets who changed it.
+        std::string notChangedOnlyBy(const std::string& who, std::vector<std::string>* names = nullptr) const;
         // Called before an undo() or redo() step, with the history's scene id (the Pose Animation
         // window puts a posed character's rest bones back: the step runs on the rest, which the
         // pose saves again afterwards)
@@ -270,6 +292,50 @@ namespace jasperengine::editor{
         // `id` has been applied. False when the id is not here or a step was refused.
         bool undoTo(uint64_t id);
         bool redoTo(uint64_t id);
+        // An undo() or redo() is refused too while a file the step writes whole is another program's
+        // version (Command::stepFiles): which step, or linked steps, and which files. No step when the
+        // last one, of any history, was not refused for that.
+        struct ChangedFiles{
+            std::vector<uint64_t> steps;
+            std::string name;                           // the first step's
+            bool undoing = true;
+            std::vector<std::filesystem::path> files;   // absolute
+            bool removes = false;                       // the steps made them all: undoing removes them
+
+            explicit operator bool() const { return !steps.empty(); }
+        };
+        static const ChangedFiles& lastChangedFiles();
+        // The same question for steps taken together (UndoTimeline: linked ones), in the order they are
+        // taken: true, with nothing changed and lastRefusal() set, when this undo or redo must not go on
+        bool changedFilesRefuse(const std::vector<const UndoEntry*>& steps, bool undoing);
+        // A file's name for messages (Project: relative to it); its path unless set
+        static std::function<std::string(const std::filesystem::path&)> fileName;
+        // The user answered for the files of these steps (UndoPrompt): write over what they hold, or leave
+        // them as they are and take the rest of each step (Command::LeaveFiles)
+        struct Answered{
+            std::vector<uint64_t> steps;
+            bool leaveFiles = false;
+        };
+        class AnsweredScope{
+        private:
+            Answered previous;
+
+        public:
+            explicit AnsweredScope(Answered answer);
+            ~AnsweredScope();
+            AnsweredScope(const AnsweredScope&) = delete;
+            AnsweredScope& operator=(const AnsweredScope&) = delete;
+        };
+
+        // While it lives, a refusal for changed files is not said in the Console: the user is asked
+        class QuietChangedFiles{
+        public:
+            QuietChangedFiles();
+            ~QuietChangedFiles();
+            QuietChangedFiles(const QuietChangedFiles&) = delete;
+            QuietChangedFiles& operator=(const QuietChangedFiles&) = delete;
+        };
+
         // Why the last undo() / redo() was refused by its step (Command::undoRefusal / redoRefusal);
         // "" when that call was not refused or the step gave no reason (a child scene cycle)
         const std::string& lastRefusal() const { return refusal; }
@@ -289,8 +355,13 @@ namespace jasperengine::editor{
         void clear();
         // The steps `matches` names leave the history, wherever they are in it (their content is
         // gone: a file reloaded under them, T6 R77). The others keep their order and stay
-        // undoable; they must not depend on the steps dropped. Returns how many went.
+        // undoable; they must not depend on the steps dropped. Marks stay good, also those of an
+        // operation that is running (a stroke finds the file changed). Returns how many went.
         size_t dropSteps(const std::function<bool(Command&)>& matches);
+        // The same for steps that lean on one another. `chain` makes the matcher of a run of steps, which
+        // gets them in the order they would be taken: the undo steps from the newest, the redo ones from
+        // the oldest. So it can also name the steps that lean on the ones it named
+        size_t dropChainedSteps(const std::function<std::function<bool(Command&)>()>& chain);
         // Frees the redo tail (UndoTimeline: a step of the partner history ends it)
         void freeRedo();
         // Why the last push/undo/redo was refused (beforeMutation)
@@ -312,7 +383,8 @@ namespace jasperengine::editor{
         // edit-time step below it has a newer id than the session's first)
         bool isPlayStep(uint64_t id) const;
         bool isInPlaySession() const { return inPlaySession; }
-        size_t getPlayFloor() const { return playFloor; }
+        // The first entry (entries()) of the play session, 0 outside Play
+        size_t getPlayFloorIndex() const { return undoFloor(); }
 
         // Links the newest applied step to others (UndoTimeline undoes them together)
         void setTopLink(uint64_t linkId);
@@ -329,8 +401,12 @@ namespace jasperengine::editor{
         size_t mark();
         bool groupSince(size_t mark, const std::string& label = {});
         // Current position (what mark() returns, without its side effect); absolute, so a
-        // position survives trimming
-        size_t position() const { return trimmedCount + index; }
+        // position survives trimming and the steps dropped before it. Compare positions, don't
+        // subtract them: steps dropped in between leave a gap (stepsSince counts)
+        size_t position() const { return index > 0 ? list[index - 1].position : trimmedCount; }
+        // The applied steps after a mark, and the mark that has the newest `steps` applied ones after it
+        size_t stepsSince(size_t mark) const;
+        size_t markBefore(size_t steps) const { return index > steps ? list[index - steps - 1].position : trimmedCount; }
         size_t getTrimmedCount() const { return trimmedCount; }
         // Renames the newest applied step (folding an agent call keeps its own name otherwise)
         void renameTop(const std::string& name);

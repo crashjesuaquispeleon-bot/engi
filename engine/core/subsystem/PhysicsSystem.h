@@ -66,6 +66,7 @@ namespace jasperengine{
 	class VehicleSystem;
 	class WaterSystem;
 	class PhysicsQueryDebug;
+	class PhysicsVolumes;
 	struct WaterSample;
 	class JoltPairFilter3D;
 	class ContactRecorder3D;
@@ -94,6 +95,7 @@ namespace jasperengine{
 		friend class CharacterController2DSystem;
 		friend class CharacterControllerSystem;
 		friend class WaterSystem;
+		friend class PhysicsVolumes;
 
 	private:
 		Vector2 gravity2D;
@@ -101,6 +103,8 @@ namespace jasperengine{
 
 		// the Water Volumes and the Buoyancies floating in them (S22 P3)
 		std::unique_ptr<WaterSystem> water;
+		// the Launch Pads and the Area and Surface Effectors (docs/specs/physics-gameplay-volumes.md)
+		std::unique_ptr<PhysicsVolumes> volumes;
 
 		bool interpolation;
 
@@ -119,6 +123,8 @@ namespace jasperengine{
 		b2WorldId world2D;
 		float pointsToMeterScale2D;
 		bool steppingWorld2D = false;
+		// TileCells' clock when the 2D queries last brought the generated colliders up to date
+		uint64_t queriedCellsRevision = 0;
 
 		// Layer Collision Matrix rows the 2D world last applied, and GameObjects whose
 		// layer changed inside a step (Box2D is locked then), applied after it
@@ -209,6 +215,11 @@ namespace jasperengine{
 		// adds them, so the step does not. Added here too, a body would sit in the broad phase twice
 		// (the second add ignores the first), and the update after its removal walks a stale leaf
 		std::unordered_set<uint32_t> batchAdding3D;
+		// the bodies whose GameObject or Rigidbody was switched on or off since the last step, joining
+		// or leaving the world in one batch each (a level section is hundreds of them)
+		std::vector<JPH::BodyID> joiningStatic3D;
+		std::vector<JPH::BodyID> joiningMoving3D;
+		std::vector<JPH::BodyID> leaving3D;
 
 		// the CharacterControllers (S22 P2): Jolt CharacterVirtuals in world3D, so after it
 		// (destroyed first, while the world their inner bodies are in still exists)
@@ -815,8 +826,16 @@ namespace jasperengine{
 		PhysicsQueryDebug& getQueryDebug();
 		const PhysicsQueryDebug* findQueryDebug() const { return queryDebug.get(); }
 
+		// the Launch Pads and effectors of the scene (readouts: what acts on what)
+		PhysicsVolumes& getVolumes() { return *volumes; }
+		const PhysicsVolumes& getVolumes() const { return *volumes; }
+
 		// Told by ScriptMessages: a script defining contact messages appeared or went
 		static void onScriptReceiversChanged(Scene* scene, Entity entity);
+		// Waits for what the 3D worlds' steps left on the shared job system (JoltJobAdapter::
+		// waitForQueued), nothing when no world made it; false when some is left after
+		// `timeoutSeconds` (the test binaries' end of each test). Only while no world steps
+		static bool waitForPhysicsJobs(double timeoutSeconds);
 		void markListenerMasksDirty() { listenerMasksDirty = true; }
 
 #ifdef JASPERENGINE_PHYSICS_2D
@@ -856,8 +875,11 @@ namespace jasperengine{
 		// what a CharacterController's move ran into, after the move (and Lua onControllerColliderHit)
 		FunctionSubscribe<void(Entity, ControllerColliderHit)> onControllerColliderHit;
 
-		// A CharacterController's move (world units, no gravity) at once: its CollisionFlags
-		int moveCharacter(Entity entity, const Vector3& motion);
+		// A CharacterController's move (world units, no gravity) at once: its CollisionFlags;
+		// remaining: the part of motion it did not make
+		int moveCharacter(Entity entity, const Vector3& motion, Vector3* remaining = nullptr);
+		// The same along a scripted path: no step-up, floor stick, steep-slope stop or minMoveDistance
+		int moveCharacterKinematic(Entity entity, const Vector3& motion, Vector3* remaining = nullptr);
 		// Moves at speed (y ignored) with its own gravity: whether it is grounded
 		bool simpleMoveCharacter(Entity entity, const Vector3& speed);
 		// A new capsule, refused (false, the old one kept) when it does not fit there
@@ -884,6 +906,11 @@ namespace jasperengine{
 #ifdef JASPERENGINE_PHYSICS_2D
 		b2WorldId getWorld2D() const;
 		b2BodyId getBody(Entity entity);
+		// Every 2D query calls it first: cells written since the last step or query (a
+		// TilemapLayer:setCell earlier in the same callback, or between frames) rebuild their
+		// chunks' Tilemap Collider 2D shapes now, once for all the writes made since (#416).
+		// One clock compare when no cell changed; on the main thread outside jobs only
+		void prepareQueries2D();
 
 		bool loadRigidbody2D(Entity entity);
 		void destroyRigidbody2D(Rigidbody2DComponent& body);
@@ -1006,6 +1033,11 @@ namespace jasperengine{
 		void onComponentAdded(Entity entity, ComponentId componentId) override;
 		void onComponentRemoved(Entity entity, ComponentId componentId) override;
 		void onEntityLayerChanged(Entity entity) override;
+		// Bodies that just went out of the simulation (their GameObject inactive in the hierarchy,
+		// a 3D Rigidbody disabled) leave the world now, not at the next step's sync, so a query
+		// later in the same frame misses them whatever the frame's fixed steps (#1055). The step's
+		// sync brings them back. Inside a step it leaves them to the next one.
+		void takeOutOfWorld(const Entity* entities, size_t count);
 	};
 
 }

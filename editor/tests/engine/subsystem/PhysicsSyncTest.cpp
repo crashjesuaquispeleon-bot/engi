@@ -5,11 +5,14 @@
 // several fixed steps advances the bodies by all of them (the write-back sets the world pose
 // too), interpolation draws the bodies between their last two steps without feeding the drawn
 // pose back into the simulation, a kinematic body moved by its Transform is moved with a
-// velocity (it carries what stands on it), and the 2D ray casts return the closest hit.
+// velocity (it carries what stands on it) whenever a script wrote it (onUpdate, onFixedUpdate,
+// a coroutine: #614), and the 2D ray casts return the closest hit.
 
 #include <gtest/gtest.h>
 
+#include "ScriptTestHarness.h"
 #include "Scene.h"
+#include "component/MeshComponent.h"
 #include "component/Rigidbody2DComponent.h"
 #include "component/RigidbodyComponent.h"
 #include "component/Transform.h"
@@ -22,6 +25,7 @@
 #include "util/Angle.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -629,6 +633,440 @@ TEST(PhysicsRay, FiniteRayMissesSpheresBehindOrBeyondIt) {
     RayReturn inside = ray.intersects(Sphere(Vector3(0, 0, 0), 1));
     ASSERT_TRUE(inside.hit);
     EXPECT_NEAR(inside.point.x, 1.0f, 1e-4f);
+}
+
+
+// ---- #614: a kinematic body follows its Transform, whenever a script writes it ----------------
+
+namespace {
+
+    // a weightless door leaf with a kinematic body (and a mesh, whose shadow caster revision
+    // counts the updates of its Transform), stepped by hand
+    struct KinematicLeaf {
+        Scene scene;
+        std::vector<Entity> entities;
+        Entity leaf = NULL_ENTITY;
+        bool twoD = false;
+
+        KinematicLeaf(bool twoD, bool interpolation) : twoD(twoD) {
+            scene.setGravity3D(Vector3::ZERO);
+            scene.setPhysicsInterpolation(interpolation);
+            leaf = createEntity(scene, Vector3(0, 0, 0));
+            scene.addComponent<MeshComponent>(leaf, MeshComponent());
+            if (twoD) {
+                Rigidbody2DComponent component;
+                component.type = BodyType::KINEMATIC;
+                scene.addComponent<Rigidbody2DComponent>(leaf, component);
+                Rigidbody2D(&scene, leaf).createCenteredBoxCollider(32, 64);
+            } else {
+                RigidbodyComponent component;
+                component.type = BodyType::KINEMATIC;
+                scene.addComponent<RigidbodyComponent>(leaf, component);
+                Rigidbody(&scene, leaf).createBoxCollider(1, 2, 0.1f);
+            }
+            entities.push_back(leaf);
+            updateTransforms(scene, entities);
+            scene.getSystem<PhysicsSystem>()->load();
+            frame(scene, entities, 1);
+        }
+
+        Transform& transform() { return scene.getComponent<Transform>(leaf); }
+
+        // as GameObject:setRotation(0, yaw, 0) (2D: about z) writes it: the local value, to be
+        // composed by the next transform pass
+        Quaternion turn(float degrees) {
+            const Quaternion rotation(Angle::degToDefault(degrees), twoD ? Vector3(0, 0, 1) : Vector3(0, 1, 0));
+            transform().rotation = rotation;
+            transform().needUpdate = true;
+            return rotation;
+        }
+
+        // 1 - |cos| of the angle between the body's rotation and `rotation`
+        float bodyOff(const Quaternion& rotation) {
+            if (twoD) {
+                const Quaternion body(Rigidbody2D(&scene, leaf).getAngle(), Vector3(0, 0, 1));
+                return 1.0f - std::fabs(body.dot(rotation));
+            }
+            return 1.0f - std::fabs(Rigidbody(&scene, leaf).getRotation().dot(rotation));
+        }
+
+        uint32_t transformUpdates() { return scene.getComponent<MeshComponent>(leaf).shadowCasterRevision; }
+    };
+
+}
+
+TEST(PhysicsSync, AKinematicBodyFollowsATransformWrittenInTheFixedStep) {
+    for (bool twoD : {false, true}) {
+        for (bool interpolation : {false, true}) {
+            SCOPED_TRACE(std::string(twoD ? "2D" : "3D") + (interpolation ? ", interpolated" : ""));
+            KinematicLeaf door(twoD, interpolation);
+            for (int i = 1; i <= 15; i++) {
+                // onFixedUpdate: written before the step, no transform pass in between
+                const Quaternion written = door.turn(6.0f * i);
+                frame(door.scene, door.entities, 1, 0.5);
+                ASSERT_NEAR(std::fabs(door.transform().rotation.dot(written)), 1.0f, 1e-5f) << "step " << i << ": the write was undone";
+                EXPECT_LT(door.bodyOff(written), 1e-5f) << "step " << i;
+            }
+        }
+    }
+}
+
+TEST(PhysicsSync, TheInterpolationLeavesATransformWrittenAfterTheUpdateAlone) {
+    for (bool twoD : {false, true}) {
+        SCOPED_TRACE(twoD ? "2D" : "3D");
+        KinematicLeaf door(twoD, true);
+        // a coroutine after the update writes it, the next frame runs no fixed step
+        const Quaternion written = door.turn(20.0f);
+        door.scene.getSystem<PhysicsSystem>()->interpolate(0.5);
+        EXPECT_NEAR(std::fabs(door.transform().rotation.dot(written)), 1.0f, 1e-5f);
+        // and the next step takes it
+        frame(door.scene, door.entities, 1);
+        EXPECT_LT(door.bodyOff(written), 1e-5f);
+    }
+}
+
+TEST(PhysicsSync, AnUnmovedKinematicBodyResolvesNoTransformBeforeItsSteps) {
+    for (bool twoD : {false, true}) {
+        SCOPED_TRACE(twoD ? "2D" : "3D");
+        KinematicLeaf door(twoD, false);
+        // one update a step from the write-back, none from following a Transform nobody moved
+        const uint32_t before = door.transformUpdates();
+        for (int i = 0; i < 4; i++) door.scene.getSystem<PhysicsSystem>()->fixedUpdate(step);
+        EXPECT_EQ(door.transformUpdates() - before, 4u);
+        // moved: its pose is composed once before the step that follows it
+        door.turn(10.0f);
+        const uint32_t moved = door.transformUpdates();
+        door.scene.getSystem<PhysicsSystem>()->fixedUpdate(step);
+        EXPECT_EQ(door.transformUpdates() - moved, 2u);
+    }
+}
+
+TEST(PhysicsSync2D, AKinematicBodyTurnedFasterThanBox2DTurnsAStepIsTeleported) {
+    // Box2D turns a body at most physics2DMaxRotation (45 degrees) a step: followed with a
+    // velocity it would fall behind and keep turning with the capped velocity
+    KinematicLeaf door(true, false);
+    const Quaternion written = door.turn(60.0f);
+    updateTransforms(door.scene, door.entities);
+    for (int i = 0; i < 5; i++) frame(door.scene, door.entities, 1);
+    EXPECT_LT(door.bodyOff(written), 1e-5f);
+    EXPECT_NEAR(std::fabs(door.transform().rotation.dot(written)), 1.0f, 1e-5f);
+    EXPECT_NEAR(Rigidbody2D(&door.scene, door.leaf).getAngularVelocity(), 0.0f, 1e-5f);
+}
+
+namespace {
+
+    // A door's hinge: a kinematic body whose collider, the panel, is off its origin (its centre of
+    // mass with it), optionally the child of a turned frame. A script turns it about its origin
+    // (and with `slide` moves it) before each step, as onFixedUpdate or a coroutine writes it.
+    struct OffsetHinge {
+        Scene scene;
+        std::vector<Entity> entities;
+        Entity hinge = NULL_ENTITY;
+        bool twoD = false;
+        float unit = 1.0f;                  // 2D: points per metre
+        Vector3 framePosition;
+        Quaternion frameRotation;
+        Vector3 start;                      // the hinge's local position
+
+        OffsetHinge(bool twoD, bool parented, bool interpolation) : twoD(twoD), unit(twoD ? 32.0f : 1.0f) {
+            scene.setGravity3D(Vector3::ZERO);
+            scene.setPhysicsInterpolation(interpolation);
+            Entity parent = NULL_ENTITY;
+            if (parented) {
+                framePosition = Vector3(2, 0, twoD ? 0 : 1) * unit;
+                frameRotation = Quaternion(Angle::degToDefault(30.0f), axis());
+                parent = createEntity(scene, framePosition);
+                scene.getComponent<Transform>(parent).rotation = frameRotation;
+                entities.push_back(parent);
+            }
+            start = Vector3(-0.72f, 0, 0) * unit;
+            hinge = createEntity(scene, start, parent);
+            // the panel from 0.12 to 1.32 m along the hinge's x
+            if (twoD) {
+                Rigidbody2DComponent component;
+                component.type = BodyType::KINEMATIC;
+                scene.addComponent<Rigidbody2DComponent>(hinge, component);
+                Rigidbody2D(&scene, hinge).createCenteredBoxCollider(1.2f * unit, 0.1f * unit, Vector2(0.72f * unit, 0), 0);
+            } else {
+                RigidbodyComponent component;
+                component.type = BodyType::KINEMATIC;
+                scene.addComponent<RigidbodyComponent>(hinge, component);
+                Rigidbody(&scene, hinge).createBoxCollider(Vector3(0.72f, 0, 0), Quaternion(), 1.2f, 2, 0.1f);
+            }
+            entities.push_back(hinge);
+            updateTransforms(scene, entities);
+            scene.getSystem<PhysicsSystem>()->load();
+            frame(scene, entities, 1);
+        }
+
+        Vector3 axis() const { return twoD ? Vector3(0, 0, 1) : Vector3(0, 1, 0); }
+        Transform& transform() { return scene.getComponent<Transform>(hinge); }
+
+        void write(const Vector3& position, const Quaternion& rotation) {
+            transform().position = position;
+            transform().rotation = rotation;
+            transform().needUpdate = true;
+        }
+
+        // a point of the hinge's frame in the world
+        Vector3 world(const Vector3& local, const Vector3& position, const Quaternion& rotation) const {
+            return framePosition + frameRotation * (position + rotation * local);
+        }
+
+        Vector3 bodyOrigin() {
+            if (twoD) {
+                const Vector2 p = Rigidbody2D(&scene, hinge).getPosition();
+                return Vector3(p.x, p.y, 0);
+            }
+            return Rigidbody(&scene, hinge).getPosition();
+        }
+
+        // the body's pose against the written one, and which rays across the panel hit (a failure's message)
+        std::string describe(const Vector3& position, const Quaternion& rotation) {
+            std::string text = "body origin " + bodyOrigin().toString() + ", expected " + world(Vector3::ZERO, position, rotation).toString();
+            if (twoD) {
+                text += ", body angle " + std::to_string(Rigidbody2D(&scene, hinge).getAngle()) + " against roll " +
+                        std::to_string((frameRotation * rotation).getRoll());
+            } else {
+                text += ", body rotation " + Rigidbody(&scene, hinge).getRotation().toString() + " against " + (frameRotation * rotation).toString();
+            }
+            for (float along : {0.3f, 0.72f, 1.25f}) {
+                text += ", ray at " + std::to_string(along) + " m: " + (panelAt(position, rotation, along) ? "hit" : "miss");
+            }
+            return text;
+        }
+
+        // a ray across the panel near its far end, 1.25 m from the hinge
+        bool panelAt(const Vector3& position, const Quaternion& rotation, float along = 1.25f) {
+            const Vector3 tip = world(Vector3(along, 0, 0) * unit, position, rotation);
+            if (twoD) {
+                const Vector3 across = frameRotation * (rotation * Vector3(0, 1, 0)) * unit;
+                return Ray(tip - across, across * 2.0f).intersects(Rigidbody2D(&scene, hinge)).hit;
+            }
+            // the world query (a Rigidbody's own ray test is in its shape's space)
+            const RayReturn hit = Ray(tip + Vector3(0, 5, 0), Vector3(0, -10, 0)).intersects(&scene, RayFilter::BODY_3D);
+            return hit.hit && hit.body == hinge;
+        }
+    };
+
+}
+
+TEST(PhysicsSync, AKinematicBodyTurnedByItsTransformTurnsAboutItsOrigin) {
+    // a door's hinge, its panel off its origin, opened 100 degrees over a second by a script:
+    // the body turns about the GameObject's origin, the Transform's position stays what was written
+    for (bool twoD : {false, true}) {
+        for (bool parented : {false, true}) {
+            for (bool slide : {false, true}) {
+                for (bool interpolation : {false, true}) {
+                    SCOPED_TRACE(std::string(twoD ? "2D" : "3D") + (parented ? ", parented" : "") + (slide ? ", sliding" : "") +
+                                 (interpolation ? ", interpolated" : ""));
+                    OffsetHinge door(twoD, parented, interpolation);
+                    for (int i = 1; i <= 60; i++) {
+                        const Vector3 position = door.start + (slide ? Vector3(0.01f * i, 0, 0) * door.unit : Vector3::ZERO);
+                        const Quaternion rotation(Angle::degToDefault(-100.0f * i / 60), door.axis());
+                        door.write(position, rotation);
+                        frame(door.scene, door.entities, 1, 0.5);
+                        const Vector3 drift = door.transform().position - position;
+                        ASSERT_LT(drift.length(), 1e-3f * door.unit) << "step " << i << ": the Transform's position moved by " << drift.toString();
+                        ASSERT_LT((door.bodyOrigin() - door.world(Vector3::ZERO, position, rotation)).length(), 1e-3f * door.unit) << "step " << i;
+                        ASSERT_TRUE(door.panelAt(position, rotation)) << "step " << i << ": the panel is not where the hinge turned it (" << door.describe(position, rotation) << ")";
+                    }
+                    // and it rests there
+                    const Vector3 position = door.transform().position;
+                    for (int i = 0; i < 10; i++) frame(door.scene, door.entities, 1, 0.5);
+                    EXPECT_LT((door.transform().position - position).length(), 1e-3f * door.unit);
+                }
+            }
+        }
+    }
+}
+
+// ---- the same through Lua and the engine's frame (Engine::systemUpdate) -----------------------
+
+namespace {
+
+    // A door leaf script: yaws its GameObject 90 degrees over 0.5 s with setRotation (2D: about z),
+    // or moves it 2 m (2D: 64 points) with `position`, from onUpdate, onFixedUpdate or a coroutine;
+    // `once` writes 60 degrees on its third frame only. Before each write it checks the last one is
+    // still what the GameObject reads (probe.bad counts the frames it is not).
+    std::string doorScript(const std::string& mode, bool twoD) {
+        return
+            "local M = {}\n"
+            "local MODE = '" + mode + "'\n"
+            "local TWO_D = " + (twoD ? "true" : "false") + "\n"
+            "function M:init()\n"
+            "  self.go = GameObject(self.scene, self.entity); self.t = 0; self.n = 0\n"
+            "  probe = { bad = 0, writes = 0 }\n"
+            "  if MODE == 'fixed' then RegisterEngineEvent(self, 'onFixedUpdate') else RegisterEngineEvent(self, 'onUpdate') end\n"
+            "end\n"
+            "function M:start()\n"
+            "  if MODE == 'coroutine' then\n"
+            "    self:startCoroutine(function() while true do self:check(); self:write(Time.deltaTime); Coroutine.nextFrame() end end)\n"
+            "  end\n"
+            "end\n"
+            "function M:check()\n"
+            "  if self.expectRotation and math.abs(self.go.rotation:dot(self.expectRotation)) < 0.99999 then\n"
+            "    probe.bad = probe.bad + 1; probe.last = tostring(self.go.rotation) .. ' vs ' .. tostring(self.expectRotation)\n"
+            "  end\n"
+            "  if self.expectPosition then\n"
+            "    local d = self.go.position - self.expectPosition\n"
+            "    if math.abs(d.x) + math.abs(d.y) + math.abs(d.z) > 1e-3 then\n"
+            "      probe.bad = probe.bad + 1; probe.last = tostring(self.go.position) .. ' vs ' .. tostring(self.expectPosition)\n"
+            "    end\n"
+            "  end\n"
+            "end\n"
+            "function M:write(dt)\n"
+            "  self.t = self.t + dt; self.n = self.n + 1\n"
+            "  local k = math.min(self.t / 0.5, 1.0)\n"
+            "  if MODE == 'once' then if self.n ~= 3 then return end; k = 2 / 3 end\n"
+            "  if MODE == 'position' then\n"
+            "    if TWO_D then self.go.position = Vector3(64 * k, 0, 0) else self.go.position = Vector3(2 * k, 0, 0) end\n"
+            "    self.expectPosition = self.go.position\n"
+            "  else\n"
+            "    if TWO_D then self.go:setRotation(0, 0, 90 * k) else self.go:setRotation(0, 90 * k, 0) end\n"
+            "    self.expectRotation = self.go.rotation\n"
+            "  end\n"
+            "  probe.writes = probe.writes + 1\n"
+            "end\n"
+            "function M:onUpdate() self:check(); if MODE ~= 'coroutine' then self:write(Time.deltaTime) end end\n"
+            "function M:onFixedUpdate() self:check(); self:write(Time.fixedDeltaTime) end\n"
+            "return M\n";
+    }
+
+    constexpr double DOOR_STEP = 1.0 / 64.0;
+
+    class KinematicDoorScript : public scripttest::ScriptTest {
+    protected:
+        float previousUpdateTime = 0.0f;
+        int scripts = 0;
+
+        void SetUp() override {
+            ScriptTest::SetUp();
+            previousUpdateTime = Engine::getUpdateTime();
+            Engine::setUpdateTime((float)DOOR_STEP);
+        }
+
+        void TearDown() override {
+            lua("probe = nil");
+            Engine::setUpdateTime(previousUpdateTime);
+            ScriptTest::TearDown();
+        }
+
+        struct Outcome {
+            int bad = 0;
+            int writes = 0;
+            float bodyOff = 0.0f;           // body against the Transform at the end
+            float midSpeed = 0.0f;          // the body's speed (m/s or rad/s; 2D points/s) at 0.25 s
+            Quaternion rotation;            // the Transform's at the end
+            std::string summary;
+        };
+
+        // mode: update, fixed, coroutine, position, once; parent: the script on the leaf's
+        // parent turns the parent, the leaf's kinematic body goes with it
+        Outcome run(const std::string& mode, double frameDelta, int interpolation, bool twoD, bool parent = false) {
+            Engine::removeAllScenes();
+            Engine::restartGameClocks();
+            Scene* scene = newScene();
+            scene->setPhysicsInterpolation(interpolation != 0);
+            scene->setGravity3D(Vector3::ZERO);
+            const std::string className = "Door" + std::to_string(++scripts);
+            writeScript(className, doorScript(mode, twoD));
+            Entity frameEntity = NULL_ENTITY;
+            if (parent) {
+                frameEntity = entity(scene, "Frame");
+                scene->getComponent<Transform>(frameEntity).position = Vector3(2, 0, 0);
+            }
+            const Entity leaf = entity(scene, "DoorLeaf", frameEntity);
+            scene->getComponent<Transform>(leaf).position = twoD ? Vector3(16, 0, 0) : Vector3(0.5f, 1, 0);
+            const RigidbodyInterpolation bodyInterpolation = interpolation == 2 ? RigidbodyInterpolation::EXTRAPOLATE : RigidbodyInterpolation::SCENE;
+            if (twoD) {
+                Rigidbody2DComponent body;
+                body.type = BodyType::KINEMATIC;
+                body.interpolation = bodyInterpolation;
+                scene->addComponent<Rigidbody2DComponent>(leaf, body);
+                Rigidbody2D(scene, leaf).createCenteredBoxCollider(32, 64);
+            } else {
+                RigidbodyComponent body;
+                body.type = BodyType::KINEMATIC;
+                body.interpolation = bodyInterpolation;
+                Collider3D collider;
+                collider.type = Collider3DType::BOX;
+                collider.width = 1;
+                collider.height = 2;
+                collider.depth = 0.1f;
+                body.colliders.push_back(collider);
+                scene->addComponent<RigidbodyComponent>(leaf, body);
+            }
+            addScript(scene, parent ? frameEntity : leaf, className);
+            LuaBinding::initializeLuaScripts(scene);
+            Engine::setScene(scene);
+            Engine::setFixedDeltatime(frameDelta);
+
+            Outcome out;
+            const int frames = (int)(0.8 / frameDelta);
+            for (int i = 0; i < frames; i++) {
+                frame();
+                if (i == (int)(0.25 / frameDelta)) {
+                    out.midSpeed = twoD ? std::fabs(Rigidbody2D(scene, leaf).getAngularVelocity()) : Rigidbody(scene, leaf).getAngularVelocity().length();
+                    if (mode == "position") {
+                        out.midSpeed = twoD ? Rigidbody2D(scene, leaf).getLinearVelocity().length() : Rigidbody(scene, leaf).getLinearVelocity().length();
+                    }
+                }
+            }
+
+            out.bad = std::atoi(lua("return probe.bad").c_str());
+            out.writes = std::atoi(lua("return probe.writes").c_str());
+            const Transform& transform = scene->getComponent<Transform>(leaf);
+            out.rotation = transform.worldRotation;
+            if (mode == "position") {
+                const Vector3 body = twoD ? Vector3(Rigidbody2D(scene, leaf).getPosition().x, Rigidbody2D(scene, leaf).getPosition().y, 0)
+                                          : Rigidbody(scene, leaf).getPosition();
+                out.bodyOff = (body - transform.worldPosition).length();
+            } else if (twoD) {
+                out.bodyOff = 1.0f - std::fabs(Quaternion(Rigidbody2D(scene, leaf).getAngle(), Vector3(0, 0, 1)).dot(transform.worldRotation));
+            } else {
+                out.bodyOff = 1.0f - std::fabs(Rigidbody(scene, leaf).getRotation().dot(transform.worldRotation));
+            }
+            out.summary = std::string(twoD ? "2D " : "3D ") + (parent ? "parent " : "") + mode + " frame " + std::to_string(frameDelta) +
+                          " interpolation " + std::to_string(interpolation) + ": " + std::to_string(out.bad) + " of " +
+                          std::to_string(out.writes) + " writes undone (" + lua("return tostring(probe.last)") + ")";
+            LuaBinding::cleanupLuaScripts(scene);
+            Engine::removeAllScenes();
+            return out;
+        }
+    };
+
+}
+
+TEST_F(KinematicDoorScript, FollowsWhatAScriptWritesFromAnyCallback) {
+    // half a step, one, two steps and a 144 Hz display a frame; interpolation off, on, extrapolated
+    for (bool twoD : {false, true}) {
+        for (const char* mode : {"update", "fixed", "coroutine", "position", "once", "parent"}) {
+            for (double delta : {DOOR_STEP, DOOR_STEP / 2, DOOR_STEP * 2, 1.0 / 144.0}) {
+                for (int interpolation : {0, 1, 2}) {
+                    const bool parent = std::string(mode) == "parent";
+                    const Outcome out = run(parent ? "update" : mode, delta, interpolation, twoD, parent);
+                    EXPECT_GT(out.writes, 0) << out.summary;
+                    EXPECT_EQ(out.bad, 0) << out.summary;
+                    EXPECT_LT(out.bodyOff, twoD && std::string(mode) == "position" ? 1e-2f : 1e-5f) << out.summary;
+                }
+            }
+        }
+    }
+}
+
+TEST_F(KinematicDoorScript, OnUpdateOnFixedUpdateAndACoroutineMoveItAlike) {
+    // the same follow: a velocity (90 degrees in 0.5 s, pi rad/s), which pushes what it meets, and
+    // the same pose at the end
+    for (bool twoD : {false, true}) {
+        const Outcome update = run("update", DOOR_STEP, 1, twoD);
+        for (const char* mode : {"update", "fixed", "coroutine"}) {
+            const Outcome out = run(mode, DOOR_STEP, 1, twoD);
+            // Box2D's angles go through the Transform's roll in degrees: a little looser in 2D
+            EXPECT_NEAR(out.midSpeed, (float)M_PI, twoD ? 5e-3f : 1e-3f) << out.summary;
+            EXPECT_NEAR(std::fabs(out.rotation.dot(update.rotation)), 1.0f, 1e-6f) << out.summary;
+        }
+    }
 }
 
 }  // namespace PhysicsSyncTest_cpp

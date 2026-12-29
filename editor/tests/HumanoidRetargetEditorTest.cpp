@@ -45,6 +45,7 @@
 #include "yaml-cpp/yaml.h"
 
 #include "support/PosixCompat.h"
+#include "support/QueuedEditorHost.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -200,12 +201,12 @@ namespace {
         void SetUp() override {
             asyncLoadingBefore = Engine::isAsyncLoading();
             ASSERT_TRUE(humanoidRetargetHeadless().ready);
-            setEditorHost(&host);
+            editor::test::useEditorHost(&host);
         }
         void TearDown() override {
             ClipRecordHooks::endAllGestures();
             AnimationClipController::release(humanoidRetargetProject());
-            setEditorHost(nullptr);
+            editor::test::useEditorHost(nullptr);
             Engine::setAsyncLoading(asyncLoadingBefore);
         }
     };
@@ -260,6 +261,20 @@ TEST_F(HumanoidEditorTest, AvatarWindowAppliesTheSidecarAsOneUndoStep) {
     EXPECT_NE(humanoidRetargetReadAll(sidecar), before);
     ASSERT_TRUE(humanoidRetargetProject()->getProjectCommandHistory()->undo());
     EXPECT_EQ(humanoidRetargetReadAll(sidecar), before);
+
+    // #1639: another program changed the sidecar and no frame has noticed: Apply says so first
+    ASSERT_TRUE(window.openModel(s.id, s.model, &error)) << error;
+    window.setTwist(pose::HumanBone::LeftLowerArm, 30.0f);
+    pose::HumanoidOverrides theirs = written;
+    theirs.twist[(size_t)pose::boneIndex(pose::HumanBone::LeftLowerArm)] = 45.0f;
+    const std::string pulled = pose::writeHumanoidOverrides(theirs);
+    ASSERT_NE(pulled, before);
+    std::ofstream(sidecar, std::ios::binary | std::ios::trunc) << pulled;
+    EXPECT_FALSE(window.apply(&error));
+    EXPECT_NE(error.find("changed on disk"), std::string::npos) << error;
+    EXPECT_EQ(humanoidRetargetReadAll(sidecar), pulled) << "their Avatar was written over";
+    EXPECT_TRUE(window.apply(&error)) << error;
+    EXPECT_NE(humanoidRetargetReadAll(sidecar), pulled);
 
     // the preview writes the neutral pose and puts the bones back
     ASSERT_TRUE(window.openModel(s.id, s.model, &error)) << error;

@@ -27,6 +27,20 @@ struct LoggingSettings {
     }
 };
 
+// The Console's toolbar toggles and the size of its details pane (settings.yaml "console")
+struct ConsoleSettings {
+    bool collapse = false;
+    bool clearOnPlay = false;
+    bool errorPause = false;
+    bool showLogs = true;
+    bool showWarnings = true;
+    bool showErrors = true;
+    float detailsHeight = 90.0f;   // logical px, the pane under the list
+    float detailsShare = 0.45f;    // of the width, beside the list in a short wide panel
+
+    bool operator==(const ConsoleSettings& other) const = default;
+};
+
 // Preferences > Version Control (settings.yaml "version_control", docs/editor/version-control.md,
 // docs/specs/S29-version-control.md D2): this user's tools and cadences. The project's own choice
 // (provider, LFS, lockable scenes) is in project.yaml.
@@ -158,6 +172,10 @@ struct GameViewSettings {
     bool cullingDebug = false;
     // Physics > Queries: the spatial queries drawn while playing (Physics.debugDrawQueries)
     bool physicsQueries = false;
+    // Gizmos: the shapes scripts draw while playing (Debug.draw*, DebugDraw::setVisible), and
+    // the sender-to-listener lines of traced events (EventTrace::setDrawLines)
+    bool debugDraw = true;
+    bool eventLines = false;
     // Preview Atmosphere Quality: -1 the project's, else an AtmosphereQuality (Off..High)
     int atmosphereQuality = -1;
     // Device simulation in Play (spec S56 R5): the Device Tier (-1 Auto: none applies in the
@@ -187,7 +205,7 @@ struct GameViewSettings {
     bool operator==(const GameViewSettings& other) const {
         return aspect == other.aspect && scale == other.scale && pixelScale == other.pixelScale
             && maximizeOnPlay == other.maximizeOnPlay && showStats == other.showStats && physicsQueries == other.physicsQueries
-            && cullingDebug == other.cullingDebug
+            && cullingDebug == other.cullingDebug && debugDraw == other.debugDraw && eventLines == other.eventLines
             && atmosphereQuality == other.atmosphereQuality
             && deviceTier == other.deviceTier && devicePlatform == other.devicePlatform && deviceThermal == other.deviceThermal
             && device == other.device && orientation == other.orientation && language == other.language
@@ -253,8 +271,9 @@ struct ProfilerSettings {
     bool showRendering = true;
     bool showMemory = true;
     bool showMonitors = true;
-    int cpuView = 0;             // detail pane: 0 Hierarchy, 1 Timeline
-    int sortColumn = 1;          // Hierarchy: 0 name, 1 total, 2 self, 3 calls
+    bool showAssetLoading = true;   // the Asset Loading module (docs/specs/profiler-attribution.md R22)
+    int cpuView = 0;             // detail pane: 0 Hierarchy, 1 Timeline, 2 Flat
+    int sortColumn = 1;          // Hierarchy and Flat: 0 name, 1 total, 2 self, 3 calls, 4 GC Alloc, 5 GC Alloc Calls
     bool sortAscending = false;
     bool pauseOnSpike = false;   // stop recording on a frame over pauseOverMs
     float pauseOverMs = 50.0f;
@@ -265,6 +284,7 @@ struct ProfilerSettings {
     bool operator==(const ProfilerSettings& other) const {
         return budgetFps == other.budgetFps && showCpu == other.showCpu && showGpu == other.showGpu &&
             showRendering == other.showRendering && showMemory == other.showMemory && showMonitors == other.showMonitors &&
+            showAssetLoading == other.showAssetLoading &&
             cpuView == other.cpuView && sortColumn == other.sortColumn && sortAscending == other.sortAscending &&
             pauseOnSpike == other.pauseOnSpike && pauseOverMs == other.pauseOverMs && memoryGroup == other.memoryGroup &&
             monitors == other.monitors && debuggerMode == other.debuggerMode;
@@ -300,6 +320,7 @@ private:
     static bool autosaveEnabled;
     static int autosaveIntervalSeconds;
     static bool networkOffline;
+    static bool checkForUpdates;
     static bool uncompressedTexturePreviews;
     // settingsData parsed into the members
     static bool applySettings(const YAML::Node& node);
@@ -406,6 +427,7 @@ private:
     static bool undoRecordSelection;
     static bool undoReviewPlayChanges;
     static LoggingSettings loggingSettings;
+    static ConsoleSettings consoleSettings;
     static DiagnosticsSettings diagnosticsSettings;
     static PixelArtPreferences pixelArtPreferences;
 
@@ -421,6 +443,11 @@ public:
 
     static CrashReportsLocations getCrashReportsLocations(const std::filesystem::path& projectFile);
     static bool setCrashReportsLocations(const std::filesystem::path& projectFile, const CrashReportsLocations& value);
+
+    // content-bundles R27: where this machine keeps the project's secret bundle key file (outside
+    // the project; JASPER_BUNDLE_SIGNING_KEY wins over it). Empty: none set
+    static std::filesystem::path getBundleSigningKeyPath(const std::filesystem::path& projectFile);
+    static bool setBundleSigningKeyPath(const std::filesystem::path& projectFile, const std::filesystem::path& secretFile);
 
     // Initialization
     // preferUserDirectory: keep the files in the per-user config directory unless the working
@@ -633,6 +660,8 @@ public:
     static LoggingSettings getLoggingSettings();
     static void setLoggingSettings(const LoggingSettings& settings);
     static void applyLoggingSettings();
+    static ConsoleSettings getConsoleSettings();
+    static void setConsoleSettings(const ConsoleSettings& settings);
     // Preferences > Diagnostics (clamped); set applies them to the running watchdog at once
     static PixelArtPreferences getPixelArtPreferences();
     static void setPixelArtPreferences(const PixelArtPreferences& settings);
@@ -662,6 +691,11 @@ public:
     // makes no network request of its own (Lospec, S43 R8) and says so before trying
     static bool isNetworkOffline();
     static void setNetworkOffline(bool offline);
+
+    // Preferences > General > Network > Check for Updates (settings.yaml network.check_for_updates,
+    // written only when off): a published nightly says when a newer one is out (util/UpdateCheck.h)
+    static bool getCheckForUpdates();
+    static void setCheckForUpdates(bool check);
 
     // Preferences > General > Textures > Uncompressed Desktop Previews (settings.yaml
     // textures.uncompressed_previews): the editor's own desktop cooks are uncompressed, for a

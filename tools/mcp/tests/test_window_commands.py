@@ -15,7 +15,7 @@ import harness
 from harness import Editor
 import ui_input
 
-EDITOR = {"xvfb": "harness", "create": True, "name": "Window Commands"}
+EDITOR = {"xvfb": "harness", "create": True, "name": "Window Commands", "ui_probe": True}
 CI = True
 TIMEOUT = 900
 
@@ -227,8 +227,7 @@ async def test_text_fields_keep_their_keys(ed: Editor):
     ed.check_eq((await ed.call("editor_status"))["ui"]["curve_window"]["selected_keys"], 1, "the middle key selected")
     field = await keys.find("##keyValue", "Curve")
     ed.check(field, "the Value field is drawn")
-    await keys.double_click(keys.centre(field["rect"]))
-    await keys.frames(4)
+    ed.check(await keys.double_click(keys.centre(field["rect"]), until=lambda: ui_input.text_input_active(ed)), "the double click opens the Value field's text input")
     await keys.key("Delete", "BackSpace", "f", "ctrl+c", "ctrl+v")
     ed.check_eq(await entity_count(ed, s["scene"]), before, "typing: no GameObject deleted")
     ed.check_eq(len(await curve_keys(ed, s)), 3, "typing: no key deleted or pasted")
@@ -327,7 +326,7 @@ async def press_in_panel(ed: Editor, keys: Keys, s: dict, count: int, what: str,
 
 async def project_entry(ed: Editor, keys: Keys, name: str) -> dict:
     """The Project window focused, in the assets folder, with this file drawn."""
-    await ed.call("focus_window", window="project")
+    await keys.focus_window("project")
     await keys.frames(6)
     state = {}
     for _ in range(25):
@@ -407,7 +406,7 @@ async def test_jobs_memory_leaves_the_scene_alone(ed: Editor):
     keys.focus()
     s = await fresh_scene(ed, "JobsHere")
     count = await entity_count(ed, s["scene"])
-    await ed.call("focus_window", window="jobs_memory")
+    await keys.focus_window("jobs_memory")
     await keys.frames(4)
     await press_in_panel(ed, keys, s, count, "Jobs & Memory", "Delete", "BackSpace", "ctrl+d")
 
@@ -441,7 +440,7 @@ async def test_sprite_normals_window(ed: Editor):
     await ed.call("set_scene_camera", scene=s["scene"], position=[50, 50, 50], target=[40, 40, 40])
     await keys.frames(4)
     camera = (await ed.call("set_scene_camera", scene=s["scene"]))["camera"]
-    await ed.call("focus_window", window="sprite_normals")
+    await keys.focus_window("sprite_normals")
     await keys.frames(4)
     await press_in_panel(ed, keys, s, count, "Sprite Normal Map", "Delete", "f")
     await keys.frames(30)

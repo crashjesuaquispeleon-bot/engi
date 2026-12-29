@@ -7,6 +7,7 @@
 #include "component/ScriptComponent.h"
 #include "io/AtomicFile.h"
 #include "io/watch/LinkedFolders.h"
+#include "io/watch/FileWatcher.h"
 #include "component/ActionComponent.h"
 #include "component/PointsComponent.h"
 #include "component/ParticleSystemComponent.h"
@@ -39,6 +40,9 @@
 #include "util/ProjectUtils.h"
 #include "util/ScriptParser.h"
 #include "util/Util.h"
+#include "test/GameTests.h"
+#include "test/TestRunner.h"
+#include "test/TestScan.h"
 #include "texsynth/SynthesisRecipe.h"
 #include "util/NormalMapTilt.h"
 #include "component/SpriteComponent.h"
@@ -49,6 +53,8 @@
 #include "yaml-cpp/yaml.h"
 #include "util/FileUtils.h"
 #include "asset/ExcludedFolders.h"
+#include "project/ProjectScripts.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <cctype>
@@ -188,7 +194,7 @@ std::string editor::ProjectChecks::projectRelative(const fs::path& projectRoot, 
 
 bool editor::ProjectChecks::isSkippedDir(const fs::path& dir) {
     const std::string name = editor::FileUtils::pathToUtf8(dir.filename());
-    if (name.empty() || name[0] == '.' || name == "build") return true;
+    if (watch::isExcludedName(name)) return true;
     // Excluded Folders: a walker gives the full path (a bare name says nothing about where it is)
     return dir.is_absolute() && ExcludedFolders::isExcluded(dir);
 }
@@ -204,6 +210,10 @@ bool editor::ProjectChecks::isInSkippedDir(const fs::path& relative) {
         top = false;
     }
     return false;
+}
+
+bool editor::ProjectChecks::isInNonAssetFolder(const fs::path& projectRoot, const fs::path& file) {
+    return isInSkippedDir(editor::FileUtils::pathFromUtf8(projectRelative(projectRoot, file)));
 }
 
 bool editor::ProjectChecks::readFile(const fs::path& path, std::string& content) {
@@ -367,6 +377,95 @@ editor::ProjectChecks::LuaScriptCheck editor::ProjectChecks::checkLuaScript(cons
     splitLuaMessage(run.message, path, finding.line, finding.message);
     if (run.status == ProjectUtils::LuaPropertiesResult::RunError) finding.message = "runtime error at load: " + finding.message;
     check.findings.push_back(finding);
+    return check;
+}
+
+fs::path editor::ProjectChecks::gameTestRootOf(const fs::path& projectRoot, const fs::path& file) {
+    const fs::path root = gametests::findRoot(projectRoot);
+    if (root.empty()) return {};
+    const fs::path relative = file.lexically_normal().lexically_relative(root.lexically_normal());
+    if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return {};
+    // run_tests' own listing: the same suffix and the same skipped folders
+    const std::vector<std::string> files = gametest::TestScan::listFiles(root);
+    return std::find(files.begin(), files.end(), relative.generic_string()) != files.end() ? root : fs::path();
+}
+
+editor::ProjectChecks::LuaScriptCheck editor::ProjectChecks::checkGameTestScript(const std::string& code, const std::string& path, lua_State* L,
+                                                                                 const fs::path& testRoot) {
+    LuaScriptCheck check;
+    const LuaSyntax syntax = checkLuaSyntax(code, path);
+    if (!syntax.ok) {
+        check.syntaxOk = false;
+        check.findings.push_back({"lua", path, syntax.line, 0, "error", syntax.message});
+        return check;
+    }
+    check.warnings = luaScriptWarnings(code, path);
+    if (!L) return check;
+
+    // a tests.yaml run_tests refuses is not this file's: its cases are declared with the defaults
+    gametest::Settings settings;
+    std::string error;
+    if (!gametests::loadSettings(testRoot, settings, error)) settings = gametest::Settings();
+    error.clear();
+    gametest::Target target;
+    target.editor = true;
+    target.width = settings.width;
+    target.height = settings.height;
+    {
+        // require() of the test root's modules, as the runner resolves them
+        gametest::TestChunk chunk(L, gametest::Mode::Play, settings, target, [&testRoot](const std::string& module, std::string& text) {
+            const fs::path relative = FileUtils::pathFromUtf8(module);
+            return Util::isSafeRelativePath(relative) && readFile(testRoot / relative, text);
+        });
+        if (chunk.load(code, path, error)) {
+            // the static listing's view of the same file (literals only), which selects and sorts
+            // the cases before the file runs (#979)
+            const gametest::ScannedFile listed = gametest::TestScan::scanText(code, path, settings);
+            const fs::path projectRoot = testRoot.parent_path();
+            const fs::path assetsRoot = assetsRootFromProjectFile(projectRoot);
+            // what run_tests makes an error of without running the case
+            for (const gametest::TestChunk::Registered& reg : chunk.cases()) {
+                const std::string label = "Test.case \"" + reg.spec.name + "\": ";
+                const auto scanned = std::find_if(listed.cases.begin(), listed.cases.end(),
+                                                  [&](const gametest::CaseSpec& spec) { return spec.name == reg.spec.name; });
+                if (!reg.optionError.empty()) {
+                    check.findings.push_back({"lua", path, reg.spec.line, 0, "error", label + reg.optionError});
+                } else if (reg.spec.duplicate) {
+                    check.findings.push_back({"lua", path, reg.spec.line, 0, "error",
+                                              "duplicate case name \"" + reg.spec.name + "\": give each Test.case of a file its own name"});
+                } else if (scanned != listed.cases.end() && scanned->mode != reg.spec.mode) {
+                    check.findings.push_back({"lua", path, reg.spec.line, 0, "error",
+                                              label + "mode must be a string literal in Test.config or Test.case: the runner sorts Edit and "
+                                              "Play cases before the file runs"});
+                } else if (!reg.spec.scene.empty() && lowerExtension(FileUtils::pathFromUtf8(reg.spec.scene)) == ".scene") {
+                    // a path (a scene's name is the project's to resolve); what the session would open
+                    std::error_code ec;
+                    const fs::path scene = FileUtils::pathFromUtf8(reg.spec.scene);
+                    if (!fs::is_regular_file(projectRoot / scene, ec) && !fs::is_regular_file(assetsRoot / scene, ec)) {
+                        check.findings.push_back({"lua", path, reg.spec.line, 0, "error",
+                                                  label + "no scene \"" + reg.spec.scene + "\" in the project (a .scene path from the project's "
+                                                  "folder or its assets folder)"});
+                    }
+                }
+                if (scanned != listed.cases.end()) {
+                    std::vector<std::string> literal = scanned->tags, computed = reg.spec.tags;
+                    std::sort(literal.begin(), literal.end());
+                    std::sort(computed.begin(), computed.end());
+                    if (literal != computed) {
+                        check.warnings.push_back({"lua", path, reg.spec.line, 0, "warning",
+                                                  label + "its tags are computed: a run_tests filter (tag:...) and the Test Runner's list "
+                                                  "read only string literals in Test.config and Test.case"});
+                    }
+                }
+            }
+        }
+    }
+    if (!error.empty()) {
+        Finding finding{"lua", path, 0, 0, "error", ""};
+        splitLuaMessage(error, path, finding.line, finding.message);
+        finding.message = "runtime error at load: " + finding.message;
+        check.findings.push_back(finding);
+    }
     return check;
 }
 
@@ -613,12 +712,12 @@ std::string editor::ProjectChecks::checkCppToolchain(const LocalBuildSettings& s
 
 editor::ProjectChecks::CppPrepare editor::ProjectChecks::prepareCppBuild(Project* project, CppBuildPlan& plan, std::string& error) {
     try {
-        plan.scripts = project->prepareScriptBuild();
+        plan.scripts = project->scripts().prepareScriptBuild();
     } catch (const std::exception& e) {
         error = std::string("Generating the build files failed: ") + e.what();
         return CppPrepare::Failed;
     }
-    if (plan.scripts.empty() && project->getBuildScriptDirs().empty()) {
+    if (plan.scripts.empty() && project->scripts().getBuildScriptDirs().empty()) {
         return CppPrepare::NothingToBuild;
     }
     const LocalBuildSettings settings = AppSettings::getBuildSettings(project->getProjectPath() / "project.yaml");
@@ -1383,7 +1482,7 @@ std::vector<editor::ProjectChecks::ShaderUse> editor::ProjectChecks::shaderForks
         bool found = false;
         for (const ShaderUse& use : forks) {
             // the files it resolves to (an assets-relative fork path: under the assets directory)
-            Util::CustomShaderPaths paths = project->resolveCustomShaderFiles(use.base);
+            Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(use.base);
             if (paths.vert == file || paths.frag == file) {
                 found = true;
                 if (covered.insert(forkKey(use)).second) result.push_back(use);
@@ -1406,7 +1505,7 @@ std::vector<editor::ProjectChecks::ShaderUse> editor::ProjectChecks::shaderForks
     std::vector<ShaderUse> result = shaderForksInUse(project);
     std::set<std::string> usedFiles;
     for (const ShaderUse& use : result) {
-        Util::CustomShaderPaths paths = project->resolveCustomShaderFiles(use.base);
+        Util::CustomShaderPaths paths = project->shaders().resolveCustomShaderFiles(use.base);
         usedFiles.insert(paths.vert);
         usedFiles.insert(paths.frag);
     }
@@ -1478,7 +1577,7 @@ int editor::ProjectChecks::guessShaderType(Project* project, const std::string& 
         if (manifest->hasType) return static_cast<int>(manifest->type);
     }
     std::string frag;
-    project->readShaderFile(Util::resolveCustomShaderPaths(base).frag, frag);
+    project->shaders().readShaderFile(Util::resolveCustomShaderPaths(base).frag, frag);
     if (frag.find("u_fs_postParams") != std::string::npos || frag.find("postprocess") != std::string::npos) return static_cast<int>(ShaderType::POSTPROCESS);
     if (frag.find("includes/ui") != std::string::npos) return static_cast<int>(ShaderType::UI);
     if (frag.find("includes/sky") != std::string::npos) return static_cast<int>(ShaderType::SKYBOX);
@@ -1559,7 +1658,7 @@ Json editor::ProjectChecks::parseShaderLog(const std::string& log) {
 }
 
 void editor::ProjectChecks::invalidateShaderCaches(Project* project) {
-    project->invalidateCustomShaders();
+    project->shaders().invalidateCustomShaders();
 }
 
 ShaderKey editor::ProjectChecks::prepareShaderCheck(Project* project, ShaderUse& use) {
@@ -1628,9 +1727,9 @@ std::string editor::ProjectChecks::shaderSourcePath(Project* project, const std:
     if (ShaderReference::isLibrary(base)) {
         return ShaderVariantCompiler::getLibrarySources().count(source) ? "engine/shaderlib/" + source : source;
     }
-    // the files as the compiler's reader found them (Project::findShaderFile), project-relative
+    // the files as the compiler's reader found them (ProjectShaders::findShaderFile), project-relative
     const Util::CustomShaderPaths paths = Util::resolveCustomShaderPaths(base);
-    if (source == paths.vert || source == paths.frag) return project->resolveShaderFile(source);
+    if (source == paths.vert || source == paths.frag) return project->shaders().resolveShaderFile(source);
     if (!ShaderVariantCompiler::isSafeRelativePath(source)) return source;
     const fs::path projectRoot = project->getProjectPath();
     const fs::path assetsRoot = project->getAssetsPath();
@@ -1638,9 +1737,9 @@ std::string editor::ProjectChecks::shaderSourcePath(Project* project, const std:
     const std::string includeRoot = ShaderVariantCompiler::getCustomShaderIncludeRoot(base);
     if (!includeRoot.empty() && includeRoot != ".") {
         const std::string local = (fs::path(includeRoot) / source).lexically_normal().generic_string();
-        if (!Project::findShaderFile(projectRoot, assetsRoot, local).empty()) return project->resolveShaderFile(local);
+        if (!ProjectShaders::findShaderFile(projectRoot, assetsRoot, local).empty()) return project->shaders().resolveShaderFile(local);
     }
-    if (!Project::findShaderFile(projectRoot, assetsRoot, source).empty()) return project->resolveShaderFile(source);
+    if (!ProjectShaders::findShaderFile(projectRoot, assetsRoot, source).empty()) return project->shaders().resolveShaderFile(source);
     if (ShaderVariantCompiler::getLibrarySources().count(source)) return "engine/shaderlib/" + source;
     return source;
 }
@@ -1701,7 +1800,8 @@ bool checkUiEffectManifest(editor::Project* project, const editor::ProjectChecks
 
 } // namespace
 
-editor::ProjectChecks::ShaderCheck editor::ProjectChecks::runShaderCheck(Project* project, const ShaderUse& use, ShaderKey shaderKey, ShaderData* built) {
+editor::ProjectChecks::ShaderCheck editor::ProjectChecks::runShaderCheck(Project* project, const ShaderUse& use, ShaderKey shaderKey, ShaderData* built,
+                                                                           std::optional<ShaderBackend> backend) {
     ShaderCheck check;
     check.use = use;
     const bool effect = isUiEffectUse(use);
@@ -1718,14 +1818,14 @@ editor::ProjectChecks::ShaderCheck editor::ProjectChecks::runShaderCheck(Project
     const uint64_t before = Out::lastLogId();
     try {
         ShaderBuilder builder;
-        ShaderData data = builder.buildShaderForExport(shaderKey, project, ShaderPool::getShaderBackend());
+        ShaderData data = builder.buildShaderForExport(shaderKey, project, backend.value_or(ShaderPool::getShaderBackend()));
         check.ok = true;
         if (built) *built = data;
         // a fork written before the fragment-stage shadows (docs/rendering/shadows.md): it still
         // works for directional and spot lights, its point lights cast no shadows. Read from its
         // sources: the blocks are only in the variants that receive shadows.
         if (!effect && !ShaderReference::isLibrary(use.base) && use.shaderType == static_cast<int>(ShaderType::MESH)) {
-            const Util::CustomShaderPaths files = project->resolveCustomShaderFiles(use.base);
+            const Util::CustomShaderPaths files = project->shaders().resolveCustomShaderFiles(use.base);
             for (const std::string& file : {files.frag, files.vert}) {
                 std::string source;
                 if (!file.empty() && readFile(project->getProjectPath() / file, source) &&
@@ -1763,11 +1863,11 @@ editor::ProjectChecks::ShaderCheck editor::ProjectChecks::runShaderCheck(Project
             // the global shader values it reads, against Project Settings > Graphics > Shader
             // Globals, at its fragment shader (vertex when only the vertex stage reads them)
             const Util::CustomShaderPaths paths = ShaderReference::isLibrary(use.base) ? Util::CustomShaderPaths()
-                                                                                        : project->resolveCustomShaderFiles(use.base);
+                                                                                        : project->shaders().resolveCustomShaderFiles(use.base);
             const std::string file = ShaderReference::isLibrary(use.base)
                 ? "engine/shaderlib/library/" + ShaderReference::getLibraryName(use.base) + ".frag"
                 : (paths.frag.empty() ? paths.vert : paths.frag);
-            for (const ShaderGlobalDiagnostic& d : ShaderGlobals::checkShader(data, project->getShaderGlobals())) {
+            for (const ShaderGlobalDiagnostic& d : ShaderGlobals::checkShader(data, project->shaders().getShaderGlobals())) {
                 check.findings.push_back({"shader", file, 0, 0, d.error ? "error" : "warning", d.code + ": " + d.message, d.code});
                 if (!d.error) continue;
                 check.ok = false;
@@ -1843,12 +1943,22 @@ editor::ProjectChecks::ShaderCheck editor::ProjectChecks::runShaderCheck(Project
             const std::string entry = effect ? uiEffectSourcePath(project, use, use.base)
                 : ShaderReference::isLibrary(use.base)
                 ? "engine/shaderlib/library/" + ShaderReference::getLibraryName(use.base) + ".frag"
-                : project->resolveCustomShaderFiles(use.base).frag;
+                : project->shaders().resolveCustomShaderFiles(use.base).frag;
             // a globals block over its size fails the compile with its own code
             const std::string what = e.what();
             const bool globalsTooLarge = what.rfind("globals-block-too-large", 0) == 0;
             check.findings.push_back({"shader", entry, 0, 0, "error", globalsTooLarge ? what : (first.empty() ? what : first),
                                       effect ? fx::compat::codes::EffectShaderCompile.id() : globalsTooLarge ? std::string("globals-block-too-large") : std::string()});
+        }
+        // the manifest's own findings name the cause of a link failure a directive below the
+        // code leaves (its @require not read: the varyings the fragment stage reads are not written)
+        if (!effect && use.shaderType != static_cast<int>(ShaderType::DEPTH)) {
+            if (const std::shared_ptr<const ShaderManifest> manifest = ShaderManifests::get(use.base)) {
+                for (const ShaderManifestDiagnostic& d : manifest->diagnostics) {
+                    check.findings.push_back({"shader", shaderSourcePath(project, use.base, d.file), d.line, 0, d.error ? "error" : "warning",
+                                              "manifest: " + d.message});
+                }
+            }
         }
     }
     return check;
@@ -1858,7 +1968,9 @@ std::vector<ShaderManifestDiagnostic> editor::ProjectChecks::validateShaderManif
                                                                                    const std::vector<const ShaderData*>& variants,
                                                                                    bool onlyEnabledFeatures) {
     std::shared_ptr<const ShaderManifest> cached = ShaderManifests::get(reference);
-    if (!cached || !cached->present) return {};
+    if (!cached) return {};
+    // no directive in the header: what it has to say are the ones found below the code
+    if (!cached->present) return cached->diagnostics;
     ShaderManifest manifest = *cached;
     // the file the rows checked against reflection are reported in (the manifest's .frag)
     const std::string file = ShaderReference::isLibrary(reference)
@@ -1876,6 +1988,9 @@ std::vector<ShaderManifestDiagnostic> editor::ProjectChecks::validateShaderManif
             [&](const ShaderManifestProperty& p) { return off(p.feature); }), manifest.properties.end());
         manifest.textures.erase(std::remove_if(manifest.textures.begin(), manifest.textures.end(),
             [&](const ShaderManifestTexture& t) { return off(t.feature); }), manifest.textures.end());
+        // (includes/palette.glsl declares a palette's textures only while one of its features is on)
+        manifest.palettes.erase(std::remove_if(manifest.palettes.begin(), manifest.palettes.end(),
+            [&](const ShaderManifestPalette& p) { return !p.isEnabled(enabled); }), manifest.palettes.end());
     }
     manifest.validateReflection(variants, file);
     if (onlyEnabledFeatures) {
@@ -2040,6 +2155,7 @@ editor::ProjectChecks::SynthesisCheck editor::ProjectChecks::checkSynthesisRecip
     std::set<fs::path> givenPngs;
     if (files.empty()) {
         for (const fs::path& png : findProjectFiles(projectRoot, {".png"})) {
+            if (isInNonAssetFolder(projectRoot, png)) continue;
             if (std::optional<Json> recipe = recipeOf(png)) checked.push_back({png, *recipe});
         }
     } else {
@@ -2056,7 +2172,7 @@ editor::ProjectChecks::SynthesisCheck editor::ProjectChecks::checkSynthesisRecip
         if (!givenSources.empty()) {
             // the textures made from the given files
             for (const fs::path& png : findProjectFiles(projectRoot, {".png"})) {
-                if (givenPngs.count(png.lexically_normal())) continue;
+                if (givenPngs.count(png.lexically_normal()) || isInNonAssetFolder(projectRoot, png)) continue;
                 std::optional<Json> recipe = recipeOf(png);
                 if (!recipe) continue;
                 bool uses = false;
@@ -2416,9 +2532,9 @@ std::vector<editor::ProjectChecks::Finding> editor::ProjectChecks::particleFindi
             // the effect it plays: its asset, or the inline one
             particles::ParticleEffectDocument document;
             std::vector<particles::Diagnostic> readDiagnostics;
-            if (!ParticleEffectEdit::read(*ps, document, &readDiagnostics)) {
+            if (!ParticleEffectEdit::read(scene, entity, document, &readDiagnostics)) {
                 findings.push_back({"particles", path, 0, 0, "error",
-                    name + ": its Particle System's effect " + ps->effect.path + " cannot be read (" +
+                    name + ": its Particle System's " + (ps->effect.empty() ? std::string("inline effect") : "effect " + ps->effect.path) + " cannot be read (" +
                     particles::ParticleEffectCodec::format(readDiagnostics) + "): it draws nothing", "particles-effect-invalid",
                     "fix or reassign the effect (get_particle_effect lists its diagnostics)"});
                 continue;

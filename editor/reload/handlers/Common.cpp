@@ -41,6 +41,7 @@ std::string reload::kindOf(const fs::path& path) {
     if (Util::isTileRulesFile(text)) return "tilerules";
     if (Util::isMeshAssetFile(text)) return "mesh";
     if (Util::isFogProfileFile(text)) return "fogprofile";
+    if (Util::isPostProcessingProfileFile(text)) return "postprofile";
     if (Util::isVfxFile(text)) return "vfx";
     if (Util::isShaderFile(text)) return "shader";
     if (Util::isAudioFile(text)) return "audio";
@@ -66,8 +67,7 @@ std::string reload::kindOf(const fs::path& path) {
 }
 
 bool reload::isEditorOwnedFile(const std::string& relativePath) {
-    // the terrain maps the editor writes from its in-memory terrain (TerrainMapFileWriter):
-    // reloading them would only undo edits (TerrainEditWindow's rule)
+    // the terrain maps the editor writes from its in-memory terrain (TerrainMapFileWriter)
     const size_t slash = relativePath.find_last_of('/');
     if (slash == std::string::npos) return false;
     const std::string name = relativePath.substr(slash + 1);

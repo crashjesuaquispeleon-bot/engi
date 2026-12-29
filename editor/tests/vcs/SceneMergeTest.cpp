@@ -24,7 +24,7 @@ namespace {
     std::string entity(uint64_t id, const std::string& name, const std::string& position = "[0, 0, 0]", const std::string& extra = "") {
         return "  - type: Entity\n    entity: " + std::to_string(id) + "\n    name: " + name +
                "\n    components:\n      transform:\n        position: " + position +
-               "\n        rotation: [1, 0, 0, 0]\n        scale: [1, 1, 1]\n" + extra;
+               "\n        rotation: {x: 0, y: 0, z: 0, w: 1}\n        scale: [1, 1, 1]\n" + extra;
     }
 
     std::string scene(const std::string& entities, uint64_t mainCamera = 0) {
@@ -185,6 +185,22 @@ TEST(SceneMerge, MergedOutputRoundTripsThroughLoadAndSave) {
     // the editor loads it and saves it back unchanged
     const auto reloaded = editor::test::decodeSceneText(result.text, "merged.scene");
     EXPECT_EQ(editor::test::encodeSceneText(reloaded), result.text);
+}
+
+// E1211: the merge driver writes what it migrated without decoding it, so a side of format 12 (and
+// a file a nightly of 20261211-13 stamped 13 with them) gives Rotate Tracks values by name, which
+// load with nothing dropped
+TEST(SceneMerge, MergedRotationTracksAreNamed) {
+    for (const char* name : {"migrations/scene-v12-rotation-tracks.scene", "migrations/scene-v13-rotation-tracks.scene"}) {
+        SCOPED_TRACE(name);
+        const std::string text = editor::test::readText(editor::test::fixture(name));
+        const MergeResult result = mergeSceneTexts(text, text, text);
+        ASSERT_TRUE(result.ok) << result.error;
+        EXPECT_EQ(result.text.find("[0.4823573, 0.1215465"), std::string::npos) << result.text;
+        EXPECT_NE(result.text.find("{x: 0.1215465, y: -0.8648481, z: -0.0677909, w: 0.4823573}"), std::string::npos) << result.text;
+        const auto reloaded = editor::test::decodeSceneText(result.text, "merged.scene");
+        EXPECT_EQ(reloaded.report.dropped(), 0u);
+    }
 }
 
 TEST(SceneMerge, ConflictsFile) {

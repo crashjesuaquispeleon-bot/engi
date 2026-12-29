@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // Play and the project's scenes: a closed scene's scripts are read from its file once per version
-// of it (Project::collectClosedSceneCppScripts, run on every Play's startup), the played scene is
+// of it (ProjectScripts::collectClosedSceneCppScripts, run on every Play's startup), the played scene is
 // found by id however the scenes vector moves (Project::runtimeOf), and no scene leaves the project
 // while a scene plays (closing a never-saved scene, removing one, deleting a listed .scene file).
 // Play itself runs in the editor (tools/mcp/tests/test_play_startup_scenes.py).
@@ -10,24 +10,72 @@
 #include <gtest/gtest.h>
 
 #include "Project.h"
+#include "project/ProjectImpl.h"
+#include "bundle/BundlePlaySession.h"
+#include "command/CommandHandle.h"
+#include "command/CommandHistory.h"
+#include "command/type/CreatePrefabCmd.h"
+#include "command/type/DeleteEntityCmd.h"
 #include "command/type/DeleteFileCmd.h"
+#include "command/type/ImportPrefabCmd.h"
+#include "command/type/PropertyCmd.h"
+#include "Stream.h"
+#include "TempDir.h"
+#include "asset/FileOpsTestProject.h"
+#include "support/EditorTestSupport.h"
+#include "support/QueuedEditorHost.h"
+#include "reload/HotReloadService.h"
 #include "window/HierarchyWindow.h"
 #include "window/GameWindow.h"
 #include "Workspace.h"
 #include "input/InputScheme.h"
 #include "Engine.h"
+#include "EngineTestAccess.h"
+#include "EngineTime.h"
 #include "manager/SceneManager.h"
 #include "manager/ObjectManager.h"
 #include "component/Transform.h"
+#include "component/CameraComponent.h"
+#include "component/PrefabComponent.h"
+#include "component/RectTransformComponent.h"
+#include "component/TextComponent.h"
+#include "component/TextEffectComponent.h"
+#include "component/UIComponent.h"
+#include "component/SplineComponent.h"
+#include "component/SplineInstantiateComponent.h"
+#include "manager/PrefabManager.h"
+#include "action/PositionTween.h"
+#include "object/ui/TextEffect.h"
+#include "spline/SplineTypes.h"
+#include "subsystem/SplineSystem.h"
+#include "subsystem/UISystem.h"
+#include "util/Prefab.h"
+#include "util/TextEffects.h"
+#ifdef JASPERENGINE_PHYSICS_2D
+#include "component/Rigidbody2DComponent.h"
+#include "object/physics/Rigidbody2D.h"
+#include "subsystem/PhysicsSystem.h"
+#endif
+#if JASPERENGINE_VOXEL
+#include "component/VoxelVolumeComponent.h"
+#include "subsystem/VoxelSystem.h"
+#endif
 
 #include "support/PosixCompat.h"
 
+#include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace PlayStartupScenesTest_cpp {
 
@@ -42,54 +90,108 @@ namespace jasperengine::editor {
     // A play session as Project::preparePlayStartup leaves it, without starting the game
     struct PlaySessionTestAccess {
         static void beginSession(Project& project, uint32_t playedSceneId) {
-            auto session = std::make_shared<Project::PlaySession>();
+            auto session = std::make_shared<Project::Impl::PlaySession>();
             session->mainSceneId = playedSceneId;
-            Project::PlayRuntimeScene entry;
+            Project::Impl::PlayRuntimeScene entry;
             entry.sourceSceneId = playedSceneId;
             entry.ownedRuntime = false;
             session->runtimeScenes.push_back(entry);
-            project.activePlaySession = session;
+            project.impl->activePlaySession = session;
         }
 
         static void setProjectPath(Project& project, const fs::path& path) {
-            project.projectPath = path;
+            project.impl->projectPath = path;
         }
 
         static void endSession(Project& project) {
-            project.activePlaySession.reset();
+            project.impl->activePlaySession.reset();
         }
 
         static SceneProject* playedRuntime(Project& project) {
-            return project.runtimeOf(project.activePlaySession->runtimeScenes.front());
+            return project.impl->runtimeOf(project.impl->activePlaySession->runtimeScenes.front());
         }
 
         static Scene* playedScene(Project& project) {
-            return project.runtimeSceneOf(project.activePlaySession->runtimeScenes.front());
+            return project.impl->runtimeSceneOf(project.impl->activePlaySession->runtimeScenes.front());
         }
 
         static SceneProject* sceneProjectOf(Project& project, Scene* scene) {
-            return project.findSceneProjectByScene(scene);
+            return project.impl->findSceneProjectByScene(scene);
+        }
+
+        // a session whose played scene a load has already replaced (retired): the next load builds it anew
+        static void beginRetiredSession(Project& project, uint32_t playedSceneId) {
+            auto session = std::make_shared<Project::Impl::PlaySession>();
+            session->mainSceneId = playedSceneId;
+            project.impl->activePlaySession = session;
+        }
+
+        // SceneManager.loadScene of the played scene in Play: what that load replaced is retired
+        // (retireReplacedRuntimeScenes), then the load factory builds the stack; the played scene's copy
+        static SceneProject* loadPlayedAgain(Project& project) {
+            std::shared_ptr<Project::Impl::PlaySession> session = project.impl->activePlaySession;
+            session->retiredRuntimeScenes.insert(session->retiredRuntimeScenes.end(), session->runtimeScenes.begin(),
+                                                 session->runtimeScenes.end());
+            session->runtimeScenes.clear();
+            std::vector<size_t> stack;
+            if (!project.impl->buildRuntimeSceneStack(session->mainSceneId, stack) || stack.empty()) return nullptr;
+            return project.impl->runtimeOf(session->runtimeScenes[stack.front()]);
         }
 
         // persistence: the session's DontDestroyOnLoad scene, the editor's side of a move
         static void markStarted(Project& project) {
-            project.activePlaySession->startupSucceeded.store(true);
+            project.impl->activePlaySession->startupSucceeded.store(true);
         }
         static Scene* createPersistent(Project& project) {
-            return project.createPersistentRuntimeScene();
+            return project.impl->createPersistentRuntimeScene();
         }
         static void objectsMoved(Project& project, Scene* from, Scene* to, const std::unordered_map<Entity, Entity>& moved) {
-            project.onPlayObjectsMoved(from, to, moved);
+            project.impl->onPlayObjectsMoved(from, to, moved);
         }
         static void setInspectedScene(Project& project, uint32_t sceneId) {
-            project.selectedSceneForProperties = sceneId;
+            project.impl->selectedSceneForProperties = sceneId;
         }
         static uint32_t inspectedScene(Project& project) {
-            return project.selectedSceneForProperties;
+            return project.impl->selectedSceneForProperties;
+        }
+        // a scene of the played stack whose scripts already ran (Play's start, before finalizeStart)
+        static void addStartedScene(Project& project, uint32_t sceneId) {
+            for (Project::Impl::PlayRuntimeScene& entry : project.impl->activePlaySession->runtimeScenes) {
+                entry.initialized = true;
+            }
+            Project::Impl::PlayRuntimeScene entry;
+            entry.sourceSceneId = sceneId;
+            entry.initialized = true;
+            entry.scriptsRan = true;
+            project.impl->activePlaySession->runtimeScenes.push_back(entry);
+        }
+        static void finalizeStart(Project& project, SceneProject* played) {
+            project.impl->finalizeStart(played, project.impl->activePlaySession->runtimeScenes);
         }
         static void cleanup(Project& project) {
-            project.cleanupPlaySession(project.activePlaySession);
-            project.activePlaySession.reset();
+            project.impl->cleanupPlaySession(project.impl->activePlaySession);
+            project.impl->activePlaySession.reset();
+        }
+
+        // What Play's start does with the scenes on the main thread (preparePlayStartup: saves, the
+        // closed scenes' scripts, the runtime copies), then the session goes as a failed start's
+        // does (failPlayStartup): no game runs. onPrepared sees the session's copies still alive.
+        static bool preparePlay(Project& project, uint32_t sceneId, std::string& message,
+                                const std::function<void()>& onPrepared = {}) {
+            auto session = std::make_shared<Project::Impl::PlaySession>();
+            session->mainSceneId = sceneId;
+            project.impl->activePlaySession = session;
+            const Project::Impl::PlayStartupPrepared prepared = project.impl->preparePlayStartup(session, sceneId);
+            message = prepared.message;
+            if (onPrepared) onPrepared();
+            project.impl->cleanupPlaySession(session);
+            bundleplay::end(project);
+            SceneManager::clearAll();
+            PrefabManager::clearAll();
+            ObjectManager::clearAll();
+            project.impl->clearPlayPrefabTemplates();
+            project.impl->activePlaySession.reset();
+            return prepared.status == Project::Impl::PlayStartupPrepared::Status::Ready;
         }
     };
 
@@ -169,35 +271,84 @@ TEST(ClosedSceneScripts, ReadOncePerVersionOfTheFile) {
     closed.opened = false;
     closed.filepath = file;
 
-    EXPECT_TRUE(project.collectClosedSceneCppScripts(closed)) << "the first Play reads the file";
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 1u);
+    EXPECT_TRUE(project.scripts().collectClosedSceneCppScripts(closed)) << "the first Play reads the file";
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 1u);
     EXPECT_TRUE(closed.cppScripts.empty()) << "a Lua-only scene has no C++ scripts";
     EXPECT_TRUE(closed.cppScriptsRead);
 
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(closed)) << "the next Play does not decode it again";
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(closed));
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 1u);
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(closed)) << "the next Play does not decode it again";
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(closed));
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 1u);
 
     // the file changes (saved from elsewhere): read again, once
     writeLuaOnlyScene(file, "Second");
     fs::last_write_time(file, closed.cppScriptsReadStamp + std::chrono::seconds(5));
-    EXPECT_TRUE(project.collectClosedSceneCppScripts(closed));
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(closed));
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 2u);
+    EXPECT_TRUE(project.scripts().collectClosedSceneCppScripts(closed));
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(closed));
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 2u);
 
     // the same write time, another size (a copy keeping the time, two writes within one tick)
     writeLuaOnlyScene(file, "Third, with a longer name");
     fs::last_write_time(file, closed.cppScriptsReadStamp);
-    EXPECT_TRUE(project.collectClosedSceneCppScripts(closed));
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(closed));
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 3u);
+    EXPECT_TRUE(project.scripts().collectClosedSceneCppScripts(closed));
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(closed));
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 3u);
 
     // an open scene, or one with no file, is never read
     SceneProject& unsaved = addScene(project, 502, "Unsaved");
     unsaved.opened = false;
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(unsaved));
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 3u);
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(unsaved));
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 3u);
 
+    fs::remove_all(dir);
+}
+
+// ---- closed scenes' probes (#1433) ----------------------------------------------------------
+
+namespace {
+
+    // the decode's progress report throws (a decode that fails midway); the scenes it deletes
+    struct ThrowingDecodeHost : jasperengine::editor::test::QueuedEditorHost {
+        int throwsLeft = 0;
+        std::vector<uint32_t> deleted;
+        void reportLoadingProgress(const std::string& status) override {
+            if (throwsLeft > 0) {
+                throwsLeft--;
+                throw std::runtime_error("the decode failed midway");
+            }
+            QueuedEditorHost::reportLoadingProgress(status);
+        }
+        void sceneDeleting(uint32_t sceneId) override { deleted.push_back(sceneId); }
+    };
+
+}
+
+// A probe of a closed scene whose decode throws at a GameObject: the Scene the decode made is freed
+// (a SceneProject does not own its Scene; it was left behind)
+TEST(ClosedSceneProbe, ADecodeThatThrowsFreesTheSceneItMade) {
+    jasperengine::editor::test::ensureEngine();
+    const fs::path dir = tempDir("probe-throw");
+    const fs::path file = dir / "Closed.scene";
+    writeLuaOnlyScene(file, "Probed");
+
+    Project project;
+    SceneProject& closed = addScene(project, 601, "Closed");
+    closed.opened = false;
+    closed.filepath = file;
+    ThrowingDecodeHost host;
+    jasperengine::editor::test::HostScope scope(host);
+
+    // a decode that ends: its probe's Scene goes with the release
+    SceneProject* probe = project.loadSceneProbe(601);
+    ASSERT_NE(probe, nullptr);
+    project.releaseSceneProbe(probe);
+    EXPECT_EQ(host.deleted, std::vector<uint32_t>{601});
+
+    host.deleted.clear();
+    host.throwsLeft = 1;
+    EXPECT_EQ(project.loadSceneProbe(601), nullptr) << "the decode threw";
+    EXPECT_EQ(host.throwsLeft, 0) << "at its GameObject";
+    EXPECT_EQ(host.deleted, std::vector<uint32_t>{601}) << "the Scene the decode made is freed";
     fs::remove_all(dir);
 }
 
@@ -238,7 +389,7 @@ TEST(ClosedSceneScripts, TheFileListAgainWhenTheSceneCloses) {
 
     auto buildClasses = [&project]() {
         std::vector<std::string> classes;
-        for (const SceneScriptSource& script : project.getBuildCppScripts()) classes.push_back(script.className);
+        for (const SceneScriptSource& script : project.scripts().getBuildCppScripts()) classes.push_back(script.className);
         return classes;
     };
     EXPECT_EQ(buildClasses(), std::vector<std::string>{"Unsaved"}) << "an open scene builds what it has";
@@ -259,14 +410,285 @@ TEST(ClosedSceneScripts, TheFileListAgainWhenTheSceneCloses) {
     ASSERT_NE(luaClosed, nullptr);
     EXPECT_TRUE(luaClosed->cppScripts.empty());
     EXPECT_FALSE(luaClosed->cppScriptsRead) << "the next Play reads its file again";
-    EXPECT_TRUE(project.collectClosedSceneCppScripts(*luaClosed));
-    EXPECT_FALSE(project.collectClosedSceneCppScripts(*luaClosed));
-    EXPECT_EQ(project.getClosedSceneScriptReads(), 1u);
+    EXPECT_TRUE(project.scripts().collectClosedSceneCppScripts(*luaClosed));
+    EXPECT_FALSE(project.scripts().collectClosedSceneCppScripts(*luaClosed));
+    EXPECT_EQ(project.scripts().getClosedSceneScriptReads(), 1u);
 
     fs::remove_all(dir);
 }
 
+// ---- Play's reads of the other scenes and their prefab instances (#1427) ---------------------
+
+namespace {
+
+    // A project of two saved scenes: Level, with two instances of a prefab (Crate, with a Lid),
+    // and Start, the played one. Each test plays a copy of it and edits Level as a user would, and
+    // the same steps without Play give the files to compare with.
+    class PlayPrefabRecords : public ::testing::Test {
+    protected:
+        enum class Mode { Closed, ClosedChild, InlineChild };
+
+        struct Outcome {
+            bool ok = false;
+            size_t sceneReads = 0;        // the closed scenes' script reads of the Play
+            size_t recordsInPlay = 0;     // Level's instance records while the session's copies live
+            size_t recordsAfterPlay = 0;  // and once the session went
+            size_t recordsAtEdit = 0;     // as the edit below starts (Level open or inline)
+            std::string scene;            // Level.scene and Crate.prefab after the edit, saved
+            std::string prefab;
+        };
+
+        static constexpr const char* CRATE = "prefabs/Crate.prefab";
+
+        jasperengine::test::TempDir dir;
+        fs::path base;
+        bool asyncWas = false;
+
+        void SetUp() override {
+            jasperengine::editor::test::ensureEngine();
+            asyncWas = Engine::isAsyncLoading();
+            Engine::setAsyncLoading(false);
+            base = dir.path() / "base";
+            fs::create_directories(base / ".jasperengine");
+            std::ofstream(base / "project.yaml") << "name: playprefabrecords\n";
+            Project project;
+            project.setSkipProjectLock(true);
+            ASSERT_TRUE(project.loadProject(base, false));
+            std::string error;
+            const uint32_t levelId = project.createSceneNow("Level", SceneType::SCENE_3D, "scenes/Level.scene", false, UnsavedChoice::Discard, &error);
+            SceneProject* level = project.getScene(levelId);
+            ASSERT_NE(level, nullptr) << error;
+            Scene* scene = level->scene;
+            auto add = [&](const std::string& name, Entity parent) {
+                const Entity entity = scene->createEntity();
+                scene->setEntityName(entity, name);
+                Transform transform;
+                transform.parent = parent;
+                scene->addComponent<Transform>(entity, transform);
+                level->entities.push_back(entity);
+                return entity;
+            };
+            const Entity crate = add("Crate", NULL_ENTITY);
+            add("Lid", crate);
+            CommandHistory* history = CommandHandle::get(levelId);
+            history->addCommandNoMerge(new CreatePrefabCmd(&project, levelId, CRATE, Stream::encodeEntity(crate, scene, &project, level)));
+            ASSERT_TRUE(project.prefabs().isPrefabInstanceRoot(levelId, crate));
+            ImportPrefabCmd* second = new ImportPrefabCmd(&project, levelId, CRATE);
+            ASSERT_TRUE(history->addCommandNoMerge(second));
+            ASSERT_NE(second->getRootEntity(), NULL_ENTITY);
+            ASSERT_EQ(recordsUnder(project, levelId), 2u);
+            ASSERT_TRUE(project.saveSceneNow(levelId, {}, &error)) << error;
+            ASSERT_NE(project.createSceneNow("Start", SceneType::SCENE_3D, "scenes/Start.scene", true, UnsavedChoice::Discard, &error),
+                      NULL_PROJECT_SCENE) << error;
+            ASSERT_EQ(project.getScene(levelId)->scene, nullptr) << "Level is closed";
+            jasperengine::editor::test::closeProject(project);
+        }
+
+        void TearDown() override {
+            Engine::setAsyncLoading(asyncWas);
+        }
+
+        static size_t recordsUnder(const Project& project, uint32_t sceneId) {
+            const Prefab* crate = project.prefabs().getPrefab(CRATE);
+            if (!crate) return 0;
+            auto it = crate->instances.find(sceneId);
+            return it == crate->instances.end() ? 0 : it->second.size();
+        }
+
+        // a copy of the base project, Level as `mode` has it, played or not; then the Lid of
+        // Level's first Crate moved, the move applied to the prefab, and Level saved
+        Outcome run(const std::string& name, Mode mode, bool play) {
+            Outcome outcome;
+            const fs::path root = dir.path() / name;
+            fs::copy(base, root, fs::copy_options::recursive);
+            Project project;
+            project.setSkipProjectLock(true);
+            if (!project.loadProject(root, false)) {
+                ADD_FAILURE() << name << ": the project did not load";
+                return outcome;
+            }
+            run(project, root, mode, play, outcome);
+            jasperengine::editor::test::closeProject(project);
+            return outcome;
+        }
+
+        void run(Project& project, const fs::path& root, Mode mode, bool play, Outcome& outcome) {
+            std::string error;
+            const uint32_t startId = project.findSceneByPath(root / "scenes" / "Start.scene");
+            const uint32_t levelId = project.findSceneByPath(root / "scenes" / "Level.scene");
+            ASSERT_NE(startId, NULL_PROJECT_SCENE);
+            ASSERT_NE(levelId, NULL_PROJECT_SCENE);
+            if (!project.getScene(startId)->scene) {
+                ASSERT_EQ(project.openSceneNow(root / "scenes" / "Start.scene", false, UnsavedChoice::Discard, &error), startId) << error;
+            }
+            if (project.getScene(levelId)->scene) {
+                ASSERT_TRUE(project.closeSceneNow(levelId, UnsavedChoice::Discard, &error)) << error;
+            }
+            ASSERT_EQ(project.getScene(levelId)->scene, nullptr);
+            ASSERT_EQ(recordsUnder(project, levelId), 0u) << "a closed scene has no instance records";
+            if (mode != Mode::Closed) {
+                ASSERT_TRUE(project.addChildScene(startId, levelId));
+            }
+            if (mode == Mode::InlineChild) {
+                ASSERT_TRUE(project.loadChildSceneInline(levelId));
+                ASSERT_EQ(recordsUnder(project, levelId), 2u);
+            }
+
+            if (play) {
+                const size_t readsBefore = project.scripts().getClosedSceneScriptReads();
+                std::string message;
+                EXPECT_TRUE(PlaySessionTestAccess::preparePlay(project, startId, message, [&]() {
+                    outcome.recordsInPlay = recordsUnder(project, levelId);
+                })) << message;
+                outcome.sceneReads = project.scripts().getClosedSceneScriptReads() - readsBefore;
+            } else {
+                outcome.recordsInPlay = recordsUnder(project, levelId);
+            }
+            outcome.recordsAfterPlay = recordsUnder(project, levelId);
+
+            if (mode != Mode::InlineChild) {
+                ASSERT_EQ(project.openSceneNow(root / "scenes" / "Level.scene", false, UnsavedChoice::Discard, &error), levelId) << error;
+            }
+            SceneProject* level = project.getScene(levelId);
+            ASSERT_NE(level, nullptr);
+            ASSERT_NE(level->scene, nullptr);
+            outcome.recordsAtEdit = recordsUnder(project, levelId);
+
+            Scene* scene = level->scene;
+            Entity lid = NULL_ENTITY;
+            for (Entity entity : level->entities) {
+                const Transform* transform = scene->findComponent<Transform>(entity);
+                if (scene->getEntityName(entity) == "Lid" && transform && project.prefabs().isPrefabInstanceRoot(levelId, transform->parent)) {
+                    lid = entity;
+                    break;
+                }
+            }
+            ASSERT_NE(lid, NULL_ENTITY);
+            ASSERT_TRUE(CommandHandle::get(levelId)->addCommandNoMerge(
+                new PropertyCmd<Vector3>(&project, levelId, lid, ComponentType::Transform, "position", Vector3(1, 2, 3))));
+            ASSERT_TRUE(project.prefabs().applyPropertyOverride(levelId, lid, ComponentType::Transform, {"position"}));
+            ASSERT_TRUE(project.saveSceneNow(levelId, {}, &error)) << error;
+            if (project.prefabs().getPrefab(CRATE) && project.prefabs().getPrefab(CRATE)->isModified) {
+                ASSERT_EQ(project.prefabs().savePrefabToDisk(CRATE), SaveResult::Saved);
+            }
+            outcome.scene = jasperengine::editor::test::readText(root / "scenes" / "Level.scene");
+            outcome.prefab = jasperengine::editor::test::readText(root / CRATE);
+            outcome.ok = !outcome.scene.empty() && !outcome.prefab.empty();
+        }
+    };
+
+}
+
+// The closed scenes' scripts are read from their files at Play (collectClosedSceneCppScripts): the
+// decode builds Level's prefab instances, which go with it
+TEST_F(PlayPrefabRecords, AClosedSceneHasNoneAfterPlay) {
+    const Outcome played = run("played", Mode::Closed, true);
+    ASSERT_TRUE(played.ok);
+    EXPECT_EQ(played.sceneReads, 1u) << "Play read Level's file";
+    EXPECT_EQ(played.recordsAfterPlay, 0u);
+}
+
+// Opened after that Play, Level has one record per instance, and the edit saves the files the same
+// steps without Play save
+TEST_F(PlayPrefabRecords, AClosedSceneOpenedAfterPlaySavesAsWithoutPlay) {
+    const Outcome unplayed = run("unplayed", Mode::Closed, false);
+    const Outcome played = run("played", Mode::Closed, true);
+    ASSERT_TRUE(unplayed.ok);
+    ASSERT_TRUE(played.ok);
+    EXPECT_EQ(unplayed.recordsAtEdit, 2u);
+    EXPECT_EQ(played.recordsAtEdit, 2u) << "one record per instance";
+    EXPECT_EQ(played.scene, unplayed.scene);
+    EXPECT_EQ(played.prefab, unplayed.prefab);
+}
+
+// A closed child scene of the played one: Play reads its scripts and makes its runtime copy, which
+// goes at Stop with every instance record of it; opened then, it saves as without Play
+TEST_F(PlayPrefabRecords, AClosedChildSceneHasNoneAfterPlay) {
+    const Outcome unplayed = run("unplayed", Mode::ClosedChild, false);
+    const Outcome played = run("played", Mode::ClosedChild, true);
+    ASSERT_TRUE(unplayed.ok);
+    ASSERT_TRUE(played.ok);
+    EXPECT_EQ(played.recordsInPlay, 0u) << "the copy's instances are not Level's";
+    EXPECT_EQ(played.recordsAfterPlay, 0u);
+    EXPECT_EQ(played.recordsAtEdit, 2u) << "one record per instance";
+    EXPECT_EQ(played.scene, unplayed.scene);
+    EXPECT_EQ(played.prefab, unplayed.prefab);
+}
+
+// A child scene shown inline stays loaded through Play: its runtime copy adds no records to it,
+// and its edit after Stop saves as without Play
+TEST_F(PlayPrefabRecords, AnInlineChildSceneKeepsOneRecordPerInstance) {
+    const Outcome unplayed = run("unplayed", Mode::InlineChild, false);
+    const Outcome played = run("played", Mode::InlineChild, true);
+    ASSERT_TRUE(unplayed.ok);
+    ASSERT_TRUE(played.ok);
+    EXPECT_EQ(played.recordsInPlay, 2u) << "the copy's instances are not Level's";
+    EXPECT_EQ(played.recordsAfterPlay, 2u);
+    EXPECT_EQ(played.recordsAtEdit, 2u);
+    EXPECT_EQ(played.scene, unplayed.scene);
+    EXPECT_EQ(played.prefab, unplayed.prefab);
+}
+
 // ---- the played scene and the scenes vector --------------------------------------------------
+
+// #1397: Play started while the cook pass is half way through a closed scene's decode (it decodes a
+// few top-level GameObjects a step): the probe goes with its instances, and the scene is cooked again
+// once Play has gone
+TEST_F(PlayPrefabRecords, APlayHalfWayThroughACookDropsItsProbe) {
+    const fs::path root = dir.path() / "cooking";
+    fs::copy(base, root, fs::copy_options::recursive);
+    std::ofstream(root / "CMakeLists.txt") << "# the project's build\n";
+    // (Level's save cooked it: the pass has it to cook again)
+    std::error_code ec;
+    fs::remove_all(root / ".jasperengine" / "cooked", ec);
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(root, false));
+    std::string error;
+    const uint32_t startId = project.findSceneByPath(root / "scenes" / "Start.scene");
+    const uint32_t levelId = project.findSceneByPath(root / "scenes" / "Level.scene");
+    ASSERT_NE(startId, NULL_PROJECT_SCENE);
+    ASSERT_NE(levelId, NULL_PROJECT_SCENE);
+    if (!project.getScene(startId)->scene) {
+        ASSERT_EQ(project.openSceneNow(root / "scenes" / "Start.scene", false, UnsavedChoice::Discard, &error), startId) << error;
+    }
+    if (project.getScene(levelId)->scene) {
+        ASSERT_TRUE(project.closeSceneNow(levelId, UnsavedChoice::Discard, &error)) << error;
+    }
+    // Crate's instance records under no project scene's id: the cook pass's probe's
+    const auto probeRecords = [&project]() {
+        const Prefab* crate = project.prefabs().getPrefab(CRATE);
+        size_t records = 0;
+        if (!crate) return records;
+        for (const auto& [sceneId, instances] : crate->instances) {
+            if (!project.getScene(sceneId)) records += instances.size();
+        }
+        return records;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    setenv("JASPER_TEST_COOK_STEP_BUDGET_MS", "0", 1);
+    project.cook().markGeneratedSourcesDirty();
+    do {
+        project.cook().updateGeneratedSources();
+        std::this_thread::yield();
+    } while (probeRecords() == 0 && project.cook().getCookProgress().active && std::chrono::steady_clock::now() < deadline);
+    unsetenv("JASPER_TEST_COOK_STEP_BUDGET_MS");
+    ASSERT_GT(probeRecords(), 0u) << "Level's decode holds a Crate, a node a step";
+    ASSERT_TRUE(project.cook().getCookProgress().active);
+
+    std::string message;
+    EXPECT_TRUE(PlaySessionTestAccess::preparePlay(project, startId, message)) << message;
+    EXPECT_EQ(probeRecords(), 0u) << "Play drops the probe";
+
+    while (project.cook().getCookProgress().active && std::chrono::steady_clock::now() < deadline) {
+        project.cook().updateGeneratedSources();
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(project.cook().getCookProgress().active);
+    EXPECT_TRUE(fs::exists(root / ".jasperengine" / "cooked" / "scenes" / (std::to_string(levelId) + ".jscn"))) << "Level cooked after Play";
+    EXPECT_EQ(probeRecords(), 0u);
+    jasperengine::editor::test::closeProject(project);
+}
 
 TEST(PlayedScene, FoundByIdWhenTheScenesVectorMoves) {
     Project project;
@@ -293,6 +715,29 @@ TEST(PlayedScene, FoundByIdWhenTheScenesVectorMoves) {
     PlaySessionTestAccess::endSession(project);
     findScene(project, 602)->scene = nullptr;
     delete playedScene;
+}
+
+// #1599: Play runs a scene whose file another program changed from memory, and its question stays open
+class PlaySaves : public jasperengine::editor::test::FileOpsProjectTest {};
+TEST_F(PlaySaves, ASceneChangedOnDiskPlaysUnsaved) {
+    const char* MAIN = "Main Scene.scene";
+    project->loadScene(MAIN, true, project->findSceneByPath(MAIN) == NULL_PROJECT_SCENE, true);
+    const uint32_t id = project->findSceneByPath(MAIN);
+    ASSERT_NE(id, NULL_PROJECT_SCENE);
+    ASSERT_TRUE(project->saveSceneNow(id));
+    const std::string theirs = text(MAIN) + "# edited outside\n";
+    dir.write(MAIN, theirs);
+    project->getScene(id)->isModified = true;
+
+    std::string message;
+    EXPECT_TRUE(PlaySessionTestAccess::preparePlay(*project, id, message)) << message;
+    EXPECT_EQ(text(MAIN), theirs);
+    EXPECT_TRUE(project->getScene(id)->isModified);
+    EXPECT_TRUE(HotReloadService::get().hasExternalChange(id));
+    const auto& saves = project->getPlaySaveReport();
+    EXPECT_TRUE(saves.saved.empty());
+    ASSERT_EQ(saves.notSaved.size(), 1u);
+    EXPECT_EQ(saves.notSaved[0].why, "changed_on_disk");
 }
 
 TEST(PlayedScene, NoSceneLeavesTheProjectWhilePlaying) {
@@ -350,6 +795,134 @@ TEST(PlayedScene, NoSceneLeavesTheProjectWhilePlaying) {
     PlaySessionTestAccess::endSession(project);
     EXPECT_FALSE(project.refuseSceneRemovalWhilePlaying("remove a scene"));
     fs::remove_all(dir);
+}
+
+// ---- the played scene loaded again (SceneManager.loadScene of the current scene) -------------
+
+namespace {
+
+    std::vector<std::string> childNames(Scene* scene, Entity parent) {
+        std::vector<std::string> names;
+        auto transforms = scene->getComponentArray<Transform>();
+        for (size_t i = 0; i < transforms->size(); i++) {
+            if (transforms->getComponentFromIndex(i).parent == parent) names.push_back(scene->getEntityName(transforms->getEntity(i)));
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
+    Entity childNamed(Scene* scene, Entity parent, const std::string& name) {
+        auto transforms = scene->getComponentArray<Transform>();
+        for (size_t i = 0; i < transforms->size(); i++) {
+            const Entity entity = transforms->getEntity(i);
+            if (transforms->getComponentFromIndex(i).parent == parent && scene->getEntityName(entity) == name) return entity;
+        }
+        return NULL_ENTITY;
+    }
+
+    std::set<Entity> branchOf(Scene* scene, Entity root) {
+        std::set<Entity> branch{root};
+        auto transforms = scene->getComponentArray<Transform>();
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (size_t i = 0; i < transforms->size(); i++) {
+                const Entity entity = transforms->getEntity(i);
+                if (!branch.count(entity) && branch.count(transforms->getComponentFromIndex(i).parent)) {
+                    branch.insert(entity);
+                    grew = true;
+                }
+            }
+        }
+        return branch;
+    }
+
+}
+
+// #1048: the Play snapshot holds every prefab instance's members already, with the scene's overrides
+// and removals; the copy a load of the played scene builds from it has each member once, as at Play
+// start, load after load. One instance under a GameObject (the report's), one at the root.
+TEST(PlayedScene, LoadedAgainHasEachPrefabInstanceMemberOnce) {
+    jasperengine::editor::test::ensureEngine();
+    struct AsyncLoadingRestore { bool was = Engine::isAsyncLoading(); ~AsyncLoadingRestore() { Engine::setAsyncLoading(was); } } asyncRestore;
+    Engine::setAsyncLoading(false);
+    jasperengine::test::TempDir dir;
+    const fs::path root = dir.path() / "project";
+    fs::create_directories(root / ".jasperengine");
+    std::ofstream(root / "project.yaml") << "name: playedreload\n";
+    Project project;
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(root, false));
+    std::string error;
+    const uint32_t sceneId = project.createSceneNow("Level", SceneType::SCENE_3D, {}, false, UnsavedChoice::Discard, &error);
+    SceneProject* level = project.getScene(sceneId);
+    ASSERT_NE(level, nullptr) << error;
+    Scene* scene = level->scene;
+    CommandHistory* history = CommandHandle::get(sceneId);
+
+    auto add = [&](const std::string& name, Entity parent) {
+        const Entity entity = scene->createEntity();
+        scene->setEntityName(entity, name);
+        Transform transform;
+        transform.parent = parent;
+        scene->addComponent<Transform>(entity, transform);
+        level->entities.push_back(entity);
+        return entity;
+    };
+    const fs::path prefabPath = "prefabs/Dou.prefab";
+    const Entity rootInstance = add("Dou", NULL_ENTITY);
+    add("Body", rootInstance);
+    add("Shadow", rootInstance);
+    add("Hat", rootInstance);
+    history->addCommandNoMerge(new CreatePrefabCmd(&project, sceneId, prefabPath, Stream::encodeEntity(rootInstance, scene, &project, level)));
+    ASSERT_TRUE(project.prefabs().isPrefabInstanceRoot(sceneId, rootInstance));
+
+    const Entity player = add("Player", NULL_ENTITY);
+    ImportPrefabCmd* import = new ImportPrefabCmd(&project, sceneId, prefabPath, player);
+    ASSERT_TRUE(history->addCommandNoMerge(import));
+    const Entity nested = import->getRootEntity();
+    ASSERT_NE(nested, NULL_ENTITY);
+    // the scene's override of one member, and a member removed from this instance
+    const Entity shadow = childNamed(scene, nested, "Shadow");
+    ASSERT_NE(shadow, NULL_ENTITY);
+    ASSERT_TRUE(history->addCommandNoMerge(new PropertyCmd<Vector3>(&project, sceneId, shadow, ComponentType::Transform, "position", Vector3(3, 4, 0))));
+    const Entity hat = childNamed(scene, nested, "Hat");
+    ASSERT_NE(hat, NULL_ENTITY);
+    ASSERT_TRUE(history->addCommandNoMerge(new DeleteEntityCmd(&project, sceneId, hat)));
+    ASSERT_EQ(childNames(scene, nested), (std::vector<std::string>{"Body", "Shadow"}));
+    ASSERT_EQ(childNames(scene, rootInstance), (std::vector<std::string>{"Body", "Hat", "Shadow"}));
+
+    // Play start's snapshot (Project::preparePlayStartup), then two loads of the played scene
+    level->playStateSnapshot = Stream::encodePlaySnapshot(nullptr, level);
+    PlaySessionTestAccess::beginRetiredSession(project, sceneId);
+    for (int load = 1; load <= 2; load++) {
+        SceneProject* copy = PlaySessionTestAccess::loadPlayedAgain(project);
+        ASSERT_NE(copy, nullptr) << "load " << load;
+        ASSERT_NE(copy, level);
+        Scene* played = copy->scene;
+        // the same GameObjects with the same ids (the copy's own Scene: a load builds a new one)
+        EXPECT_EQ(childNames(played, nested), (std::vector<std::string>{"Body", "Shadow"})) << "load " << load;
+        EXPECT_EQ(childNames(played, rootInstance), (std::vector<std::string>{"Body", "Hat", "Shadow"})) << "load " << load;
+        EXPECT_EQ(childNames(played, player), childNames(scene, player)) << "load " << load;
+        EXPECT_EQ(branchOf(played, player), branchOf(scene, player)) << "load " << load;
+        EXPECT_EQ(branchOf(played, rootInstance), branchOf(scene, rootInstance)) << "load " << load;
+        EXPECT_EQ(copy->entities.size(), level->entities.size()) << "load " << load;
+        // the scene's override holds
+        const Entity playedShadow = childNamed(played, nested, "Shadow");
+        ASSERT_EQ(playedShadow, shadow) << "load " << load;
+        EXPECT_EQ(played->getComponent<Transform>(playedShadow).position, Vector3(3, 4, 0)) << "load " << load;
+        // the instance roots still name their prefab
+        for (Entity instanceRoot : {nested, rootInstance}) {
+            const PrefabComponent* link = played->findComponent<PrefabComponent>(instanceRoot);
+            ASSERT_NE(link, nullptr) << "load " << load;
+            EXPECT_EQ(fs::path(link->path), prefabPath) << "load " << load;
+        }
+    }
+
+    PlaySessionTestAccess::cleanup(project);
+    level = project.getScene(sceneId);
+    ASSERT_NE(level, nullptr);
+    level->playStateSnapshot = YAML::Node();
+    jasperengine::editor::test::closeProject(project);
 }
 
 // ---- persistence: the DontDestroyOnLoad scene of a Play session ------------------------------
@@ -423,6 +996,53 @@ TEST(PersistentPlayScene, HierarchyRowAndSelectionFollowTheMove) {
     }
 }
 
+// #1081: a DontDestroyOnLoad in the init of the played stack's child scene (a popup singleton in
+// the UI scene) makes the persistent scene before Play's start adds that child as a layer; the
+// start puts the persistent scene back above it (Lua API guide 2.8.1), as an exported game's
+// first load does (PersistenceTest.LayerOrder)
+TEST(PersistentPlayScene, StaysAboveThePlayedStacksChildScenes) {
+    Project project;
+    Scene* played = new Scene();
+    Scene* child = new Scene();
+    addScene(project, 920, "Boot");
+    addScene(project, 921, "BootUI");
+    SceneProject* boot = findScene(project, 920);
+    boot->scene = played;
+    boot->sceneType = SceneType::SCENE_3D;
+    boot->childScenes.push_back(ChildSceneRef{921, true});
+    SceneProject* bootUI = findScene(project, 921);
+    bootUI->scene = child;
+    bootUI->sceneType = SceneType::SCENE_UI;
+    PlaySessionTestAccess::beginSession(project, 920);
+    PlaySessionTestAccess::addStartedScene(project, 921);
+    findScene(project, 920)->playState = ScenePlayState::PLAYING;
+    const std::vector<Scene*> previousScenes = Engine::getSceneLayers();
+    Engine::removeAllScenes();
+    Engine::setScene(played);
+
+    // the child's scripts ran: their DontDestroyOnLoad made the persistent scene
+    SceneManager::setPersistentSceneFactory([&project]() { return PlaySessionTestAccess::createPersistent(project); }, [](Scene*) {});
+    Scene* persistent = SceneManager::ensurePersistentScene();
+    ASSERT_NE(persistent, nullptr);
+
+    PlaySessionTestAccess::finalizeStart(project, findScene(project, 920));
+    EXPECT_EQ(Engine::getSceneLayers(), (std::vector<Scene*>{played, child, persistent}))
+        << "the persistent scene draws above the child scene's UI";
+
+    Engine::removeAllScenes();
+    PlaySessionTestAccess::cleanup(project);
+    SceneManager::setPersistentSceneFactory(nullptr, nullptr);
+    EXPECT_EQ(SceneManager::getPersistentScene(), nullptr);
+    findScene(project, 920)->scene = nullptr;
+    findScene(project, 921)->scene = nullptr;
+    delete played;
+    delete child;
+    for (size_t i = 0; i < previousScenes.size(); i++) {
+        if (i == 0) Engine::setScene(previousScenes[i]);
+        else Engine::addSceneLayer(previousScenes[i]);
+    }
+}
+
 // ---- the Game view's Input Scheme (input-device-awareness AC16) -------------------------------
 
 // the toolbar's choice is a workspace preference, forced at Play start (at once during Play) and
@@ -434,11 +1054,11 @@ TEST(GameWindowTest, InputSchemeMenu) {
     {
         Project project;
         PlaySessionTestAccess::setProjectPath(project, dir);
-        EXPECT_EQ(project.getInputSchemeOverride(), "auto");
+        EXPECT_EQ(project.settings().getInputSchemeOverride(), "auto");
         ASSERT_TRUE(GameWindow::chooseInputScheme(&project, "gamepad"));
         EXPECT_FALSE(GameWindow::chooseInputScheme(&project, "joystick"));
-        EXPECT_EQ(project.getInputSchemeOverride(), "gamepad");
-        EXPECT_FALSE(project.isSimulateTouch());
+        EXPECT_EQ(project.settings().getInputSchemeOverride(), "gamepad");
+        EXPECT_FALSE(project.settings().isSimulateTouch());
         // edit mode: nothing forced until Play starts
         EXPECT_FALSE(InputSchemeTracker::getOverride().has_value());
 
@@ -451,7 +1071,7 @@ TEST(GameWindowTest, InputSchemeMenu) {
         }
 
         // Play start (Project::start: applyInputSchemeOverride, then the input reset)
-        project.applyInputSchemeOverride();
+        project.settings().applyInputSchemeOverride();
         InputSchemeTracker::reset(false);
         EXPECT_EQ(InputSchemeTracker::getOverride().value_or(InputScheme::KeyboardMouse), InputScheme::Gamepad);
         EXPECT_EQ(InputSchemeTracker::getCurrent(), InputScheme::Gamepad);
@@ -477,5 +1097,389 @@ TEST(GameWindowTest, InputSchemeMenu) {
     InputSchemeTracker::reset(false);
     fs::remove_all(dir);
 }
+
+
+// ---- a paused Play holds the Text Effects ------------------------------------------------------
+
+namespace {
+
+    Entity playPauseWaveText(Scene& scene, const std::string& text, bool autoPlay){
+        Entity entity = scene.createEntity();
+        scene.addComponent<Transform>(entity, Transform());
+        scene.addComponent<RectTransformComponent>(entity, RectTransformComponent());
+        scene.addComponent<UIComponent>(entity, UIComponent());
+        TextComponent component;
+        component.text = text;
+        component.fontSize = 20;
+        scene.addComponent<TextComponent>(entity, component);
+        TextEffectComponent effect;
+        TextEffects::setType(effect.layers[0], TextEffectType::Wave);
+        effect.layers[0].duration = 1.0f;
+        effect.autoPlay = autoPlay;   // (useUnscaledTime, the default: the editor's pause is no time scale 0)
+        scene.addComponent<TextEffectComponent>(entity, effect);
+        return entity;
+    }
+
+    std::vector<Vector3> playPausePositions(Scene& scene, Entity entity){
+        Buffer& buffer = scene.getComponent<UIComponent>(entity).buffer;
+        Attribute* attribute = buffer.getAttribute(AttributeType::POSITION);
+        std::vector<Vector3> out;
+        for (unsigned int i = 0; attribute && i < attribute->getCount(); i++)
+            out.push_back(buffer.getVector3(attribute, i));
+        return out;
+    }
+
+}
+
+// Owner decision 2026-12-06 (found by #802): the editor's Pause held the Text Effects as edit mode
+// does, the plain text while paused, then an Auto Play effect started again from 0 on Resume and a
+// script-started one stayed stopped. A paused Play keeps the frame it paused on and goes on from it
+TEST(PlayPause, TextEffectsKeepTheirPoseAndGoOnFromIt) {
+    Project project;
+    SceneProject& played = addScene(project, 531, "Effects");
+    played.scene = new Scene();
+    Scene& scene = *played.scene;
+    Entity camera = scene.createEntity();
+    scene.addComponent<Transform>(camera, Transform());
+    CameraComponent cameraComponent;
+    cameraComponent.type = CameraType::CAMERA_UI;
+    scene.addComponent<CameraComponent>(camera, cameraComponent);
+    scene.setCamera(camera);
+    const Entity autoPlayed = playPauseWaveText(scene, "Auto", true);
+    const Entity scripted = playPauseWaveText(scene, "Script", false);
+    UISystem& ui = *scene.getSystem<UISystem>();
+
+    played.playState = ScenePlayState::PLAYING;
+    PlaySessionTestAccess::beginSession(project, 531);
+    ui.update(0.0);
+    TextEffect(&scene, scripted).play();
+    ui.update(0.0);
+    ui.update(0.3);
+    const std::vector<Vector3> autoPose = playPausePositions(scene, autoPlayed);
+    const std::vector<Vector3> scriptPose = playPausePositions(scene, scripted);
+    ASSERT_FALSE(autoPose.empty());
+    ASSERT_FALSE(scriptPose.empty());
+
+    project.pause(531);
+    ASSERT_EQ(played.playState, ScenePlayState::PAUSED);
+    // a paused Play's frames still update the scene
+    ui.update(0.25);
+    ui.update(0.25);
+    EXPECT_EQ(playPausePositions(scene, autoPlayed), autoPose) << "the Auto Play effect keeps its pose while paused";
+    EXPECT_EQ(playPausePositions(scene, scripted), scriptPose) << "the script's effect keeps its pose while paused";
+    EXPECT_NEAR(scene.getComponent<TextEffectComponent>(autoPlayed).time, 0.3, 1e-9);
+    EXPECT_NEAR(scene.getComponent<TextEffectComponent>(scripted).time, 0.3, 1e-9);
+
+    project.resume(531);
+    ui.update(0.2);
+    for (Entity entity : {autoPlayed, scripted}){
+        const TextEffectComponent& effect = scene.getComponent<TextEffectComponent>(entity);
+        EXPECT_TRUE(effect.playing) << "it plays on after Resume";
+        EXPECT_NEAR(effect.time, 0.5, 1e-9) << "it goes on from the paused time, not from 0";
+    }
+    EXPECT_NE(playPausePositions(scene, autoPlayed), autoPose) << "and moves again";
+
+    PlaySessionTestAccess::endSession(project);
+    Engine::pauseGameEvents(false);
+}
+
+
+// ---- a paused Play holds every clock and system, a Step runs one frame ------------------------------
+
+namespace {
+
+    // The engine's frames over a played scene, as the editor's Play runs them, at a fixed 1/60 s
+    class PlayPauseFrames {
+    public:
+        explicit PlayPauseFrames(Scene& scene){
+            Engine::removeAllScenes();
+            Engine::setScene(&scene);
+            Engine::pauseGameEvents(false);
+            Engine::setFixedDeltatime(1.0 / 60.0);
+        }
+        ~PlayPauseFrames(){
+            Engine::removeAllScenes();
+            Engine::setFixedDeltatime(0.0);
+            Engine::pauseGameEvents(!eventsWereEnabled);
+            for (size_t i = 0; i < previous.size(); i++){
+                if (i == 0) Engine::setScene(previous[i]);
+                else Engine::addSceneLayer(previous[i]);
+            }
+        }
+        void run(int frames){
+            for (int i = 0; i < frames; i++) Engine::systemUpdate();
+        }
+        // the Step button: one frame of the paused game, as App's loop draws it
+        void step(Project& project, uint32_t sceneId){
+            project.step(sceneId);
+            ASSERT_TRUE(project.beginStepFrame(sceneId));
+            Engine::systemUpdate();
+            project.endStepFrame(sceneId);
+        }
+
+    private:
+        std::vector<Scene*> previous = Engine::getSceneLayers();
+        bool eventsWereEnabled = Engine::onUpdate.isEnabled();
+    };
+
+    std::vector<Entity> playPauseSorted(std::vector<Entity> entities){
+        std::sort(entities.begin(), entities.end());
+        return entities;
+    }
+
+}
+
+// Owner decision 2026-12-08 (the family of #818): a paused Play's frames ran the game's update with
+// the full frame delta, so Time.time, Time.frameCount and Time.fixedTime went on while paused and
+// jumped on Resume, and whatever counts the game delta without a pause flag of its own (a delayed
+// Destroy here) went on too
+TEST(PlayPause, GameClocksHoldStepOneFrameAndResumeWithoutAJump) {
+    Project project;
+    SceneProject& played = addScene(project, 532, "Clocks");
+    played.scene = new Scene();
+    Scene& scene = *played.scene;
+    const Entity doomed = scene.createEntity();
+    scene.addComponent<Transform>(doomed, Transform());
+    // a tween (Actions hold on their own pause flag too)
+    const Entity mover = scene.createEntity();
+    scene.addComponent<Transform>(mover, Transform());
+    PositionTween tween(&scene);
+    tween.setTarget(mover);
+    tween.setAction(Vector3(0.0f, 0.0f, 0.0f), Vector3(600.0f, 0.0f, 0.0f), 10.0f);
+    const auto moved = [&scene, mover](){ return scene.getComponent<Transform>(mover).position.x; };
+#ifdef JASPERENGINE_PHYSICS_2D
+    // a falling body: each physics step adds gravity x the fixed step to its speed
+    scene.getSystem<PhysicsSystem>()->setGravity2D(0.0f, -10.0f);
+    const Entity ball = scene.createEntity();
+    scene.addComponent<Transform>(ball, Transform());
+    Rigidbody2DComponent body;
+    body.type = BodyType::DYNAMIC;
+    body.colliders.resize(1);
+    body.colliders[0].type = Collider2DType::CIRCLE;
+    body.colliders[0].radius = 10.0f;
+    scene.addComponent<Rigidbody2DComponent>(ball, body);
+    const auto fall = [&scene, ball](){ return Rigidbody2D(&scene, ball).getLinearVelocity().y; };
+#endif
+    played.playState = ScenePlayState::PLAYING;
+    PlaySessionTestAccess::beginSession(project, 532);
+    {
+        PlayPauseFrames frames(scene);
+        tween.start();
+        frames.run(3);
+#ifdef JASPERENGINE_PHYSICS_2D
+        // what one frame (one fixed step) does to its speed
+        const float before = fall();
+        frames.run(1);
+        const float speed = fall();
+        const float oneStep = speed - before;
+        ASSERT_LT(oneStep, 0.0f) << "the body falls";
+#endif
+        // ten frames of game time
+        ObjectManager::destroy(&scene, doomed, 10.0f / 60.0f);
+        const double time = Engine::getGameTime();
+        const uint64_t count = Engine::getGameFrames();
+        const double fixed = Engine::getFixedTime();
+        const double frame = 1.0 / 60.0;
+        const float tweened = moved();
+        ASSERT_GT(tweened, 0.0f) << "the tween runs";
+
+        project.pause(532);
+        ASSERT_EQ(played.playState, ScenePlayState::PAUSED);
+        frames.run(20);
+#ifdef JASPERENGINE_PHYSICS_2D
+        EXPECT_EQ(fall(), speed) << "no physics step while paused";
+#endif
+        EXPECT_EQ(Engine::getGameTime(), time) << "Time.time holds while paused";
+        EXPECT_EQ(Engine::getGameFrames(), count) << "Time.frameCount holds while paused";
+        EXPECT_EQ(Engine::getFixedTime(), fixed) << "Time.fixedTime holds while paused";
+        EXPECT_EQ(Engine::getDeltatime(), 0.0f) << "Time.deltaTime is 0 while paused";
+        EXPECT_TRUE(scene.isEntityCreated(doomed)) << "a delayed Destroy waits for game time";
+        EXPECT_EQ(moved(), tweened) << "the tween holds while paused";
+
+        frames.step(project, 532);
+        EXPECT_NEAR(Engine::getGameTime(), time + frame, 1e-9) << "Step runs one frame";
+        EXPECT_EQ(Engine::getGameFrames(), count + 1);
+        EXPECT_NEAR(Engine::getFixedTime(), fixed + Engine::getUpdateTime(), 1e-9) << "and its fixed step";
+#ifdef JASPERENGINE_PHYSICS_2D
+        EXPECT_NEAR(fall(), speed + oneStep, std::fabs(oneStep) * 1e-3f) << "one physics step";
+#endif
+        const float stepped = moved();
+        EXPECT_GT(stepped, tweened) << "the tween takes the Step's frame";
+        frames.run(20);
+        EXPECT_NEAR(Engine::getGameTime(), time + frame, 1e-9) << "then holds again";
+        EXPECT_EQ(moved(), stepped);
+
+        project.resume(532);
+        frames.run(1);
+        EXPECT_NEAR(Engine::getGameTime(), time + 2.0 * frame, 1e-9) << "Resume goes on from there, the pause is no game time";
+        EXPECT_EQ(Engine::getGameFrames(), count + 2);
+        EXPECT_TRUE(scene.isEntityCreated(doomed)) << "two of its ten frames went by";
+        EXPECT_NEAR(moved() - stepped, stepped - tweened, 1e-3f) << "the tween goes on, a frame's worth";
+        frames.run(10);
+        EXPECT_FALSE(scene.isEntityCreated(doomed)) << "and it goes when its game time is up";
+    }
+    ObjectManager::forgetScene(&scene);
+    PlaySessionTestAccess::endSession(project);
+    Engine::pauseGameEvents(false);
+}
+
+// The held game clock and #574's frame caps: a pause right after a load takes none of the load's
+// smooth-start frames (they are frames that run the game), and the first frame after the pause,
+// which measured it, is capped at the fixed step like a load's or a resume's
+TEST(PlayPause, HeldFramesKeepTheSmoothStartAndTheFrameAfterIsCapped) {
+    Project project;
+    SceneProject& played = addScene(project, 533, "SmoothStart");
+    played.scene = new Scene();
+    played.playState = ScenePlayState::PLAYING;
+    PlaySessionTestAccess::beginSession(project, 533);
+    // After warmup stm_diff returns at least one nanosecond. Cap every raw frame
+    // below that tick so it lasts four steps unless pause or smooth start caps it at one.
+    constexpr float step = 0.2e-9f;
+    constexpr float slow = step * 4;
+    const int savedFrames = Time::getSmoothStartFrames();
+    std::vector<double> deltas;
+    {
+        PlayPauseFrames frames(*played.scene);
+        // A fraction of a normal frame carried in here would be millions of these steps.
+        const auto savedTiming = EngineTestAccess::setFrameTiming({step, slow, 0.0, 1.0});
+        Engine::setFixedDeltatime(0.0);
+        Engine::onUpdate.add("playpause-smooth-start", std::function<void()>([&deltas](){
+            deltas.push_back(Engine::getDeltatime());
+        }));
+        const auto loadPauseResume = [&](int smoothStartFrames){
+            Time::setSmoothStartFrames(smoothStartFrames);
+            frames.run(1);
+            Engine::markLevelLoad();
+            project.pause(533);
+            frames.run(3);
+            project.resume(533);
+            deltas.clear();
+            frames.run(smoothStartFrames + 2);
+            return deltas;
+        };
+        const std::vector<double> plain = loadPauseResume(0);
+        const std::vector<double> smooth = loadPauseResume(2);
+        Engine::onUpdate.remove("playpause-smooth-start");
+        Time::setSmoothStartFrames(savedFrames);
+        EngineTestAccess::setFrameTiming(savedTiming);
+        EXPECT_EQ(plain, (std::vector<double>{step, slow})) << "only the first frame after a pause is capped";
+        EXPECT_EQ(smooth, (std::vector<double>{step, step, slow, slow})) << "paused frames consume no smooth-start frame";
+    }
+    PlaySessionTestAccess::endSession(project);
+    Engine::pauseGameEvents(false);
+}
+
+// Owner decision 2026-12-08: a paused Play put the Splines in edit mode, which places the prefab
+// pieces again: on Pause, on each Step and on Resume they were destroyed and made anew, and what the
+// game did to them was gone
+TEST(PlayPause, SplinePrefabPiecesStayAsTheGameLeftThem) {
+    PrefabManager::registerPrefab("playpause/post.prefab", [](Scene* scene, Entity root){
+        if (!scene->findComponent<Transform>(root)) scene->addComponent<Transform>(root, Transform());
+    });
+    Project project;
+    SceneProject& played = addScene(project, 533, "Splines");
+    played.scene = new Scene();
+    Scene& scene = *played.scene;
+    const Entity fence = scene.createEntity();
+    scene.addComponent<Transform>(fence, Transform());
+    std::vector<spline::SplineKnot> knots(3);
+    for (size_t i = 0; i < knots.size(); i++) knots[i].position = Vector3(10.0f * (float)i, 0.0f, 0.0f);
+    SplineComponent curve;
+    curve.spline.setKnots(knots);
+    scene.addComponent<SplineComponent>(fence, curve);
+    SplineInstantiateComponent instantiate;
+    SplinePoolEntry post;
+    post.asset.path = "playpause/post.prefab";
+    instantiate.items.push_back(post);
+    instantiate.spacing = 5.0f;
+    scene.addComponent<SplineInstantiateComponent>(fence, instantiate);
+    SplineSystem& splines = *scene.getSystem<SplineSystem>();
+    splines.rebuildNow(fence);
+    const std::vector<Entity> pieces = playPauseSorted(splines.getGeneratedEntities(fence));
+    ASSERT_GE(pieces.size(), 2u);
+
+    played.playState = ScenePlayState::PLAYING;
+    PlaySessionTestAccess::beginSession(project, 533);
+    {
+        PlayPauseFrames frames(scene);
+        frames.run(2);
+        // the game moved a piece
+        scene.getComponent<Transform>(pieces[0]).position.y = 4.0f;
+        frames.run(1);
+        const auto stays = [&](const char* when){
+            // (a rebuild that was started is finished here: it would replace the pieces)
+            splines.rebuildNow(fence);
+            EXPECT_EQ(playPauseSorted(splines.getGeneratedEntities(fence)), pieces) << when;
+            ASSERT_TRUE(scene.isEntityCreated(pieces[0])) << when;
+            EXPECT_EQ(scene.getComponent<Transform>(pieces[0]).position.y, 4.0f) << when << ": the game's move stays";
+        };
+
+        project.pause(533);
+        frames.run(2);
+        EXPECT_FALSE(splines.isRebuildPending(fence)) << "a paused Play rebuilds nothing";
+        stays("paused");
+        frames.step(project, 533);
+        frames.run(1);
+        stays("after a Step");
+        project.resume(533);
+        frames.run(2);
+        stays("resumed");
+    }
+    PlaySessionTestAccess::endSession(project);
+    Engine::pauseGameEvents(false);
+}
+
+#if JASPERENGINE_VOXEL
+// Owner decision 2026-12-08: a paused Play put the Voxel Volumes in edit mode, which swaps Play's copy
+// of the tables for the asset's: what the game dug was not shown while paused and was lost on Resume
+// (a new copy of the asset) and on each Step
+TEST(PlayPause, VoxelVolumesKeepThePlayCopyTheGameEdited) {
+    voxel::VolumeDesc desc;
+    desc.dimensions = voxel::Int3{32, 32, 32};
+    voxel::GeneratorDesc generator;
+    generator.kind = "empty";
+    const std::shared_ptr<VoxelAsset> asset = VoxelAssets::create("mem://playpause", desc, generator, 1);
+    Project project;
+    SceneProject& played = addScene(project, 534, "Voxels");
+    played.scene = new Scene();
+    Scene& scene = *played.scene;
+    const Entity volume = scene.createEntity();
+    scene.addComponent<Transform>(volume, Transform());
+    VoxelVolumeComponent component;
+    component.volumeData.path = "mem://playpause";
+    component.collision = false;
+    scene.addComponent<VoxelVolumeComponent>(volume, component);
+    VoxelSystem& voxels = *scene.getSystem<VoxelSystem>();
+
+    played.playState = ScenePlayState::PLAYING;
+    PlaySessionTestAccess::beginSession(project, 534);
+    {
+        PlayPauseFrames frames(scene);
+        frames.run(1);
+        voxel::Store* const copy = voxels.getStore(volume);
+        ASSERT_NE(copy, nullptr);
+        ASSERT_NE(copy, asset->store.get()) << "Play works on a copy";
+        voxel::EditOp op;
+        op.kind = voxel::EditKind::Add;
+        op.shape.kind = voxel::ShapeKind::Sphere;
+        op.shape.center = voxel::Vec3d{16.0, 16.0, 16.0};
+        op.shape.radius = 6.0;
+        ASSERT_TRUE(voxels.edit(volume, std::span<const voxel::EditOp>(&op, 1), voxel::EditOptions{}).ok);
+        frames.run(1);
+
+        project.pause(534);
+        frames.run(2);
+        EXPECT_EQ(voxels.getStore(volume), copy) << "a paused Play shows the copy the game edited";
+        frames.step(project, 534);
+        EXPECT_EQ(voxels.getStore(volume), copy) << "a Step goes on with it";
+        project.resume(534);
+        frames.run(2);
+        EXPECT_EQ(voxels.getStore(volume), copy) << "and Resume";
+        voxels.finishPendingWork();
+    }
+    PlaySessionTestAccess::endSession(project);
+    Engine::pauseGameEvents(false);
+}
+#endif
 
 }  // namespace PlayStartupScenesTest_cpp

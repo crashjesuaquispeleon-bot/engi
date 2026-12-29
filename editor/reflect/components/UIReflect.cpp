@@ -16,7 +16,9 @@
 #include "component/ProgressbarComponent.h"
 #include "component/RectTransformComponent.h"
 #include "component/ScrollbarComponent.h"
+#include "component/SliderComponent.h"
 #include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
 #include "subsystem/TitleArtSystem.h"
 #include "component/UIComponent.h"
 #include "component/UIDocumentComponent.h"
@@ -183,25 +185,41 @@ namespace {
 
     // ---------------------------------------------------------------- Scrollbar, Progress Bar
 
+    // the widget lays out again after an edit from any path (Catalog::updateEntity)
+    constexpr uint64_t kWidget = UpdateFlags_UI_Widget;
+
     constexpr FieldDesc kScrollbarFields[] = {
-        JE_FIELD(ScrollbarComponent, bar, .ops = &ops::Entity),
-        JE_FIELD(ScrollbarComponent, type, .enumDesc = &enums::kScrollbarType),
-        JE_FIELD(ScrollbarComponent, barSize, .min = 0.0f, .max = 1.0f, .step = 0.01f),
-        JE_FIELD(ScrollbarComponent, step, .min = 0.0f, .max = 1.0f, .step = 0.01f),
-        JE_FIELD(ScrollbarComponent, barMarginLeft, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Left", .group = "Bar margin"),
-        JE_FIELD(ScrollbarComponent, barMarginRight, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Right", .group = "Bar margin"),
-        JE_FIELD(ScrollbarComponent, barMarginTop, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Top", .group = "Bar margin"),
-        JE_FIELD(ScrollbarComponent, barMarginBottom, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Bottom", .group = "Bar margin"),
+        JE_FIELD(ScrollbarComponent, bar, .ops = &ops::Entity, .updateFlags = kWidget),
+        JE_FIELD(ScrollbarComponent, type, .enumDesc = &enums::kScrollbarType, .updateFlags = kWidget),
+        JE_FIELD(ScrollbarComponent, barSize, .updateFlags = kWidget, .min = 0.0f, .max = 1.0f, .step = 0.01f),
+        JE_FIELD(ScrollbarComponent, step, .updateFlags = kWidget, .min = 0.0f, .max = 1.0f, .step = 0.01f),
+        JE_FIELD(ScrollbarComponent, barMarginLeft, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Left", .group = "Bar margin"),
+        JE_FIELD(ScrollbarComponent, barMarginRight, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Right", .group = "Bar margin"),
+        JE_FIELD(ScrollbarComponent, barMarginTop, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Top", .group = "Bar margin"),
+        JE_FIELD(ScrollbarComponent, barMarginBottom, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Bottom", .group = "Bar margin"),
+    };
+
+    // Unity's Slider (its Inspector's order); value written here is clamped by the update, no
+    // onValueChanged (Unity's OnValidate)
+    constexpr FieldDesc kSliderFields[] = {
+        JE_FIELD(SliderComponent, interactable, .updateFlags = kWidget, .uiOrder = 0),
+        JE_FIELD(SliderComponent, fillRect, .ops = &ops::Entity, .updateFlags = kWidget, .uiOrder = 1),
+        JE_FIELD(SliderComponent, handleRect, .ops = &ops::Entity, .updateFlags = kWidget, .uiOrder = 2),
+        JE_FIELD(SliderComponent, direction, .enumDesc = &enums::kSliderDirection, .updateFlags = kWidget, .uiOrder = 3),
+        JE_FIELD(SliderComponent, minValue, .updateFlags = kWidget, .uiOrder = 4),
+        JE_FIELD(SliderComponent, maxValue, .updateFlags = kWidget, .uiOrder = 5),
+        JE_FIELD(SliderComponent, wholeNumbers, .updateFlags = kWidget, .uiOrder = 6),
+        JE_FIELD(SliderComponent, value, .updateFlags = kWidget, .tooltip = "Between Min Value and Max Value (clamped)", .uiOrder = 7),
     };
 
     constexpr FieldDesc kProgressbarFields[] = {
-        JE_FIELD(ProgressbarComponent, fill, .ops = &ops::Entity),
-        JE_FIELD(ProgressbarComponent, type, .enumDesc = &enums::kProgressbarType),
-        JE_FIELD(ProgressbarComponent, value, .min = 0.0f, .max = 1.0f, .step = 0.01f),
-        JE_FIELD(ProgressbarComponent, fillMarginLeft, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Left", .group = "Fill margin"),
-        JE_FIELD(ProgressbarComponent, fillMarginRight, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Right", .group = "Fill margin"),
-        JE_FIELD(ProgressbarComponent, fillMarginTop, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Top", .group = "Fill margin"),
-        JE_FIELD(ProgressbarComponent, fillMarginBottom, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Bottom", .group = "Fill margin"),
+        JE_FIELD(ProgressbarComponent, fill, .ops = &ops::Entity, .updateFlags = kWidget),
+        JE_FIELD(ProgressbarComponent, type, .enumDesc = &enums::kProgressbarType, .updateFlags = kWidget),
+        JE_FIELD(ProgressbarComponent, value, .updateFlags = kWidget, .min = 0.0f, .max = 1.0f, .step = 0.01f),
+        JE_FIELD(ProgressbarComponent, fillMarginLeft, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Left", .group = "Fill margin"),
+        JE_FIELD(ProgressbarComponent, fillMarginRight, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Right", .group = "Fill margin"),
+        JE_FIELD(ProgressbarComponent, fillMarginTop, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Top", .group = "Fill margin"),
+        JE_FIELD(ProgressbarComponent, fillMarginBottom, .updateFlags = kWidget, .unit = Unit::Pixels, .step = 1.0f, .label = "Margin Bottom", .group = "Fill margin"),
     };
 
     // ---------------------------------------------------------------- Input Field
@@ -362,6 +380,26 @@ namespace {
                  .tooltip = "Characters past it are not drawn (-1: all)."),
     };
 
+    // ---------------------------------------------------------------- Text Mesh (S107 R2)
+
+    // the Text on its GameObject sizes and places the text; this is the box and the scale to metres
+    // (D3: sizes stay text units, Pixels Per Unit converts). UISystem sees each change itself
+    constexpr FieldDesc kTextMeshFields[] = {
+        JE_FIELD(TextMeshComponent, enabled),
+        JE_FIELD(TextMeshComponent, pixelsPerUnit, .ops = &ops::FiniteFloat, .flags = OmitIfDefault | EmptyIsDefault, .min = 0.01f,
+                 .label = "Pixels Per Unit",
+                 .tooltip = "Text units per metre: at 100, Font Size 20 is 0.2 m tall. Sizes, outline and shadow stay in text units."),
+        JE_FIELD(TextMeshComponent, width, .flags = OmitIfDefault | EmptyIsDefault, .step = 1.0f,
+                 .tooltip = "The box width in text units (metres: Width / Pixels Per Unit), used while the Text's Fixed size Width is on."),
+        JE_FIELD(TextMeshComponent, height, .flags = OmitIfDefault | EmptyIsDefault, .step = 1.0f,
+                 .tooltip = "The box height in text units (metres: Height / Pixels Per Unit), used while the Text's Fixed size Height is on."),
+        JE_FIELD(TextMeshComponent, sortPriority, .ops = &ops::IntClampedOnRead, .flags = OmitIfDefault | EmptyIsDefault | Clamped,
+                 .min = -100.0f, .max = 100.0f, .step = 1.0f, .label = "Sort Priority",
+                 .tooltip = "Among transparent objects at the same distance, a higher value draws later (on top)."),
+        JE_FIELD(TextMeshComponent, receiveFog, .flags = OmitIfDefault | EmptyIsDefault, .label = "Receive Fog",
+                 .tooltip = "The scene fog applies, as it does to the meshes around it."),
+    };
+
     // ---------------------------------------------------------------- Image
 
     constexpr FieldDesc kImageFields[] = {
@@ -376,6 +414,18 @@ namespace {
                  .step = 1.0f, .label = "Margin Bottom", .group = "Nine-patch rect"),
         JE_FIELD(ImageComponent, textureScaleFactor, .updateFlags = UpdateFlags_Image_Patches, .label = "Texture Scale",
                  .tooltip = "Increase or decrease texture area by a factor", .group = "Nine-patch rect"),
+        // #981, #982: appended (the YAML keys above keep their order); absent reads as today's
+        JE_FIELD(ImageComponent, pixelsPerUnitMultiplier, .flags = OmitIfDefault | Clamped, .updateFlags = UpdateFlags_Image_Patches,
+                 .min = 0.01f, .max = 1000.0f, .step = 0.01f,
+                 .tooltip = "The margins cut the texture as they are and draw on screen divided by this: 2 halves the corners, 0.5 doubles them "
+                            "(Unity's Pixels Per Unit Multiplier)",
+                 .group = "Nine-patch rect"),
+        JE_FIELD(ImageComponent, childrenInsideMargins, .flags = OmitIfDefault,
+                 .tooltip = "Children are laid out inside the patch margins. Off (Unity's Image): against the whole rect",
+                 .group = "Nine-patch rect"),
+        JE_FIELD(ImageComponent, clipChildren, .flags = OmitIfDefault,
+                 .tooltip = "Children are cut to the inside of the patch margins (a Button never cuts its children). Off (Unity's Image): not cut",
+                 .group = "Nine-patch rect"),
     };
 
     // ---------------------------------------------------------------- UI Document
@@ -514,6 +564,15 @@ const ComponentDesc kScrollbarDesc{
     .edited = &markForUpdate<ScrollbarComponent, &ScrollbarComponent::needUpdateScrollbar>,
 };
 
+const ComponentDesc kSliderDesc{
+    .type = ComponentType::SliderComponent, .cppName = "SliderComponent", .key = "slider", .displayName = "Slider",
+    .icon = ICON_FA_SLIDERS,
+    .body = JE_STRUCT_DESC(SliderComponent, "SliderComponent", kSliderFields),
+    .hasEnabled = false, .structural = true, JE_COMPONENT_ACCESS(SliderComponent),
+    .postDecode = [](void* comp, const DecodeContext&) { static_cast<SliderComponent*>(comp)->needUpdateSlider = true; },
+    .edited = &markForUpdate<SliderComponent, &SliderComponent::needUpdateSlider>,
+};
+
 const ComponentDesc kProgressbarDesc{
     .type = ComponentType::ProgressbarComponent, .cppName = "ProgressbarComponent", .key = "progressbar", .displayName = "Progress Bar",
     .icon = ICON_FA_BARS_PROGRESS,
@@ -551,6 +610,13 @@ const ComponentDesc kTextDesc{
     .type = ComponentType::TextComponent, .cppName = "TextComponent", .key = "text", .displayName = "Text", .icon = ICON_FA_FONT,
     .body = JE_STRUCT_DESC(TextComponent, "TextComponent", kTextFields),
     .hasEnabled = false, .structural = false, JE_COMPONENT_ACCESS(TextComponent),
+};
+
+const ComponentDesc kTextMeshDesc{
+    .type = ComponentType::TextMeshComponent, .cppName = "TextMeshComponent", .key = "textmesh", .displayName = "Text Mesh",
+    .icon = ICON_FA_FONT,
+    .body = JE_STRUCT_DESC(TextMeshComponent, "TextMeshComponent", kTextMeshFields),
+    .hasEnabled = true, .structural = false, JE_COMPONENT_ACCESS(TextMeshComponent),
 };
 
 const ComponentDesc kImageDesc{

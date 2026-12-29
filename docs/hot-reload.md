@@ -20,7 +20,10 @@ reload. (Specification: [specs/S05-file-watcher-hot-reload.md](specs/S05-file-wa
 | C++ script | Its properties are read again; the scripts need a build, as before. |
 | HTML UI (`.html`, `.css` and what documents read) | The documents reading it reload (`[HTML UI] Reloaded ...` in the Console). |
 | Prefab not open | Its instances follow the file (unsaved edits in the editor win). |
-| Open scene, open prefab, `project.yaml` | **Never reloaded on its own.** The Scene view shows a bar: *"Level1 changed on disk. [Reload] [Keep Mine]"*. Reload reads the file (asking first when there are unsaved changes; it is not an undo step, and the scene's undo history is cleared, as when it closes). Keep Mine keeps the editor's copy, written over the file on the next save. |
+| Open scene, open prefab, `project.yaml` | **Never reloaded on its own.** The Scene view shows a bar: *"Level1 changed on disk. [Reload] [Keep Mine]"*. Reload reads the file (asking first when there are unsaved changes; it is not an undo step, and the scene's undo history is cleared, as when it closes). Keep Mine keeps the editor's copy, written over the file on the next save. Nothing is saved over the file until you choose. A prefab open in Prefab Mode without unsaved changes follows its file. |
+| A prefab with unsaved changes made from a scene (an apply) | The same bar, with the prefab's name. Its file is not saved until you choose; the scene is. |
+| A navigation grid, Vertex Colors or voxel volume with unsaved edits | The same bar, with the file's name, when a save meets the change (a voxel volume's: as soon as the file changes). Neither the file nor the scene is saved until you choose. |
+| A voxel volume without unsaved edits | Read again at once; the undo steps of its old content go. |
 | Code editor buffer | Without unsaved edits it reloads; with unsaved edits the Files Changed prompt asks. |
 
 Files added, deleted or renamed outside the editor update the Project window (only the folder
@@ -28,7 +31,10 @@ that changed is listed again, keeping the selection, the scroll and a rename in 
 the asset database: an asset renamed or moved by git or the file manager keeps its GUID (with
 its `.meta`, or without it when the file is the only candidate for the meta left behind), so
 every reference to it, closed scenes included, still finds it. The database looks at the disk
-only when the watcher reports a change, or on **Assets > Refresh**.
+only when the watcher reports a change, or on **Assets > Refresh**. A `.meta` deleted while its file
+stays keeps the asset's GUID: the editor writes it again at the next save, **Assets > Refresh**,
+`sync_files`, commit or move, or when the project closes, never on its own while it watches the
+disk, so a folder being deleted file by file is left alone.
 
 The editor's own saves are not reported back as changes: saving a scene does not reload it,
 saving a material does not reload the submesh it came from (other submeshes linked to the same
@@ -60,8 +66,9 @@ once.
   reported one interval later, so a save that deletes and writes the file again is one change.
 - **Log Reloads** (on): the Console lines above (failures are always shown).
 
-The status bar at the bottom shows the watcher: *Watching (inotify)*, *Polling 1 s* or
-*Auto Refresh off: N changes*; its tooltip has the counts, a click opens the preferences.
+The status bar at the bottom shows the watcher at its right end: an eye while it watches as usual
+(*Watching (inotify)* in its tooltip), *Polling 1 s* or *Auto Refresh off: N changes*; its tooltip has
+the counts, a click opens the preferences.
 
 On Linux each project folder takes an inotify watch. When the system limit is reached the
 editor polls that project and says so once; raise `fs.inotify.max_user_watches` to watch big

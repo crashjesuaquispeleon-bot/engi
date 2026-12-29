@@ -13,7 +13,6 @@ from ui_input import Ui
 
 CI = True
 EDITOR = {"create": True, "name": "Title Fx Menu", "xvfb": "harness"}
-TIMEOUT = 600
 
 EFFECT_ORDER = ["Glow", "Shadow & Depth", "Stroke & Edge", "Color", "Texture & Material", "Stylize", "Blur", "Distort",
                 "Generators that follow this layer"]
@@ -84,7 +83,8 @@ async def test_recipe_is_one_step(ed: Editor):
     ui = Ui(ed)
     path = "assets/fxmenu/recipe.titleart"
     await ed.call("edit_title", path=path, create={"text": "LONG"}, bake="never")
-    await focus(ed, path=path, select="Title", panel="properties")
+    # (not focus(): the palette that takes the Return opens over the window after this)
+    await ui.focus_window("title_designer", title_designer={"path": path, "select": "Title", "panel": "properties"})
     add = await palette(ed, "effects", "long shadow")
     ed.check_eq(add["entries"][:1], ["recipe:long_shadow"], f"the recipe is the first hit: {add['entries']}")
     await ui.key("Return")
@@ -136,4 +136,5 @@ async def test_follow_missing_warning(ed: Editor):
     items = (await ed.call("find_ui_item", label="Pick Layer")).get("items", [])
     ed.check(len(items) > 0, "Pick Layer is offered under the warning")
     checks = await ed.call("check_title", path=path)
-    ed.check("fx_follow_missing" in str(checks), "check_title reports the same problem")
+    ed.check(any(c["id"] == "fx_follow_missing" and c["status"] == "FAIL" for c in checks["checks"]),
+             "check_title reports the deleted layer as a broken follow target")

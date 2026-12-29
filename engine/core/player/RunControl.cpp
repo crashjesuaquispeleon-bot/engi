@@ -2,15 +2,20 @@
 // SPDX-License-Identifier: MIT
 
 #include "RunControl.h"
+#ifdef JASPERENGINE_TEST_CLOCKS
+    #include "../../tests/core/support/ManualClock.h"
+#endif
 #include "player/InputScriptRun.h"
 #include "TestRunnerConfig.h"
 #if JASPERENGINE_TEST_RUNNER
 #include "player/PlayerTests.h"
 #endif
 #include "debug/ConsoleCommands.h"
+#include "debug/RemoteConsole.h"
 #include "audio/AudioCapture.h"
 #include "manager/SceneManager.h"
 #include "subsystem/AudioSystem.h"
+#include "htmlui/HtmlUIClock.h"
 #include "PlatformConfig.h"
 
 #include "Engine.h"
@@ -37,6 +42,12 @@ namespace jasperengine::player {
 
 namespace {
 
+#ifdef JASPERENGINE_TEST_CLOCKS
+    using RunClock = test::ManualClock;
+#else
+    using RunClock = std::chrono::steady_clock;
+#endif
+
     struct State {
         bool audioCaptureBegun = false;
         LaunchOptions options;
@@ -44,13 +55,16 @@ namespace {
         bool counting = false;          // frames are being counted (from the ready frame with --after-ready)
         uint64_t counted = 0;
         uint64_t drawn = 0;
-        std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point started = RunClock::now();
         bool quit = false;
         int quitCode = EXIT_OK;
         bool screenshotWritten = false;
-        // --after-ready with --fixed-fps: the game's update events and clocks (scripts, timers)
-        // start at the ready frame, so a run's frames are the same every time (how many frames
-        // come before it depends on how long shaders take). Loading and drawing go on meanwhile.
+        // --screenshot-at: the launch (configure), and the next time not yet written
+        std::chrono::steady_clock::time_point launched = RunClock::now();
+        size_t nextTimedShot = 0;
+        // --after-ready with --fixed-fps: the game starts at the ready frame (holdGame), so a run's
+        // frames are the same every time (how many frames come before it depends on how long
+        // shaders and uploads take). Loading and drawing go on meanwhile.
         bool heldUntilReady = false;
         // the screenshot's frame came with shaders still compiling at runtime, shaders or
         // pipelines still being created off the render thread (spec S32), or textures still
@@ -58,6 +72,8 @@ namespace {
         // do), up to CAPTURE_WAIT_SECONDS; then it fails, naming them (never a stand-in image)
         bool captureWaiting = false;
         bool captureHeldGame = false;
+        // holdGame pinned the UI clock (one pinned before, by a tool, is left alone)
+        bool uiClockPinned = false;
         std::chrono::steady_clock::time_point captureWaitStarted;
         std::atomic<bool> errorLogged{false};
         Logger::SinkId errorSink = 0;
@@ -77,6 +93,29 @@ namespace {
     constexpr double CAPTURE_WAIT_SECONDS = 120.0;
 
     bool (*gpuCreationIdleProbe)() = nullptr;
+
+    // A held run's frames load and draw, and nothing of the game moves: its events (scripts), its
+    // time (the editor's paused Play: the scenes update at a game delta of 0, so particles,
+    // animation and physics steps stand still, and Time.time and Time.frameCount hold) and the UI
+    // clock, which the editor's pause leaves running. Else what the frame after the hold shows
+    // depends on how many frames the hold took
+    void holdGame(State& s) {
+        Engine::pauseGameEvents(true);
+        Engine::setGameTimeHeld(true);
+        if (!HtmlUIClock::getFixedTime()) {
+            HtmlUIClock::setFixedTime(HtmlUIClock::now());
+            s.uiClockPinned = true;
+        }
+    }
+
+    void releaseGame(State& s) {
+        // (which ends the game time hold too)
+        Engine::pauseGameEvents(false);
+        if (s.uiClockPinned) {
+            HtmlUIClock::setFixedTime(std::nullopt);
+            s.uiClockPinned = false;
+        }
+    }
 
     // --perf-summary (R12): the JSON through the atomic writer, or on the web a console line
     void writePerfSummaryFile(const PerfSummary& summary) {
@@ -100,17 +139,14 @@ namespace {
 
     // nothing drawn as a stand-in: no shader or pipeline being made, no texture loading
     bool gpuCreationIdle() {
-        return gpuCreationIdleProbe ? gpuCreationIdleProbe() : ShaderPool::isCreationIdle() && TextureDataPool::getLoadingCount() == 0;
+        return gpuCreationIdleProbe ? gpuCreationIdleProbe() : Engine::isSettledForCapture();
     }
 
     std::string describeCreation() {
         std::string out;
         if (!ShaderPool::isCreationIdle()) out = "shaders or pipelines being made";
-        if (const size_t textures = TextureDataPool::getLoadingCount()) {
-            std::string list;
-            for (const std::string& id : TextureDataPool::getLoadingIds(8)) list += (list.empty() ? "" : ", ") + id;
-            out += (out.empty() ? "" : "; ") + std::to_string(textures) + " texture load(s): " + list;
-        }
+        // (the give-up and the wait already log this whole text)
+        if (const std::string textures = TextureDataPool::describeLoading(8, false); !textures.empty()) out += (out.empty() ? "" : "; ") + textures;
         return out.empty() ? std::string("nothing named (a test probe)") : out;
     }
 
@@ -134,6 +170,18 @@ namespace {
 
     void appendPng(void* context, void* data, int size) {
         static_cast<std::string*>(context)->append(static_cast<const char*>(data), static_cast<size_t>(size));
+    }
+
+    bool timedShotPending() {
+        const State& s = state();
+        return s.nextTimedShot < s.options.screenshotsAt.size();
+    }
+
+    bool timedShotDue() {
+        const State& s = state();
+        if (!timedShotPending()) return false;
+        const double since = std::chrono::duration<double>(RunClock::now() - s.launched).count();
+        return since >= s.options.screenshotsAt[s.nextTimedShot];
     }
 
     bool writePng(const std::filesystem::path& path, const std::vector<uint8_t>& rgba, int width, int height, std::string& error) {
@@ -161,6 +209,25 @@ namespace {
         return true;
     }
 
+    void writeTimedShots(const FrameReader& reader) {
+        State& s = state();
+        std::vector<uint8_t> rgba;
+        int width = 0, height = 0;
+        std::string error;
+        const bool read = reader(rgba, width, height, error);
+        const double since = std::chrono::duration<double>(RunClock::now() - s.launched).count();
+        while (timedShotPending() && since >= s.options.screenshotsAt[s.nextTimedShot]) {
+            const size_t index = s.nextTimedShot++;
+            const std::filesystem::path path = s.options.screenshotDir / ("at-" + std::to_string(index) + ".png");
+            std::string why = error;
+            if (read && writePng(path, rgba, width, height, why))
+                Log::print("Screenshot: %s (%dx%d, at %.2f s for %.2f s, frame %llu)", path.string().c_str(), width, height, since,
+                           s.options.screenshotsAt[index], (unsigned long long)s.drawn);
+            else
+                Log::error("Screenshot %s (at %.2f s) failed: %s", path.string().c_str(), s.options.screenshotsAt[index], why.c_str());
+        }
+    }
+
 }
 
 void RunControl::reset() {
@@ -174,11 +241,13 @@ void RunControl::reset() {
     s.counting = false;
     s.counted = 0;
     s.drawn = 0;
-    s.started = std::chrono::steady_clock::now();
+    s.started = RunClock::now();
     s.quit = false;
     s.quitCode = EXIT_OK;
     s.screenshotWritten = false;
-    if (s.heldUntilReady || s.captureHeldGame) Engine::pauseGameEvents(false);
+    s.launched = RunClock::now();
+    s.nextTimedShot = 0;
+    if (s.heldUntilReady || s.captureHeldGame) releaseGame(s);
     s.heldUntilReady = false;
     s.captureWaiting = false;
     s.captureHeldGame = false;
@@ -197,7 +266,7 @@ void RunControl::configure(const LaunchOptions& options) {
     s.options = options;
     InputScriptRun::configure(s.options);
     s.active = s.options.quitAfter > 0 || s.options.afterReady || !s.options.screenshot.empty() || s.options.failOnError ||
-               !s.options.commands.empty();
+               !s.options.commands.empty() || !s.options.screenshotsAt.empty();
     // the commands wait for the ready frame, and the frames count after them
     s.counting = !s.options.afterReady && s.options.commands.empty();
 }
@@ -208,7 +277,7 @@ const LaunchOptions& RunControl::options() {
 
 void RunControl::engineStarted() {
     State& s = state();
-    s.started = std::chrono::steady_clock::now();
+    s.started = RunClock::now();
     InputScriptRun::engineStarted(s.options);
 #if JASPERENGINE_TEST_RUNNER
     if (s.options.runTests) PlayerTests::launch(s.options);
@@ -216,8 +285,17 @@ void RunControl::engineStarted() {
     if (s.options.fixedFps > 0.0)
         Engine::setFixedDeltatime(1.0 / s.options.fixedFps);
     if (s.options.fixedFps > 0.0 && s.options.afterReady) {
-        Engine::pauseGameEvents(true);
+        holdGame(s);
         s.heldUntilReady = true;
+    }
+    // the editor's remote console (console-variables-and-remote-console R15, R16): a development
+    // player listens; a release player has none and says so (the editor's error names it)
+    if (!s.options.remoteConsoleToken.empty()) {
+#if JASPERENGINE_REMOTE_CONSOLE
+        console::remote::start(s.options.remoteConsoleToken);
+#else
+        Log::warn("%s", console::remote::RELEASE_LINE);
+#endif
     }
     // a test run owns the errors (project-test-runner R11, R27): --fail-on-error waits
     if (s.options.failOnError && !s.options.runTests && s.errorSink == 0 && Logger::isInitialized())
@@ -274,12 +352,21 @@ void RunControl::writePerfSummary() {
 
 bool RunControl::wantsScreenshot() {
     const State& s = state();
-    return s.active && !s.options.screenshot.empty() && !s.screenshotWritten;
+    if (!s.active) return false;
+    if ((!s.options.screenshot.empty() && !s.screenshotWritten) || timedShotPending()) return true;
+    // an input script's shot and a game test's capture hold the game for their frame, which runs no
+    // update: what it draws must have loaded for the composite already (#1091)
+    if (InputScriptRun::wantsShots()) return true;
+#if JASPERENGINE_TEST_RUNNER
+    if (s.options.runTests) return true;
+#endif
+    return false;
 }
 
 bool RunControl::wantsOffscreenFrame() {
     const State& s = state();
     if (s.active && InputScriptRun::wantsOffscreenFrame()) return true;
+    if (s.active && timedShotDue()) return true;
 #if JASPERENGINE_TEST_RUNNER
     // a test case's capture reads the composite of the next frame
     if (s.active && s.options.runTests && PlayerTests::wantsFrame()) return true;
@@ -298,6 +385,9 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
     s.drawn++;
 
     InputScriptRun::frameDrawn(reader);
+    // --screenshot-at: every time passed by now, from this frame (loading, held or counted alike:
+    // the wall clock decides). A frame drawn on screen is followed by one drawn offscreen
+    if (reader && timedShotDue()) writeTimedShots(reader);
     if (!s.options.commands.empty() && !s.commandsChecked) {
         s.commandsChecked = true;
         if (!console::commandsEnabled()) {
@@ -310,7 +400,7 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
     if (!s.counting) {
         if (readySignalled) {
             if (s.heldUntilReady) {
-                Engine::pauseGameEvents(false);
+                releaseGame(s);
                 s.heldUntilReady = false;
             }
             // one --command a frame (a scene load or a spawn it asks for lands before the next)
@@ -327,7 +417,7 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
             // the input script starts where the frames count: after the --command lines
             InputScriptRun::ready();
         } else {
-            const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.started).count();
+            const double waited = std::chrono::duration<double>(RunClock::now() - s.started).count();
             if (waited > s.options.readyTimeout) {
                 Log::error("Not ready after %.0f s (--ready-timeout): no frame logged \"Engine ready:\". Waiting for: %s",
                            s.options.readyTimeout, Engine::describeNotLoaded().c_str());
@@ -365,7 +455,7 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
 #endif
     if (s.captureWaiting) {
         // frames drawn while the capture waits for GPU creation: the game held, none counted
-        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.captureWaitStarted).count();
+        const double waited = std::chrono::duration<double>(RunClock::now() - s.captureWaitStarted).count();
         const bool idle = gpuCreationIdle();
         if (!idle && waited < CAPTURE_WAIT_SECONDS) return;
         s.captureWaiting = false;
@@ -377,7 +467,7 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
             requestQuit(EXIT_SCREENSHOT_FAILED);
         }
         if (s.captureHeldGame) {
-            Engine::pauseGameEvents(false);
+            releaseGame(s);
             s.captureHeldGame = false;
         }
     } else {
@@ -388,9 +478,9 @@ void RunControl::frameDrawn(bool readySignalled, const FrameReader& reader) {
             // (a game quitting by itself, with no frame named, is captured as it ends)
             if (due && target != 0 && !gpuCreationIdle()) {
                 s.captureWaiting = true;
-                s.captureWaitStarted = std::chrono::steady_clock::now();
+                s.captureWaitStarted = RunClock::now();
                 if (!Engine::areGameEventsPaused()) {
-                    Engine::pauseGameEvents(true);
+                    holdGame(s);
                     s.captureHeldGame = true;
                 }
                 Log::print("Screenshot: frame %llu waits for %s", (unsigned long long)s.counted, describeCreation().c_str());

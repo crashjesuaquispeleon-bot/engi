@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ModelPool.h"
+#include "io/StrippedAssets.h"
 #include "ObjModelData.h"
 
 #include "tiny_gltf.h"
@@ -11,10 +12,12 @@
 
 using namespace jasperengine;
 
-// A game's loading thread (Engine.startAsyncThread) loads models next to the main thread
+// A game's loading thread (Engine.startAsyncThread) loads models next to the main thread. Leaked,
+// as the map: a game's global Model, loaded after this was made, removes its model in the exit
+// handlers (MeshSystem::destroyModel)
 static std::recursive_mutex& getPoolMutex(){
-    static std::recursive_mutex mutex;
-    return mutex;
+    static auto* mutex = new std::recursive_mutex();
+    return *mutex;
 }
 
 models_t& ModelPool::getMap(){
@@ -56,7 +59,10 @@ uint32_t ModelPool::generation(const std::string& id){
 std::shared_ptr<tinygltf::Model> ModelPool::getGLTF(const std::string& id){
     std::lock_guard<std::recursive_mutex> lock(getPoolMutex());
     auto it = getMap().find(id);
-    return it == getMap().end() ? nullptr : it->second;
+    if (it == getMap().end()) return nullptr;
+    // a pooled model the game takes again is a load a build must serve too (StrippedAssets)
+    if (it->second) StrippedAssets::noteLoad(id);
+    return it->second;
 }
 
 std::shared_ptr<tinygltf::Model> ModelPool::addGLTF(const std::string& id, std::shared_ptr<tinygltf::Model> model){
@@ -74,7 +80,9 @@ std::shared_ptr<tinygltf::Model> ModelPool::addGLTF(const std::string& id, std::
 std::shared_ptr<ObjModelData> ModelPool::getObj(const std::string& id){
     std::lock_guard<std::recursive_mutex> lock(getPoolMutex());
     auto it = getObjMap().find(id);
-    return it == getObjMap().end() ? nullptr : it->second;
+    if (it == getObjMap().end()) return nullptr;
+    if (it->second) StrippedAssets::noteLoad(id);
+    return it->second;
 }
 
 std::shared_ptr<ObjModelData> ModelPool::addObj(const std::string& id, std::shared_ptr<ObjModelData> model){

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ComponentValuesCmd.h"
+#include "preset/Preset.h"
 #include "component/ActionComponent.h"
 #include "component/AnimationComponent.h"
 #include "component/MeshComponent.h"
@@ -19,6 +20,7 @@
 #include "command/type/PropertyCmd.h"
 #include "util/CameraTextureLink.h"
 #include "window/dialog/ComponentAddDialog.h"
+#include "project/ProjectPrefabs.h"
 
 #include <initializer_list>
 
@@ -74,6 +76,10 @@ namespace {
                 break;
             case editor::ComponentType::ProgressbarComponent:
                 keep("fill");
+                break;
+            case editor::ComponentType::SliderComponent:
+                keep("fillRect");
+                keep("handleRect");
                 break;
             case editor::ComponentType::OnScreenStickComponent:
                 keep("background");
@@ -187,6 +193,7 @@ namespace {
         bool mergeStaticMeshes = false;
         bool animationEntities = true;
         bool preserveHierarchy = false;
+        std::vector<std::string> removedParts;
     };
 
     ModelValue readModelValue(const YAML::Node& value) {
@@ -198,6 +205,12 @@ namespace {
         if (value["animationEntities"]) model.animationEntities = value["animationEntities"].as<bool>();
         // written only when true
         if (value["preserveHierarchy"]) model.preserveHierarchy = value["preserveHierarchy"].as<bool>();
+        // written only when there are some (#1061)
+        if (const YAML::Node removed = value["removedParts"]; removed && removed.IsSequence()) {
+            for (const auto& part : removed) {
+                if (part.IsScalar()) model.removedParts.push_back(part.Scalar());
+            }
+        }
         return model;
     }
 
@@ -212,11 +225,13 @@ namespace {
         const bool currentMerge = current ? current->mergeStaticMeshes : false;
         const bool currentAnimationEntities = current ? current->animationEntities : true;
         const bool currentPreserveHierarchy = current ? current->preserveHierarchy : false;
+        const std::vector<std::string> currentRemovedParts = current ? current->removedParts : std::vector<std::string>();
         // the loader makes (or skips) the animation entities by the flag (spec 9.R15): set before
         // the load in the same step, and a changed flag on the same file reloads it
         if (!model.filename.empty() && (model.filename != currentFile || model.mergeStaticMeshes != currentMerge ||
                                         model.animationEntities != currentAnimationEntities ||
-                                        model.preserveHierarchy != currentPreserveHierarchy)) {
+                                        model.preserveHierarchy != currentPreserveHierarchy ||
+                                        model.removedParts != currentRemovedParts)) {
             for (editor::ComponentType needed : {editor::ComponentType::Transform, editor::ComponentType::MeshComponent}) {
                 if (!hasComponent(scene, entity, needed)) {
                     multi->addCommand(std::make_unique<editor::AddComponentCmd>(project, sceneId, entity, needed));
@@ -228,6 +243,9 @@ namespace {
             if (model.preserveHierarchy != currentPreserveHierarchy) {
                 multi->addPropertyCmd<bool>(project, sceneId, entity, editor::ComponentType::ModelComponent, "preserveHierarchy", model.preserveHierarchy);
             }
+            if (model.removedParts != currentRemovedParts) {
+                multi->addPropertyCmd<std::vector<std::string>>(project, sceneId, entity, editor::ComponentType::ModelComponent, "removedParts", model.removedParts);
+            }
             multi->addCommand(std::make_unique<editor::ModelLoadCmd>(project, sceneId, entity, model.filename, model.mergeStaticMeshes));
         } else if (model.filename.empty()) {
             if (current && editor::ModelClearCmd::hasContent(*current)) {
@@ -236,6 +254,7 @@ namespace {
             multi->addPropertyCmd<bool>(project, sceneId, entity, editor::ComponentType::ModelComponent, "mergeStaticMeshes", model.mergeStaticMeshes);
             multi->addPropertyCmd<bool>(project, sceneId, entity, editor::ComponentType::ModelComponent, "animationEntities", model.animationEntities);
             multi->addPropertyCmd<bool>(project, sceneId, entity, editor::ComponentType::ModelComponent, "preserveHierarchy", model.preserveHierarchy);
+            multi->addPropertyCmd<std::vector<std::string>>(project, sceneId, entity, editor::ComponentType::ModelComponent, "removedParts", model.removedParts);
             if (reset) {
                 multi->addPropertyCmd<Entity>(project, sceneId, entity, editor::ComponentType::ModelComponent, "skeleton", NULL_ENTITY);
                 multi->addPropertyCmd<std::vector<Entity>>(project, sceneId, entity, editor::ComponentType::ModelComponent, "animations", std::vector<Entity>());
@@ -301,10 +320,20 @@ bool editor::ComponentValuesCmd::execute(){
         std::vector<std::string> skip;
         YAML::Node source = clip ? clip->value :
             (type == ComponentType::ScriptComponent ? scriptDefaults(scene, target.entity) : defaults);
-        EntityClipboard::applyComponentValue(scene, target.entity, type, prepareValue(scene, target.entity, type, source, skip));
+        YAML::Node value = prepareValue(scene, target.entity, type, source, skip);
+        for (const std::string& key : keptKeys) {
+            keepKey(value, target.before, key.c_str());
+            skip.push_back(key);
+        }
+        // a preset's references: the target's own stay (the preset holds none), every one the
+        // reflection tables and the script properties name, lists included
+        if (keepReferences) presets::keepEntityReferences(type, value, target.before);
+        EntityClipboard::applyComponentValue(scene, target.entity, type, value);
         Catalog::markChanged(scene, target.entity, type);
 
-        if (clip) {
+        if (keepReferences) {
+            // nothing to remap: the references are the target's own
+        } else if (clip) {
             // The copied GameObject becomes this one; other references follow the paste rules
             std::unordered_map<Entity, Entity> self{{clip->entity, target.entity}};
             ClipboardRemap remap;
@@ -321,7 +350,7 @@ bool editor::ComponentValuesCmd::execute(){
 
         YAML::Node before(YAML::NodeType::Map);
         before[Catalog::getComponentName(type, true)] = target.before;
-        project->recordPrefabComponentEdit(sceneId, target.entity, type, before);
+        project->prefabs().recordPrefabComponentEdit(sceneId, target.entity, type, before);
         changed = true;
         // the same values again are no edit (the history then drops the command)
         if (!differs) {
@@ -346,6 +375,9 @@ bool editor::ComponentValuesCmd::execute(){
 
 std::string editor::ComponentValuesCmd::describe() const{
     const std::string subject = " (" + CommandNames::entities(project, sceneId, editedEntities()) + ")";
+    if (!stepName.empty()) {
+        return stepName + subject;
+    }
     if (!clip) {
         return "Reset " + editedLabel() + subject;
     }

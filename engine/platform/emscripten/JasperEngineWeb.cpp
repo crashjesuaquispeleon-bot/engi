@@ -259,7 +259,49 @@ extern "C" {
     void jasper_web_pen_pressure(float pressure) {
         jasperengine::Input::setPenPressure(pressure);
     }
+
+    // devicemotion's accelerationIncludingGravity (jasper_motion_listen): m/s^2 in the device's frame
+    EMSCRIPTEN_KEEPALIVE
+    void jasper_web_acceleration(double x, double y, double z) {
+        const jasperengine::Vector3 g = jasperengine::PlatformRules::accelerationFromReaction(
+            jasperengine::Vector3((float)x, (float)y, (float)z));
+        jasperengine::Engine::systemAcceleration(g.x, g.y, g.z);
+    }
 }
+
+// Input.acceleration on the web: devicemotion's accelerationIncludingGravity (m/s^2 in the device's
+// frame, the force against gravity as Android reports it), listened to only while the game reads it.
+// Browsers send it in a secure context (https) only. iOS Safari asks the player first
+// (DeviceMotionEvent.requestPermission, from a gesture): the first tap, click or key after the read
+// asks. Nothing comes before (nor on desktops), and Input.hasAccelerometer stays false until a sample.
+EM_JS(void, jasper_motion_listen, (int on), {
+    var gestures = ['touchend', 'click', 'keydown'];
+    var stopAsking = function() {
+        if (!Module.jasperMotionAsk) return;
+        gestures.forEach(function(type) { window.removeEventListener(type, Module.jasperMotionAsk, true); });
+        Module.jasperMotionAsk = null;
+    };
+    if (!on) {
+        if (Module.jasperMotion) window.removeEventListener('devicemotion', Module.jasperMotion);
+        Module.jasperMotion = null;
+        stopAsking();
+        return;
+    }
+    if (Module.jasperMotion || typeof DeviceMotionEvent === 'undefined') return;
+    Module.jasperMotion = function(e) {
+        var g = e.accelerationIncludingGravity;
+        if (!g || typeof g.x !== 'number' || typeof g.y !== 'number' || typeof g.z !== 'number') return;
+        ccall('jasper_web_acceleration', null, ['number', 'number', 'number'], [g.x, g.y, g.z]);
+    };
+    window.addEventListener('devicemotion', Module.jasperMotion);
+    if (typeof DeviceMotionEvent.requestPermission === 'function') {
+        Module.jasperMotionAsk = function() {
+            stopAsking();
+            DeviceMotionEvent.requestPermission().catch(function() {});
+        };
+        gestures.forEach(function(type) { window.addEventListener(type, Module.jasperMotionAsk, true); });
+    }
+});
 
 // Screen.safeArea on the web: a hidden fixed <div id="jasper-safe-area"> padded by the page's
 // env(safe-area-inset-*) (non-zero with viewport-fit=cover on phones with a notch) gives the
@@ -275,6 +317,30 @@ EM_JS(void, jasper_languages_install, (), {
     if (Module.jasperLanguagesInstalled) return;
     Module.jasperLanguagesInstalled = true;
     window.addEventListener('languagechange', function() { ccall('jasper_web_languages_changed', null, [], []); });
+});
+
+extern "C" EMSCRIPTEN_KEEPALIVE void jasper_web_key_label(const char* code, const char* label) {
+    const int key = jasperengine::web::keyFromCode(code);
+    if (key != 0)
+        jasperengine::Input::setKeyLabel(key, label);
+}
+
+// What the layout prints on each key (Input::getKeyLabel), where the browser tells: Chromium, in a
+// secure page. Read again when the page gets the focus, as the layout may have changed; elsewhere
+// the presses tell (key_callback)
+EM_JS(void, jasper_key_labels_install, (), {
+    if (Module.jasperKeyLabelsInstalled || !navigator.keyboard || !navigator.keyboard.getLayoutMap) return;
+    Module.jasperKeyLabelsInstalled = true;
+    var read = function() {
+        // (a frame without the keyboard-map permission refuses)
+        navigator.keyboard.getLayoutMap().then(function(map) {
+            map.forEach(function(label, code) {
+                ccall('jasper_web_key_label', null, ['string', 'string'], [code, label]);
+            });
+        }).catch(function() {});
+    };
+    window.addEventListener('focus', read);
+    read();
 });
 
 EM_JS(void, jasper_safe_area_create, (), {
@@ -637,6 +703,7 @@ int JasperEngineWeb::init(int argc, char **argv){
     jasper_ime_create();
     jasper_safe_area_create();
     jasper_languages_install();
+    jasper_key_labels_install();
     jasper_pen_install();
 
     sampleCount = 4;
@@ -1143,6 +1210,8 @@ EM_BOOL JasperEngineWeb::renderLoop(double time, void* userdata){
     }
 
     jasperengine::Engine::systemDraw();
+    // the browser presents the canvas when this animation frame returns
+    jasperengine::Engine::systemFramePresented();
 
     if (syncWaitTime > 0) {
 		syncWaitTime -= (int)(jasperengine::Engine::getDeltatime()*1000);
@@ -1254,7 +1323,10 @@ EM_BOOL JasperEngineWeb::key_callback(int eventType, const EmscriptenKeyboardEve
     // event brings the text: RmlUi would ask for the clipboard synchronously, which the
     // asynchronous browser clipboard cannot answer
     static bool pasteKeyDown = false;
-    if (code == D_KEY_V && (e->ctrlKey || e->metaKey)){
+    // (the key that prints V; on a layout without Latin letters, the one at its position)
+    const bool printsAscii = key[0] > ' ' && static_cast<unsigned char>(key[0]) < 0x7F && key[1] == '\0';
+    const bool pasteKey = printsAscii ? key[0] == 'v' || key[0] == 'V' : code == D_KEY_V;
+    if (pasteKey && (e->ctrlKey || e->metaKey)){
         if (eventType == EMSCRIPTEN_EVENT_KEYDOWN && jasperengine::Engine::wantsTextComposition()){
             pasteKeyDown = true;
             return 0;
@@ -1266,6 +1338,9 @@ EM_BOOL JasperEngineWeb::key_callback(int eventType, const EmscriptenKeyboardEve
     }
 
     if (eventType == EMSCRIPTEN_EVENT_KEYDOWN){
+        // a key's name ("Enter", "Dead") is not what it prints; Ctrl and Cmd leave the letter as it is
+        if (!e->shiftKey && !e->altKey && toCodepoint(key) != 0 && toUTF8(toCodepoint(key)) == key)
+            jasperengine::Input::setKeyLabel(code, key);
         jasperengine::Engine::systemKeyDown(code, e->repeat, modifiers);
         if (skey==1) jasperengine::Engine::systemCharInput('\t');
         if (skey==2) jasperengine::Engine::systemCharInput('\b');
@@ -1921,6 +1996,19 @@ void JasperEngineWeb::applyOrientationPolicy(jasperengine::ScreenOrientation req
             console.debug('Screen.orientation: ' + e.message);
         });
     }, lock);
+}
+
+void JasperEngineWeb::setAccelerometerActive(bool active){
+    jasper_motion_listen(active ? 1 : 0);
+}
+
+int JasperEngineWeb::getDisplayRotation(){
+    // screen.orientation.angle: the content turned counterclockwise from the natural orientation
+    // (90 is Android's ROTATION_90); the older window.orientation where it is missing (-90 = 270)
+    return EM_ASM_INT({
+        if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
+        return typeof window.orientation === 'number' ? window.orientation : 0;
+    });
 }
 
 jasperengine::ScreenOrientation JasperEngineWeb::getScreenOrientation(){

@@ -12,11 +12,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "yaml-cpp/yaml.h"
+#include "project/PrefabRecords.h"
 
 namespace jasperengine::editor{
 
@@ -43,6 +46,17 @@ namespace jasperengine::editor{
         std::filesystem::path prefabPath;
         // A Prefab GameObject removed from its instance only (removed GameObject override)
         PrefabBranchRecovery removedFromInstance;
+        // The place its instance kept for it (PrefabInstance::unusedParents) and that instance's prefab
+        std::optional<PrefabInstance::AddedPlace> unusedParent;
+        std::filesystem::path unusedParentPrefab;
+    };
+
+    // A node of a model that a delete left out of its model (#1061): the GameObject asked for, its
+    // model and the node's path in the model's Removed Parts
+    struct RemovedModelPart {
+        Entity part = NULL_ENTITY;
+        Entity model = NULL_ENTITY;
+        std::string path;
     };
 
     // What deleting a GameObject of a prefab instance that comes from the Prefab does
@@ -54,6 +68,7 @@ namespace jasperengine::editor{
     class DeleteEntityCmd: public Command{
 
     friend class Project;
+    friend class ProjectPrefabs;
     friend class CreateEntityCmd;
     friend class DuplicateEntityCmd;
     friend class ModelClearCmd;
@@ -64,7 +79,7 @@ namespace jasperengine::editor{
         struct PrefabInstanceSnapshot {
             std::filesystem::path path;
             Entity rootEntity = NULL_ENTITY;
-            std::vector<Prefab::EntityMember> members;
+            std::vector<PrefabEntityMember> members;
         };
 
         Project* project;
@@ -88,6 +103,14 @@ namespace jasperengine::editor{
         // references (a list counts each element) they held
         std::vector<std::unique_ptr<Command>> unsetReferences;
         size_t unsetReferenceCount = 0;
+        // #1061: nodes of a loaded model asked for leave their model instead (its Removed Parts,
+        // ModelLoadCmd::setRemovedParts: one command per model, run after the other GameObjects
+        // and undone before them); the refused ones are said with the list's reason
+        std::vector<std::unique_ptr<Command>> partRemovals;
+        size_t partRemovalsRun = 0;
+        bool partRemovalsBuilt = false;
+        bool runPartRemovals();
+        std::vector<RemovedModelPart> removedModelParts;
 
         bool wasModified;
 
@@ -150,6 +173,8 @@ namespace jasperengine::editor{
         // the script references to the deleted GameObjects its last execute set to None (R53)
         size_t getUnsetReferenceCount() const { return unsetReferenceCount; }
         const std::vector<Entity>& getRequestedEntities() const { return requestedEntities; }
+        // The model parts its first execute left out of their models instead of deleting them
+        const std::vector<RemovedModelPart>& getRemovedModelParts() const { return removedModelParts; }
     };
 
 }

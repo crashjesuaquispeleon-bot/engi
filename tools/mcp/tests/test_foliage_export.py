@@ -6,11 +6,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import asyncio
 import os
 
 import build_cache
 from harness import Editor, skip
+from job_result import wait_job
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_foliage as common  # noqa: E402
@@ -25,7 +25,9 @@ TIMEOUT = 1500
 async def test_prebuilt_lite_player_draws_foliage(ed: Editor):
     if os.environ.get("JASPER_SLOW_BUILD", "") in ("", "0"):
         skip("set JASPER_SLOW_BUILD=1 to build and run a real Desktop player (the run builds its prebuilt runtime once)")
-    sid, terrain = await common.terrain_scene(ed, "Exported")
+    # the scene ships: a new scene is out of the build unless asked (#575)
+    sid, terrain = await common.terrain_scene(ed, "Exported", in_build=True)
+    await ed.call("edit_build_scenes", action="set_start", scene=sid)
     await ed.call("set_properties", scene=sid, entity=terrain, values={"terrain": {
         "foliageLayers": [{"density": 2.0, "meshPath": "assets/blade.obj", "drawDistance": 60, "maxSlope": 90}]}})
     await ed.call("edit_terrain", scene=sid, entity=terrain, ops=[
@@ -39,11 +41,8 @@ async def test_prebuilt_lite_player_draws_foliage(ed: Editor):
 
     runtime = await build_cache.player_runtime(ed, "glcore", "release")
     out = ed.scratch.root / "export-foliage"
-    r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-    job = r
-    while job["status"] == "running":
-        await asyncio.sleep(5.0)
-        job = await ed.call("get_job", job_id=r["job_id"])
+    r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+    job = await wait_job(ed, r)
     ed.check_eq(job["status"], "succeeded", f"{job}")
     ed.check_eq((job["result"]["method_used"], job["result"]["player_id"]), ("prebuilt", runtime.name), f"{job}")
     ed.check(list(out.rglob("*.jetrees")) or list(out.rglob("*.jpak")), "the tree file ships")

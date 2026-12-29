@@ -4,21 +4,21 @@
 // The hidden state of an exported game's X11 window (engine/platform/linux/X11Visibility;
 // platform-lifecycle spec D3): unmapped, or _NET_WM_STATE_HIDDEN as mutter sets it when it
 // minimizes without unmapping. On the tests' Xvfb (no window manager: the test sets the property
-// itself), on a display connection of its own, not WindowLinux's.
+// itself), on a display connection of its own, not WindowLinux's. And WindowLinux's quit before
+// its window exists (#1073), which the entry point honours instead of dropping.
 
 #if defined(__linux__) && defined(JASPER_TEST_HAS_GPU)
 
 // gtest first: Xlib defines None, Bool and Status as macros, which break its declarations
 #include <gtest/gtest.h>
 
+#include "WindowLinux.h"
 #include "X11Visibility.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 
-#include <chrono>
-#include <functional>
-#include <thread>
+#include <cstdlib>
 
 namespace X11VisibilityTest_cpp {
 
@@ -46,7 +46,8 @@ namespace {
             netWmStateHidden = XInternAtom(display, "_NET_WM_STATE_HIDDEN", False);
             visibility.attach(display, window, false);
             XMapWindow(display, window);
-            ASSERT_TRUE(waitUntil([this]() { return !visibility.isHidden(); })) << "no MapNotify";
+            drainEvents();
+            ASSERT_FALSE(visibility.isHidden()) << "no MapNotify";
         }
 
         void TearDown() override {
@@ -56,20 +57,17 @@ namespace {
             }
         }
 
-        // feeds the window's events to visibility until done() or two seconds
-        bool waitUntil(const std::function<bool()>& done, int* changes = nullptr) {
-            XFlush(display);
-            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (std::chrono::steady_clock::now() < end) {
-                while (XPending(display)) {
-                    XEvent event{};
-                    XNextEvent(display, &event);
-                    if (visibility.handleEvent(event) && changes) (*changes)++;
-                }
-                if (done()) return true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // XSync queues every event from our requests on this connection before returning.
+        int drainEvents(int* changes = nullptr) {
+            XSync(display, False);
+            int properties = 0;
+            while (XPending(display)) {
+                XEvent event{};
+                XNextEvent(display, &event);
+                if (event.type == PropertyNotify) properties++;
+                if (visibility.handleEvent(event) && changes) (*changes)++;
             }
-            return done();
+            return properties;
         }
 
         void setStates(const Atom* states, int count) {
@@ -83,26 +81,32 @@ namespace {
 TEST_F(X11VisibilityTest, UnmapAndMapAreHiddenAndShown){
     int changes = 0;
     XUnmapWindow(display, window);
-    EXPECT_TRUE(waitUntil([this]() { return visibility.isHidden(); }, &changes));
+    drainEvents(&changes);
+    EXPECT_TRUE(visibility.isHidden());
     XMapWindow(display, window);
-    EXPECT_TRUE(waitUntil([this]() { return !visibility.isHidden(); }, &changes));
+    drainEvents(&changes);
+    EXPECT_FALSE(visibility.isHidden());
     EXPECT_EQ(changes, 2);
 }
 
 TEST_F(X11VisibilityTest, NetWmStateHiddenIsHidden){
     const Atom hidden[] = {netWmStateHidden};
     setStates(hidden, 1);
-    EXPECT_TRUE(waitUntil([this]() { return visibility.isHidden(); }));
+    drainEvents();
+    EXPECT_TRUE(visibility.isHidden());
     EXPECT_TRUE(visibility.isWmHidden());
     EXPECT_TRUE(X11Visibility::hasNetWmState(display, window, netWmStateHidden));
 
     setStates(nullptr, 0);
-    EXPECT_TRUE(waitUntil([this]() { return !visibility.isHidden(); }));
+    drainEvents();
+    EXPECT_FALSE(visibility.isHidden());
 
     setStates(hidden, 1);
-    EXPECT_TRUE(waitUntil([this]() { return visibility.isHidden(); }));
+    drainEvents();
+    EXPECT_TRUE(visibility.isHidden());
     XDeleteProperty(display, window, netWmState);
-    EXPECT_TRUE(waitUntil([this]() { return !visibility.isHidden(); }));
+    drainEvents();
+    EXPECT_FALSE(visibility.isHidden());
 }
 
 TEST_F(X11VisibilityTest, OtherPropertiesChangeNothing){
@@ -111,8 +115,7 @@ TEST_F(X11VisibilityTest, OtherPropertiesChangeNothing){
     const Atom maximized[] = {XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT", False),
                               XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_HORZ", False)};
     setStates(maximized, 2);
-    XSync(display, False);
-    waitUntil([]() { return false; }, &changes);
+    EXPECT_GE(drainEvents(&changes), 2);
     EXPECT_EQ(changes, 0);
     EXPECT_FALSE(visibility.isHidden());
 }
@@ -137,6 +140,18 @@ TEST_F(X11VisibilityTest, AttachReadsAHiddenWindow){
     X11Visibility adopted;
     adopted.attach(display, window, true);
     EXPECT_TRUE(adopted.isHidden());
+}
+
+// System.quit in a script's init() runs before JasperEngineLinux::init creates the window: there
+// is no window to send WM_DELETE_WINDOW to, so the quit is kept for the entry point to end the run
+TEST(WindowLinuxQuit, BeforeTheWindowIsKept){
+    // in a process of its own: this one may hold the GPU tests' window
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT({
+        if (WindowLinux::handle() != 0 || WindowLinux::quitPending()) std::exit(2);
+        WindowLinux::quit();
+        std::exit(WindowLinux::quitPending() ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 }  // namespace X11VisibilityTest_cpp

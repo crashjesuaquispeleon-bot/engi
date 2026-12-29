@@ -6,12 +6,15 @@
 #include "GpuWorkerContext.h"
 #include "sokol/SokolAsyncCreate.h"
 #include "sokol/SokolPassPreview.h"
+#include "sokol/SokolPassRecorder.h"
 #include "sokol/SokolPipelineCache.h"
 #include "sokol/SokolPipelineRecord.h"
+#include "RenderCost.h"
 #include "ShaderRender.h"
 #include "sokol/SokolSystem.h"
 #include "sokol/SokolObject.h"
 #include "sokol/SokolCmdQueue.h"
+#include "sokol/SokolDrawRangeCheck.h"
 #include "Engine.h"
 #include "Log.h"
 
@@ -23,7 +26,12 @@
 using namespace jasperengine;
 
 namespace {
-    uint64_t contextId = 0;
+    // read by the loading threads too, as each GPU object they make is stamped with it (a function's
+    // static: the wrappers' checks keep a reference to it)
+    std::atomic<uint64_t>& contextCounter(){
+        static std::atomic<uint64_t> counter{0};
+        return counter;
+    }
     GpuWorkerContextFactory& workerContextFactory(){
         static GpuWorkerContextFactory factory;
         return factory;
@@ -39,12 +47,16 @@ const GpuWorkerContextFactory& jasperengine::getGpuWorkerContextFactory(){
 }
 
 void SystemRender::setup(){
-    contextId++;
+    contextCounter()++;
     SokolSystem::setup();
 }
 
 uint64_t SystemRender::getContextId(){
-    return contextId;
+    return contextCounter().load(std::memory_order_relaxed);
+}
+
+const std::atomic<uint64_t>& SystemRender::getContextCounter(){
+    return contextCounter();
 }
 
 int SystemRender::getResourcesInUse(GpuResourceKind kind){
@@ -114,6 +126,16 @@ uint64_t SystemRender::getStreamSkippedUploads(){
     return SokolSystem::getBudgetSkipped(SokolSystem::STREAM_BUDGET);
 }
 
+#if JASPERENGINE_DRAW_RANGE_CHECK
+uint64_t SystemRender::getDrawRangeViolations(){
+    return SokolDrawRangeCheck::getViolations();
+}
+
+void SystemRender::setDrawRangeOwner(uint32_t entity, const std::string& name){
+    SokolDrawRangeCheck::setOwner(entity, name);
+}
+#endif
+
 uint64_t SystemRender::getDescriptorBytesLastFrame(){
     return SokolSystem::getBudgetLastFrame(SokolSystem::DESCRIPTOR_BUDGET);
 }
@@ -144,6 +166,18 @@ GpuCreationStats SystemRender::getGpuCreationStats(){
 
 bool SystemRender::isGpuCreationIdle(){
     return SokolAsyncCreate::isIdle();
+}
+
+ShaderCacheInfo SystemRender::getShaderCacheInfo(){
+    return SokolAsyncCreate::getCacheInfo();
+}
+
+void SystemRender::clearShaderCache(){
+    SokolAsyncCreate::clearCache();
+}
+
+void SystemRender::setGpuCreationCoveredBudget(double ms){
+    SokolAsyncCreate::setCoveredBudgetMs(ms);
 }
 
 bool SystemRender::waitGpuCreationIdle(double timeoutMs){
@@ -224,6 +258,10 @@ void SystemRender::setUploadBudget(uint64_t bytes){
     SokolCmdQueue::set_upload_budget(bytes);
 }
 
+bool SystemRender::takeFrameUploadBudget(uint64_t bytes){
+    return SokolCmdQueue::take_frame_upload(bytes);
+}
+
 uint64_t SystemRender::getUploadBudget(){
     return SokolCmdQueue::get_upload_budget();
 }
@@ -246,6 +284,8 @@ uint64_t SystemRender::getUploadBytesLastFrame(){
 
 namespace {
     uint64_t committedFrames = 0;
+    uint64_t commitsAtFrameStart = 0;
+    uint64_t drawnFrames = 1;
 }
 
 void SystemRender::commit(){
@@ -255,6 +295,22 @@ void SystemRender::commit(){
 
 uint64_t SystemRender::getFrameCount(){
     return committedFrames;
+}
+
+uint64_t SystemRender::getDrawnFrameCount(){
+    return drawnFrames;
+}
+
+void SystemRender::beginFrame(){
+    // a frame that committed nothing was not drawn: what was in view before it still is
+    if (committedFrames == commitsAtFrameStart)
+        return;
+    commitsAtFrameStart = committedFrames;
+    drawnFrames++;
+}
+
+void SystemRender::setFrameCountForTesting(uint64_t count){
+    committedFrames = count;
 }
 
 const RenderFeatures& SystemRender::getFeatures(){
@@ -366,6 +422,18 @@ void SystemRender::scheduleCleanup(void (*cleanupFunc)(void* cleanupData), void*
     }
 }
 
+void SystemRender::scheduleCleanupAfterQueue(void (*cleanupFunc)(void* cleanupData), void* cleanupData){
+    // nothing queued that has not run: nothing can read it any more
+    if (SokolCmdQueue::is_token_complete(SokolCmdQueue::get_upload_token()))
+        cleanupFunc(cleanupData);
+    else
+        SokolSystem::scheduleCleanup(cleanupFunc, cleanupData, 0);
+}
+
+void SystemRender::scheduleCleanupLater(void (*cleanupFunc)(void* cleanupData), void* cleanupData){
+    SokolSystem::scheduleCleanup(cleanupFunc, cleanupData, 0);
+}
+
 void SystemRender::addQueueCommand(void (*custom_cb)(void* custom_data), void* custom_data){
     if (Engine::isAsyncThread()){
         SokolSystem::addQueueCommand(custom_cb, custom_data);
@@ -381,20 +449,6 @@ uint32_t SystemRender::getViewTag(){
     return SokolSystem::getViewTag();
 }
 
-namespace {
-    enum class PassKind { MAIN, SHADOW, DEPTH, OTHER };
-
-    PassKind passKind(const std::string& label){
-        if (label == "camera" || label == "camera layer")
-            return PassKind::MAIN;
-        if (label == "shadow" || label == "shadow static" || label == "point shadow" || label == "point shadow static")
-            return PassKind::SHADOW;
-        if (label == "depth pre-pass" || label == "gbuffer")
-            return PassKind::DEPTH;
-        return PassKind::OTHER;
-    }
-}
-
 RenderStats SystemRender::getRenderStats(uint32_t viewTag){
     RenderStats stats = SokolSystem::getRenderStats(viewTag);
     const PassList list = SokolSystem::getPassList(viewTag, false);
@@ -408,19 +462,19 @@ RenderStats SystemRender::getRenderStats(uint32_t viewTag){
         }
         if (!pass.executed)
             continue;
-        switch (passKind(pass.label)){
-        case PassKind::MAIN:
+        switch (renderPassKind(pass.label)){
+        case RenderPassKind::Main:
             stats.mainDraws += pass.draws;
             stats.mainTriangles += pass.triangles;
             break;
-        case PassKind::SHADOW:
+        case RenderPassKind::Shadow:
             stats.shadowDraws += pass.draws;
             stats.shadowTriangles += pass.triangles;
             break;
-        case PassKind::DEPTH:
+        case RenderPassKind::Depth:
             stats.depthDraws += pass.draws;
             break;
-        case PassKind::OTHER:
+        case RenderPassKind::Other:
             stats.otherDraws += pass.draws;
             break;
         }
@@ -490,6 +544,10 @@ void SystemRender::setDrawListEnabled(bool enabled){
     SokolSystem::setDrawListEnabled(enabled);
 }
 
+void SystemRender::leaseDrawList(uint32_t frames){
+    SokolPassRecorder::leaseDrawList(frames);
+}
+
 void SystemRender::acquireGpuTiming(){
     SokolSystem::acquireGpuTiming();
 }
@@ -534,8 +592,16 @@ void SystemRender::requestPassPreview(const PassPreviewRequest& request){
     SokolPassPreview::request(request);
 }
 
+bool SystemRender::isPassPreviewRequested(){
+    return SokolPassPreview::isRequested();
+}
+
 void SystemRender::cancelPassPreview(){
     SokolPassPreview::cancel();
+}
+
+void SystemRender::cancelPassPreview(const PassPreviewRequest& expected){
+    SokolPassPreview::cancel(&expected);
 }
 
 PassPreviewResult SystemRender::getPassPreview(){

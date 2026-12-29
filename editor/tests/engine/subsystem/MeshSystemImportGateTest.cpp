@@ -5,21 +5,42 @@
 // editor's import gate before it loads an FBX model, logs nothing while the import is pending, and
 // loads (here: fails as before, the file being absent) once retryFailedModelLoads runs it after the
 // import ends. Without a gate (a game) nothing is asked.
+//
+// And a model whose cook changes its geometry (an import Scale Factor) waits for that cook (#1138):
+// its source loaded meanwhile drew it at another size and gave its meshes the bounds a save wrote.
 
 #include <gtest/gtest.h>
 
 #include "LogCapture.h"
 #include "support/EditorTestSupport.h"
+#include "support/ModelFixtures.h"
+#include "support/TestTempDir.h"
+
+#include "Project.h"
+#include "model/ModelCookQueue.h"
+#include "util/FbxImporter.h"
 
 #include "Engine.h"
 #include "Scene.h"
 #include "System.h"
 #include "component/ModelComponent.h"
+#include "model/CookedModels.h"
 #include "object/Model.h"
 #include "subsystem/MeshSystem.h"
+#include "subsystem/RenderSystem.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectModels.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace MeshSystemImportGateTest_cpp {
 
@@ -43,6 +64,29 @@ namespace {
         }
         bool wasAsync = false;
     };
+
+    namespace fs = std::filesystem;
+
+    // a triangle 1 wide and 2 high, as a .glb
+    std::vector<uint8_t> triangleGlb() {
+        editor::test::GltfBuild build;
+        const size_t positions = build.addFloats({0, 0, 0, 1, 0, 0, 0, 2, 0}, 3, 34962 /* ARRAY_BUFFER */, true);
+        const size_t indices = build.addIndices({0, 1, 2}, 5123 /* UNSIGNED_SHORT */);
+        nlohmann::ordered_json primitive = {{"attributes", {{"POSITION", positions}}}, {"indices", indices}};
+        build.json["meshes"] = nlohmann::ordered_json::array({{{"name", "Tri"}, {"primitives", nlohmann::ordered_json::array({primitive})}}});
+        build.json["nodes"] = nlohmann::ordered_json::array({{{"name", "Tri"}, {"mesh", 0}}});
+        build.json["scenes"] = nlohmann::ordered_json::array({{{"nodes", {0}}}});
+        build.json["scene"] = 0;
+        return build.glb();
+    }
+
+    void writeModel(const fs::path& assets, const std::string& name, const std::vector<uint8_t>& bytes, const std::string& scaleFactor,
+                    const std::string& guid) {
+        std::ofstream(assets / "models" / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+        std::ofstream meta(assets / "models" / (name + ".meta"));
+        meta << "metaVersion: 1\nguid: " << guid << "\n";
+        if (!scaleFactor.empty()) meta << "import:\n  modelImporter:\n    version: 1\n    scaleFactor: " << scaleFactor << "\n";
+    }
 
 }
 
@@ -88,6 +132,230 @@ TEST_F(MeshSystemImportGate, OnlyFbxModelsAreAsked) {
 
     MeshSystem::setModelImportGate(nullptr);
     EXPECT_FALSE(MeshSystem::isModelImportPending("models/Rock.fbx")) << "no gate: a game asks nothing";
+}
+
+// #1138: in the editor a model loads its cooked file once its cook lands, its source until then. A
+// Scale Factor is the cook's, so the source drew the model 1/Scale Factor its size, picked and
+// measured it so, and gave its meshes the bounds a save wrote (the room's furniture x0.01 ... x200).
+// It waits for its cook instead, counted as loading; one whose cook keeps its geometry loads its
+// source at once, and a cook that fails or is cancelled lets the source load as before.
+TEST_F(MeshSystemImportGate, AModelWaitsForTheCookThatGivesItItsSize) {
+    jasperengine::test::TestTempDir dir{"mesh-cook-gate"};
+    const fs::path assets = dir.path() / "assets";
+    fs::create_directories(assets / "models");
+    fs::create_directories(dir.path() / ".jasperengine");
+    std::ofstream(dir.path() / "project.yaml") << "name: cookgate\nassetsDir: assets\n";
+    const std::vector<uint8_t> triangle = triangleGlb();
+    writeModel(assets, "scaled.glb", triangle, "100", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f10");
+    writeModel(assets, "plain.glb", triangle, "", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f11");
+    writeModel(assets, "broken.glb", {'n', 'o', 't', ' ', 'a', ' ', 'g', 'l', 'b'}, "100", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f12");
+    writeModel(assets, "cancelled.glb", triangle, "2", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f13");
+    writeModel(assets, "detached.glb", triangle, "100", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f14");
+
+    auto project = std::make_unique<editor::Project>();
+    project->setSkipProjectLock(true);
+    editor::test::useProjectPaths(project.get());
+    ASSERT_TRUE(project->loadProject(dir.path(), false));
+    project->getAssetIndex().waitUntilReady();
+    // loads finish within the frame (loading the project turns asynchronous loading on)
+    Engine::setAsyncLoading(false);
+    editor::ModelCookQueue& queue = editor::ModelCookQueue::get();
+    queue.attach(project.get());
+
+    jasperengine::test::LogCapture log;
+    Scene scene;
+    auto modelOf = [&scene](const char* filename) {
+        auto model = std::make_unique<Model>(&scene);
+        model->getComponent<ModelComponent>().filename = filename;
+        model->getComponent<ModelComponent>().needUpdateModel = true;
+        return model;
+    };
+    std::shared_ptr<MeshSystem> meshes = scene.getSystem<MeshSystem>();
+    auto waits = [](const std::unique_ptr<Model>& model) { return model->getComponent<ModelComponent>().needUpdateModel; };
+
+    // a cook the status bar cancels lets the source load at its own size, as before
+    std::unique_ptr<Model> cancelled = modelOf("models/cancelled.glb");
+    meshes->update(0);
+    EXPECT_TRUE(waits(cancelled)) << "it waits for its cook (Scale Factor 2)";
+    queue.cancelAll();
+    meshes->update(0);
+    EXPECT_FALSE(waits(cancelled)) << "a cancelled cook opens the gate";
+    EXPECT_EQ(cancelled->getVerticesAABB().getMaximum(), Vector3(1, 2, 0));
+
+    // no cook has run yet (nothing pumped the queue)
+    std::unique_ptr<Model> scaled = modelOf("models/scaled.glb");
+    std::unique_ptr<Model> plain = modelOf("models/plain.glb");
+    std::unique_ptr<Model> broken = modelOf("models/broken.glb");
+    meshes->update(0);
+    EXPECT_TRUE(waits(scaled)) << "it waits for its cook, still to load";
+    EXPECT_EQ(scaled->getVerticesAABB().getMaximum(), Vector3::ZERO) << "not its source, 1/100 of its size";
+    EXPECT_FALSE(waits(plain)) << "a cook that keeps the geometry is not waited for";
+    EXPECT_EQ(plain->getVerticesAABB().getMaximum(), Vector3(1, 2, 0));
+    EXPECT_TRUE(waits(broken)) << "its cook has not failed yet";
+    meshes->update(0);
+    EXPECT_TRUE(waits(scaled)) << "asked again each frame until it lands";
+    scene.setEntityName(scaled->getEntity(), "Scaled");
+    const std::vector<std::string> notLoaded = scene.getSystem<RenderSystem>()->describeNotLoaded();
+    EXPECT_NE(std::find(notLoaded.begin(), notLoaded.end(), "Scaled (mesh)"), notLoaded.end())
+        << "it counts as loading, so a capture or a ready check waits for it";
+
+    // a hot reload's parse of the source lands in the pool before the cook (the order a reload of the
+    // file in that window gives): the model is still never built from it
+    MeshSystem::adoptModelReload(MeshSystem::parseModelForReload("models/scaled.glb"));
+
+    // the cooks end (the broken one fails), a frame at a time: in no frame does the model have its
+    // source's size; then the cooked model at its size, the broken one's source as before (its load fails)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    int frames = 0;
+    while ((waits(scaled) || queue.isPending("models/broken.glb", editor::ModelFamily::Desktop)) &&
+           std::chrono::steady_clock::now() < deadline) {
+        queue.waitFor({"models/scaled.glb", "models/broken.glb"}, {editor::ModelFamily::Desktop}, 0.01);
+        meshes->update(0);
+        frames++;
+        const Vector3 shown = scaled->getVerticesAABB().getMaximum();
+        if (!(shown == Vector3::ZERO || std::abs(shown.x - 100.0f) < 1e-3f)) {
+            ADD_FAILURE() << "frame " << frames << ": the model has its source's size (" << shown.x << ", " << shown.y << ")";
+            break;
+        }
+    }
+    EXPECT_FALSE(waits(scaled));
+    const Vector3 cooked = scaled->getVerticesAABB().getMaximum();
+    EXPECT_NEAR(cooked.x, 100.0f, 1e-3f);
+    EXPECT_NEAR(cooked.y, 200.0f, 1e-3f);
+    EXPECT_FALSE(waits(broken)) << "a failed cook opens the gate: its source loaded (and failed)";
+
+    // no cook queue (a tool without one): nothing waits
+    queue.attach(nullptr);
+    std::unique_ptr<Model> detached = modelOf("models/detached.glb");
+    meshes->update(0);
+    EXPECT_FALSE(waits(detached));
+    EXPECT_EQ(detached->getVerticesAABB().getMaximum(), Vector3(1, 2, 0));
+
+    detached.reset();
+    scaled.reset();
+    plain.reset();
+    broken.reset();
+    cancelled.reset();
+    editor::test::closeProject(*project);
+    // useProjectPaths registered it: the tests' end releases it (deleted now, that would read freed memory)
+    (void)project.release();
+}
+
+// The cache deletes its least recently used cooks over its size limit. A model cooked in this session
+// whose file went that way loads its source, or waits for the new cook when that gives it its size:
+// it was sent to the file that is gone, and showed nothing until the editor started again
+TEST_F(MeshSystemImportGate, AModelWhoseCookTheCacheDroppedLoadsAndCooksAgain) {
+    jasperengine::test::TestTempDir dir{"mesh-cook-dropped"};
+    const fs::path assets = dir.path() / "assets";
+    fs::create_directories(assets / "models");
+    fs::create_directories(dir.path() / ".jasperengine");
+    std::ofstream(dir.path() / "project.yaml") << "name: cookdropped\nassetsDir: assets\n";
+    writeModel(assets, "dropped_plain.glb", triangleGlb(), "", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f21");
+    writeModel(assets, "dropped_scaled.glb", triangleGlb(), "100", "6c1f0e2a9b8d4c3e8f7a6b5c4d3e2f22");
+
+    // useProjectPaths keeps a pointer until global teardown, including on an assertion failure.
+    static std::vector<std::unique_ptr<editor::Project>> projects;
+    auto& project = projects.emplace_back(std::make_unique<editor::Project>());
+    project->setSkipProjectLock(true);
+    editor::test::useProjectPaths(project.get());
+    ASSERT_TRUE(project->loadProject(dir.path(), false));
+    project->getAssetIndex().waitUntilReady();
+    Engine::setAsyncLoading(false);
+    editor::ModelCookQueue& queue = editor::ModelCookQueue::get();
+    queue.attach(project.get());
+    const std::vector<std::string> both = {"models/dropped_plain.glb", "models/dropped_scaled.glb"};
+    for (const std::string& path : both) queue.request(path, editor::ModelFamily::Desktop, editor::ModelCookQueue::Selected);
+    queue.waitFor(both, {editor::ModelFamily::Desktop}, 120.0);
+    std::vector<fs::path> cooks;
+    for (const std::string& path : both) {
+        CookedModelEntry cooked;
+        EXPECT_TRUE(CookedModels::find(path, cooked)) << path;
+        if (!cooked.file.empty()) cooks.push_back(cooked.file);
+    }
+    EXPECT_EQ(cooks.size(), 2u);
+    for (const fs::path& cook : cooks) EXPECT_TRUE(fs::remove(cook));
+
+    {
+        Scene scene;
+        auto modelOf = [&scene](const std::string& filename) {
+            auto model = std::make_unique<Model>(&scene);
+            model->getComponent<ModelComponent>().filename = filename;
+            model->getComponent<ModelComponent>().needUpdateModel = true;
+            return model;
+        };
+        std::shared_ptr<MeshSystem> meshes = scene.getSystem<MeshSystem>();
+        std::unique_ptr<Model> plain = modelOf(both[0]);
+        std::unique_ptr<Model> scaled = modelOf(both[1]);
+        meshes->update(0);
+        EXPECT_EQ(plain->getVerticesAABB().getMaximum(), Vector3(1, 2, 0)) << "its source";
+        EXPECT_EQ(scaled->getVerticesAABB().getMaximum(), Vector3::ZERO) << "it waits for the cook that gives it its size";
+        EXPECT_TRUE(scaled->getComponent<ModelComponent>().needUpdateModel);
+
+        queue.waitFor(both, {editor::ModelFamily::Desktop}, 120.0);
+        meshes->update(0);
+        EXPECT_NEAR(scaled->getVerticesAABB().getMaximum().x, 100.0f, 1e-3f);
+        for (const fs::path& cook : cooks) EXPECT_TRUE(fs::is_regular_file(cook)) << "not cooked again: " << cook;
+    }
+    queue.attach(nullptr);
+    editor::test::closeProject(*project);
+}
+
+// #1138's follow-up: every second the editor checks the open scenes' FBX files for a change
+// (ProjectModels::refreshFbxImports). A check of a current import is no import: the model's reload is not
+// pending meanwhile, so get_model_info.loading (ProjectModels::isModelReloadPending) does not say true
+// for a frame each second; a request is pending at once.
+TEST_F(MeshSystemImportGate, ACheckOfACurrentImportIsNoPendingReload) {
+    jasperengine::test::TestTempDir dir{"model-import-check"};
+    const fs::path assets = dir.path() / "assets";
+    fs::create_directories(assets / "models");
+    fs::create_directories(dir.path() / ".jasperengine");
+    std::ofstream(dir.path() / "project.yaml") << "name: importcheck\nassetsDir: assets\n";
+    const fs::path fbx = assets / "models" / "rig.fbx";
+    fs::copy_file(editor::test::fixture("rigged_cube.fbx"), fbx);
+
+    // useProjectPaths keeps a pointer until global teardown, including on an assertion failure.
+    static std::vector<std::unique_ptr<editor::Project>> projects;
+    auto& project = projects.emplace_back(std::make_unique<editor::Project>());
+    project->setSkipProjectLock(true);
+    editor::test::useProjectPaths(project.get());
+    ASSERT_TRUE(project->loadProject(dir.path(), false));
+    project->getAssetIndex().waitUntilReady();
+    // The test host treats every thread as the main one, so importFbxModel would only queue the
+    // file. Drain the initial import, including any request made when the project opened.
+    std::thread([&]() { project->models().importFbxModels(); }).join();
+    ASSERT_EQ(editor::FbxImporter::getState(fbx, project->models().getImportedModelPath(fbx), assets), editor::FbxImporter::State::UpToDate);
+    ASSERT_FALSE(project->models().getModelImportProgress().active);
+
+    editor::SceneProject* sceneProject = project->getScene(project->getSelectedSceneId());
+    ASSERT_NE(sceneProject, nullptr);
+    ASSERT_NE(sceneProject->scene, nullptr);
+    const Entity entity = sceneProject->scene->createUserEntity();
+    sceneProject->scene->addComponent<ModelComponent>(entity);
+    sceneProject->scene->getComponent<ModelComponent>(entity).filename = "models/rig.fbx";
+    sceneProject->entities.push_back(entity);
+
+    // the import's reload applied (no copy loaded it) and the scenes' FBX files checked: the check is queued
+    project->models().refreshFbxImports();
+    ASSERT_TRUE(project->models().getModelImportProgress().active) << "the periodic check must be queued";
+    EXPECT_FALSE(project->models().isModelReloadPending("models/rig.fbx")) << "a check of a current import is no pending reload";
+    EXPECT_FALSE(project->models().isModelImportPending(fbx));
+    // A thumbnail requested after the reload can draw the current file while the check runs.
+    EXPECT_EQ(project->models().requestModelImport(fbx, editor::ProjectModels::ModelImportRequest::Preview), editor::ProjectModels::ModelImport::Ready);
+    EXPECT_FALSE(project->models().isModelImportPending(fbx));
+    EXPECT_FALSE(project->models().isModelReloadPending("models/rig.fbx"));
+    // a request is pending at once, though a check holds the file
+    project->models().requestModelImport(fbx);
+    EXPECT_TRUE(project->models().isModelImportPending(fbx));
+    EXPECT_TRUE(project->models().isModelReloadPending("models/rig.fbx"));
+
+    const fs::path first = assets / "models" / "new.fbx";
+    fs::copy_file(fbx, first);
+    EXPECT_EQ(project->models().requestModelImport(first, editor::ProjectModels::ModelImportRequest::Preview), editor::ProjectModels::ModelImport::Pending);
+    EXPECT_TRUE(project->models().isModelImportPending(first));
+
+    sceneProject->entities.erase(std::remove(sceneProject->entities.begin(), sceneProject->entities.end(), entity), sceneProject->entities.end());
+    sceneProject->scene->destroyEntity(entity);
+    editor::test::closeProject(*project);
 }
 
 }  // namespace MeshSystemImportGateTest_cpp

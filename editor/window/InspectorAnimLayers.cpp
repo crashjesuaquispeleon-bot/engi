@@ -25,8 +25,10 @@
 #include "util/Util.h"
 
 #include "yaml-cpp/yaml.h"
+#include "util/FileUtils.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -53,7 +55,7 @@ namespace {
     bool checkNewAssetPath(Project* project, std::string& path, bool (*isKind)(const std::string&), const char* kind, std::string& error){
         if (path.empty()) return fail(error, std::string("no ") + kind + " path given");
         const std::string given = path;
-        fs::path absolute = fs::u8path(path);
+        fs::path absolute = jasperengine::editor::FileUtils::pathFromUtf8(path);
         absolute = (absolute.is_absolute() ? absolute : project->getProjectPath() / absolute).lexically_normal();
         const fs::path relative = project->normalizeToProjectRelative(absolute);
         const std::string text = relative.generic_string();
@@ -76,7 +78,7 @@ namespace {
 
     // the stored (asset-relative) form of a project-relative path
     std::string storedForm(Project* project, const std::string& projectRelative){
-        return project->normalizeToAssetsRelative(project->getProjectPath() / fs::u8path(projectRelative)).generic_string();
+        return project->normalizeToAssetsRelative(project->getProjectPath() / jasperengine::editor::FileUtils::pathFromUtf8(projectRelative)).generic_string();
     }
 
     // the name of a path's last segment (its "#k" dropped)
@@ -225,14 +227,14 @@ anim::ControllerDef animlayersui::controllerFromClips(const AnimationPlayerCompo
 }
 
 std::string animlayersui::freeAssetPath(Project* project, const std::string& directory, const std::string& stem, const std::string& extension){
-    const fs::path dir = fs::u8path(directory);
+    const fs::path dir = jasperengine::editor::FileUtils::pathFromUtf8(directory);
     std::error_code ec;
     for (int k = 1; k < 10000; k++){
         const std::string name = stem + (k == 1 ? std::string() : " " + std::to_string(k)) + extension;
-        const fs::path relative = dir / fs::u8path(name);
+        const fs::path relative = dir / jasperengine::editor::FileUtils::pathFromUtf8(name);
         if (!fs::exists(project->getProjectPath() / relative, ec)) return relative.generic_string();
     }
-    return (dir / fs::u8path(stem + extension)).generic_string();
+    return (dir / jasperengine::editor::FileUtils::pathFromUtf8(stem + extension)).generic_string();
 }
 
 bool animlayersui::createMaskFromSelection(Project* project, uint32_t sceneId, Entity entity, int layer, const std::string& maskPathIn,
@@ -299,7 +301,7 @@ bool animlayersui::createControllerFile(Project* project, uint32_t sceneId, Enti
     commands.push_back(new PropertyCmd<bool>(project, sceneId, entity, ComponentType::AnimatorComponent, "enabled", player.enabled));
     if (player.enabled) commands.push_back(new PropertyCmd<bool>(project, sceneId, entity, ComponentType::AnimationPlayerComponent, "enabled", false));
     ClipActionResult result;
-    return ClipSceneActions::runStep(project, sceneId, {{controllerPath, anim::writeController(data)}}, std::move(commands), NULL_ENTITY, result, error);
+    return ClipSceneActions::runStep(project, sceneId, {{controllerPath, AnimatorAssetDocument::textOf(data)}}, std::move(commands), NULL_ENTITY, result, error);
 }
 
 // ---- coverage ----
@@ -350,7 +352,7 @@ bool animlayersui::previewHierarchyFromModel(Project* project, const std::string
     out.registry.reset(new EntityRegistry());
     EntityRegistry* registry = out.registry.get();
     out.root = registry->createEntity();
-    registry->setEntityName(out.root, fs::u8path(modelPath).stem().string());
+    registry->setEntityName(out.root, jasperengine::editor::FileUtils::pathFromUtf8(modelPath).stem().string());
     registry->addComponent<Transform>(out.root, {});
     // parents before children: sorted by depth, then the file's order
     std::vector<size_t> order(paths.size());
@@ -539,4 +541,38 @@ std::string animlayersui::meshSpaceBoundaryLine(Scene* scene, Entity root, const
     }
     if (boundary.size() > SHOWN) text += " and " + std::to_string(boundary.size() - SHOWN) + " more";
     return text;
+}
+
+std::string animlayersui::controllerPlace(const anim::ControllerDef& def, const std::string& path){
+    // "<key>[<index>]" from `at`: the index, and `at` past it (and past the "." after it)
+    auto indexed = [&path](const char* key, size_t& at) -> int{
+        const std::string start = std::string(key) + "[";
+        if (path.compare(at, start.size(), start) != 0) return -1;
+        const size_t close = path.find(']', at);
+        if (close == std::string::npos) return -1;
+        const int index = std::atoi(path.c_str() + at + start.size());
+        at = close + 1;
+        if (at < path.size() && path[at] == '.') at++;
+        return index;
+    };
+    size_t at = 0;
+    if (const int parameter = indexed("parameters", at); parameter >= 0 && (size_t)parameter < def.parameters.size()){
+        return def.parameters[(size_t)parameter].name;
+    }
+    at = 0;
+    const int layer = indexed("layers", at);
+    if (layer < 0 || (size_t)layer >= def.layers.size()) return path;
+    std::string place = def.layers[(size_t)layer].name;
+    const std::string machineKey = "state_machine.";
+    if (path.compare(at, machineKey.size(), machineKey) != 0) return place;
+    at += machineKey.size();
+    const anim::StateMachineDef* machine = &def.layers[(size_t)layer].machine;
+    for (int sub = indexed("sub_state_machines", at); sub >= 0 && (size_t)sub < machine->subMachines.size(); sub = indexed("sub_state_machines", at)){
+        machine = &machine->subMachines[(size_t)sub];
+        place += " > " + machine->name;
+    }
+    if (const int state = indexed("states", at); state >= 0 && (size_t)state < machine->states.size()){
+        place += " > " + machine->states[(size_t)state].name;
+    }
+    return place;
 }

@@ -55,6 +55,7 @@
 #include "audio/TimelineAudioPreview.h"
 
 #include "support/PosixCompat.h"
+#include "support/QueuedEditorHost.h"
 
 #include <algorithm>
 #include <chrono>
@@ -274,7 +275,7 @@ namespace {
 
         void SetUp() override {
             ASSERT_TRUE(headless().ready);
-            setEditorHost(&host);
+            editor::test::useEditorHost(&host);
             AnimationClipController::installHistoryTimeline(project());
             previousContext = ImGui::GetCurrentContext();
             context = ImGui::CreateContext();
@@ -326,7 +327,7 @@ namespace {
             AnimationClipController::release(project());
             ImGui::DestroyContext(context);
             ImGui::SetCurrentContext(previousContext);
-            setEditorHost(nullptr);
+            editor::test::useEditorHost(nullptr);
         }
 
         static uint32_t& spareScene() {
@@ -533,6 +534,12 @@ TEST_F(AnimationWindowClipTest, AddPropertyValuesAndKeys) {
     EXPECT_FALSE(modified()) << "clip edits never modify the scene";
     st = act({{"add_property", {{"path", SPINE}, {"channel", "rotation"}}}});
     EXPECT_TRUE(row(st, SPINE, "rotation"));
+    // the property search leaves the other rows out, and only from the view
+    st = act({{"search", "spine"}});
+    EXPECT_TRUE(row(st, SPINE, "rotation"));
+    EXPECT_FALSE(row(st, "", "position"));
+    st = act({{"search", ""}});
+    EXPECT_TRUE(row(st, "", "position")) << "the search cleared: every row again";
     bool unfolded = false;
     for (const Json& x : st["rows"]) unfolded = unfolded || (x.contains("component") && x["component"] == 2);
     EXPECT_TRUE(unfolded) << "new rows are unfolded (x/y/z)";

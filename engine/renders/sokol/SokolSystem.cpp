@@ -17,12 +17,14 @@
 #include "Engine.h"
 #include "sokol_gfx.h"
 #include "sokol_gpu_timer.h"
+#include "SokolBuffer.h"
 #include "SokolCmdQueue.h"
 #include "SokolObject.h"
 #include "SokolPassPreview.h"
 #include "SokolPassRecorder.h"
 #include "SokolPipelineCache.h"
 #include "SokolTraceHub.h"
+#include "SokolDrawRangeCheck.h"
 #include "render/SystemRender.h"
 #include "device/GpuQuirks.h"
 #include "SokolTexture.h"
@@ -321,6 +323,7 @@ void SokolSystem::setup(){
     desc.sampler_pool_size = limits.samplers;
     desc.view_pool_size = limits.views; // texture, storage-buffer and attachment views
     desc.pipeline_pool_size = limits.pipelines;
+    SokolPipelineCache::reserveSortKeys(limits.pipelines);
     desc.shader_pool_size = limits.shaders; // one per ShaderType+properties variant
     desc.uniform_buffer_size = limits.uniformBytes; // per frame (Vulkan, Metal, WebGPU): reserveUniformBytes
     desc.vulkan.stream_staging_buffer_size = limits.streamStagingBytes; // per frame: reserveStreamBytes
@@ -857,6 +860,11 @@ void SokolSystem::applyBindings(const sg_bindings& bindings){
 }
 
 void SokolSystem::draw(int baseElement, int numElements, int numInstances){
+#if JASPERENGINE_DRAW_RANGE_CHECK
+    // checked before it is made (a trace hook runs inside sg_draw, too late to skip it)
+    if (!SokolDrawRangeCheck::allowDraw(baseElement, numElements, numInstances))
+        return;
+#endif
     sg_draw(baseElement, numElements, numInstances);
     if (!jasperengine_sg_next_draw_valid())
         forgetAppliedState();
@@ -960,6 +968,7 @@ void SokolSystem::shutdown(){
     SokolAsyncCreate::forgetWarmDraws();
     SokolPassPreview::destroy();
     SokolDrawBatch::shutdown();
+    SokolObject::setFloatTargets(false);
     SokolPipelineCache::clear();
     SokolTraceHub::uninstall();
 #if JASPERENGINE_PROFILER
@@ -972,6 +981,9 @@ void SokolSystem::shutdown(){
     forgetAppliedState();
     deferredFlush = nullptr;
     deferredOwner = nullptr;
+    // what the end of the context takes (a wrapper still holding one only forgets it)
+    SokolBuffer::forgetTracked();
+    SokolTexture::forgetTracked();
     sg_shutdown();
     featuresQueried = false;
     features = RenderFeatures();

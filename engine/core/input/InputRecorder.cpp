@@ -48,13 +48,22 @@ namespace {
         RecordOptions options;
         std::shared_ptr<RecordedInput> buffer;
         uint64_t startFrames = 0;
+        // frames run while the game's events were paused (the editor's Pause): not recording frames,
+        // as a replay holds through them (replay-transport-and-benchmark.md R8)
+        uint64_t pausedFrames = 0;
         uint32_t truncatedFrame = 0;     // the frame the cap stopped it on: where its replay ends
         bool pointerKnown = false;       // where the last recorded mouse event left the pointer
         float pointerX = 0.0f, pointerY = 0.0f;
+        bool accelerationKnown = false;  // the last recorded accelerometer sample
+        // the record of this frame's accelerometer samples (spec R14: one a frame, the last value)
+        RecordedEvent* accelerationRecord = nullptr;
+        uint32_t accelerationRecordFrame = 0;
+        float accelerationX = 0.0f, accelerationY = 0.0f, accelerationZ = 0.0f;
         size_t bytes = 0;
         bool truncated = false;
         std::vector<std::string> probePaths;
         std::vector<Checkpoint> checkpoints;
+        std::vector<Marker> markers;
         ScriptJson values = ScriptJson::object();
         std::vector<Gate> gates;
         uint64_t nextGate = 1;
@@ -63,6 +72,11 @@ namespace {
     RecorderState& recorder(){
         static RecorderState s;
         return s;
+    }
+
+    // the recording's frames so far: the update frames counted since it began, the paused ones out
+    uint32_t recorderFrame(const RecorderState& s){
+        return static_cast<uint32_t>(Engine::getTotalGameFrames() - s.startFrames - s.pausedFrames);
     }
 
     void updateActive(RecorderState& s, std::atomic<int>& active){
@@ -257,6 +271,13 @@ std::shared_ptr<ParsedScript> RecordedInput::toScript() const{
                 a.string = addString(textAt(e.text));
                 label = "app orientation";
                 break;
+            case RecordKind::Acceleration:
+                a.type = ActionType::Accelerometer;
+                a.value = static_cast<float>(recorderRound4(e.x));
+                a.value2 = static_cast<float>(recorderRound4(e.y));
+                a.value3 = static_cast<float>(recorderRound4(e.value));
+                label = "accelerometer";
+                break;
             case RecordKind::Forced:
                 a.type = static_cast<ActionType>(e.code);
                 a.string = addString(textAt(e.text));
@@ -290,10 +311,14 @@ bool InputRecorder::begin(const RecordOptions& options, std::string& error){
     s.buffer->header.kind = ScriptKind::Recording;
     s.buffer->textPool.reserve(64 * 1024);
     s.startFrames = Engine::getTotalGameFrames();
+    s.pausedFrames = 0;
     s.bytes = 0;
     s.truncated = false;
     s.pointerKnown = false;
+    s.accelerationKnown = false;
+    s.accelerationRecord = nullptr;
     s.checkpoints.clear();
+    s.markers.clear();
     // the probes, chosen now (R17)
     const std::vector<Scene*> scenes = Engine::getSceneLayers();
     const std::vector<StateProbe> probes = options.probes.empty() ? chooseProbes(scenes) : findProbes(scenes, options.probes);
@@ -356,15 +381,30 @@ bool InputRecorder::record(const RecordedEvent& event, std::string_view text){
             s.pointerX = event.x;
             s.pointerY = event.y;
         }
-        if (s.recording && !unmoved && !(event.kind == RecordKind::KeyDown && (event.flags & 1))) {
+        // an accelerometer sample equal to the last one at the file's 4 decimals changes nothing
+        bool unchangedAcceleration = false;
+        if (s.recording && event.kind == RecordKind::Acceleration) {
+            unchangedAcceleration = s.accelerationKnown && recorderRound4(event.x) == recorderRound4(s.accelerationX) &&
+                                    recorderRound4(event.y) == recorderRound4(s.accelerationY) &&
+                                    recorderRound4(event.value) == recorderRound4(s.accelerationZ);
+            s.accelerationKnown = true;
+            s.accelerationX = event.x;
+            s.accelerationY = event.y;
+            s.accelerationZ = event.value;
+        }
+        if (s.recording && !unmoved && !unchangedAcceleration && !(event.kind == RecordKind::KeyDown && (event.flags & 1))) {
             RecordedInput& buffer = *s.buffer;
-            const uint32_t frame = static_cast<uint32_t>(Engine::getTotalGameFrames() - s.startFrames);
+            const uint32_t frame = recorderFrame(s);
             // consecutive mouse moves of a frame: the last one (all of them while the pointer is captured)
             RecordedEvent* last = buffer.count ? &buffer.chunks.back()[(buffer.count - 1) % CHUNK_RECORDS] : nullptr;
             RecordedEvent* slot = nullptr;
             if (event.kind == RecordKind::MouseMove && last && last->kind == RecordKind::MouseMove && last->frame == frame &&
                 Engine::getMouseMode() != MouseMode::CAPTURED) {
                 slot = last;
+            } else if (event.kind == RecordKind::Acceleration && s.accelerationRecord && s.accelerationRecordFrame == frame) {
+                // the frame's last sample is the one its latch takes: it replaces the frame's record
+                // where that record is (a level, so its place among the frame's events is unseen)
+                slot = s.accelerationRecord;
             } else if (s.bytes + sizeof(RecordedEvent) + (text.empty() ? 0 : text.size() + sizeof(uint32_t)) > s.options.maxBytes) {
                 s.recording = false;
                 s.truncated = true;
@@ -380,6 +420,10 @@ bool InputRecorder::record(const RecordedEvent& event, std::string_view text){
             if (slot) {
                 *slot = event;
                 slot->frame = frame;
+                if (event.kind == RecordKind::Acceleration) {
+                    s.accelerationRecord = slot;
+                    s.accelerationRecordFrame = frame;
+                }
                 if (hasPoint(event.kind))
                     normalizePoint(slot->x, slot->y);
                 if (!text.empty() || event.kind == RecordKind::Text || event.kind == RecordKind::Ime ||
@@ -415,9 +459,16 @@ void InputRecorder::afterUpdate(){
     uint32_t frame = 0;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
-        if (!s.recording || s.options.checkpointFrames <= 0)
+        if (!s.recording)
             return;
-        frame = static_cast<uint32_t>(Engine::getTotalGameFrames() - s.startFrames);
+        // a frame of the editor's Pause runs no game: it is not one of the recording's
+        if (Engine::areGameEventsPaused()) {
+            s.pausedFrames++;
+            return;
+        }
+        if (s.options.checkpointFrames <= 0)
+            return;
+        frame = recorderFrame(s);
         if (frame == 0 || frame % static_cast<uint32_t>(s.options.checkpointFrames) != 0)
             return;
         probes = s.probePaths;
@@ -435,10 +486,13 @@ std::shared_ptr<RecordedInput> InputRecorder::end(){
         return nullptr;
     std::shared_ptr<RecordedInput> buffer = std::move(s.buffer);
     buffer->header.checkpoints = std::move(s.checkpoints);
+    buffer->header.markers = std::move(s.markers);
     buffer->header.truncated = s.truncated;
-    buffer->header.frames = s.truncated ? s.truncatedFrame : static_cast<uint32_t>(Engine::getTotalGameFrames() - s.startFrames);
+    buffer->header.frames = s.truncated ? s.truncatedFrame : recorderFrame(s);
     s.checkpoints.clear();
+    s.markers.clear();
     s.recording = false;
+    s.accelerationRecord = nullptr;
     s.buffer.reset();
     updateActive(s, active);
     return buffer;
@@ -447,7 +501,7 @@ std::shared_ptr<RecordedInput> InputRecorder::end(){
 uint32_t InputRecorder::frame(){
     RecorderState& s = recorder();
     std::lock_guard<std::mutex> lock(s.mutex);
-    return s.buffer ? static_cast<uint32_t>(Engine::getTotalGameFrames() - s.startFrames) : 0;
+    return s.buffer ? recorderFrame(s) : 0;
 }
 
 size_t InputRecorder::events(){
@@ -460,6 +514,30 @@ bool InputRecorder::truncated(){
     RecorderState& s = recorder();
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.truncated;
+}
+
+// ================================================================== markers
+
+bool InputRecorder::marker(const std::string& name, std::string& error){
+    RecorderState& s = recorder();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.recording) {
+        error = "no recording runs (InputRecording.start or Record Input first)";
+        return false;
+    }
+    if (const std::string problem = markerNameProblem(name); !problem.empty()) {
+        error = "a marker's " + problem;
+        return false;
+    }
+    if (s.markers.size() >= SCRIPT_MAX_MARKERS) {
+        error = "at most " + std::to_string(SCRIPT_MAX_MARKERS) + " markers";
+        return false;
+    }
+    // the frames run once this frame ends, wherever in the frame the call is: before the frame counts
+    // itself (an input action's or button's callback, a scene load at the frame's start) it is one
+    // more than the count. A replay paused at the marker shows the state the frame that set it left
+    s.markers.push_back({recorderFrame(s) + (Engine::isGameFrameCounted() ? 0u : 1u), name});
+    return true;
 }
 
 // ================================================================== checkpoint values

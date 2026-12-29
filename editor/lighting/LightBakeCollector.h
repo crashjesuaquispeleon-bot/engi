@@ -29,6 +29,7 @@ namespace jasperengine {
     class Scene;
     struct LightComponent;
     struct MeshComponent;
+    struct ReflectionProbeComponent;
 }
 
 namespace jasperengine::editor {
@@ -79,7 +80,30 @@ namespace jasperengine::editor {
         static LightBakeLight lightInputs(const Scene& scene, Entity entity, const LightComponent& light);
 
         static BakedLightingSettings settingsOf(const Scene& scene);
+        // R30: S105's settings alone (the settings of docs/specs/baked-probes-and-indirect.md stale its
+        // indirect light, probes and reflection probes, never a light: R35)
         static uint64_t settingsHash(const BakedLightingSettings& settings);
+
+        // docs/specs/baked-probes-and-indirect.md R4, R11, R24, R29, R35
+        // A contributor's material inputs (each submesh's base colour, emission and Emission Global
+        // Illumination, metallic and roughness): a change stales the indirect light and the probes
+        static uint64_t materialHash(const MeshComponent& mesh);
+        // The scene's ambient as the bake's sky (mode, colours, intensity, a lighting skybox's image,
+        // colour and rotation)
+        static uint64_t ambientHash(const Scene& scene);
+        // What every reflection capture sees beside the contributors: the lights and the ambient
+        static uint64_t captureHash(const Scene& scene);
+        // A Baked probe's capture inputs (resolution, near and far clip, include sky, culling mask)
+        static uint64_t reflectionInputsHash(int resolution, float nearClip, float farClip, bool includeSky, uint32_t cullingMask);
+        // The scene's Baked Reflection Probes (with a Transform), by entity
+        static std::vector<Entity> bakedReflectionProbes(const Scene& scene);
+        // a probe's resolution as the bake captures it: a power of two from 16 to 512
+        static int captureResolution(unsigned int resolution);
+        // R4: the scene's ambient as the sky's radiance
+        static LightBakeSky skyOf(const Scene& scene);
+        // R55 (get_lighting_info sample_lightmap): the submesh and lightmap UV of the mesh's surface
+        // nearest a world point; false when the mesh has no triangle with a second UV set
+        static bool lightmapUvAt(const Scene& scene, Entity entity, const Vector3& world, uint32_t& submesh, Vector2& uv, float* distance = nullptr);
         // R30, in the two halves the header describes
         static uint64_t contributorHash(const Scene& scene, Entity entity, const MeshComponent& mesh);
         // Scale In Lightmap as it applies to a contributor (its switch owner's)
@@ -102,6 +126,31 @@ namespace jasperengine::editor {
         // contributor carries one LightBakeSubmesh per submesh of its mesh (a submesh that is not
         // a triangle list has no indices), so the bake's submesh numbers are the mesh's
         static std::shared_ptr<LightBakeInput> collect(const Scene& scene, const Options& options);
+        struct TextureTarget {
+            Entity mesh = NULL_ENTITY;
+            uint32_t submesh = 0;
+            bool sceneScope = false;
+            float distance = 0.0f; // maximum ray length in world space, zero disables culling
+        };
+        // A batch shares its vertex colors and UVs. A Scene bake on a receiver needs
+        // independent storage per copy. Null for a supported receiver.
+        static const char* sceneAORefusal(const Scene& scene, Entity mesh);
+        // Conservative bounds of the rays from one receiver. A vertex bake merges
+        // these for all targets before collecting its shared scene snapshot.
+        static AABB sceneAOReach(const std::vector<Vector3>& positions, const Matrix4& model, float distance, bool world);
+        // The same static shadow casters for vertex AO. For texture AO, collect the target
+        // part first and on its own (siblings can lack its UV set), then optionally the rest
+        // of the casters. No lights, probes, lightmap checks or radiance textures.
+        // Null on invalid instance transforms or when the expanded tree exceeds the bake budget.
+        static std::shared_ptr<LightBakeInput> collectOccluders(const Scene& scene, const TextureTarget* target = nullptr,
+                                                               std::string* error = nullptr, const AABB* vertexReach = nullptr);
+        // Use the same target as collectOccluders to recheck geometry, transforms and cutouts
+        // before a background bake lands. Vertex AO shares one scene snapshot across its targets.
+        static uint64_t occluderHash(const Scene& scene, const TextureTarget* target = nullptr, const LightBakeInput* snapshot = nullptr);
+
+    private:
+        static void collectGeometry(const Scene& scene, LightBakeInput& input, const Options* bake, bool needAlbedo, bool needRadiance,
+                                    const TextureTarget* target = nullptr);
     };
 
 }

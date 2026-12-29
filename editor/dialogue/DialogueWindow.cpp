@@ -17,10 +17,13 @@
 #include "localization/StringTableDocument.h"
 #include "localization/StringTableEditCmd.h"
 #include "util/ProjectChecks.h"
+#include "util/TextFit.h"
+#include "util/Responsive.h"
 #include "util/UIProbe.h"
 
 #include "external/IconsFontAwesome6.h"
 #include "imgui.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cctype>
@@ -271,10 +274,11 @@ void DialogueWindow::drawNodeThumbnail(const graph::Node& node, ImDrawList* draw
 
 // ---------------------------------------------------------------- toolbar and problems
 
-void DialogueWindow::drawToolbarExtras(){
+void DialogueWindow::drawToolbarExtras(responsive::Flow& row){
     if (!getDocument()) return;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(Theme::dpi(110.0f));
+    const float comboWidth = responsive::em(7.5f);
+    row.next(comboWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Language").x);
+    ImGui::SetNextItemWidth(comboWidth);
     if (ImGui::BeginCombo("Language", language_.empty() ? "Source" : language_.c_str())) {
         if (ImGui::Selectable("Source", language_.empty())) language_.clear();
         for (const std::string& code : languages()) {
@@ -283,8 +287,8 @@ void DialogueWindow::drawToolbarExtras(){
         ImGui::EndCombo();
     }
     UIProbe::item("dialogue.language");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(Theme::dpi(120.0f));
+    row.next(comboWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Entry").x);
+    ImGui::SetNextItemWidth(comboWidth);
     std::vector<std::pair<std::string, std::string>> entries;
     for (const graph::Node& node : getDocument()->graph().nodes) {
         if (node.type == "entry") entries.emplace_back(stringOf(node, "name"), node.id);
@@ -301,8 +305,11 @@ void DialogueWindow::drawToolbarExtras(){
         ImGui::EndCombo();
     }
     UIProbe::item("dialogue.entry");
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_FA_PLAY " Play")) previewStart(entry);
+    row.nextButton(ICON_FA_PLAY " Play");
+    if (ImGui::Button(ICON_FA_PLAY " Play")){
+        previewStart(entry);
+        showPreviewPane();
+    }
     UIProbe::item("dialogue.play");
 }
 
@@ -312,7 +319,7 @@ void DialogueWindow::collectProblems(std::vector<Problem>& problems) const{
     static const std::set<std::string> projectCodes = {"unknown-action-prefix", "unknown-condition-prefix", "unknown-variable",
                                                         "unknown-argument", "jump-target", "unreachable"};
     if (project && (projectIssuesRevision != getDocument()->revision() || !projectIssuesSettings ||
-                    *projectIssuesSettings != project->getDialogueSettings())) {
+                    *projectIssuesSettings != project->settings().getDialogueSettings())) {
         projectIssues.clear();
         std::vector<graph::Issue> fresh;
         dlg::lint(getDocument()->graph(), fresh);
@@ -320,7 +327,7 @@ void DialogueWindow::collectProblems(std::vector<Problem>& problems) const{
             if (projectCodes.count(issue.code)) projectIssues.push_back(std::move(issue));
         }
         projectIssuesRevision = getDocument()->revision();
-        projectIssuesSettings = std::make_shared<const DialogueSettings>(project->getDialogueSettings());
+        projectIssuesSettings = std::make_shared<const DialogueSettings>(project->settings().getDialogueSettings());
     }
     if (project) {
         problems.erase(std::remove_if(problems.begin(), problems.end(), [](const Problem& p) { return projectCodes.count(p.code) > 0; }), problems.end());
@@ -354,9 +361,9 @@ void DialogueWindow::collectProblems(std::vector<Problem>& problems) const{
             problem.fixLabel = "Declare " + std::string(action ? "Action" : "Condition") + " Prefix " + prefix;
             const std::string label = problem.fixLabel;
             problem.fixAction = [owner, prefix, action, label]() {
-                DialogueSettings after = owner->getDialogueSettings();
+                DialogueSettings after = owner->settings().getDialogueSettings();
                 (action ? after.actionPrefixes : after.conditionPrefixes).push_back({prefix, "", ""});
-                return owner->getProjectCommandHistory()->addCommand(new DialogueSettingsCmd(owner, owner->getDialogueSettings(), after, label));
+                return owner->getProjectCommandHistory()->addCommand(new DialogueSettingsCmd(owner, owner->settings().getDialogueSettings(), after, label));
             };
         }
     }
@@ -398,7 +405,7 @@ void DialogueWindow::replay(){
     if (!language_.empty()) options.language = language_;
     if (project) {
         // the project's declared defaults, as Play has them
-        dlg::Variables::setProjectDefaults(dialogues::projectDefaults(project->getDialogueSettings()));
+        dlg::Variables::setProjectDefaults(dialogues::projectDefaults(project->settings().getDialogueSettings()));
     }
     preview = dialogues::walk(program, options);
     walked = std::set<std::string>(preview.nodes.begin(), preview.nodes.end());
@@ -500,7 +507,13 @@ void DialogueWindow::drawPreviewPane(){
             anyEnabled = anyEnabled || option.enabled;
             ImGui::PushID(option.index);
             ImGui::BeginDisabled(!option.enabled);
-            if (ImGui::Button((std::to_string(option.index) + ". " + option.text).c_str())) previewChoose(option.index);
+            // the whole pane's width, as many lines as the choice takes: a player reads all of it
+            const std::string choice = std::to_string(option.index) + ". " + option.text;
+            const float width = ImGui::GetContentRegionAvail().x;
+            const std::string wrapped = textfit::wrapped(choice, std::max(1.0f, width - 2.0f * ImGui::GetStyle().FramePadding.x), 0);
+            ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+            if (ImGui::Button((wrapped + "###choice").c_str(), ImVec2(width, 0.0f))) previewChoose(option.index);
+            ImGui::PopStyleVar();
             UIProbe::item("dialogue.preview.option." + std::to_string(option.index));
             ImGui::EndDisabled();
             if (!option.enabled && node) {
@@ -517,15 +530,15 @@ void DialogueWindow::drawPreviewPane(){
     } else if (preview.state == "ended") {
         ImGui::TextDisabled("Ended%s", preview.result.empty() ? "" : (": " + preview.result).c_str());
     }
-    if (!preview.error.empty()) ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", preview.error.c_str());
+    if (!preview.error.empty()) textfit::wrappedColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), preview.error.c_str());
 
-    if (ImGui::CollapsingHeader("Variables", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (Theme::foldoutHeader("Variables", ImGuiTreeNodeFlags_DefaultOpen)) {
         std::map<std::string, dlg::Value> now;
         for (const auto& [name, value] : preview.variables) now[name] = value;
         std::set<std::string> names;
         for (const graph::Variable& variable : getDocument()->graph().variables) names.insert(variable.name);
         if (project) {
-            for (const DialogueSettings::Variable& variable : project->getDialogueSettings().variables) names.insert(variable.name);
+            for (const DialogueSettings::Variable& variable : project->settings().getDialogueSettings().variables) names.insert(variable.name);
         }
         for (const auto& [name, value] : now) names.insert(name);
         if (ImGui::BeginTable("##dialogue_variables", 3, ImGuiTableFlags_SizingStretchProp)) {
@@ -551,7 +564,7 @@ void DialogueWindow::drawPreviewPane(){
             ImGui::EndTable();
         }
     }
-    if (ImGui::CollapsingHeader("Conditions", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (Theme::foldoutHeader("Conditions", ImGuiTreeNodeFlags_DefaultOpen)) {
         std::set<std::string> prefixes;
         const std::shared_ptr<const dlg::Program> program = dlg::Program::compile(getDocument()->graph(), getDocument()->projectPath());
         for (const dlg::CallSite& call : program->exprs.calls) prefixes.insert(call.prefix);
@@ -559,7 +572,7 @@ void DialogueWindow::drawPreviewPane(){
         for (const std::string& prefix : prefixes) {
             ImGui::PushID(prefix.c_str());
             const std::string mode = conditionModes.count(prefix) ? conditionModes[prefix] : std::string("ask");
-            ImGui::SetNextItemWidth(Theme::dpi(70.0f));
+            ImGui::SetNextItemWidth(responsive::em(5.0f));
             if (ImGui::BeginCombo(("##" + prefix).c_str(), mode.c_str())) {
                 for (const char* option : modes) {
                     if (ImGui::Selectable(option, mode == option)) setConditionMode(prefix, option);
@@ -572,16 +585,22 @@ void DialogueWindow::drawPreviewPane(){
         }
         for (const std::string& call : preview.unknownCalls) {
             ImGui::PushID(call.c_str());
-            ImGui::TextDisabled("asked: %s -> false", call.c_str());
-            ImGui::SameLine();
+            const std::string asked = "asked: " + call + " -> false";
+            responsive::Flow row;
+            row.nextText(asked.c_str());
+            textfit::wrappedDisabled(asked.c_str());
+            row.nextSmallButton("Make True");
             if (ImGui::SmallButton("Make True")) answerCondition(call, true);
             ImGui::PopID();
         }
     }
-    if (ImGui::CollapsingHeader("Actions", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (Theme::foldoutHeader("Actions", ImGuiTreeNodeFlags_DefaultOpen)) {
         const std::vector<std::string> actions = previewActions();
         if (actions.empty()) ImGui::TextDisabled("None yet.");
-        for (const std::string& action : actions) ImGui::BulletText("%s", action.c_str());
+        for (const std::string& action : actions) {
+            ImGui::Bullet();
+            ImGui::TextWrapped("%s", action.c_str());
+        }
     }
 }
 
@@ -744,7 +763,7 @@ void DialogueWindow::expressionField(const graph::Node& node, const char* param,
     dlg::Expr expr;
     dlg::ParseError error;
     if (!shown.empty() && !dlg::compileExpr(shown, statements ? dlg::ExprMode::Statements : dlg::ExprMode::Condition, pool, expr, &error)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "column %d: %s", error.column, error.message.c_str());
+        textfit::wrappedColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), ("column " + std::to_string(error.column) + ": " + error.message).c_str());
     }
     // completion: what the word being typed can become
     size_t start = shown.size();
@@ -754,15 +773,16 @@ void DialogueWindow::expressionField(const graph::Node& node, const char* param,
     std::vector<std::string> names = {"visited(\"\")", "visits(\"\")", "random()", "chance(0.5)", "not", "and", "or"};
     for (const graph::Variable& variable : getDocument()->graph().variables) names.push_back("$" + variable.name);
     if (project) {
-        const DialogueSettings& settings = project->getDialogueSettings();
+        const DialogueSettings& settings = project->settings().getDialogueSettings();
         for (const DialogueSettings::Variable& variable : settings.variables) names.push_back("$" + variable.name);
         for (const DialogueSettings::Prefix& prefix : statements ? settings.actionPrefixes : settings.conditionPrefixes) names.push_back(prefix.name + ".");
     }
     int shownCount = 0;
+    responsive::Flow completions;
     for (const std::string& name : names) {
         if (name.size() <= word.size() || name.compare(0, word.size(), word) != 0 || shownCount >= 6) continue;
         shownCount++;
-        ImGui::SameLine();
+        completions.nextSmallButton(name.c_str());
         if (ImGui::SmallButton(name.c_str())) {
             const std::string completed = shown.substr(0, start) + name;
             setParam(node.id, param, completed);
@@ -820,19 +840,22 @@ void DialogueWindow::drawOptionRows(const graph::Node& node){
         ImGui::TextUnformatted("Action");
         if (textField(node.id + ".option." + id + ".action", "##action", option.value("action", std::string()), typed)) setOptionField(node.id, id, "action", typed);
         const std::string style = option.value("style", std::string());
-        ImGui::SetNextItemWidth(Theme::dpi(100.0f));
+        responsive::Flow row;
+        const float styleWidth = responsive::em(6.5f);
+        row.next(styleWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Style").x);
+        ImGui::SetNextItemWidth(styleWidth);
         if (ImGui::BeginCombo("Style", style.empty() ? "(none)" : style.c_str())) {
             for (const char* candidate : styles) {
                 if (ImGui::Selectable(*candidate ? candidate : "(none)", style == candidate)) setOptionField(node.id, id, "style", std::string(candidate));
             }
             ImGui::EndCombo();
         }
-        ImGui::SameLine();
+        row.nextCheckbox("Once");
         bool once = option.value("once", false);
         if (ImGui::Checkbox("Once", &once)) setOptionField(node.id, id, "once", once ? GraphJson(true) : GraphJson());
-        ImGui::SameLine();
         const std::string whenFalse = option.value("when_false", std::string("hide"));
-        ImGui::SetNextItemWidth(Theme::dpi(90.0f));
+        row.next(styleWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("When False").x);
+        ImGui::SetNextItemWidth(styleWidth);
         if (ImGui::BeginCombo("When False", whenFalse.c_str())) {
             for (const char* candidate : {"hide", "disable"}) {
                 if (ImGui::Selectable(candidate, whenFalse == candidate)) setOptionField(node.id, id, "when_false", std::string(candidate) == "hide" ? GraphJson() : GraphJson(candidate));
@@ -849,9 +872,9 @@ void DialogueWindow::drawLineInspector(const graph::Node& node){
     std::string typed;
     ImGui::TextUnformatted("Speaker");
     if (textField(node.id + ".speaker", "##speaker", stringOf(node, "speaker"), typed)) setParam(node.id, "speaker", typed);
-    if (project && !project->getDialogueSettings().speakers.empty()) {
+    if (project && !project->settings().getDialogueSettings().speakers.empty()) {
         if (ImGui::BeginCombo("##speakers", "Speakers")) {
-            for (const DialogueSettings::Speaker& speaker : project->getDialogueSettings().speakers) {
+            for (const DialogueSettings::Speaker& speaker : project->settings().getDialogueSettings().speakers) {
                 if (ImGui::Selectable(speaker.id.c_str())) setParam(node.id, "speaker", speaker.id);
             }
             ImGui::EndCombo();
@@ -864,15 +887,15 @@ void DialogueWindow::drawLineInspector(const graph::Node& node){
     const std::string shown = buffers.count(node.id + ".text") ? buffers[node.id + ".text"] : text;
     jasperengine::l10n::MessageError messageError;
     if (!shown.empty() && !jasperengine::l10n::MessageFormat::validate(shown, &messageError)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "column %zu: %s", jasperengine::l10n::MessageFormat::column(shown, messageError.offset),
-                           messageError.message.c_str());
+        textfit::wrappedColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                                ("column " + std::to_string(jasperengine::l10n::MessageFormat::column(shown, messageError.offset)) + ": " + messageError.message).c_str());
     }
     const int maxChars = node.params.value("max_chars", 0);
     if (maxChars > 0) {
         const size_t count = codePoints(shown);
         ImGui::TextColored(count > static_cast<size_t>(maxChars) ? ImVec4(1.0f, 0.45f, 0.45f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "%zu / %d characters", count, maxChars);
     }
-    if (ImGui::CollapsingHeader("Variants")) {
+    if (Theme::foldoutHeader("Variants")) {
         const std::string mode = stringOf(node, "variant_mode").empty() ? std::string("random") : stringOf(node, "variant_mode");
         ImGui::SetNextItemWidth(Theme::dpi(110.0f));
         if (ImGui::BeginCombo("Variant Mode", mode.c_str())) {
@@ -894,7 +917,7 @@ void DialogueWindow::drawLineInspector(const graph::Node& node){
     if (textField(node.id + ".voice", "##voice", voicePath, typed)) {
         setParam(node.id, "voice", typed.empty() ? GraphJson() : GraphJson{{"guid", ""}, {"path", typed}});
     }
-    if (ImGui::CollapsingHeader("Options", ImGuiTreeNodeFlags_DefaultOpen)) drawOptionRows(node);
+    if (Theme::foldoutHeader("Options", ImGuiTreeNodeFlags_DefaultOpen)) drawOptionRows(node);
     expressionField(node, "action", "Line Action", true);
 }
 

@@ -37,6 +37,7 @@ namespace jasperengine::input {
         Pause, Resume, FocusLost, FocusGained, LowMemory, Orientation, Hide, Show,
         Forced,     // an action the interpreter forced (input_action, action, axis): code is its ActionType
         Back,       // Engine::systemBack from a source no other record carries: code is its BackSource
+        Acceleration,   // an accelerometer sample: x, y and value are its x, y, z (g, device frame)
     };
 
     // One event at an entry point. Points are engine (view) pixels at the site; the recorder keeps
@@ -76,6 +77,13 @@ namespace jasperengine::input {
     inline RecordedEvent axisRecord(int gamepad, int axis, float value){
         RecordedEvent e = RecordedEvent::of(RecordKind::GamepadAxis, axis, static_cast<int16_t>(gamepad));
         e.value = value;
+        return e;
+    }
+
+    // a frame keeps its last sample, and a sample that does not change the value is not kept
+    inline RecordedEvent accelerationRecord(float x, float y, float z){
+        RecordedEvent e = RecordedEvent::of(RecordKind::Acceleration, 0, 0, x, y);
+        e.value = z;
         return e;
     }
 
@@ -139,6 +147,11 @@ namespace jasperengine::input {
         static uint32_t frame();
         static size_t events();
         static bool truncated();
+
+        // InputRecording.marker(name) (replay-transport-and-benchmark.md R3): a named moment of the
+        // recording that runs, at the frames run when the current frame ends; false + error when none
+        // runs, for a bad name and past SCRIPT_MAX_MARKERS
+        static bool marker(const std::string& name, std::string& error);
 
         // InputRecording.checkpoint(name, value): the latest value of each name (at most 64), sampled
         // by recordings' checkpoints and compared by replays'

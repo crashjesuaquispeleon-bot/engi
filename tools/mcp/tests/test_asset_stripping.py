@@ -8,7 +8,14 @@ C++ source project (no compiler run) or plays, and checks what landed:
   lists the rest with its reason, and build_project gives stripped_count / stripped_bytes;
 - Ship All Assets ships everything but the excluded folder;
 - Play start imports only the FBX files the build would ship (Ship All: every one);
-- a custom shader source ships once, at its project-relative path.
+- a custom shader source ships once, at its project-relative path;
+- what ships and names a left out file is a build warning (W-LEFT-OUT-REFERENCE); a build whose
+  references all ship has none.
+
+Check Build Content in Play (scene-check-presets-build-content R12-R17, R22, AC15): Play warns when the
+game loads a file a build leaves out; the stop result and get_build_report {play_loads} list it with its
+reason and the Lua traceback, and next names player.always_include; once added, Play reports nothing;
+under Ship All Assets without exclusions the check does not run.
 
 A Development Build names the setting at a stripped asset's load (REQ-10, AC9's player part): a
 Referenced Only project whose script loads a texture by a path it builds at runtime leaves the
@@ -23,19 +30,19 @@ docs/testing.md); this one creates them as a user gets them.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
 import struct
 import tempfile
-import time
 import zlib
 from pathlib import Path
 
 import build_cache
 import harness
+import ui_input
 from harness import Editor, skip
+from job_result import wait_job
 
 CI = True
 SLOW_BUILD = os.environ.get("JASPER_SLOW_BUILD", "") not in ("", "0")
@@ -68,7 +75,8 @@ def png(seed: int) -> bytes:
 async def source_export(ed: Editor, name: str) -> dict:
     out = ed.scratch.root / name
     job = await ed.call("build_project", mode="source", output_dir=str(out), platform="linux", backends=["opengl"],
-                        overwrite=True, timeout_seconds=900)
+                        overwrite=True)
+    job = await wait_job(ed, job)
     ed.check_eq(job["status"], "succeeded", f"{job.get('message')}")
     job["out"] = out
     return job
@@ -84,6 +92,10 @@ def cooked_models(out: Path) -> set[str]:
     return set(json.loads(index.read_text())["models"]) if index.is_file() else set()
 
 
+def left_out_warnings(job: dict) -> list[str]:
+    return [w["message"] for w in job["result"]["warnings"] if w["code"] == "W-LEFT-OUT-REFERENCE"]
+
+
 def report_of(job: dict) -> dict:
     return json.loads(Path(job["result"]["build_report"]).read_text())
 
@@ -96,7 +108,7 @@ async def test_new_project_strips(ed: Editor):
     ed.check("assetStripping: referencedOnly" in text, f"project.yaml says so:\n{text}")
 
 
-async def test_prepare(ed: Editor):
+async def prepare(ed: Editor) -> None:
     if (await ed.call("get_project_settings", keys=["editor.assets_dir"]))["settings"]["editor.assets_dir"] != "assets":
         await ed.call("set_project_settings", values={"editor.assets_dir": "assets"})
     assets = ed.project / "assets"
@@ -138,15 +150,18 @@ async def drop_editor_import(ed: Editor, glb: Path) -> None:
     import, then delete it, so what a later step imports is that step's"""
     for _ in range(200):
         if glb.is_file():
-            break
-        await ed.call("wait", frames=5)
-    await ed.call("wait", frames=10)
+            # get_asset_info only reads the FBX import, so the editor must have produced it.
+            info = await ed.call("get_asset_info", path="assets/models/unused.fbx")
+            if info["fbx_import"]["state"] == "current":
+                break
+        await ui_input.frames(ed)
     glb.unlink(missing_ok=True)
 
 
 async def test_play_imports_only_shipped_fbx(ed: Editor):
     """AC11: Referenced Only with an FBX nothing uses: Play start leaves it unimported; under Ship All
     Assets Play imports it, as before"""
+    await prepare(ed)
     glb = ed.project / ".jasperengine" / "imported" / "models" / "unused.fbx.glb"
     await drop_editor_import(ed, glb)
     await ed.call("play", action="start", scene=S["scene"], timeout_seconds=120)
@@ -190,6 +205,7 @@ async def test_referenced_only_ships_what_the_build_references(ed: Editor):
     ed.check_eq(result["stripped_bytes"], sum(sizes.values()), f"{result}")
     # (structuredContent's own next, where a client shows it)
     ed.check_in("always_include", job.get("next", ""), "the result names the fix for a computed path")
+    ed.check_eq(left_out_warnings(job), [], "nothing that ships names what was left out")
 
 
 async def test_ship_all_ships_all_but_the_excluded(ed: Editor):
@@ -204,6 +220,28 @@ async def test_ship_all_ships_all_but_the_excluded(ed: Editor):
     ed.check("dev/debug.png" not in textures, "Exclude From Build applies under Ship All Assets too")
     ed.check_in("models/unused.fbx", cooked_models(job["out"]), "every FBX ships under Ship All Assets")
     ed.check_eq(job["result"]["stripped_count"], 1, f"{job['result']}")
+
+
+async def test_a_shipped_name_of_a_left_out_file_warns(ed: Editor):
+    """#1495: what ships and names a file the build leaves out, in a place no reference table declares: a
+    GameObject's text in the cooked scene and a row of a data file. The result says who names which file."""
+    csv = ed.project / "assets" / "items.csv"
+    csv.write_text("name,icon\nsword,textures/unused.png\n")
+    label = (await ed.call("create_entity", scene=S["scene"], type="text", name="Path Label", values={
+        "text": {"text": "textures/unused.png"}}))["entity_id"]
+    await ed.call("save_scene", scene=S["scene"])
+    await ed.call("sync_files")
+    try:
+        got = left_out_warnings(await source_export(ed, "export-left-out"))
+    finally:
+        await ed.call("delete_entities", scene=S["scene"], entities=[label])
+        await ed.call("save_scene", scene=S["scene"])
+        csv.unlink()
+    ed.check_eq([message.split(", which")[0] for message in got], [
+        "assets/scenes/Main.scene > Path Label > text.text names assets/textures/unused.png",
+        "assets/items.csv > line 2 names assets/textures/unused.png",
+    ], "the scene and the data file, each with its place")
+    ed.check_in("Always Include", got[0], "and what to do")
 
 
 async def test_shader_shipped_once(ed: Editor):
@@ -222,7 +260,8 @@ async def test_shader_shipped_once(ed: Editor):
 
 # ---- a Development Build names a stripped asset (REQ-10) ----
 
-COMPUTED = """local Computed = {}
+# (a name of its own: the Play check's COMPUTED below loads another file)
+COMPUTED_HIDDEN = """local Computed = {}
 function Computed:init()
   -- a path built at runtime: no literal names the file, so Referenced Only leaves it out
   local name = "textures/" .. "hidden" .. ".png"
@@ -233,22 +272,120 @@ return Computed
 """
 
 
+COMPUTED = """local Computed = {}
+function Computed:init()
+  -- a path built at run time the closure cannot see: string.format, not a ".." chain (a chain
+  -- handed to a loader keeps what it may name)
+  local name = "un" .. "used"
+  self.texture = Texture(string.format("%s/%s.%s", "textures", name, "png"))
+  self.texture:load()
+end
+return Computed
+"""
+
+
+async def play_and_stop(ed: Editor) -> dict:
+    await ed.call("play", action="start", scene=S["scene"], timeout_seconds=120)
+    await ed.call("wait", frames=10)
+    return await ed.call("play", action="stop")
+
+
+async def test_play_warns_when_the_game_loads_a_stripped_file(ed: Editor):
+    """AC15: a script loading a texture by a computed path in Play"""
+    await ed.call("create_entity", scene=S["scene"], type="empty", name="Computer", select=False)
+    await ed.call("create_script", scene=S["scene"], kind="lua", name="Computed", content=COMPUTED, entity="Computer")
+    try:
+        stopped = await play_and_stop(ed)
+        rows = stopped.get("content_loads")
+        ed.check(rows is not None, f"the check ran (Referenced Only): {sorted(stopped)}")
+        found = [row for row in rows if row["path"] == "assets/textures/unused.png"]
+        ed.check_eq(len(found), 1, f"the computed texture is listed once: {rows}")
+        row = found[0]
+        ed.check_eq([row["reason"], row["scene"]], ["unreferenced", "Main"])
+        ed.check_in("Computed", row["traceback"], "with the Lua traceback of the load")
+        ed.check_in("player.always_include", stopped.get("next", ""), "next names the setting")
+        ed.check(all(r["path"] != "assets/textures/used.png" for r in rows), "a file the build ships is not listed")
+        if os.environ.get("JE_EVIDENCE_DIR"):
+            # the Console's warning with Add to Always Include (a change's evidence, not a check)
+            out = Path(os.environ["JE_EVIDENCE_DIR"]) / "build-content"
+            out.mkdir(parents=True, exist_ok=True)
+            entries = await ed.call("read_console", contains="Check Build Content")
+            ids = [e["id"] for e in entries.get("entries", []) if "Check Build Content" in e.get("message", "")]
+            if ids:
+                await ed.call("focus_window", window="console", console={"select": ids[0]})
+                await ui_input.frames(ed)
+                await ed.screenshot("editor", out / "console-warning.png", focus=False, max_width=0)
+
+        await ed.call("tool_groups", enable=["shipping"])
+        listed = await ed.call("get_build_report", play_loads=True)
+        ed.check_eq([r["path"] for r in listed["play_loads"]], [r["path"] for r in rows], "get_build_report lists the same")
+        ed.check_in("player.always_include", listed.get("next", ""))
+
+        include = (await ed.call("get_project_settings", keys=["player.always_include"]))["settings"]["player.always_include"]
+        await ed.call("set_project_settings", values={"player.always_include": include + ["assets/textures/unused.png"]})
+        try:
+            again = await play_and_stop(ed)
+            ed.check(all(r["path"] != "assets/textures/unused.png" for r in again.get("content_loads", [])),
+                     f"once in Always Include it is not reported: {again.get('content_loads')}")
+        finally:
+            await ed.call("set_project_settings", values={"player.always_include": include})
+
+        excluded = (await ed.call("get_project_settings", keys=["player.exclude_from_build"]))["settings"]["player.exclude_from_build"]
+        await ed.call("set_project_settings", values={"player.asset_stripping": "ship_all", "player.exclude_from_build": []})
+        try:
+            off = await play_and_stop(ed)
+            ed.check("content_loads" not in off, f"Ship All without exclusions checks nothing: {off.get('content_loads')}")
+        finally:
+            await ed.call("set_project_settings", values={"player.asset_stripping": "referenced_only", "player.exclude_from_build": excluded})
+    finally:
+        await ed.call("delete_entities", scene=S["scene"], entities=["Computer"])
+        await ed.call("save_scene", scene=S["scene"])
+
+
+LATE = """local Late = {}
+function Late:init()
+  RegisterEngineEvent(self, "onUpdate")
+end
+function Late:onUpdate()
+  -- a path built at run time, loaded in a frame (not in init)
+  lateFrames = (lateFrames or 0) + 1
+  if not self.texture then
+    local name = "la" .. "te"
+    self.texture = Texture(string.format("%s/%s.%s", "textures", name, "png"))
+    self.texture:load()
+  end
+end
+return Late
+"""
+
+
+async def test_play_checks_frames_run_without_drawing(ed: Editor):
+    """scene-check-presets-build-content R14: an agent's Play with render: false runs its frames without
+    drawing them; a load made in such a frame's update is checked as well"""
+    (ed.project / "assets" / "textures" / "late.png").write_bytes(png(9))
+    await ed.call("sync_files")
+    await ed.call("create_entity", scene=S["scene"], type="empty", name="Later", select=False)
+    await ed.call("create_script", scene=S["scene"], kind="lua", name="Late", content=LATE, entity="Later")
+    try:
+        await ed.call("play", action="start", scene=S["scene"], timeout_seconds=120, render=False)
+        await ed.call("wait", frames=10)
+        state = await ed.call("get_play_state")
+        loaded = await ed.call("eval_lua", code="return lateFrames")
+        stopped = await ed.call("play", action="stop", render=True)
+        rows = [r for r in stopped.get("content_loads", []) if r["path"] == "assets/textures/late.png"]
+        ed.check_eq(len(rows), 1, f"the update's load is listed: {stopped.get('content_loads')}; the script loaded it: "
+                                  f"{loaded.get('values')}; frames {state.get('session', {}).get('frames')}; problems {stopped.get('problems')}")
+        ed.check_in("Late", rows[0]["traceback"], "with its Lua traceback")
+    finally:
+        await ed.call("delete_entities", scene=S["scene"], entities=["Later"])
+        await ed.call("save_scene", scene=S["scene"])
+
+
 def hidden_png() -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
     header = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"\x00\xff\x80\x00\xff")) + chunk(b"IEND", b"")
-
-
-async def wait_job(ed: Editor, job_id: str, timeout: float, poll: float = 5.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while True:
-        job = await ed.call("get_job", job_id=job_id, log_lines=10)
-        if job["status"] != "running":
-            return job
-        if time.monotonic() > deadline:
-            ed.fail(f"job {job_id} still running after {timeout}s: {job}")
-        await asyncio.sleep(poll)
 
 
 async def test_development_build_names_a_stripped_asset():
@@ -260,7 +397,7 @@ async def test_development_build_names_a_stripped_asset():
         (ed.project / "textures" / "hidden.png").write_bytes(hidden_png())
         await ed.call("sync_files")
         made = await ed.call("create_entity", name="Loader", type="box")
-        await ed.call("create_script", kind="lua", name="Computed", directory="scripts", content=COMPUTED, entity=made["entity_id"])
+        await ed.call("create_script", kind="lua", name="Computed", directory="scripts", content=COMPUTED_HIDDEN, entity=made["entity_id"])
         s = await ed.call("save_project", untitled_scene_dir="scenes")
         await ed.call("edit_build_scenes", action="set_start", scene=s["scenes_in_build"][0]["id"])
         await ed.call("set_project_settings", values={
@@ -269,8 +406,8 @@ async def test_development_build_names_a_stripped_asset():
             "player.asset_stripping": "referenced_only",
         })
         out = ed.scratch.root / "export-stripped-dev"
-        r = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt", timeout_seconds=600)
-        job = r if r["status"] != "running" else await wait_job(ed, r["job_id"], TIMEOUT - 300)
+        job = await ed.call("build_project", mode="desktop", output_dir=str(out), method="prebuilt")
+        job = await wait_job(ed, job)
         ed.check_eq(job["status"], "succeeded", f"{job}")
         ed.check_eq((job["result"]["method_used"], job["result"]["player_id"]), ("prebuilt", runtime.name), f"{job}")
         ed.check(job["result"]["stripped_count"] >= 1, f"the texture was left out: {job['result']}")
@@ -370,6 +507,6 @@ async def test_excluded_folders(ed: Editor):
         entry = next((e for e in listed["entries"] if e["path"] == "docs/readme.png"), None)
         if entry and entry.get("guid"):
             break
-        await asyncio.sleep(0.2)
+        await ui_input.frames(ed)
     ed.check(entry is not None and entry.get("guid"), f"identity once no longer excluded: {listed['entries']}")
     ed.check((ed.project / "docs" / "readme.png.meta").exists(), "its .meta written now")

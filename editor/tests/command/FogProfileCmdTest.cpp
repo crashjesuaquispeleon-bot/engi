@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include "support/EditorTestSupport.h"
+
 #include "AppSettings.h"
 #include "Platform.h"
 #include "Project.h"
@@ -65,6 +67,7 @@ namespace {
             return out;
         }();
         headlesssystem::use(h.platform.get());
+        if (h.project) jasperengine::editor::test::finishAssetWorkAtTestEnd(h.project.get());
         return h;
     }
 
@@ -121,6 +124,11 @@ protected:
         sceneProject->entities.push_back(fog);
     }
     void TearDown() override {
+        // The test's scene is discarded with its steps: left modified, the next test's createNewScene
+        // would wait on the unsaved-changes question (never answered here) and hand that test this
+        // scene, its entities and its undo history. Unmodified, it is replaced, and its history goes
+        // with it (Project::closeScene)
+        if (sceneProject) sceneProject->isModified = false;
         Engine::pauseGameEvents(wasPaused);
     }
 
@@ -158,6 +166,40 @@ TEST_F(FogProfileAssetCmdTest, EditUndoRestoresFile) {
     EXPECT_EQ(*live, murkyProfile());
 
     EXPECT_FALSE(FogProfileAssetCmd::edit(project, path, murkyProfile(), murkyProfile())) << "the same profile is no edit";
+}
+
+// #1639
+TEST_F(FogProfileAssetCmdTest, AnEditOverAnotherProgramsChangeIsRefused) {
+    const std::string path = "FogProfiles/theirs.fogprofile";
+    fogWriteProfile(path, murkyProfile());
+    FogProfileData theirs = murkyProfile();
+    theirs.description = "theirs";
+    std::ofstream(fogAssetFile(path), std::ios::binary | std::ios::trunc) << FogProfileIO::write(theirs);
+    FogProfileData ours = murkyProfile();
+    ours.name = "Ours";
+    std::unique_ptr<FogProfileAssetCmd> edit(FogProfileAssetCmd::edit(project, path, murkyProfile(), ours));
+    EXPECT_FALSE(edit->execute());
+    EXPECT_EQ(fogReadAll(fogAssetFile(path)), FogProfileIO::write(theirs)) << "their profile was written over";
+    ASSERT_TRUE(FogProfileLibrary::get(path));
+    EXPECT_EQ(*FogProfileLibrary::get(path), theirs) << "the Inspector shows their profile now";
+}
+
+// #1640
+TEST_F(FogProfileAssetCmdTest, AnUndoLeavesAnotherProgramsChange) {
+    const std::string path = "FogProfiles/undone.fogprofile";
+    fogWriteProfile(path, murkyProfile());
+    auto ours = murkyProfile();
+    ours.description = "ours";
+    ASSERT_TRUE(history()->addCommand(FogProfileAssetCmd::edit(project, path, murkyProfile(), ours)));
+    auto theirs = murkyProfile();
+    theirs.description = "theirs";
+    std::ofstream(fogAssetFile(path), std::ios::binary | std::ios::trunc) << FogProfileIO::write(theirs);
+    EXPECT_FALSE(history()->undo());
+    EXPECT_NE(history()->lastRefusal().find(path.substr(path.find('/') + 1)), std::string::npos) << history()->lastRefusal();
+    EXPECT_EQ(fogReadAll(fogAssetFile(path)), FogProfileIO::write(theirs)) << "their profile was written over";
+    std::ofstream(fogAssetFile(path), std::ios::binary | std::ios::trunc) << FogProfileIO::write(ours);
+    EXPECT_TRUE(history()->undo());
+    EXPECT_EQ(fogReadAll(fogAssetFile(path)), FogProfileIO::write(murkyProfile()));
 }
 
 TEST_F(FogProfileAssetCmdTest, DragMergesIntoOneStep) {
@@ -283,6 +325,18 @@ TEST_F(LinkFogProfileCmdTest, BuiltinCopiedOnFirstLinkAndUndoRemovesTheCopy) {
     ASSERT_FALSE(fs::exists(copy));
     std::string error;
     const size_t steps = timeline->position();
+    // the copy is this test's: its steps are undone at its end, the first link's undo taking the copy
+    // with it, so a second run in the process finds the project as the first did
+    struct UndoTheTestsSteps {
+        CommandHistory* timeline;
+        size_t steps;
+        fs::path copy;
+        ~UndoTheTestsSteps() {
+            while (timeline->position() > steps && timeline->undo()) {
+            }
+            EXPECT_FALSE(fs::exists(copy)) << "the test leaves its copy behind";
+        }
+    } undoAtEnd{timeline, steps, copy};
     timeline->addCommand(LinkFogProfileCmd::link(project, sceneProject->id, {fog}, ComponentType::FogComponent, "builtin:night", error));
     ASSERT_TRUE(error.empty()) << error;
     EXPECT_EQ(timeline->position(), steps + 1) << "the copy and the link are one step";

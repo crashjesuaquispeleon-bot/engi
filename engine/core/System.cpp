@@ -98,6 +98,11 @@ int System::getSampleCount(){
     return 1;
 }
 
+std::string System::getKeyLabel(int key){
+    (void)key;
+    return std::string();
+}
+
 bool System::isTouchDevice(){
     return false;
 }
@@ -353,6 +358,22 @@ DeviceOrientation System::getDeviceOrientation(){
     return DeviceOrientation::Unknown;
 }
 
+bool System::hasAccelerometer(){
+    return false;
+}
+
+void System::setAccelerometerActive(bool active){
+
+}
+
+void System::pollAccelerometer(){
+
+}
+
+int System::getDisplayRotation(){
+    return 0;
+}
+
 void System::applyFramePacing(const FramePacing& pacing){
 
 }
@@ -427,6 +448,9 @@ bool System::flushFileSystem(){
 
 bool System::isUserDataLoaded(){
     return true;
+}
+
+void System::excludeFromBackup(const std::string&){
 }
 
 void System::platformLog(const int type, const char *fmt, va_list args){

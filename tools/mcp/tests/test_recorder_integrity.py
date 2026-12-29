@@ -23,11 +23,14 @@ import shutil
 import stat
 import struct
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import harness
 import pngdiff
+import ui_input
 from harness import Editor
+from job_result import wait_job
 
 CI = True
 TIMEOUT = 1800
@@ -44,6 +47,7 @@ REFERENCE_AUDIO_SHA256 = "821d2802ac2d201da702683b85b37d080a8460d0139e16e0261a96
 REFERENCE_AUDIO_BYTES = 576000
 
 
+@cache
 def has_h264() -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not shutil.which("ffprobe"):
@@ -272,7 +276,8 @@ async def test_output_appears_only_when_complete():
             state = await ed.call("get_job", job_id=job)
             if state.get("status") not in ("running", "pending"):
                 break
-            await ed.call("wait", frames=5, timeout_seconds=60)
+            # The recorder owns Play and can stop it while the job closes the movie.
+            await ui_input.frames(ed, 4)
         ed.check_eq(state.get("status"), "cancelled", f"{state}")
         ed.check(movie.is_file(), f"stopped: the movie is complete under its name: {sorted(p.name for p in out.iterdir())}")
         ed.check(decoded_frames(movie) > 0, "and it decodes")
@@ -398,12 +403,8 @@ async def test_stalled_recording_fails():
         started = await ed.call("record_game", frames=100000, fps=30, format="png", width=64, height=64, output=str(out), exit_play=False,
                                 wait=False)
         await ed.call("send_input", events=[{"type": "app", "action": "pause"}], frames_after=0)
-        state = started
-        for _ in range(600):
-            state = await ed.call("get_job", job_id=started["job_id"])
-            if state["status"] not in ("running", "pending"):
-                break
-            await asyncio.sleep(0.05)
+        # No game frames run while paused. Editor frames still advance the Recorder job.
+        state = await wait_job(ed, started)
         ed.check_eq(state["status"], "failed", f"{json.dumps(state)[:600]}")
         ed.check("no game frame ran for 1.5 s" in state["message"] and "the app is paused" in state["message"], f"it says why: {state['message']}")
         ed.check_eq(state["result"].get("failed_step"), "stalled", f"{state['result']}")
@@ -611,10 +612,10 @@ async def test_thumbnails_wait_during_a_take():
         ed.check_eq(await given_up(), [], "no thumbnail render ran during the take (it gives up after 600 frames of tries)")
         await asked
         # after the take the thumbnail work goes on: the held one gives up as before
-        for _ in range(240):
+        for _ in range(24):
             if await given_up():
                 break
-            await asyncio.sleep(0.5)
+            await ed.call("wait", frames=60)
         ed.check(await given_up(), "the thumbnail work resumes after the take")
 
 
@@ -631,3 +632,36 @@ async def test_loading_past_the_limit_fails():
         ed.check("green.png" in text, f"it names what it waited for: {text}")
         ed.check(not out.exists(), "no file at the output path")
         await check_play_goes_on(ed)
+
+
+async def test_a_running_cook_is_progress():
+    """A texture that cooks for longer than the wait's limit does not fail the recording (#1467): the job
+    says what it waits for, and the take records once the cook is in"""
+    limit = 1.5
+    hold = ".cook-hold"
+    env = {"JASPER_TEST_TEXTURE_COOK_HOLD": hold, "JASPER_TEST_RECORDER_FAIL": f"hold-limit={int(limit * 1000)}"}
+    async with Editor(create=True, name="Long Cook", env=env) as ed:
+        ed.project.mkdir(parents=True, exist_ok=True)
+        (ed.project / hold).write_text("")
+        await flip_scene(ed, TEXTURE_CHANGE)
+        out = ed.scratch.root / "seq"
+        started = await ed.call("record_game", frames=FRAMES, fps=30, format="png", width=WIDTH, height=HEIGHT, output=str(out), wait=False)
+
+        async def job() -> dict:
+            return await ed.call("get_job", job_id=started["job_id"])
+
+        for _ in range(1200):
+            now = await job()
+            if "red.png (cooking)" in now["message"] or now["status"] != "running":
+                break
+            await asyncio.sleep(0.1)
+        ed.check(now["status"] == "running" and now["message"].startswith(f"0 of {FRAMES} frames, waiting for "),
+                 f"the job waits and says for what: {json.dumps(now)[:600]}")
+        # the limit is wall-clock time: well past it, the cook still at work
+        await asyncio.sleep(3 * limit)
+        now = await job()
+        ed.check_eq(now["status"], "running", f"past the limit with the cook at work: {json.dumps(now)[:600]}")
+        (ed.project / hold).unlink()
+        now = await wait_job(ed, started)
+        ed.check_eq(now["status"], "succeeded", f"{json.dumps(now)[:600]}")
+        check_flip(ed, [pngdiff.decode(p.read_bytes()) for p in sorted(out.rglob("*.png"))])

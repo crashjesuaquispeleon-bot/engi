@@ -52,6 +52,7 @@ namespace jasperengine {
         std::string getAssetPath() override;
         std::string getUserDataPath() override;
         std::string getCachePath() override;
+        void excludeFromBackup(const std::string& folder) override;
         std::string getLuaPath() override;
         std::string getShaderPath() override;
 
@@ -69,6 +70,7 @@ namespace jasperengine {
         float getRefreshRate() override;
         void setKeepScreenOn(bool keepOn) override;
         void applyFramePacing(const FramePacing& pacing) override;
+        std::string getKeyLabel(int key) override;
 
     protected:
         bool platformOpenURL(const std::string& url) override;

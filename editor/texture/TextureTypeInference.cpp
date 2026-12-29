@@ -8,6 +8,7 @@
 #include "asset/AssetIndex.h"
 #include "asset/AssetFileWrite.h"
 #include "shader/ShaderManifest.h"
+#include "util/Util.h"
 
 #include "json.hpp"
 #include "yaml-cpp/yaml.h"
@@ -49,11 +50,18 @@ namespace {
         return where;
     }
 
-    // the component names of every entity of a scene or prefab file, by its file entity id
-    std::map<uint64_t, std::set<std::string>> componentsOfFile(const fs::path& path){
-        std::map<uint64_t, std::set<std::string>> out;
+    // a referrer file as the inference reads it: the component names of every entity of a scene or
+    // prefab, by its file entity id, and their component nodes (a material's shader value)
+    struct ReferrerFile {
+        YAML::Node root;
+        std::map<uint64_t, std::set<std::string>> components;
+        std::map<uint64_t, YAML::Node> componentNodes;
+    };
+
+    ReferrerFile readReferrerFile(const fs::path& path){
+        ReferrerFile out;
         try{
-            const YAML::Node root = YAML::LoadFile(path.string());
+            out.root = YAML::LoadFile(path.string());
             std::function<void(const YAML::Node&)> visit = [&](const YAML::Node& entities){
                 if (!entities || !entities.IsSequence())
                     return;
@@ -62,23 +70,69 @@ namespace {
                         continue;
                     const uint64_t id = entity["entity"].as<uint64_t>(0);
                     if (const YAML::Node components = entity["components"]){
+                        out.componentNodes.emplace(id, components);
                         for (const auto& component : components){
-                            out[id].insert(component.first.as<std::string>());
+                            out.components[id].insert(component.first.as<std::string>());
                             // T1 R77: a terrain a game edits keeps its blend maps readable
                             const YAML::Node allow = component.second.IsMap() ? component.second["allowRuntimeEdits"] : YAML::Node();
                             if (allow && allow.IsScalar() && allow.as<bool>(false))
-                                out[id].insert(TextureTypeInference::TERRAIN_RUNTIME_EDITS_MARK);
+                                out.components[id].insert(TextureTypeInference::TERRAIN_RUNTIME_EDITS_MARK);
                         }
                     }
                     visit(entity["children"]);
                     visit(entity["entities"]);
                 }
             };
-            visit(root["entities"]);
+            if (out.root.IsMap())
+                visit(out.root["entities"]);
         }catch (const std::exception&){
-            out.clear();
+            // (a fresh one: assigning a YAML::Node writes through to the node it holds)
+            return ReferrerFile();
         }
         return out;
+    }
+
+    // the scalar at a locator path below a node ("submeshes[0].material.shader"); "" when absent
+    std::string scalarAtPath(const YAML::Node& node, const std::string& path){
+        if (!node || !node.IsDefined())
+            return std::string();
+        if (path.empty())
+            return node.IsScalar() ? node.as<std::string>() : std::string();
+        const size_t end = path.find_first_of(".[");
+        if (end == 0 && path[0] == '['){
+            const size_t close = path.find(']');
+            if (close == std::string::npos || !node.IsSequence())
+                return std::string();
+            const std::string digits = path.substr(1, close - 1);
+            if (digits.empty() || digits.size() > 9 || digits.find_first_not_of("0123456789") != std::string::npos)
+                return std::string();
+            const size_t index = (size_t)std::stoull(digits);
+            if (index >= node.size())
+                return std::string();
+            std::string rest = path.substr(close + 1);
+            if (!rest.empty() && rest[0] == '.')
+                rest.erase(0, 1);
+            return scalarAtPath(node[index], rest);
+        }
+        if (!node.IsMap())
+            return std::string();
+        const std::string key = path.substr(0, end);
+        std::string rest = end == std::string::npos ? std::string() : path.substr(end);
+        if (!rest.empty() && rest[0] == '.')
+            rest.erase(0, 1);
+        return scalarAtPath(node[key], rest);
+    }
+
+    // "<what>: <where>[ (lookup: ...)]", what inferredSettings writes: the reference it names
+    std::string referenceOfReason(const std::string& reason){
+        const size_t colon = reason.find(": ");
+        if (colon == std::string::npos)
+            return std::string();
+        std::string where = reason.substr(colon + 2);
+        const size_t lookup = where.rfind(" (lookup: ");
+        if (lookup != std::string::npos && !where.empty() && where.back() == ')')
+            where.erase(lookup);
+        return where;
     }
 
     // the slots a glTF's materials use an image in (its normalTexture, occlusionTexture...)
@@ -146,6 +200,8 @@ const char* TextureTypeInference::slotName(TextureSlot slot){
         case TextureSlot::Cube: return "cubemap";
         case TextureSlot::SourceFile: return "source file";
         case TextureSlot::Lookup: return "lookup";
+        case TextureSlot::CubeFace: return "cube face";
+        case TextureSlot::FileValues: return "file values";
         case TextureSlot::Color: default: return "colour";
     }
 }
@@ -159,6 +215,11 @@ std::vector<TextureSlot> TextureTypeInference::classify(const DepEdge& edge, con
         // HTML src / CSS url(): RmlUi reads the file's pixels itself
         slots.push_back(TextureSlot::UI);
         slots.push_back(TextureSlot::SourceFile);
+        return slots;
+    }
+    if (edge.kind == DepEdgeKind::TitleArtOutput){
+        // the .titleart makes this PNG (S80 Outputs): no use of it. What shows the bake shows the
+        // title (referenceEdges brings those references along)
         return slots;
     }
     if (edge.kind == DepEdgeKind::Other && context.referrerPath && lowerExtensionOf(context.referrerPath(edge.referrer)) == ".tileset"){
@@ -179,12 +240,14 @@ std::vector<TextureSlot> TextureTypeInference::classify(const DepEdge& edge, con
         return slots;
     }
 
-    // manifest textures: what the shader's @texture line says of the uniform
-    static const std::regex shaderTexture(R"(shaderTextures\{([^}]+)\}$)");
+    // manifest textures: what the shader's @texture line says of the uniform. A scene's or a
+    // material's reference names it "shaderTextures.u_x" (AssetRefSchema's map rows); the schema's
+    // row pattern "shaderTextures{u_x}"
+    static const std::regex shaderTexture(R"(shaderTextures(?:\{([^}]+)\}|\.([^.\[\]{}]+))$)");
     std::smatch match;
     if (std::regex_search(field, match, shaderTexture)){
         if (context.shaderTextureKind)
-            slots = context.shaderTextureKind(edge, match[1].str());
+            slots = context.shaderTextureKind(edge, match[1].matched ? match[1].str() : match[2].str());
         if (slots.empty())
             slots.push_back(TextureSlot::Color);
         return slots;
@@ -192,6 +255,10 @@ std::vector<TextureSlot> TextureTypeInference::classify(const DepEdge& edge, con
 
     if (endsWith(field, "normalTexture")){
         slots.push_back(TextureSlot::Normal);
+    }else if (endsWith(field, "patternTexture") && context.referrerPath && lowerExtensionOf(context.referrerPath(edge.referrer)) == ".vfx"){
+        // a Visual Effect layer's pattern: the vfx shaders' slots are `linear`
+        slots.push_back(TextureSlot::Color);
+        slots.push_back(TextureSlot::FileValues);
     }else if (endsWith(field, "occlusionTexture")){
         slots.push_back(TextureSlot::Occlusion);
     }else if (endsWith(field, "metallicRoughnessTexture") || endsWith(field, "roughnessTexture") ||
@@ -208,7 +275,7 @@ std::vector<TextureSlot> TextureTypeInference::classify(const DepEdge& edge, con
         // splat weights: data, filtered per channel; a terrain a game paints reads them on the CPU
         // (T1 R77, R85)
         slots.push_back(TextureSlot::LinearData);
-        if (parts.hasEntity && context.componentsOf && context.componentsOf(edge.referrer, parts.entity).count(TextureTypeInference::TERRAIN_RUNTIME_EDITS_MARK))
+        if (parts.hasEntity && context.componentsOf && context.componentsOf(edge, parts.entity).count(TextureTypeInference::TERRAIN_RUNTIME_EDITS_MARK))
             slots.push_back(TextureSlot::CpuReadable);
     }else if (parts.component == "LightComponent" && parts.field == "spotMask"){
         slots.push_back(TextureSlot::CpuReadable);
@@ -222,9 +289,10 @@ std::vector<TextureSlot> TextureTypeInference::classify(const DepEdge& edge, con
     if (parts.component == "TerrainComponent" && parts.field.find("surfaceLayers") == 0)
         slots.push_back(TextureSlot::SourceFile);
 
-    // a mesh texture of a sprite, tilemap or particle entity
-    if (parts.component == "MeshComponent" && parts.hasEntity && context.componentsOf){
-        const std::set<std::string> components = context.componentsOf(edge.referrer, parts.entity);
+    // the image a sprite, tilemap or particle entity draws: its Mesh's base colour. Its other
+    // textures (a shader's noise or mask, an emissive map) are what their slots say (#1127)
+    if (parts.component == "MeshComponent" && parts.hasEntity && context.componentsOf && endsWith(parts.field, "material.baseColorTexture")){
+        const std::set<std::string> components = context.componentsOf(edge, parts.entity);
         static const std::string sprite = Catalog::getComponentName(ComponentType::SpriteComponent, true);
         static const std::string tilemap = Catalog::getComponentName(ComponentType::TilemapComponent, true);
         static const std::string particles = Catalog::getComponentName(ComponentType::ParticleSystemComponent, true);
@@ -246,6 +314,8 @@ std::vector<TextureSlot> TextureTypeInference::manifestTextureSlots(const Shader
         slots.push_back(TextureSlot::LinearData);
     else
         slots.push_back(TextureSlot::Color);
+    if (texture.readsFileValues())
+        slots.push_back(TextureSlot::FileValues);
     if (texture.cube)
         slots.push_back(TextureSlot::Cube);
     if (texture.lookup)
@@ -264,6 +334,7 @@ TextureInference TextureTypeInference::fromUses(const std::vector<TextureReferen
     const TextureReferenceUse* linear = nullptr;
     const TextureReferenceUse* lookup = nullptr;
     std::set<std::string> sourceReaders;
+    std::set<std::pair<int, std::string>> valueReaders;
     for (const TextureReferenceUse& use : uses){
         switch (use.slot){
             case TextureSlot::Normal: if (!normal) normal = &use; break;
@@ -274,10 +345,17 @@ TextureInference TextureTypeInference::fromUses(const std::vector<TextureReferen
             case TextureSlot::Cube: out.shape = TextureShape::Cube; break;
             case TextureSlot::Lookup: if (!lookup) lookup = &use; break;
             case TextureSlot::SourceFile: sourceReaders.insert(use.where); break;
+            case TextureSlot::FileValues: valueReaders.emplace(use.reference, use.where); break;
             case TextureSlot::CpuReadable:
                 if (!out.cpuReadable){
                     out.cpuReadable = true;
                     out.cpuReason = use.where;
+                }
+                break;
+            case TextureSlot::CubeFace:
+                if (!out.cpuCopy){
+                    out.cpuCopy = true;
+                    out.cpuCopyReason = "face of the six-file cube " + use.where;
                 }
                 break;
             case TextureSlot::Color: default: break;
@@ -290,6 +368,10 @@ TextureInference TextureTypeInference::fromUses(const std::vector<TextureReferen
     });
 
     if (extension == ".hdr" || extension == ".exr"){
+        out.needsFileValues = !valueReaders.empty();
+        out.needsEncoded = uses.empty() || std::any_of(uses.begin(), uses.end(), [&](const TextureReferenceUse& use){
+            return valueReaders.count({use.reference, use.where}) == 0;
+        });
         out.type = TextureImportType::HDR;
         out.reason = extension + " source";
         out.linear = true;
@@ -339,9 +421,64 @@ TextureImportSettings TextureTypeInference::inferredSettings(const TextureInfere
     return settings;
 }
 
+bool TextureTypeInference::hasEvidence(const TextureInference& inference){
+    return !inference.uses.empty();
+}
+
+bool TextureTypeInference::isProvisional(const TextureImportSettings& stored){
+    const TextureImportSettings unreferenced = inferredSettings(fromUses({}, "unreferenced.png"));
+    return YAML::Dump(stored.serialize()) == YAML::Dump(unreferenced.serialize());
+}
+
+bool TextureTypeInference::isSuperseded(const TextureImportSettings& stored, const TextureInference& current, const std::string& fileName){
+    if (!stored.type || stored.inferredFrom.empty())
+        return false;
+    // untouched: exactly what inferredSettings writes for its type and reason, no key an edit adds
+    TextureImportSettings untouched;
+    untouched.type = stored.type;
+    untouched.inferredFrom = stored.inferredFrom;
+    if (stored.srgb == std::optional<bool>(false))
+        untouched.srgb = false;
+    if (stored.shape == std::optional<TextureShape>(TextureShape::Cube))
+        untouched.shape = TextureShape::Cube;
+    if (stored.quality == std::optional<TextureCookQuality>(TextureCookQuality::None) && stored.mipmaps == std::optional<bool>(false) &&
+            stored.streamable == std::optional<bool>(false)){
+        untouched.quality = TextureCookQuality::None;
+        untouched.mipmaps = false;
+        untouched.streamable = false;
+    }
+    if (YAML::Dump(stored.serialize()) != YAML::Dump(untouched.serialize()))
+        return false;
+    // the reference its reason names, read again by the current rule: that one alone decides, so
+    // another reference neither re-infers it (R2) nor makes two opens disagree
+    const std::string where = referenceOfReason(stored.inferredFrom);
+    if (where.empty())
+        return false;
+    std::vector<TextureReferenceUse> named;
+    for (const TextureReferenceUse& use : current.uses)
+        if (use.where == where)
+            named.push_back(use);
+    if (named.empty())
+        return false;
+    const TextureImportSettings now = inferredSettings(fromUses(named, fileName));
+    return now.type != stored.type || now.srgb != stored.srgb;
+}
+
 std::vector<DepEdge> TextureTypeInference::referenceEdges(Project& project, const std::string& projectRelative){
     const AssetDatabase::Resolution resolution = project.getAssetDatabase().lookupPath(projectRelative);
-    return project.getAssetIndex().referencesTo(resolution.found() ? resolution.guid : Guid(), projectRelative, false, 4096);
+    const AssetIndex& index = project.getAssetIndex();
+    std::vector<DepEdge> edges = index.referencesTo(resolution.found() ? resolution.guid : Guid(), projectRelative, false, 4096);
+    // a title's bake is drawn, through its cook, by whatever shows the title: a Title Art Renderer
+    // of a scene or prefab, a .vfx layer (S81 R7; a script cannot set a title, R67). Their edges
+    // into the .titleart stand for uses of this PNG (fromEdges).
+    const size_t direct = edges.size();
+    for (size_t i = 0; i < direct; i++){
+        if (edges[i].kind != DepEdgeKind::TitleArtOutput)
+            continue;
+        for (DepEdge& shown : index.referencesTo(edges[i].referrer, index.referrerPath(edges[i].referrer), false, 64))
+            edges.push_back(std::move(shown));
+    }
+    return edges;
 }
 
 TextureInference TextureTypeInference::infer(Project& project, const std::string& projectRelative){
@@ -351,34 +488,82 @@ TextureInference TextureTypeInference::infer(Project& project, const std::string
 TextureInference TextureTypeInference::fromEdges(const Project& project, const std::string& projectRelative, const std::vector<DepEdge>& edges){
     const AssetIndex& index = project.getAssetIndex();
 
-    std::map<Guid, std::map<uint64_t, std::set<std::string>>> componentCache;
-    EdgeContext context;
-    context.componentsOf = [&](const Guid& referrer, uint64_t entity) -> std::set<std::string> {
-        auto it = componentCache.find(referrer);
-        if (it == componentCache.end()){
+    std::map<Guid, ReferrerFile> fileCache;
+    auto referrerFile = [&](const Guid& referrer) -> const ReferrerFile& {
+        auto it = fileCache.find(referrer);
+        if (it == fileCache.end()){
             const std::string path = index.referrerPath(referrer);
-            it = componentCache.emplace(referrer, path.empty() ? std::map<uint64_t, std::set<std::string>>()
-                                                               : componentsOfFile(project.getProjectPath() / path)).first;
+            it = fileCache.emplace(referrer, path.empty() ? ReferrerFile() : readReferrerFile(project.getProjectPath() / path)).first;
         }
-        auto found = it->second.find(entity);
-        return found == it->second.end() ? std::set<std::string>() : found->second;
+        return it->second;
+    };
+    EdgeContext context;
+    context.componentsOf = [&](const DepEdge& edge, uint64_t entity) -> std::set<std::string> {
+        // an open document answers from memory: its file may not have the GameObject yet
+        if (edge.open)
+            return {edge.openComponents.begin(), edge.openComponents.end()};
+        const ReferrerFile& file = referrerFile(edge.referrer);
+        auto found = file.components.find(entity);
+        return found == file.components.end() ? std::set<std::string>() : found->second;
     };
     context.shaderTextureKind = [&](const DepEdge& edge, const std::string& uniform) -> std::vector<TextureSlot> {
-        // the shader of the same material or component: its edge shares the field's prefix
-        const std::string prefix = edge.field.substr(0, edge.field.find("shaderTextures{"));
-        for (const DepEdge& sibling : index.fileEdgesOf(edge.referrer)){
-            if (sibling.kind != DepEdgeKind::MaterialShader && sibling.field != prefix + "customShader" && sibling.field != prefix + "shader")
-                continue;
-            if (sibling.field.compare(0, prefix.size(), prefix) != 0)
-                continue;
-            std::shared_ptr<const ShaderManifest> manifest = ShaderManifests::get(sibling.targetPath);
-            if (!manifest)
-                continue;
-            for (const ShaderManifestTexture& texture : manifest->textures){
-                if (texture.uniform != uniform)
-                    continue;
-                return manifestTextureSlots(texture);
+        auto slotsOf = [&](const std::shared_ptr<const ShaderManifest>& manifest) -> std::vector<TextureSlot> {
+            if (manifest){
+                for (const ShaderManifestTexture& texture : manifest->textures)
+                    if (texture.uniform == uniform)
+                        return manifestTextureSlots(texture);
             }
+            return {};
+        };
+        if (edge.open){
+            const std::vector<TextureSlot> slots = edge.openShader.empty() ? std::vector<TextureSlot>() : slotsOf(ShaderManifests::get(edge.openShader));
+            return slots.empty() ? std::vector<TextureSlot>{TextureSlot::Color} : slots;
+        }
+        // the shader of the same material or component, as its value names it (the reference the
+        // manifest registry takes: a library shader, a fork's base, "vert|frag" or a .frag)
+        const std::string prefix = edge.field.substr(0, edge.field.rfind("shaderTextures"));
+        const ReferrerFile& file = referrerFile(edge.referrer);
+        std::string shader;
+        for (const char* key : {"shader", "customShader"}){
+            const FieldLocatorParts parts = parseFieldLocator(prefix + key);
+            if (parts.hasEntity && !parts.component.empty()){
+                auto components = file.componentNodes.find(parts.entity);
+                std::string component;
+                try{
+                    component = Catalog::getComponentName(Catalog::getComponentType(parts.component), true);
+                }catch (const std::exception&){
+                    component.clear();
+                }
+                if (components != file.componentNodes.end() && !component.empty())
+                    shader = scalarAtPath(components->second[component], parts.field);
+            }else if (parts.scope == "material"){
+                // a .material file: the material is the document
+                shader = scalarAtPath(file.root, parts.field);
+            }
+            if (!shader.empty())
+                break;
+        }
+        // else its two file edges (a value the index read before the file changed): one reference
+        // of the pair, never a lone .vert, which no manifest is named by
+        if (shader.empty()){
+            std::string vert, frag;
+            for (const DepEdge& sibling : index.fileEdgesOf(edge.referrer)){
+                if (sibling.kind != DepEdgeKind::MaterialShader && sibling.field != prefix + "customShader" && sibling.field != prefix + "shader")
+                    continue;
+                if (sibling.field.compare(0, prefix.size(), prefix) != 0)
+                    continue;
+                const std::string extension = lowerExtensionOf(sibling.targetPath);
+                if (extension == ".vert" && vert.empty())
+                    vert = sibling.targetPath;
+                else if (extension == ".frag" && frag.empty())
+                    frag = sibling.targetPath;
+            }
+            shader = !vert.empty() && !frag.empty() ? Util::makeCustomShader(vert, frag) : frag;
+        }
+        if (!shader.empty()){
+            const std::vector<TextureSlot> slots = slotsOf(ShaderManifests::get(shader));
+            if (!slots.empty())
+                return slots;
         }
         return {TextureSlot::Color};
     };
@@ -394,44 +579,78 @@ TextureInference TextureTypeInference::fromEdges(const Project& project, const s
 
     std::vector<TextureReferenceUse> uses;
     // a cube face of six files is a 2D texture; one file in a cube slot is a cross
+    int reference = -1;
     for (const DepEdge& edge : edges){
+        reference++;
+        // an edge into the title that bakes this PNG (referenceEdges): it shows the bake
+        if (lowerExtensionOf(edge.targetPath) == ".titleart"){
+            uses.push_back({TextureSlot::Color, describe(edge, project) + " (shows " + edge.targetPath + ")", reference});
+            continue;
+        }
         for (TextureSlot slot : classify(edge, context))
-            uses.push_back({slot, describe(edge, project)});
+            uses.push_back({slot, describe(edge, project), reference});
         const FieldLocatorParts parts = parseFieldLocator(edge.field);
         if ((parts.component == "SkyboxComponent" || parts.component == "ReflectionProbeComponent") && parts.field == "texture"){
             // the other faces of this field point elsewhere: count every edge of the referrer's field
             int faces = 0;
             for (const DepEdge& sibling : index.fileEdgesOf(edge.referrer))
                 faces += sibling.field == edge.field ? 1 : 0;
-            if (faces <= 1)
-                uses.push_back({TextureSlot::Cube, describe(edge, project)});
+            // a face of six files is a 2D texture whose pixels IBL reads on the CPU
+            uses.push_back({faces <= 1 ? TextureSlot::Cube : TextureSlot::CubeFace, describe(edge, project), reference});
         }
     }
     // a cube slot's file is a cross (4:3 or 3:4); anything else is a face of six files (an edit
-    // the index has not seen yet, an unsaved scene): a 2D texture
+    // the index has not seen yet, an unsaved scene): a 2D texture IBL reads
     const bool cube = std::any_of(uses.begin(), uses.end(), [](const TextureReferenceUse& use){ return use.slot == TextureSlot::Cube; });
     int width = 0, height = 0, channels = 0;
     // (the ratio test of TextureData::splitCubeMapCross)
     if (cube && stbi_info((project.getProjectPath() / projectRelative).string().c_str(), &width, &height, &channels) && height > 0 &&
             (uint64_t)width * 100 / (uint64_t)height != 133 && (uint64_t)width * 100 / (uint64_t)height != 75){
-        uses.erase(std::remove_if(uses.begin(), uses.end(), [](const TextureReferenceUse& use){ return use.slot == TextureSlot::Cube; }),
-                   uses.end());
+        for (TextureReferenceUse& use : uses)
+            if (use.slot == TextureSlot::Cube)
+                use.slot = TextureSlot::CubeFace;
     }
     return fromUses(uses, projectRelative);
 }
 
 std::vector<std::string> TextureTypeInference::conflicts(TextureImportType type, const TextureInference& references){
-    std::vector<std::string> out;
+    // one line per kind of conflict, not per reference (a texture forty materials bind is one
+    // decision): its first reference, how many more, and the type that ends it
+    struct Kind {
+        std::string what;       // "a normal slot binds this default texture"
+        std::string fix;        // "" when no type ends it
+        std::string first;
+        size_t count = 0;
+    };
+    std::vector<Kind> kinds;
+    auto add = [&](const std::string& what, const std::string& fix, const std::string& where){
+        for (Kind& kind : kinds){
+            if (kind.what == what){
+                kind.count++;
+                return;
+            }
+        }
+        kinds.push_back({what, fix, where, 1});
+    };
     for (const TextureReferenceUse& use : references.uses){
         const bool colourSlot = use.slot == TextureSlot::Color;
         if (type == TextureImportType::Normal && colourSlot)
-            out.push_back("a colour slot binds this normal map: " + use.where);
+            add("a colour slot binds this normal map", "default", use.where);
         else if (type != TextureImportType::Normal && use.slot == TextureSlot::Normal)
-            out.push_back(std::string("a normal slot binds this ") + textureImportTypeName(type) + " texture: " + use.where);
+            add(std::string("a normal slot binds this ") + textureImportTypeName(type) + " texture", "normal", use.where);
         else if (type == TextureImportType::SingleChannel && (colourSlot || use.slot == TextureSlot::Sprite || use.slot == TextureSlot::UI))
-            out.push_back("a colour slot binds this single-channel texture: " + use.where);
+            add("a colour slot binds this single-channel texture", "default", use.where);
         else if (type == TextureImportType::HDR && (use.slot == TextureSlot::UI || use.slot == TextureSlot::Sprite))
-            out.push_back("an HDR texture is used as a sprite or UI image: " + use.where);
+            add("an HDR texture is used as a sprite or UI image", "", use.where);
+    }
+    std::vector<std::string> out;
+    for (const Kind& kind : kinds){
+        std::string line = kind.what + ": " + kind.first;
+        if (kind.count > 1)
+            line += " (and " + std::to_string(kind.count - 1) + " more reference(s))";
+        if (!kind.fix.empty())
+            line += "; its type " + kind.fix + " ends it, the other import settings stay";
+        out.push_back(line);
     }
     return out;
 }

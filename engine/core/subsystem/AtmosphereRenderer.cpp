@@ -35,6 +35,7 @@
 
 using namespace jasperengine;
 
+int AtmosphereRenderer::noiseHolders = 0;
 TextureRender AtmosphereRenderer::noiseShape;
 TextureRender AtmosphereRenderer::noiseDetail;
 TextureRender AtmosphereRenderer::noiseWeather;
@@ -50,7 +51,7 @@ namespace {
 
     const char* const PASS_LABELS[] = {
         "Atmosphere/DepthDownsample", "Atmosphere/VolumetricFog", "Atmosphere/Denoise", "Atmosphere/CloudsScreen",
-        "Atmosphere/CloudsSkyMap", "Atmosphere/SkyComposite", "Atmosphere/VolumetricComposite"
+        "Atmosphere/CloudsSkyMap", "Atmosphere/SkyComposite", "Atmosphere/VolumetricComposite", "Atmosphere/FogSlices"
     };
 
     // the shader of each AtmosphereRenderer::ProgramKind
@@ -145,6 +146,7 @@ size_t AtmosphereViewTargets::getBytes() const{
         add(target, colorBytes);
     for (const Framebuffer& target : skyMap)
         add(target, colorBytes);
+    add(fogSlices, colorBytes);
     return bytes;
 }
 
@@ -187,6 +189,8 @@ void AtmosphereViewTargets::releaseUnused(){
         skyMapBuilding = 0;
         skyMapRow = 0;
     }
+    if (!used[4])
+        fogSlices.destroy();
     for (bool& flag : used)
         flag = false;
 }
@@ -290,6 +294,9 @@ void AtmosphereRenderer::update(double dt, FogComponent* fogLook){
         clouds = &cloudsArray->getComponentFromIndex(0);
 
     depthPrograms = (heightFogActive && fog->volumetric) || clouds;
+    const AtmosphereQuality fogQuality = heightFogActive && fog->volumetric ? AtmosphereTiers::apply(viewQuality(), fog->qualityOverride) : AtmosphereQuality::OFF;
+    volumetricFogActive = fogQuality != AtmosphereQuality::OFF;
+    fogSlicesActive = volumetricFogActive && AtmosphereTiers::get(fogQuality).fogSlices > 0;
 
     // the Local Volumetric Fog volumes, in world space (only volumetric fog reads them)
     volumes.clear();
@@ -338,7 +345,7 @@ void AtmosphereRenderer::update(double dt, FogComponent* fogLook){
         noise.advance(std::clamp(restOfFrame * 0.5, 4.0, 250.0));
         bakeSliceEnd = nowMs();
     }
-    if (noise.isReady() && !noiseShape.isCreated()){
+    if (holdsNoise && noise.isReady() && !noiseShape.isCreated()){
         static bool logged = false;
         if (!logged){
             logged = true;
@@ -485,6 +492,10 @@ bool AtmosphereRenderer::cloudsReady(){
     // on the job system's workers, else (no workers: web without threads) time-sliced in update()
     if (!noise.isStarted())
         noise.start(!jobs::system().isSingleThreaded());
+    if (!holdsNoise){
+        holdsNoise = true;
+        noiseHolders++;
+    }
     return noiseShape.isCreated();
 }
 
@@ -593,7 +604,7 @@ void AtmosphereRenderer::notePass(const char* label){
     building.passes.push_back(label);
 }
 
-void AtmosphereRenderer::renderDepth(Framebuffer& target, TextureRender* sceneDepth, int factor, const CameraComponent& camera){
+void AtmosphereRenderer::renderDepth(Framebuffer& target, TextureRender* sceneDepth, int factor, const CameraComponent& camera, float volumetricDistance){
     Program& program = programs[PROGRAM_DEPTH];
     atmosphere_depth_t block;
     const float sourceWidth = (float)std::max(sceneDepth->getWidth(), 1);
@@ -601,6 +612,11 @@ void AtmosphereRenderer::renderDepth(Framebuffer& target, TextureRender* sceneDe
     block.source = Vector4(1.0f / sourceWidth, 1.0f / sourceHeight, sourceWidth, sourceHeight);
     block.factor_invFar = Vector4((float)factor, 1.0f / std::max(camera.farClip, 1e-3f), 0.0f, 0.0f);
     inverseProjectionRows(camera, block.inverseProjectionZ, block.inverseProjectionW);
+    const bool perspective = camera.type == CameraType::CAMERA_PERSPECTIVE;
+    block.fog = Vector4(volumetricDistance * block.factor_invFar.y,
+                        perspective ? 1.0f / std::max(std::abs(camera.projectionMatrix[0][0]), 1e-6f) : 0.0f,
+                        perspective ? 1.0f / std::max(std::abs(camera.projectionMatrix[1][1]), 1e-6f) : 0.0f,
+                        perspective ? 0.0f : RenderSystem::getCameraNearFar(camera).x * block.factor_invFar.y);
 
     passRender.setClearColor(Vector4(1.0f, 1.0f, 1.0f, 1.0f));
     passRender.setLabel(PASS_LABELS[0]);
@@ -616,11 +632,16 @@ void AtmosphereRenderer::renderDepth(Framebuffer& target, TextureRender* sceneDe
     notePass(PASS_LABELS[0]);
 }
 
-void AtmosphereRenderer::renderDenoise(Framebuffer& source, Framebuffer& target, Framebuffer& depth, const char* label, int radius){
+void AtmosphereRenderer::renderDenoise(Framebuffer& source, Framebuffer& target, Framebuffer& depth, const char* label, int radius,
+                                       const CameraComponent& camera, float volumetricDistance){
     Program& program = programs[PROGRAM_DENOISE];
     atmosphere_denoise_t block;
     block.target = Vector4(1.0f / (float)target.getWidth(), 1.0f / (float)target.getHeight(), useFloatTargets() ? 0.0f : 1.0f,
                            (float)std::clamp(radius, 1, 2));
+    // the volumetric fog (a distance): the height fog's block with the distance it marched
+    block.fog = Vector4(volumetricDistance > 0.0f ? 1.0f : 0.0f, camera.farClip, 0.0f, 0.0f);
+    height_fog_t heightFog = passFog;
+    heightFog.start_volumetric_maxDist_inscatter.y = volumetricDistance;
     passRender.setClearColor(Vector4(0.0f, 0.0f, 0.0f, 1.0f));
     passRender.setLabel(label);
     passRender.startRenderPass(&target.getRender());
@@ -629,13 +650,34 @@ void AtmosphereRenderer::renderDenoise(Framebuffer& source, Framebuffer& target,
         bindTexture(program.render, data, "u_atmosphereTexture", &source.getRender().getColorTexture());
         bindTexture(program.render, data, "u_depthTexture", &depth.getRender().getColorTexture());
         applyBlock(program.render, data, "u_fs_atmosphereDenoise", sizeof(block), &block);
+        applyBlock(program.render, data, "u_fs_heightFog", sizeof(height_fog_t), &heightFog);
         program.render.draw(0, 3, 1);
     }
     passRender.endRenderPass();
     notePass(label);
 }
 
-void AtmosphereRenderer::renderFog(const CameraComponent& camera, const Transform& cameraTransform, const AtmosphereTier& tier){
+void AtmosphereRenderer::applyFogSlices(height_fog_t& block) const{
+    block.horizonRing[2].w = useFloatTargets() ? (float)passFogSliceCount : -(float)passFogSliceCount;
+    block.horizonRing[3].w = passFogSliceEnd;
+}
+
+float AtmosphereRenderer::fogSliceEnd(const CameraComponent& camera) const{
+    const fs_shadow_data_t& shadowData = rs->ps().fs_shadow_data;
+    if (!fog->lightShafts || !rs->hasShadows || shadowData.header.x < -0.5f)
+        return 0.0f;
+    // the shadow distance is a view depth: along the rays of the corners it ends farther away
+    float reach = std::min(shadowData.fade[(int)(shadowData.header.x + 0.5f)].y, RenderSystem::getCameraNearFar(camera).y);
+    if (camera.type == CameraType::CAMERA_PERSPECTIVE){
+        const float x = 1.0f / std::max(std::abs(camera.projectionMatrix[0][0]), 1e-6f);
+        const float y = 1.0f / std::max(std::abs(camera.projectionMatrix[1][1]), 1e-6f);
+        reach *= std::sqrt(1.0f + x * x + y * y);
+    }
+    reach = std::min(reach, passFog.start_volumetric_maxDist_inscatter.z);
+    return reach > std::max(fog->volumetricDistance, 0.0f) * 1.01f ? reach : 0.0f;
+}
+
+void AtmosphereRenderer::renderFog(const CameraComponent& camera, const Transform& cameraTransform, const AtmosphereTier& tier, bool slices){
     AtmosphereViewTargets& targets = rs->rv().atmosphere;
     Framebuffer& depth = targets.depth[tier.fogDivisor == 2 ? 0 : 1];
     volumetric_fog_t& block = fogBlock;
@@ -800,8 +842,6 @@ void AtmosphereRenderer::renderFog(const CameraComponent& camera, const Transfor
         marchFog = &litFog;
     }
 
-    passRender.setClearColor(Vector4(0.0f, 0.0f, 0.0f, 1.0f));
-    passRender.setLabel(PASS_LABELS[1]);
     // the point shadows' variant only when a selected point light casts them (R20); the depth tiles'
     // only when a selected BAKED light reads its tile (S105 R40: until both are made, the point
     // light scatters unshadowed)
@@ -809,8 +849,14 @@ void AtmosphereRenderer::renderFog(const CameraComponent& camera, const Transfor
         pointShadows = false;
     Program& program = bakedTiles ? (pointShadows ? programs[PROGRAM_FOG_POINT_BAKED] : programs[PROGRAM_FOG_BAKED])
                                   : (pointShadows ? programs[PROGRAM_FOG_POINT_SHADOWS] : programs[PROGRAM_FOG]);
-    passRender.startRenderPass(&target.getRender());
-    if (program.render.beginDraw(offscreenState(floatFormat))){
+    auto march = [&](Framebuffer& marched, const char* label){
+        passRender.setClearColor(Vector4(0.0f, 0.0f, 0.0f, 1.0f));
+        passRender.setLabel(label);
+        passRender.startRenderPass(&marched.getRender());
+        if (!program.render.beginDraw(offscreenState(floatFormat))){
+            passRender.endRenderPass();
+            return;
+        }
         ShaderData& data = program.shader->shaderData;
         // the real atlas only for what samples it: the sun's shafts, a shadowed spot light
         TextureRender* atlas = &RenderSystem::emptyShadowDepth;
@@ -836,9 +882,26 @@ void AtmosphereRenderer::renderFog(const CameraComponent& camera, const Transfor
         applyBlock(program.render, data, "u_fs_heightFog", sizeof(height_fog_t), marchFog);
         applyBlock(program.render, data, "u_fs_shadow_data", sizeof(shadowData), &shadowData);
         program.render.draw(0, 3, 1);
+        passRender.endRenderPass();
+        notePass(label);
+    };
+    march(target, PASS_LABELS[1]);
+    if (slices){
+        // the same medium and lights at every slice's distance, two steps a slice
+        Framebuffer& atlas = targets.fogSlices;
+        block.target.x = 1.0f / (float)atlas.getWidth();
+        block.target.y = 1.0f / (float)atlas.getHeight();
+        block.target.z = (float)(tier.fogSlices * 2);
+        block.fogEmissive.w = (float)tier.fogSlices;
+        if (sunTaps > 0)
+            block.depthInfo.w = (float)tier.fogSliceSunTaps;
+        height_fog_t sliceFog = *marchFog;
+        sliceFog.horizonRing[3].w = passFogSliceEnd = fogSliceEnd(camera);
+        marchFog = &sliceFog;
+        march(atlas, PASS_LABELS[7]);
+        passFogSlices = &atlas.getRender().getColorTexture();
+        passFogSliceCount = tier.fogSlices;
     }
-    passRender.endRenderPass();
-    notePass(PASS_LABELS[1]);
 
     building.volumetricActive = true;
     building.fogWidth = (int)target.getWidth();
@@ -1114,6 +1177,9 @@ float AtmosphereRenderer::renderPassTargets(PassPlan& plan, const CameraComponen
     fillHeightFog(passFog, camera, cameraTransform, Rect(0.0f, 0.0f, 1.0f, 1.0f), 1, false, 0.0f);
     const AtmosphereQuality quality = viewQuality();
     passSceneDepth = sceneDepth;
+    passFogSlices = nullptr;
+    passFogSliceCount = 0;
+    passFogSliceEnd = 0.0f;
     building.forcedDepthPrePass = building.forcedDepthPrePass || (forcedDepth && sceneDepth);
 
     if (plan.needsDepth() && !sceneDepth){
@@ -1148,6 +1214,7 @@ float AtmosphereRenderer::renderPassTargets(PassPlan& plan, const CameraComponen
                 target.destroy();
             for (Framebuffer& target : targets.clouds)
                 target.destroy();
+            targets.fogSlices.destroy();
             targets.compressed = !floatFormat;
         }
     }
@@ -1162,11 +1229,16 @@ float AtmosphereRenderer::renderPassTargets(PassPlan& plan, const CameraComponen
         if (ensureTarget(targets.depth[level], fogWidth, fogHeight, false, false) && ensureTarget(targets.fog[0], fogWidth, fogHeight, floatFormat, false)
                 && ensureTarget(targets.fog[1], fogWidth, fogHeight, floatFormat, false)){
             targets.used[1] = true;
-            renderDepth(targets.depth[level], sceneDepth, tier.fogDivisor, camera);
-            depthReady[level] = true;
-            renderFog(camera, cameraTransform, tier);
-            renderDenoise(targets.fog[0], targets.fog[1], targets.depth[level], PASS_LABELS[2], tier.fogDenoiseRadius);
             marched = std::max(fog->volumetricDistance, 0.0f);
+            renderDepth(targets.depth[level], sceneDepth, tier.fogDivisor, camera, marched);
+            depthReady[level] = true;
+            // (without their target what is drawn after the fog takes the analytic one)
+            const int sliceRows = tier.fogSlices / 4 + (fogSliceEnd(camera) > 0.0f ? 1 : 0);
+            const bool slices = plan.fogSlices && tier.fogSlices > 0
+                && ensureTarget(targets.fogSlices, (unsigned int)(tier.fogSliceWidth * 4), (unsigned int)(tier.fogSliceHeight * sliceRows), floatFormat, true);
+            targets.used[4] = slices;
+            renderFog(camera, cameraTransform, tier, slices);
+            renderDenoise(targets.fog[0], targets.fog[1], targets.depth[level], PASS_LABELS[2], tier.fogDenoiseRadius, camera, marched);
             fogDepthLevel = level;
         }else{
             plan.volumetricFog = false;
@@ -1184,9 +1256,9 @@ float AtmosphereRenderer::renderPassTargets(PassPlan& plan, const CameraComponen
                     && ensureTarget(targets.clouds[1], cloudsWidth, cloudsHeight, floatFormat, false)){
                 targets.used[2] = true;
                 if (!depthReady[1])
-                    renderDepth(targets.depth[1], sceneDepth, tier.cloudScreenDivisor, camera);
+                    renderDepth(targets.depth[1], sceneDepth, tier.cloudScreenDivisor, camera, 0.0f);
                 renderScreenClouds(camera, cameraTransform, tier);
-                renderDenoise(targets.clouds[0], targets.clouds[1], targets.depth[1], PASS_LABELS[2], 1);
+                renderDenoise(targets.clouds[0], targets.clouds[1], targets.depth[1], PASS_LABELS[2], 1, camera, 0.0f);
             }else{
                 plan.screenClouds = false;
             }
@@ -1211,8 +1283,7 @@ void AtmosphereRenderer::bindPostColor(ObjectRender& render, ShaderData& data){
     bindTexture(render, data, "u_postColorLut", rs->currentPostColorLut());
 }
 
-void AtmosphereRenderer::drawComposites(const PassPlan& plan, PipelineType pipelineType, int msaaSamples, const Rect& viewport,
-                                        unsigned int targetHeight, bool flipped, const CameraComponent& camera, const Transform& cameraTransform){
+void AtmosphereRenderer::drawSkyComposite(const PassPlan& plan, PipelineType pipelineType, int msaaSamples, const Transform& cameraTransform){
     AtmosphereViewTargets& targets = rs->rv().atmosphere;
     PipelineState state;
     state.target = targetFormatFor(pipelineType, msaaSamples);
@@ -1250,6 +1321,14 @@ void AtmosphereRenderer::drawComposites(const PassPlan& plan, PipelineType pipel
         }
         notePass(PASS_LABELS[5]);
     }
+}
+
+void AtmosphereRenderer::drawVolumetricComposite(const PassPlan& plan, PipelineType pipelineType, int msaaSamples, const Rect& viewport,
+                                                 unsigned int targetHeight, bool flipped, const CameraComponent& camera, TextureRender* sceneColor){
+    AtmosphereViewTargets& targets = rs->rv().atmosphere;
+    PipelineState state;
+    state.target = targetFormatFor(pipelineType, msaaSamples);
+    state.depthWrite = false;
 
     if ((plan.volumetricFog || plan.screenClouds) && passSceneDepth){
         Program& program = programs[PROGRAM_VOLUMETRIC_COMPOSITE];
@@ -1271,17 +1350,22 @@ void AtmosphereRenderer::drawComposites(const PassPlan& plan, PipelineType pipel
         block.fogSize = plan.volumetricFog ? size(fogTarget) : Vector4(1.0f, 1.0f, 1.0f, 1.0f);
         block.cloudsSize = plan.screenClouds ? size(cloudsTarget) : Vector4(1.0f, 1.0f, 1.0f, 1.0f);
         block.params = Vector4(plan.volumetricFog ? 1.0f : 0.0f, plan.screenClouds ? 1.0f : 0.0f, targets.compressed ? 1.0f : 0.0f, 0.0f);
-        block.depthInfo = Vector4(1.0f / std::max(camera.farClip, 1e-3f), 0.0f, 0.0f, 0.0f);
+        block.depthInfo = Vector4(1.0f / std::max(camera.farClip, 1e-3f), viewport.getX(), rowStart, 0.0f);
         inverseProjectionRows(camera, block.inverseProjectionZ, block.inverseProjectionW);
         state.depthCompare = CompareFunc::ALWAYS;
-        // the subtract pass, then the blend pass (volumetric_composite.frag)
-        for (int composite = 0; composite < 2; composite++){
-            block.params.w = (float)composite;
-            state.blend = composite == 0 ? BlendMode::SUBTRACT_PREMULTIPLIED : BlendMode::PREMULTIPLIED;
+        // with a copy of the target the replace pass alone, else the subtract pass, then the
+        // blend pass (volumetric_composite.frag)
+        static const BlendMode BLENDS[] = {BlendMode::SUBTRACT_PREMULTIPLIED, BlendMode::PREMULTIPLIED, BlendMode::NONE};
+        for (int composite = sceneColor ? 2 : 0; composite < (sceneColor ? 3 : 2); composite++){
+            // multisampled: the samples of a pixel keep their differences (volumetric_composite.frag)
+            const bool samples = composite == 2 && msaaSamples > 1;
+            block.params.w = samples ? 3.0f : (float)composite;
+            state.blend = samples ? BlendMode::PREMULTIPLIED : BLENDS[composite];
             if (!program.render.beginDraw(state))
                 break;
             ShaderData& data = program.shader->shaderData;
             bindTexture(program.render, data, "u_depthTexture", passSceneDepth);
+            bindTexture(program.render, data, "u_sceneColorTexture", sceneColor ? sceneColor : &RenderSystem::emptyBlack);
             if (plan.volumetricFog){
                 bindTexture(program.render, data, "u_fogTexture", &fogTarget.getRender().getColorTexture());
                 bindTexture(program.render, data, "u_fogDepth", &targets.depth[fogDepthLevel].getRender().getColorTexture());
@@ -1316,7 +1400,7 @@ void AtmosphereRenderer::endFrame(){
     building.heightFog = heightFogActive;
     building.volumetric = heightFogActive && fog->volumetric;
     building.clouds = clouds != nullptr;
-    building.noiseReady = noiseShape.isCreated();
+    building.noiseReady = holdsNoise && noiseShape.isCreated();
     building.floatTargets = useFloatTargets();
     building.horizonSource = horizonSource;
     building.frame = rs->drawCount;
@@ -1326,7 +1410,7 @@ void AtmosphereRenderer::endFrame(){
     targets.releaseUnused();
     building.vramBytes = targets.getBytes();
     building.vramScreenBytes = targets.getScreenBytes();
-    if (noiseShape.isCreated())
+    if (holdsNoise && noiseShape.isCreated())
         building.vramBytes += (size_t)AtmosphereNoise::SHAPE_SIZE * AtmosphereNoise::SHAPE_SIZE * AtmosphereNoise::SHAPE_SIZE * 4
                             + (size_t)AtmosphereNoise::DETAIL_SIZE * AtmosphereNoise::DETAIL_SIZE * AtmosphereNoise::DETAIL_SIZE * 4
                             + (size_t)AtmosphereNoise::WEATHER_SIZE * AtmosphereNoise::WEATHER_SIZE * 4;
@@ -1338,6 +1422,16 @@ void AtmosphereRenderer::endFrame(){
 }
 
 void AtmosphereRenderer::destroy(){
+    // a scene without clouds or fog noise holds no noise textures (S12 R17), even after one that had them
+    if (holdsNoise){
+        holdsNoise = false;
+        noiseReadyTime = -1.0;
+        if (--noiseHolders == 0){
+            noiseShape.destroyTexture();
+            noiseDetail.destroyTexture();
+            noiseWeather.destroyTexture();
+        }
+    }
     tiledWeatherSource = Texture();
     tiledWeatherMap = Texture();
     for (int kind = 0; kind < PROGRAM_COUNT; kind++){

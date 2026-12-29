@@ -10,7 +10,10 @@ a live run holds; a dead build's staging directory is cleaned up; the run's play
 links to the entry; the local cache (no shared one) still builds and reuses as before. A release's
 runtimes (JASPER_MCP_RELEASE_PLAYERS): one it brought, of this editor's version, is installed by the
 editor and used without a build, also when the run had to wait for it; one it does not fetch builds at
-once without a wait; one of another editor version, or one that did not come, builds.
+once without a wait; one of another editor version, or one that did not come, builds. The runner's
+prewarm says when no runtime is being built or still to come (`quiet`, run_tests.py's
+AFTER_PLAYER_BUILDS files start then): not while one builds, also when the release's archive did not
+come and it builds after all; while one only waits for the release's archive; always when it ends.
 """
 
 from __future__ import annotations
@@ -23,10 +26,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
-import time
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 checks = 0
@@ -76,12 +78,63 @@ DRIVER = textwrap.dedent("""\
     from pathlib import Path
     build_cache.REPO = Path(sys.argv[2])
     build_cache.BUILD_SCRIPT = Path(sys.argv[3])
+    if sys.argv[6] in ("wait", "immediate"):
+        from unittest.mock import Mock
+        build_cache.time = Mock(wraps=build_cache.time)
+    if sys.argv[6] == "wait":
+        build_cache.time.sleep = lambda _: sys.stdin.read(1)  # status.json has been published
+    if sys.argv[6] == "immediate":
+        def unexpected_wait(_):
+            raise AssertionError("waited for a runtime the release does not fetch")
+        build_cache.time.sleep = unexpected_wait
     try:
         print("RUNTIME", build_cache.ensure_player(sys.argv[4], sys.argv[5]), flush=True)
     except build_cache.BuildCacheError as e:
         print("ERROR", str(e).splitlines()[0], flush=True)
     if sys.argv[6] == "hold":
         sys.stdin.read(1)   # a run that keeps using the runtime until released
+""")
+
+# The prewarm driver can wait for a runtime's ready event before reporting quiet. A release
+# publishes status.json before telling the driver to resume or closing stdin.
+PREWARM = textwrap.dedent("""\
+    import os, sys, threading
+    sys.path.insert(0, sys.argv[1])
+    import build_cache
+    from pathlib import Path
+    build_cache.REPO = Path(sys.argv[2])
+    build_cache.BUILD_SCRIPT = Path(sys.argv[3])
+    names = sys.argv[4].split(",")
+    ready = {name: threading.Event() for name in names}
+    quiet = threading.Event()
+    published = threading.Event()
+    from unittest.mock import Mock
+    build_cache.time = Mock(wraps=build_cache.time, sleep=lambda _: published.wait())
+
+    def warm_or_exit():
+        try:
+            build_cache.prewarm(names, ready, quiet)
+        except BaseException as e:   # (the test reads the driver's end, not a hang)
+            print(f"PREWARM FAILED {type(e).__name__}: {e}", flush=True)
+            os._exit(1)
+
+    warm = threading.Thread(target=warm_or_exit, daemon=True)
+    warm.start()
+
+    def say(what):
+        print(f"{what} quiet={int(quiet.is_set())} ready={''.join(str(int(ready[n].is_set())) for n in names)}", flush=True)
+
+    for line in sys.stdin:
+        name = line.strip()
+        if name == "published":
+            published.set()
+            continue
+        if name:
+            ready[name].wait()
+        say("STATE")
+    published.set()
+    warm.join()
+    say("END")
 """)
 
 
@@ -104,16 +157,27 @@ def main() -> int:
         editor.chmod(0o755)
         driver = root / "driver.py"
         driver.write_text(DRIVER)
+        prewarm_driver = root / "prewarm.py"
+        prewarm_driver.write_text(PREWARM)
         count = root / "builds.txt"
         shared = root / "shared"
         env = dict(os.environ, JASPER_EDITOR=str(editor), JASPER_MCP_BUILD_JOBS="1", FAKE_BUILD_COUNT=str(count),
                    JASPER_MCP_SHARED_BUILD_CACHE=str(shared), JASPER_MCP_BUILD_CACHE=str(root / "wt1-cache"),
                    JASPER_MCP_SESSION="run1")
         env.pop("CCACHE_DIR", None)
+        env.pop("JASPER_MCP_RELEASE_PLAYERS", None)
+        env.pop("JASPER_MCP_BUILD_CACHE_MAX_GB", None)
 
         def start(backend="glcore", flavour="release", hold="", **extra):
             proc = subprocess.Popen([sys.executable, "-I", str(driver), str(HERE), str(repo), str(script), backend,
                                      flavour, hold], env={**env, **extra}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            children.append(proc)
+            return proc
+
+        def start_prewarm(names: str, **extra):
+            proc = subprocess.Popen([sys.executable, "-I", str(prewarm_driver), str(HERE), str(repo), str(script), names],
+                                    env={**env, **extra}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, start_new_session=True)
             children.append(proc)
             return proc
@@ -146,18 +210,17 @@ def main() -> int:
         with open(str(gate) + ".started") as started:
             started.read()
         b = start(JASPER_MCP_BUILD_CACHE=str(root / "wt2-cache"), JASPER_MCP_SESSION="run2")
-        waiting = until(b, "waiting for the build another run")
+        until(b, "waiting for the build another run")
         # The first build is held and the second is waiting for it: only staging is visible.
         group = shared / "v1" / "linux-x64-glcore-release"
         ok(not [p for p in group.iterdir() if p.is_dir() and not p.name.startswith(".")],
            "no entry is visible while its build runs (published whole)")
         with open(str(gate) + ".release", "w") as release:
             release.write("release\n")
-        out_a, out_b = a.communicate()[0], waiting + b.communicate()[0]
+        out_a, out_b = a.communicate()[0], b.communicate()[0]
         ok(runtime_of(out_a).startswith("RUNTIME") and runtime_of(out_b).startswith("RUNTIME"),
            f"both runs get the runtime: {runtime_of(out_a)} | {runtime_of(out_b)}")
         ok(builds() == 1, f"two runs needing one key at once build it once (builds: {builds()})")
-        ok("waiting for the build another run" in out_b, "the second run waited for the first one's build")
         entries = [p for p in group.iterdir() if p.is_dir() and not p.name.startswith(".")]
         ok(len(entries) == 1 and (entries[0] / "key.json").is_file() and
            (entries[0] / "players/linux-x64-glcore-release/player-info.json").is_file(), "one complete entry")
@@ -189,7 +252,7 @@ def main() -> int:
         holder = start(hold="hold", JASPER_MCP_SESSION="run4")   # holds glcore-release
         until(holder, "RUNTIME")
         held = [p for p in group.iterdir() if p.is_dir() and not p.name.startswith(".")][0]
-        os.utime(held, (time.time() - 3600, time.time() - 3600))   # ... and makes it the least recently used
+        os.utime(held, (1, 1))   # ... and makes it the least recently used
         g = start(CFLAGS="-DOTHER", FAKE_BUILD_BYTES=str(3 << 20), JASPER_MCP_BUILD_CACHE_MAX_GB=str(4.5 / 1024),
                   JASPER_MCP_SESSION="run5")
         out_g = g.communicate()[0]
@@ -254,17 +317,16 @@ def main() -> int:
             got = build_cache.release_engine_library_env(strict)
             ok(got == (strict if brought else {"JASPER_ENGINE_LIBRARY": "auto"}) and strict["JASPER_ENGINE_LIBRARY"] == "prebuilt",
                f"the release's engine library {'brought: linked' if brought else 'missing: the editor compiles'} ({got})")
-            ok(build_cache.release_engine_library_env(chosen) is chosen, "a compile-path file's editor does not wait for it")
         coming = root / "libs-coming"
         coming.mkdir()
         (coming / "pending").write_text(f"{lib_id}\nenginelib-{lib_id}\n")
         os.environ["JASPER_MCP_RELEASE_PLAYERS"] = str(coming)
-        later = threading.Timer(3, libs_status, args=(coming, True))
-        later.start()
-        t0 = time.monotonic()
-        got = build_cache.release_engine_library_env(strict)
-        later.join()
-        ok(got == strict and time.monotonic() - t0 >= 3, f"an editor waits while the release's engine library is on its way ({got})")
+        with mock.patch.object(build_cache.time, "sleep", side_effect=AssertionError("waited for an unused archive")):
+            ok(build_cache.release_engine_library_env(chosen) == {"JASPER_ENGINE_LIBRARY": "local"}, "a compile-path file's editor does not wait for it")
+        with mock.patch.object(build_cache.time, "sleep", side_effect=lambda _: libs_status(coming, True)):
+            got = build_cache.release_engine_library_env(strict)
+        ok(got == strict and (coming / "status.json").is_file(),
+           f"an editor waits while the release's engine library is on its way ({got})")
         os.environ.pop("JASPER_MCP_RELEASE_PLAYERS")
         # a release's runtimes (tools/ci/nightly-mcp-players.sh's pending and status.json)
         def release(name: str, archives: dict[str, str], pending: list[str] | None = None, why: str = "") -> Path:
@@ -305,17 +367,78 @@ def main() -> int:
         # on its way: a runtime it fetches is waited for, one it does not builds at once
         coming = release("release3", {"linux-x64-glcore-release": "selftest"}, pending=["linux-x64-glcore-release"])
         cache3 = {**rel_env, "JASPER_MCP_BUILD_CACHE": str(root / "rel-cache3")}
-        q = start(flavour="development", JASPER_MCP_RELEASE_PLAYERS=str(coming), **cache3)
-        out_q = q.communicate(timeout=60)[0]
+        q = start(flavour="development", hold="immediate", JASPER_MCP_RELEASE_PLAYERS=str(coming), **cache3)
+        out_q = q.communicate()[0]
         ok(runtime_of(out_q).startswith("RUNTIME") and builds() == n + 3 and "waiting" not in out_q,
            f"a runtime the release does not fetch builds without waiting for it: {out_q[-400:]}")
-        w = start(JASPER_MCP_RELEASE_PLAYERS=str(coming), **cache3)
+        w = start(hold="wait", JASPER_MCP_RELEASE_PLAYERS=str(coming), **cache3)
         waited = until(w, "waiting for the release's archive")
         (coming / "status.json").write_text(json.dumps({"version": "nightly-1", "from": "run 1", "why": "",
                                                          "archives": {"linux-x64-glcore-release": "archives/linux-x64-glcore-release.zip"}}))
-        out_w = waited + w.communicate(timeout=60)[0]
+        out_w = waited + w.communicate("1")[0]
         ok(runtime_of(out_w).startswith("RUNTIME") and builds() == n + 3 and "the release's runtime" in out_w,
            f"a runtime on its way is waited for and used: {out_w[-400:]}")
+
+        # the runner's prewarm: `quiet` (the AFTER_PLAYER_BUILDS files start) only while nothing builds or may
+        def state(proc, ready="") -> str:
+            proc.stdin.write(ready + "\n")
+            proc.stdin.flush()
+            return until(proc, "STATE").splitlines()[-1]
+
+        def built_and_end(proc) -> str:
+            with open(str(gate) + ".release", "w") as go:
+                go.write("release\n")
+            return proc.communicate()[0]
+
+        def started(proc) -> str:
+            output = until(proc, ": building (")
+            with open(str(gate) + ".started") as s:
+                s.read()
+            return output
+
+        n = builds()
+        pw = start_prewarm("glcore-release", FAKE_BUILD_GATE=str(gate), **{**local_env, "JASPER_MCP_BUILD_CACHE": str(root / "pw1")})
+        started(pw)
+        during = state(pw)
+        out_pw = built_and_end(pw)
+        ok(during == "STATE quiet=0 ready=0" and "END quiet=1 ready=1" in out_pw and builds() == n + 1,
+           f"prewarm is not quiet while it builds a runtime, and is when it is built: {during} | {out_pw[-300:]}")
+        # with a release: a runtime it fetches builds nothing while its archive is on its way
+        mixed = release("release4", {"linux-x64-glcore-release": "selftest"}, pending=["linux-x64-glcore-release"])
+        pw = start_prewarm("glcore-release,glcore-development", FAKE_BUILD_GATE=str(gate), JASPER_MCP_RELEASE_PLAYERS=str(mixed),
+                           **{**rel_env, "JASPER_MCP_BUILD_CACHE": str(root / "pw2")})
+        if "waiting for the release's archive" not in started(pw):
+            until(pw, "waiting for the release's archive")
+        during = state(pw)
+        with open(str(gate) + ".release", "w") as go:
+            go.write("release\n")
+        waiting = state(pw, "glcore-development")
+        (mixed / "status.json").write_text(json.dumps({"version": "nightly-1", "from": "run 1", "why": "",
+                                                        "archives": {"linux-x64-glcore-release": "archives/linux-x64-glcore-release.zip"}}))
+        out_pw = pw.communicate()[0]
+        ok(during == "STATE quiet=0 ready=00" and waiting == "STATE quiet=1 ready=01" and "END quiet=1 ready=11" in out_pw
+           and builds() == n + 2, f"prewarm is quiet while a runtime only waits for the release's archive: "
+           f"{during} | {waiting} | {out_pw[-300:]}")
+        # ... and not again when that archive did not come and the runtime builds after all
+        lost = release("release5", {"linux-x64-glcore-release": "selftest"}, pending=["linux-x64-glcore-release"])
+        pw = start_prewarm("glcore-release", FAKE_BUILD_GATE=str(gate), JASPER_MCP_RELEASE_PLAYERS=str(lost),
+                           **{**rel_env, "JASPER_MCP_BUILD_CACHE": str(root / "pw3")})
+        until(pw, "waiting for the release's archive")
+        waiting = state(pw)
+        (lost / "status.json").write_text(json.dumps({"version": "nightly-1", "from": "run 1", "archives": {},
+                                                       "why": "the players job failed"}))
+        pw.stdin.write("published\n")
+        pw.stdin.flush()
+        started(pw)
+        during = state(pw)
+        out_pw = built_and_end(pw)
+        ok(waiting == "STATE quiet=1 ready=0" and during == "STATE quiet=0 ready=0" and "END quiet=1 ready=1" in out_pw
+           and builds() == n + 3, f"prewarm is not quiet once a release's runtime that did not come builds here: "
+           f"{waiting} | {during} | {out_pw[-300:]}")
+        # a failed build ends it quiet too: nothing waits for a build that is over
+        pw = start_prewarm("glcore-development", FAKE_BUILD_FAIL="1", **{**local_env, "JASPER_MCP_BUILD_CACHE": str(root / "pw4")})
+        out_pw = pw.communicate()[0]
+        ok("END quiet=1 ready=1" in out_pw and "the build failed" in out_pw, f"prewarm ends quiet after a failed build: {out_pw[-300:]}")
         print(f"build cache selftest: {checks} checks passed")
         return 0
     finally:

@@ -12,6 +12,7 @@
 #include "Stream.h"
 #include "util/TestHttpServer.h"
 
+#include "jobs/Primitives.h"
 #include "media/GrowingFileReader.h"
 #include "media/MediaByteSource.h"
 #include "media/MediaCache.h"
@@ -23,18 +24,20 @@
 #include "media/VideoStream.h"
 #include "net/Http.h"
 #include "net/HttpBackend.h"
+#include "support/AsyncReceipts.h"
 #include "thread/MainThreadQueue.h"
 #include "FFmpegBackend.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <functional>
+#include <string>
 #include <thread>
 
 namespace VideoMp4Test_cpp {
@@ -45,6 +48,22 @@ using jaspertest::TestHttpServer;
 namespace {
 
     namespace fs = std::filesystem;
+
+    template<class Read, class Resume>
+    int64_t blockedRead(Read read, Resume resume){
+        jobs::Event waiting;
+        std::atomic<int64_t> result{-2};
+        std::thread worker([&]{
+            test::growingFileWait() = &waiting;
+            result = read();
+            waiting.set();  // premature returns must wake the test too
+        });
+        waiting.wait();
+        EXPECT_EQ(result.load(), -2) << "the read waits for the download";
+        resume();
+        worker.join();
+        return result.load();
+    }
 
     std::string clip(const std::string& name){
         return std::string(JASPER_MEDIA_TEST_CLIPS) + "/" + name;
@@ -129,32 +148,37 @@ namespace {
             fs::remove_all(root, ec);
         }
 
-        // frames' worth of main-thread deliveries until `done`
-        bool waitFor(const std::function<bool()>& done, double seconds = 10.0){
-            const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
-            while (std::chrono::steady_clock::now() < end){
-                MainThreadQueue::drain();
-                if (done())
-                    return true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            return false;
-        }
-
-        std::unique_ptr<PlatformVideoSource> platformSource(const std::string& path, bool audio = false){
+        std::unique_ptr<PlatformVideoSource> platformSource(const std::string& path, bool audio = false,
+                                                           PlatformBackendFactory factory = []{ return FFmpegBackend::create(); }){
             std::string error;
             std::shared_ptr<MediaByteSource> bytes = MediaByteSource::openFile(path, error);
             EXPECT_TRUE(bytes) << error;
             if (!bytes)
                 return nullptr;
             const Mp4ProbeResult probe = Mp4Probe::probe(*bytes);
-            return std::make_unique<PlatformVideoSource>(bytes, probe.ok ? &probe : nullptr, []{ return FFmpegBackend::create(); }, "ffmpeg", audio);
+            return std::make_unique<PlatformVideoSource>(bytes, probe.ok ? &probe : nullptr, factory, "ffmpeg", audio);
         }
 
-        // the frame shown at media time (frame index + a third of a frame) of an iteration
+        // the frame shown at media time (frame index + a third of a frame) of an iteration. A wait
+        // gives up after a second (a game frame never blocks longer), which a seek far ahead
+        // outlasts under a sanitizer or on a loaded machine: it is asked for again until it comes,
+        // the deadline only a hang guard
         int frameAt(IVideoSource& source, int iteration, int index, int64_t& shown){
+            const double seconds = (index + 0.33) / 30.0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             VideoFrame frame;
-            const IVideoSource::FrameResult result = source.acquireFrame(iteration, (index + 0.33) / 30.0, true, shown, frame);
+            IVideoSource::FrameResult result;
+            do {
+                result = source.acquireFrame(iteration, seconds, true, shown, frame);
+            } while (result == IVideoSource::FrameResult::NOT_READY && std::chrono::steady_clock::now() < deadline);
+            if (result == IVideoSource::FrameResult::NOT_READY){
+                // how far the decoder got: the newest frame before the time, without waiting
+                VideoFrame newest;
+                const IVideoSource::FrameResult probe = source.acquireFrame(iteration, seconds, false, shown, newest);
+                const bool reached = probe == IVideoSource::FrameResult::STALE || probe == IVideoSource::FrameResult::NEW;
+                ADD_FAILURE() << "frame " << source.sequenceFor(iteration, seconds) << " still NOT_READY after 60 s; the decoder reached "
+                              << (reached ? "frame " + std::to_string(newest.sequence) : "no frame past the shown " + std::to_string(shown));
+            }
             if (result != IVideoSource::FrameResult::NEW)
                 return -100 - (int)result;
             shown = frame.sequence;
@@ -334,17 +358,14 @@ TEST_F(VideoMp4Test, GrowingFileReaderBlocksUntilTheBytesArrive){
     EXPECT_EQ(reader.readAt(0, buffer, 1000), 1000);
 
     // a read past the bytes waits; more bytes wake it
-    std::atomic<int64_t> got{-2};
-    std::thread waiting([&]{ got = reader.readAt(1000, buffer, 1000); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_EQ(got.load(), -2) << "the read waits for the download";
-    {
-        std::ofstream out(part, std::ios::binary | std::ios::app);
-        out << std::string(1000, 'b');
-    }
-    state->update(2000, 3000);
-    waiting.join();
-    EXPECT_EQ(got.load(), 1000);
+    const auto got = blockedRead([&]{ return reader.readAt(1000, buffer, 1000); }, [&]{
+        {
+            std::ofstream out(part, std::ios::binary | std::ios::app);
+            out << std::string(1000, 'b');
+        }
+        state->update(2000, 3000);
+    });
+    EXPECT_EQ(got, 1000);
     EXPECT_EQ(buffer[0], 'b');
 
     // the end of a finished file
@@ -370,20 +391,14 @@ TEST_F(VideoMp4Test, GrowingFileReaderFailsWithTheDownloadOrAbort){
     char buffer[64];
     {
         GrowingFileReader reader(state, "u");
-        std::atomic<int64_t> got{-2};
-        std::thread waiting([&]{ got = reader.readAt(100, buffer, 10); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        reader.abort();
-        waiting.join();
-        EXPECT_EQ(got.load(), -1) << "abort ends a waiting read";
+        const auto got = blockedRead(
+            [&]{ return reader.readAt(100, buffer, 10); }, [&]{ reader.abort(); });
+        EXPECT_EQ(got, -1) << "abort ends a waiting read";
     }
     GrowingFileReader second(state, "u");
-    std::atomic<int64_t> got{-2};
-    std::thread waiting([&]{ got = second.readAt(100, buffer, 10); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    state->fail("connection lost");
-    waiting.join();
-    EXPECT_EQ(got.load(), -1);
+    const auto got = blockedRead(
+        [&]{ return second.readAt(100, buffer, 10); }, [&]{ state->fail("connection lost"); });
+    EXPECT_EQ(got, -1);
     EXPECT_EQ(second.readAt(0, buffer, 10), -1) << "a failed download fails every read";
 }
 
@@ -442,7 +457,32 @@ TEST_F(VideoMp4Test, FFmpegLoopsWithoutSkippingAFrame){
 TEST_F(VideoMp4Test, FFmpegAudioIsTheLengthOfTheClip){
     if (!ffmpeg())
         GTEST_SKIP();
-    std::unique_ptr<PlatformVideoSource> source = platformSource(clip("h264_aac_160x90.mp4"), true);
+    // Forward to the real decoder and wake the mixer for its packets and EOF.
+    struct AudioEvents {
+        jobs::Semaphore packet;
+        std::atomic<bool> ended{false};
+    } events;
+    struct ObservedDecoder final : PlatformDecoderBackend {
+        explicit ObservedDecoder(AudioEvents& signals): events(signals) {}
+        AudioEvents& events;
+        std::unique_ptr<PlatformDecoderBackend> decoder = FFmpegBackend::create();
+        bool audio = false;
+        bool open(MediaByteSource& bytes, Stream stream, VideoInfo& info, MediaError& error) override {
+            audio = stream == Stream::AUDIO;
+            return decoder && decoder->open(bytes, stream, info, error);
+        }
+        bool seek(double seconds) override { return decoder->seek(seconds); }
+        void close() override { if (decoder) decoder->close(); }
+        Step decodeNext(VideoFrame& frame, std::vector<float>& pcm, double& start, MediaError& error) override {
+            const Step step = decoder->decodeNext(frame, pcm, start, error);
+            if (audio) {
+                if (step == Step::END || step == Step::FAILURE) events.ended = true;
+                events.packet.release();
+            }
+            return step;
+        }
+    };
+    auto source = platformSource(clip("h264_aac_160x90.mp4"), true, [&events]{ return std::make_unique<ObservedDecoder>(events); });
     ASSERT_EQ(source->waitOpen(), IVideoSource::State::READY) << source->getError().message;
     EXPECT_TRUE(source->getInfo().hasAudio);
     EXPECT_EQ(source->getInfo().audioCodec, "mp4a");
@@ -451,20 +491,23 @@ TEST_F(VideoMp4Test, FFmpegAudioIsTheLengthOfTheClip){
     EXPECT_EQ(ring->getChannels(), 2);
     source->syncAudio(0);
     source->waitAudioSync();
-    // read as the mixer would until nothing more is written
+    // Read only buffered samples so a slow decoder does not turn the entire tone into underruns.
     std::vector<float> block(4800 * 2);
-    int64_t written = -1;
-    int still = 0;
     double peak = 0.0;
-    for (int i = 0; i < 2000 && still < 40; i++){
-        ring->read(block.data(), 4800);
-        for (float sample : block)
-            peak = std::max(peak, (double)std::fabs(sample));
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        const int64_t now = ring->getWritePosition();
-        still = now == written ? still + 1 : 0;
-        written = now;
+    for (;;) {
+        events.packet.acquire();
+        const bool ended = events.ended.load();
+        size_t available = ring->getBufferedFrames();
+        while (available > 0) {
+            const size_t frames = std::min<size_t>(4800, available);
+            ring->read(block.data(), frames);
+            for (size_t i = 0; i < frames * 2; ++i)
+                peak = std::max(peak, (double)std::fabs(block[i]));
+            available -= frames;
+        }
+        if (ended) break;
     }
+    const int64_t written = ring->getWritePosition();
     EXPECT_NEAR((double)written, 2.0 * 48000, 0.01 * 2.0 * 48000) << "48 kHz x the duration";
     EXPECT_GT(peak, 0.1) << "the tone is heard";
 }
@@ -516,6 +559,27 @@ TEST_F(VideoMp4Test, FactoryKeepsWebmAv1InSoftware){
     VideoSourceFactory::setPlatformDecodersEnabledForTesting(false);
     std::unique_ptr<IVideoSource> again = VideoSourceFactory::create(webmFixture("testcard.webm"));
     EXPECT_STREQ(again->backendName(), "webm");
+}
+
+// A clip named as the Project window and the MCP tools show it, "assets/video/a.webm", plays the file the
+// game reads as "video/a.webm". Red before (#1462): "could not be read"
+TEST_F(VideoMp4Test, FactoryReadsAProjectRelativePath){
+    const fs::path assets = root / "assets";
+    fs::create_directories(assets / "video");
+    fs::copy_file(webmFixture("testcard.webm"), assets / "video/clip.webm");
+    for (const char* path : {"video/clip.webm", "assets/video/clip.webm"}){
+        std::unique_ptr<IVideoSource> source = VideoSourceFactory::create(path);
+        EXPECT_EQ(source->waitOpen(), IVideoSource::State::READY) << path << ": " << source->getError().message;
+    }
+    // a folder of the assets really named "assets" is read first
+    fs::create_directories(assets / "assets/video");
+    std::ofstream(assets / "assets/video/clip.webm") << "not a video";
+    std::unique_ptr<IVideoSource> own = VideoSourceFactory::create("assets/video/clip.webm");
+    EXPECT_EQ(own->waitOpen(), IVideoSource::State::FAILED);
+    // no such file: the error names the path as it was written
+    std::unique_ptr<IVideoSource> gone = VideoSourceFactory::create("assets/video/gone.webm");
+    EXPECT_EQ(gone->waitOpen(), IVideoSource::State::FAILED);
+    EXPECT_NE(gone->getError().message.find("'assets/video/gone.webm'"), std::string::npos) << gone->getError().message;
 }
 
 TEST_F(VideoMp4Test, FactoryPicksThePlatformForMp4){
@@ -620,7 +684,8 @@ namespace {
         void TearDown() override{
             MediaCache::shutdown();
             Http::shutdown();
-            waitFor([]{ return HttpTesting::runningTransfers() == 0; }, 5.0);
+            if (server) server->releaseHeld();
+            HttpTesting::runningTransfers(HttpTesting::Wait::Idle);
             server.reset();
             VideoMp4Test::TearDown();
         }
@@ -635,7 +700,7 @@ TEST_F(MediaCacheTest, DownloadsIntoTheCache){
     EXPECT_EQ(MediaCache::pathFor(url).rfind((root / "data" / ".cache" / "media").string() + "/", 0), 0u) << MediaCache::pathFor(url);
     EXPECT_EQ(MediaCache::pathFor(url).substr(MediaCache::pathFor(url).size() - 4), ".mp4");
     std::shared_ptr<MediaDownload> download = MediaCache::acquire(url);
-    ASSERT_TRUE(waitFor([&]{ return download->getStatus() != MediaDownload::Status::DOWNLOADING; }));
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return download->getStatus() != MediaDownload::Status::DOWNLOADING; }));
     ASSERT_EQ(download->getStatus(), MediaDownload::Status::COMPLETE) << download->getError().message;
     EXPECT_FALSE(download->isFromCache());
     EXPECT_EQ(download->getProgress(), 1.0);
@@ -646,9 +711,9 @@ TEST_F(MediaCacheTest, DownloadsIntoTheCache){
     std::shared_ptr<MediaDownload> cached = MediaCache::acquire(url);
     EXPECT_EQ(cached->getStatus(), MediaDownload::Status::COMPLETE);
     EXPECT_TRUE(cached->isFromCache());
-    ASSERT_TRUE(waitFor([&]{ return server->requests("/file/ad.mp4") == 2; }));
-    waitFor([]{ return HttpTesting::runningTransfers() == 0; }, 5.0);
-    waitFor([]{ return false; }, 0.1);
+    HttpTesting::runningTransfers(HttpTesting::Wait::Idle);
+    ASSERT_EQ(server->requests("/file/ad.mp4"), 2);
+    MainThreadQueue::drain();
     EXPECT_EQ(videoMp4ReadBytes(cached->getFilePath()), bytes);
     MediaCache::release(cached);
 
@@ -656,7 +721,7 @@ TEST_F(MediaCacheTest, DownloadsIntoTheCache){
     Http::setOfflineSimulated(true);
     std::shared_ptr<MediaDownload> offline = MediaCache::acquire(url);
     EXPECT_EQ(offline->getStatus(), MediaDownload::Status::COMPLETE);
-    waitFor([]{ return false; }, 0.1);
+    MainThreadQueue::drain();
     EXPECT_EQ(offline->getStatus(), MediaDownload::Status::COMPLETE);
     MediaCache::release(offline);
     Http::setOfflineSimulated(false);
@@ -670,7 +735,7 @@ TEST_F(MediaCacheTest, ResumesAPartialDownload){
     server->cutNext("resume.mp4", 5000);
     const std::string url = server->url("/file/resume.mp4");
     std::shared_ptr<MediaDownload> first = MediaCache::acquire(url);
-    ASSERT_TRUE(waitFor([&]{ return first->getStatus() != MediaDownload::Status::DOWNLOADING; }));
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return first->getStatus() != MediaDownload::Status::DOWNLOADING; }));
     EXPECT_EQ(first->getStatus(), MediaDownload::Status::FAILED);
     EXPECT_EQ(first->getError().code, MediaErrorCode::NETWORK);
     MediaCache::release(first);
@@ -679,7 +744,7 @@ TEST_F(MediaCacheTest, ResumesAPartialDownload){
     EXPECT_GT(fs::file_size(part), 0u);
     // the next try asks for the rest (Range) and ends with the whole file
     std::shared_ptr<MediaDownload> second = MediaCache::acquire(url);
-    ASSERT_TRUE(waitFor([&]{ return second->getStatus() != MediaDownload::Status::DOWNLOADING; }));
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return second->getStatus() != MediaDownload::Status::DOWNLOADING; }));
     ASSERT_EQ(second->getStatus(), MediaDownload::Status::COMPLETE) << second->getError().message;
     EXPECT_EQ(videoMp4ReadBytes(second->getFilePath()), bytes);
     MediaCache::release(second);
@@ -693,12 +758,15 @@ TEST_F(MediaCacheTest, EvictsTheLeastRecentlyUsed){
     std::vector<std::string> paths;
     for (const char* name : {"a.mp4", "b.mp4", "c.mp4"}){
         std::shared_ptr<MediaDownload> download = MediaCache::acquire(server->url(std::string("/file/") + name));
-        ASSERT_TRUE(waitFor([&]{ return download->getStatus() != MediaDownload::Status::DOWNLOADING; }));
+        ASSERT_TRUE(jaspertest::waitForHttp([&]{ return download->getStatus() != MediaDownload::Status::DOWNLOADING; }));
         ASSERT_EQ(download->getStatus(), MediaDownload::Status::COMPLETE);
         paths.push_back(download->getFilePath());
         MediaCache::release(download);
-        // distinct use times
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (paths.size() == 1){
+            const auto older = fs::last_write_time(paths.back()) - std::chrono::hours(1);
+            fs::last_write_time(paths.back(), older);
+            fs::last_write_time(paths.back() + ".meta", older);
+        }
     }
     EXPECT_FALSE(fs::exists(paths[0])) << "the oldest went";
     EXPECT_TRUE(fs::exists(paths[1]));
@@ -709,18 +777,20 @@ TEST_F(MediaCacheTest, EvictsTheLeastRecentlyUsed){
 TEST_F(MediaCacheTest, CancelledWithItsLastOwner){
     const std::string bytes = videoMp4ReadBytes(clip("h264_aac_160x90.mp4"));
     server->addFile("slow.mp4", bytes, "");
-    const std::string url = server->url("/file/slow.mp4?trickle=200");
+    const std::string url = server->url("/file/slow.mp4?hold=1");
     std::shared_ptr<MediaDownload> a = MediaCache::acquire(url);
     std::shared_ptr<MediaDownload> b = MediaCache::acquire(url);
     EXPECT_EQ(a, b) << "one download per URL";
-    ASSERT_TRUE(waitFor([&]{ return a->getReceived() > 0; }));
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return a->getReceived() > 0; }));
     MediaCache::release(a);
     EXPECT_EQ(MediaCache::getActiveDownloads(), 1) << "another player still wants it";
     MediaCache::release(b);
     EXPECT_EQ(MediaCache::getActiveDownloads(), 0);
     EXPECT_EQ(b->getStatus(), MediaDownload::Status::FAILED);
     EXPECT_EQ(b->getError().code, MediaErrorCode::ABORTED);
-    waitFor([]{ return HttpTesting::runningTransfers() == 0; }, 5.0);
+    server->releaseHeld();
+    HttpTesting::runningTransfers(HttpTesting::Wait::Idle);
+    MainThreadQueue::drain();
     EXPECT_TRUE(fs::exists(MediaCache::pathFor(url) + ".part")) << "kept for a resume";
 }
 
@@ -729,27 +799,22 @@ TEST_F(MediaCacheTest, FastStartPlaysWhileDownloading){
         GTEST_SKIP();
     const std::string bytes = videoMp4ReadBytes(clip("h264_aac_160x90.mp4"));
     server->addFile("fast.mp4", bytes, "");
-    std::unique_ptr<IVideoSource> source = VideoSourceFactory::create(server->url("/file/fast.mp4?trickle=250"), VideoSourceFactory::Options{false, true});
+    std::unique_ptr<IVideoSource> source = VideoSourceFactory::create(server->url("/file/fast.mp4?hold=1"), VideoSourceFactory::Options{false, true});
     EXPECT_EQ(source->getState(), IVideoSource::State::BUFFERING);
-    bool earlyFrame = false;
-    double bufferedAtStart = -1.0;
-    ASSERT_TRUE(waitFor([&]{
-        if (source->getState() != IVideoSource::State::READY)
-            return false;
-        VideoFrame frame;
-        if (source->acquireFrame(0, 0.01, false, -1, frame) == IVideoSource::FrameResult::NEW){
-            earlyFrame = source->getDownloadProgress() < 1.0;
-            bufferedAtStart = source->getBufferedSeconds();
-            return true;
-        }
-        return false;
-    }, 15.0));
-    EXPECT_TRUE(earlyFrame) << "the first frame came before the download completed";
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return source->getDownloadProgress() >= 0.75; }));
+    ASSERT_EQ(source->waitOpen(), IVideoSource::State::READY) << source->getError().message;
+    VideoFrame frame;
+    ASSERT_EQ(source->acquireFrame(0, 0.01, false, -1, frame), IVideoSource::FrameResult::NEW);
+    EXPECT_LT(source->getDownloadProgress(), 1.0) << "the first frame came before the download completed";
+    const double bufferedAtStart = source->getBufferedSeconds();
     EXPECT_LT(bufferedAtStart, source->getInfo().duration);
     std::printf("[ progressive ] first frame at %.0f%% of the download\n", 100.0 * bufferedAtStart / source->getInfo().duration);
     // and it plays to the end once the rest arrives
     int64_t shown = -1;
-    ASSERT_TRUE(waitFor([&]{ return source->getDownloadProgress() >= 1.0; }, 15.0));
+    server->releaseHeld();
+    HttpTesting::runningTransfers(HttpTesting::Wait::Idle);
+    MainThreadQueue::drain();
+    ASSERT_EQ(source->getDownloadProgress(), 1.0);
     EXPECT_EQ(frameAt(*source, 0, 59, shown), 59);
 }
 
@@ -758,14 +823,13 @@ TEST_F(MediaCacheTest, MoovAtTheEndPlaysOnceDownloaded){
         GTEST_SKIP();
     const std::string bytes = videoMp4ReadBytes(clip("h264_aac_160x90_moov_end.mp4"));
     server->addFile("end.mp4", bytes, "");
-    std::unique_ptr<IVideoSource> source = VideoSourceFactory::create(server->url("/file/end.mp4?trickle=100"), VideoSourceFactory::Options{false, true});
-    ASSERT_TRUE(waitFor([&]{
-        const IVideoSource::State state = source->getState();
-        if (state != IVideoSource::State::BUFFERING)
-            return true;
-        EXPECT_LT(source->getDownloadProgress(), 1.0 + 1e-9);
-        return false;
-    }, 15.0));
+    std::unique_ptr<IVideoSource> source = VideoSourceFactory::create(server->url("/file/end.mp4?hold=1"), VideoSourceFactory::Options{false, true});
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return source->getDownloadProgress() >= 0.75; }));
+    ASSERT_LT(source->getDownloadProgress(), 1.0);
+    EXPECT_EQ(source->getState(), IVideoSource::State::BUFFERING);
+    server->releaseHeld();
+    HttpTesting::runningTransfers(HttpTesting::Wait::Idle);
+    MainThreadQueue::drain();
     EXPECT_EQ(source->getDownloadProgress(), 1.0) << "no progressive start without fast start";
     ASSERT_EQ(source->waitOpen(), IVideoSource::State::READY) << source->getError().message;
     int64_t shown = -1;
@@ -774,7 +838,7 @@ TEST_F(MediaCacheTest, MoovAtTheEndPlaysOnceDownloaded){
 
 TEST_F(MediaCacheTest, UrlErrors){
     std::unique_ptr<IVideoSource> missing = VideoSourceFactory::create(server->url("/file/nothing.mp4"));
-    ASSERT_TRUE(waitFor([&]{ return missing->getState() == IVideoSource::State::FAILED; }));
+    ASSERT_TRUE(jaspertest::waitForHttp([&]{ return missing->getState() == IVideoSource::State::FAILED; }));
     EXPECT_EQ(missing->getError().code, MediaErrorCode::NETWORK);
     EXPECT_NE(missing->getError().message.find("404"), std::string::npos) << missing->getError().message;
 }

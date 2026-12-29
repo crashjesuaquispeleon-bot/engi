@@ -8,15 +8,20 @@
 
 #include <gtest/gtest.h>
 
+#include "LinkedEntryLimit.h"
+#include "asset/AssetFileWrite.h"
 #include "asset/AssetIndex.h"
 #include "asset/AssetMeta.h"
 #include "asset/AssetRefSchema.h"
 #include "asset/AssetTypes.h"
 #include "asset/ContentHash.h"
 #include "asset/ModelSubAssets.h"
+#include "asset/PathOnlyGuids.h"
 #include "asset/TextReferences.h"
 #include "util/AssetDatabase.h"
 #include "util/SafeWrite.h"
+#include "io/AtomicFile.h"
+#include "io/watch/FileWatchService.h"
 
 #include "Catalog.h"
 #include "reflect/Reflect.h"
@@ -277,6 +282,39 @@ TEST(TextReferences, HtmlCssLuaShader) {
     EXPECT_EQ(shader[1].line, 3u);
 }
 
+// #1494: every way a document of the HTML UI names a file
+TEST(TextReferences, HtmlAttributesOfEveryForm) {
+    const auto targets = [](const std::vector<TextReference>& references) {
+        std::vector<std::string> out;
+        for (const TextReference& reference : references) out.push_back(reference.target + ":" + std::to_string(reference.line));
+        return out;
+    };
+    using List = std::vector<std::string>;
+    EXPECT_EQ(targets(TextReferences::scanHtml("<img src=a.png>\n<img SRC = b.png/>\n<img class=x src=c.png?v=1 alt=\"\">\n")), (List{"a.png:1", "b.png:2", "c.png:3"}));
+    EXPECT_EQ(targets(TextReferences::scanHtml("<img alt=\"a > b\" src=\"a.png\">\n<p title='<img src=\"no.png\">'>\n<div data-if=\"n > 2\" style=\"background: url(b.png)\">\n")),
+              (List{"a.png:1", "b.png:3"}));
+    EXPECT_EQ(targets(TextReferences::scanHtml("<img srcset=\"a.png, b.png 1.5x,\n c.png 2x\" src=\"d.png\">\n<source srcset='wide.png 800w'>\n")),
+              (List{"a.png:1", "b.png:1", "c.png:1", "d.png:2", "wide.png:3"}));
+    // the strings of an expression, but not the parts of a path it joins
+    EXPECT_EQ(targets(TextReferences::scanHtml("<img data-attr-src=\"on ? 'on.png' : 'off.png'\">\n<img data-attr-src=\"'icons/' + name + '.png'\">\n"
+                                               "<img data-attr-src=\"item.icon\">\n<img data-attr-src='on ? &quot;c.png&quot; : \"none\"'>\n")),
+              (List{"on.png:1", "off.png:1", "c.png:4"}));
+    EXPECT_EQ(targets(TextReferences::scanCss(".a { background: image-set(\"a.png\" 1x, url( 'b.png' ) 2x,\n \"c.webp\" type(\"image/webp\") 3x); }\n.b { content: \"d.png\"; background: url(e.png) }\n")),
+              (List{"a.png:1", "b.png:1", "c.webp:2", "e.png:3"}));
+    // markup a script's string holds, and what looks like a tag in its code
+    EXPECT_EQ(targets(TextReferences::scanHtml("<script type=\"text/lua\">\nif i <n then b.innerHTML = '<img src=\"a.png\">' end\nb.innerHTML = \"<img src=\\\"b.png\\\">\"\n</script>\n<img src=\"c.png\">\n")),
+              (List{"a.png:2", "b.png:3", "c.png:5"}));
+    // a quote nothing closes
+    EXPECT_EQ(targets(TextReferences::scanHtml("<img alt=\"x src=a.png>\n<img src=b.png>\n")), (List{"b.png:2"}));
+}
+
+TEST(TextReferences, InlineLuaKeepsItsLines) {
+    EXPECT_EQ(TextReferences::inlineLua("<p>'a.png'</p>\n<script>\nlet a = 'b.png'\n</script>\n<script type=\"text/lua\" src=\"x.lua\"></script>\n"), "");
+    const std::string lua = TextReferences::inlineLua("<p>'a.png'</p>\n<!-- <script type=\"text/lua\">local n = 'no.png'</script> -->\n<script type=\"Text/Lua\">\nlocal t = 'c.png'\n</script>\n");
+    EXPECT_EQ(TextReferences::scanStringLiterals(lua, true), (std::vector<std::string>{"c.png"}));
+    EXPECT_EQ(std::count(lua.begin(), lua.begin() + static_cast<std::ptrdiff_t>(lua.find("local")), '\n'), 3);
+}
+
 // #261: the HTML UI reads "/x" and "asset://x" from the assets directory; "//host" is a URL
 TEST(TextReferences, PathsFromTheAssetsRoot) {
     const std::vector<TextReference> html = TextReferences::scanHtml(
@@ -518,6 +556,558 @@ TEST(AssetDatabase, ExternalDirectoryMove) {
     }
 }
 
+// #704: an identity write never replaces a meta another program wrote at the same moment. The
+// other program's write is put between the database's read and its publish (the atomic write's
+// pre-publish hook): no sleeps
+namespace {
+
+    const char* const kOutsideGuid = "5d3c2b1a09f84e7d8c6b5a4f3e2d1c0b";
+
+    std::string outsideMeta(const char* guid) {
+        return std::string("metaVersion: 1\nguid: ") + guid +
+               "\nimport:\n  textureImporter: {version: 1, compression: astc}\n  maxSize: 512\nlabels: [hand-made]\n";
+    }
+
+    // writes `text` at `meta` once, right before the database publishes it
+    struct OutsideWriteAtPublish {
+        OutsideWriteAtPublish(fs::path meta, std::string text) {
+            auto done = std::make_shared<bool>(false);
+            io::setPrePublishListener([meta = std::move(meta), text = std::move(text), done](const fs::path& target) {
+                if (*done || target.filename() != meta.filename()) return;
+                *done = true;
+                assetIdentityWrite(meta, text);
+            });
+        }
+        ~OutsideWriteAtPublish() { io::setPrePublishListener(nullptr); }
+    };
+
+}
+
+// Route 1: a new file with no meta yet; the other program's meta lands while the database
+// creates one. Its GUID and settings win, and the database takes its GUID
+TEST(AssetDatabase, AMetaWrittenWhileOneIsCreatedWins) {
+    AssetTestDir dir;
+    fs::create_directories(dir.path / "assets");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    assetIdentityWrite(dir.path / "assets/sound.png", "png bytes");
+    const fs::path meta = dir.path / "assets/sound.png.meta";
+    {
+        OutsideWriteAtPublish outside(meta, outsideMeta(kOutsideGuid));
+        database.refresh();
+    }
+    EXPECT_EQ(assetIdentityRead(meta), outsideMeta(kOutsideGuid)) << "the other program's meta, byte for byte";
+    EXPECT_EQ(database.getAssetGuid("assets/sound.png").str(), kOutsideGuid);
+    // and it stays so
+    database.refresh();
+    EXPECT_EQ(database.getAssetGuid("assets/sound.png").str(), kOutsideGuid);
+    EXPECT_EQ(assetIdentityRead(meta), outsideMeta(kOutsideGuid));
+}
+
+// Route 1 with a GUID another asset has: the duplicate rule (the copy gets a new GUID), the other
+// program's settings kept
+TEST(AssetDatabase, AMetaWrittenWhileOneIsCreatedWithAUsedGuidIsACopy) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "assets/first.png", "first");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const Guid first = database.getAssetGuid("assets/first.png");
+    ASSERT_FALSE(first.isNull());
+    assetIdentityWrite(dir.path / "assets/second.png", "second");
+    const fs::path meta = dir.path / "assets/second.png.meta";
+    {
+        OutsideWriteAtPublish outside(meta, outsideMeta(first.str().c_str()));
+        database.refresh();
+    }
+    const Guid second = database.getAssetGuid("assets/second.png");
+    EXPECT_FALSE(second.isNull());
+    EXPECT_NE(second, first);
+    EXPECT_EQ(database.getAssetGuid("assets/first.png"), first);
+    AssetMeta written;
+    ASSERT_TRUE(AssetMeta::parse(assetIdentityRead(meta), written));
+    EXPECT_EQ(written.guid, second);
+    EXPECT_EQ(written.getSection("labels"), "[hand-made]\n") << "its settings kept";
+}
+
+// Route 2: an existing meta changed by another program while the database rewrites it (a former
+// GUID added): the database reads it again and puts its identity into it, the settings kept
+TEST(AssetDatabase, AMetaChangedWhileItIsRewrittenKeepsItsSettings) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "assets/tile.png", "tile");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const Guid guid = database.getAssetGuid("assets/tile.png");
+    const fs::path meta = dir.path / "assets/tile.png.meta";
+    // the same asset, settings set by hand meanwhile
+    OutsideWriteAtPublish outside(meta, outsideMeta(guid.str().c_str()));
+    ASSERT_TRUE(database.addFormerGuid("assets/tile.png", Guid::parse("9c1d0f3e5b7a42c8a1e06d2f4b8c7a19")));
+    AssetMeta written;
+    ASSERT_TRUE(AssetMeta::parse(assetIdentityRead(meta), written));
+    EXPECT_EQ(written.guid, guid);
+    EXPECT_EQ(written.formerGuids.size(), 1u) << "the database's change";
+    EXPECT_EQ(written.getSection("labels"), "[hand-made]\n") << "and the other program's";
+    EXPECT_NE(written.getSection("import").find("maxSize: 512"), std::string::npos);
+}
+
+// Route 2: a meta caught mid-write (a non-atomic writer truncated it, then writes it) is not given
+// a new identity: the walk after the writer has finished reads it whole
+TEST(AssetDatabase, AMetaBeingWrittenIsReadWhenItIsWhole) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "assets/tile.png", "tile");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const Guid guid = database.getAssetGuid("assets/tile.png");
+    const fs::path meta = dir.path / "assets/tile.png.meta";
+    const std::string whole = outsideMeta(guid.str().c_str());
+    // half of it, just written
+    assetIdentityWrite(meta, whole.substr(0, 20));
+    database.refresh();
+    EXPECT_EQ(assetIdentityRead(meta), whole.substr(0, 20)) << "not replaced while being written";
+    // the writer finishes
+    assetIdentityWrite(meta, whole);
+    touchLater(meta);
+    database.refresh();
+    EXPECT_EQ(database.getAssetGuid("assets/tile.png"), guid);
+    EXPECT_EQ(assetIdentityRead(meta), whole);
+}
+
+// A scene file caught mid-write (a non-atomic writer, as git checkout or a script's write_bytes,
+// truncated it and writes it next) is not given its GUID back now: that write would be published
+// over the rest of the writer's, leaving a file of one GUID line (test_save_completeness on CI)
+TEST(AssetDatabase, AnInFileAssetBeingWrittenIsReadWhenItIsWhole) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "level.scene", "id: 1\nname: Level\nentities: []\n");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const Guid guid = database.getAssetGuid("level.scene");
+    ASSERT_FALSE(guid.isNull());
+    const fs::path scene = dir.path / "level.scene";
+    const std::string whole = assetIdentityRead(scene);
+    ASSERT_NE(whole.find("guid: " + guid.str()), std::string::npos);
+    // truncated, just now
+    assetIdentityWrite(scene, "");
+    touchLater(scene);
+    database.refresh();
+    EXPECT_EQ(assetIdentityRead(scene), "") << "not written while being written";
+    EXPECT_EQ(database.getAssetGuid("level.scene"), guid) << "still the same asset";
+    // the writer finishes
+    assetIdentityWrite(scene, whole);
+    touchLater(scene);
+    database.refresh();
+    EXPECT_EQ(database.getAssetGuid("level.scene"), guid);
+    EXPECT_EQ(assetIdentityRead(scene), whole);
+}
+
+// The same writer's whole write: truncated, then the rest arrives. The file ends byte-identical to
+// what the writer wrote (the GUID line it carries, nothing published over it in between)
+TEST(AssetDatabase, AnInFileAssetTruncatedThenRewrittenKeepsTheWritersBytes) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "level.scene", "id: 1\nname: Level\nentities: []\n");
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const Guid guid = database.getAssetGuid("level.scene");
+    ASSERT_FALSE(guid.isNull());
+    const fs::path scene = dir.path / "level.scene";
+    const std::string written = "guid: " + guid.str() + "\nid: 1\nname: Level\nentities:\n  - id: 7\n    name: Kid\n";
+    assetIdentityWrite(scene, "");
+    touchLater(scene);
+    database.refresh();
+    assetIdentityWrite(scene, written);
+    touchLater(scene);
+    database.refresh();
+    database.refresh();
+    EXPECT_EQ(assetIdentityRead(scene), written) << "byte for byte what the writer wrote";
+    EXPECT_EQ(database.getAssetGuid("level.scene"), guid);
+}
+
+// Another program's file is looked at while it is being written: the clock is the test's
+class AssetSettling : public ::testing::Test {
+protected:
+    AssetTestDir dir;
+    AssetDatabase database;
+    std::chrono::steady_clock::time_point now{std::chrono::hours(1)};
+    const Guid own = Guid::parse("0123456789abcdef0123456789abcdef");
+
+    void SetUp() override {
+        AssetDatabase::setSettling(AssetDatabase::SETTLE_TIME, [this]() { return now; });
+        fs::create_directories(dir.path / "assets");
+        fs::create_directories(dir.path / "prefabs");
+        database.setBackgroundHashing(false);
+        database.open(dir.path, "assets");
+    }
+    void TearDown() override { AssetDatabase::setSettling(std::chrono::milliseconds(0)); }
+
+    void later(int ms) { now += std::chrono::milliseconds(ms); }
+    std::string read(const std::string& file) { return assetIdentityRead(dir.path / file); }
+    void write(const std::string& file, const std::string& text) { assetIdentityWrite(dir.path / file, text); }
+    // what is written next has another stamp, however coarse the file system's times are
+    void writeLater(const std::string& file, const std::string& text) {
+        const auto before = fs::last_write_time(dir.path / file);
+        write(file, text);
+        fs::last_write_time(dir.path / file, before + std::chrono::milliseconds(20));
+    }
+    static std::string withGuid(const Guid& guid, const std::string& text) { return "guid: " + guid.str() + "\n" + text; }
+};
+
+// Seen empty, or cut at the end of a line, where what is there so far reads as a whole document. The
+// writer's file is open all along: a replacement would take what it writes next
+TEST_F(AssetSettling, ANewFileSeenWhileItIsWrittenKeepsTheWritersBytesAndItsGuid) {
+    struct Kind { const char* name; const char* head; const char* rest; };
+    for (const Kind& kind : {Kind{"assets/%s.material", "name: Gold\n", "roughnessFactor: 0.5\n"},
+                             Kind{"prefabs/%s.prefab", "name: Box\n", "entities: []\n"},
+                             Kind{"%s.scene", "id: 1\nname: Level\n", "entities: []\n"}}) {
+        for (const bool cut : {false, true}) {
+            std::string file = kind.name;
+            file.replace(file.find("%s"), 2, cut ? "cut" : "empty");
+            SCOPED_TRACE(file);
+            const Guid guid = Guid::derive(own, file);
+            const std::string head = cut ? kind.head : "";
+            const std::string whole = std::string(kind.head) + "guid: " + guid.str() + "\n" + kind.rest;
+            {
+                std::ofstream out(dir.path / file, std::ios::binary);
+                out << head << std::flush;
+                database.refresh();
+                EXPECT_FALSE(database.getAssetGuid(file).isNull()) << "an asset already";
+                later(1500);
+                database.refresh();
+                EXPECT_EQ(read(file), head) << "written over";
+                out << whole.substr(head.size());
+            }
+            EXPECT_EQ(read(file), whole) << "the writer's bytes";
+            touchLater(dir.path / file);
+            database.refresh();
+            EXPECT_EQ(database.getAssetGuid(file), guid) << "the GUID the file shows";
+            later(5000);
+            EXPECT_FALSE(database.identitiesDue());
+            database.refresh();
+            EXPECT_EQ(read(file), whole);
+            EXPECT_EQ(database.getAssetGuid(file), guid);
+        }
+    }
+}
+
+TEST_F(AssetSettling, ANewFileGetsItsGuidOnceItKeepsStill) {
+    const std::string file = "assets/gold.material";
+    const std::string text = "name: Gold\n";
+    write(file, text);
+    std::vector<AssetDatabase::Change> changes = database.refresh();
+    ASSERT_EQ(changes.size(), 1u);
+    EXPECT_EQ(changes[0].type, AssetDatabase::Change::Type::Added);
+    const Guid guid = database.getAssetGuid(file);
+    EXPECT_EQ(guid.str(), AssetDatabase::legacyGuid(file)) << "answers with its GUID meanwhile";
+    EXPECT_EQ(database.waitingIdentities(), std::vector<std::string>{file});
+    // written again: the time starts over
+    later(1900);
+    writeLater(file, text + "roughnessFactor: 0.5\n");
+    database.refresh();
+    later(1900);
+    EXPECT_FALSE(database.identitiesDue());
+    database.refresh();
+    EXPECT_EQ(read(file), text + "roughnessFactor: 0.5\n");
+    later(100);
+    // nobody touches the file: the database asks for the walk that ends the wait
+    EXPECT_TRUE(database.identitiesDue());
+    changes = database.refresh();
+    EXPECT_TRUE(changes.empty()) << "the asset has not changed";
+    EXPECT_EQ(read(file), withGuid(guid, text + "roughnessFactor: 0.5\n"));
+    EXPECT_EQ(database.getAssetGuid(file), guid);
+    EXPECT_FALSE(database.identitiesDue());
+    EXPECT_TRUE(database.waitingIdentities().empty());
+}
+
+// The time of the file is compared with itself, not with the clock: one set in the future (another
+// machine's clock, an archive) must not keep the GUID out for ever
+TEST_F(AssetSettling, AFileFromTheFutureGetsItsGuidToo) {
+    const std::string file = "assets/gold.material";
+    write(file, "name: Gold\n");
+    fs::last_write_time(dir.path / file, fs::file_time_type::clock::now() + std::chrono::hours(48));
+    database.refresh();
+    later(2000);
+    database.refresh();
+    EXPECT_EQ(read(file), withGuid(database.getAssetGuid(file), "name: Gold\n"));
+
+    // found by open() too
+    database.close();
+    write("assets/late.material", "name: Late\n");
+    fs::last_write_time(dir.path / "assets/late.material", fs::file_time_type::clock::now() + std::chrono::hours(48));
+    database.open(dir.path, "assets");
+    EXPECT_EQ(read("assets/late.material"), "name: Late\n");
+    later(2000);
+    ASSERT_TRUE(database.identitiesDue());
+    database.refresh();
+    EXPECT_EQ(read("assets/late.material"), withGuid(database.getAssetGuid("assets/late.material"), "name: Late\n"));
+}
+
+// A project opened: what was written long ago gets its GUID at once, as always; what arrived just
+// now (a clone, a checkout that still runs) waits like any new file
+TEST_F(AssetSettling, OpenWaitsOnlyForWhatWasWrittenJustNow) {
+    database.close();
+    write("assets/old.material", "name: Old\n");
+    fs::last_write_time(dir.path / "assets/old.material", fs::file_time_type::clock::now() - std::chrono::seconds(30));
+    write("assets/new.material", "name: New\n");
+    fs::last_write_time(dir.path / "assets/new.material", fs::file_time_type::clock::now());
+    database.open(dir.path, "assets");
+    EXPECT_EQ(read("assets/old.material"), withGuid(database.getAssetGuid("assets/old.material"), "name: Old\n"));
+    EXPECT_EQ(read("assets/new.material"), "name: New\n");
+    EXPECT_EQ(database.waitingIdentities(), std::vector<std::string>{"assets/new.material"});
+    later(2000);
+    database.refresh();
+    EXPECT_EQ(read("assets/new.material"), withGuid(database.getAssetGuid("assets/new.material"), "name: New\n"));
+}
+
+// A copy made by another program shows its original's GUID, in its first line, before the rest of it
+// arrives: it is another asset from the first look on, and gets its own GUID once it is whole
+TEST_F(AssetSettling, ACopySeenHalfwayKeepsItsBytes) {
+    const std::string original = withGuid(own, "name: Gold\nroughnessFactor: 0.5\n");
+    write("assets/a.material", original);
+    database.refresh();
+    ASSERT_EQ(database.getAssetGuid("assets/a.material"), own);
+    Guid copy;
+    {
+        std::ofstream out(dir.path / "assets/b.material", std::ios::binary);
+        const size_t half = original.find("roughness");
+        out << original.substr(0, half) << std::flush;
+        database.refresh();
+        copy = database.getAssetGuid("assets/b.material");
+        EXPECT_FALSE(copy.isNull());
+        EXPECT_NE(copy, own);
+        out << original.substr(half);
+    }
+    touchLater(dir.path / "assets/b.material");
+    database.refresh();
+    EXPECT_EQ(read("assets/b.material"), original) << "still as its writer left it";
+    EXPECT_EQ(database.getAssetGuid("assets/b.material"), copy);
+    later(2000);
+    ASSERT_TRUE(database.identitiesDue());
+    database.refresh();
+    EXPECT_EQ(read("assets/b.material"), withGuid(copy, "name: Gold\nroughnessFactor: 0.5\n"));
+    EXPECT_EQ(database.getAssetGuid("assets/b.material"), copy);
+    EXPECT_EQ(read("assets/a.material"), original);
+    EXPECT_EQ(database.getAssetGuid("assets/a.material"), own);
+    // moved before its own GUID is in it, it is still the same copy
+    write("assets/c.material", original);
+    database.refresh();
+    const Guid second = database.getAssetGuid("assets/c.material");
+    fs::rename(dir.path / "assets/c.material", dir.path / "assets/d.material");
+    database.moveAssets("assets/c.material", "assets/d.material");
+    EXPECT_EQ(database.getAssetGuid("assets/d.material"), second);
+}
+
+// A folder without GUIDs dropped into the project: the editor made the copy, so the step that made it ends
+// with the GUIDs in its files (an undo compares them with what it left)
+TEST_F(AssetSettling, TheFilesOfACopiedFolderDoNotWait) {
+    write("assets/copy/a.material", "name: A\n");
+    write("assets/copy/sub/b.material", "name: B\n");
+    database.importAssets("assets/copy", true);
+    for (const auto& [file, text] : {std::pair("assets/copy/a.material", "name: A\n"), std::pair("assets/copy/sub/b.material", "name: B\n")}) {
+        EXPECT_EQ(read(file), withGuid(database.getAssetGuid(file), text));
+    }
+    EXPECT_TRUE(database.waitingIdentities().empty());
+}
+
+TEST_F(AssetSettling, TheEditorsOwnFileDoesNotWait) {
+    FileWatchService::get();   // it learns of every write the editor publishes
+    std::string error;
+    ASSERT_TRUE(assetio::writeFile(dir.path / "assets/gold.material", "name: Gold\n", assetio::Durability::Document, &error)) << error;
+    database.refresh();
+    EXPECT_EQ(read("assets/gold.material"), withGuid(database.getAssetGuid("assets/gold.material"), "name: Gold\n"));
+    EXPECT_TRUE(database.waitingIdentities().empty());
+}
+
+// #1714: a meta cut at the end of a line parses and has its GUID. The sub-assets the database has for it wait
+// until its writer is done with the rest, and give way to the ones the rest names
+TEST_F(AssetSettling, AMetaStillBeingWrittenKeepsItsRest) {
+    const std::string file = "assets/ship.gltf", meta = file + ".meta";
+    const std::string head = "metaVersion: 1\nguid: " + own.str() + "\n", labels = "labels: [hero]\n";
+    // (a mesh renamed once keeps the GUID it had, which its key does not give)
+    const Guid hull = Guid::parse("fedcba9876543210fedcba9876543210");
+    const std::string hullLine = "  - {key: \"mesh:Hull\", guid: " + hull.str() + ", name: Hull}\n", rest = "subAssets:\n" + hullLine;
+    write(file, assetIdentityGltf({"Hull", "Mast"}));
+    {
+        std::ofstream out(dir.path / meta, std::ios::binary);
+        out << head << std::flush;
+        database.refresh();
+        EXPECT_EQ(database.getAssetGuid(file), own);
+        EXPECT_EQ(subAssetGuids(database, file).size(), 3u) << "it answers with them meanwhile";
+        EXPECT_EQ(read(meta), head) << "written over";
+        EXPECT_EQ(database.waitingIdentities(), std::vector<std::string>{meta});
+        out << labels << std::flush;
+        touchLater(dir.path / meta);
+        later(500);
+        database.refresh();
+        EXPECT_EQ(subAssetGuids(database, file).size(), 3u) << "it answers with them meanwhile";
+        out << rest;
+    }
+    touchLater(dir.path / meta);
+    touchLater(dir.path / meta);
+    EXPECT_EQ(read(meta), head + labels + rest) << "the writer's bytes";
+    later(2000);
+    ASSERT_TRUE(database.identitiesDue());
+    database.refresh();   // it changed since: the time starts over
+    EXPECT_EQ(read(meta), head + labels + rest);
+    EXPECT_EQ(subAssetGuids(database, file).at("mesh:Hull"), hull);
+    EXPECT_FALSE(database.identitiesDue());
+    later(2000);
+    ASSERT_TRUE(database.identitiesDue());
+    database.refresh();
+    AssetMeta written;
+    ASSERT_TRUE(AssetMeta::parse(read(meta), written));
+    EXPECT_EQ(written.guid, own);
+    EXPECT_EQ(written.subAssets.size(), 3u);
+    EXPECT_NE(read(meta).find(hullLine), std::string::npos) << read(meta);
+    EXPECT_NE(read(meta).find("labels: [hero]"), std::string::npos) << read(meta);
+    EXPECT_EQ(subAssetGuids(database, file).at("mesh:Hull"), hull);
+    EXPECT_FALSE(database.identitiesDue());
+    EXPECT_TRUE(database.waitingIdentities().empty());
+}
+
+// Closed before that, the next session writes them
+TEST_F(AssetSettling, AMetaStillWaitingAtTheEndOfTheSessionIsReadAgain) {
+    const std::string file = "assets/ship.gltf", meta = file + ".meta";
+    write(file, assetIdentityGltf({"Hull"}));
+    write(meta, "metaVersion: 1\nguid: " + own.str() + "\n");
+    database.refresh();
+    database.close();
+    fs::last_write_time(dir.path / meta, fs::file_time_type::clock::now() - std::chrono::seconds(30));
+    database.open(dir.path, "assets");
+    EXPECT_NE(read(meta).find("mesh:Hull"), std::string::npos) << read(meta);
+}
+
+TEST_F(AssetSettling, AWaitingFileThatMovesOrOutlivesTheSessionStillGetsItsGuid) {
+    write("assets/gold.material", "name: Gold\n");
+    write("assets/kept.material", "name: Kept\n");
+    database.refresh();
+    const Guid guid = database.getAssetGuid("assets/gold.material");
+    const Guid kept = database.getAssetGuid("assets/kept.material");
+    // imported again as it was (a tool that names the file): the same asset
+    database.importAssets("assets/gold.material");
+    EXPECT_EQ(database.getAssetGuid("assets/gold.material"), guid);
+    fs::rename(dir.path / "assets/gold.material", dir.path / "assets/silver.material");
+    database.moveAssets("assets/gold.material", "assets/silver.material");
+    EXPECT_EQ(database.getAssetGuid("assets/silver.material"), guid);
+    EXPECT_EQ(database.waitingIdentities(), (std::vector<std::string>{"assets/kept.material", "assets/silver.material"}));
+    later(2000);
+    fs::remove(dir.path / "assets/kept.material");
+    write("assets/kept.material", "name: Kept\n");   // seen again before the next walk
+    database.refresh();
+    EXPECT_EQ(read("assets/silver.material"), withGuid(guid, "name: Gold\n"));
+
+    // the cache does not say that a file holds what is only in memory
+    write("assets/last.material", "name: Last\n");
+    database.refresh();
+    const Guid last = database.getAssetGuid("assets/last.material");
+    database.close();
+    EXPECT_EQ(read("assets/last.material"), "name: Last\n");
+    for (const char* file : {"assets/last.material", "assets/kept.material"}) {
+        fs::last_write_time(dir.path / file, fs::file_time_type::clock::now() - std::chrono::seconds(30));
+    }
+    database.open(dir.path, "assets");
+    EXPECT_EQ(read("assets/last.material"), withGuid(last, "name: Last\n"));
+    EXPECT_EQ(read("assets/kept.material"), withGuid(kept, "name: Kept\n"));
+}
+
+// Another program renames or deletes the file before its GUID is in it
+TEST_F(AssetSettling, AWaitingFileRenamedOrDeletedByAnotherProgram) {
+    write("assets/gold.material", "name: Gold\n");
+    write("assets/gone.material", "name: Deleted\n");   // (of another size: the times can be equal)
+    database.refresh();
+    const Guid guid = database.getAssetGuid("assets/gold.material");
+    fs::rename(dir.path / "assets/gold.material", dir.path / "assets/silver.material");
+    fs::remove(dir.path / "assets/gone.material");
+    const auto changes = database.refresh();
+    EXPECT_EQ(database.getAssetGuid("assets/silver.material"), guid);
+    EXPECT_TRUE(std::any_of(changes.begin(), changes.end(), [&](const auto& change) {
+        return change.type == AssetDatabase::Change::Type::Moved && change.guid == guid.str();
+    }));
+    EXPECT_EQ(database.waitingIdentities(), std::vector<std::string>{"assets/silver.material"});
+    later(2000);
+    database.refresh();
+    EXPECT_EQ(read("assets/silver.material"), withGuid(guid, "name: Gold\n"));
+    EXPECT_FALSE(fs::exists(dir.path / "assets/gone.material"));
+    EXPECT_FALSE(database.identitiesDue());
+    EXPECT_TRUE(database.waitingIdentities().empty());
+
+    // two that waited, alike in size and time: no telling which this one was
+    write("assets/one.material", "name: One\n");
+    write("assets/two.material", "name: Two\n");
+    fs::last_write_time(dir.path / "assets/two.material", fs::last_write_time(dir.path / "assets/one.material"));
+    database.refresh();
+    const Guid one = database.getAssetGuid("assets/one.material"), two = database.getAssetGuid("assets/two.material");
+    fs::rename(dir.path / "assets/one.material", dir.path / "assets/three.material");
+    fs::remove(dir.path / "assets/two.material");
+    database.refresh();
+    const Guid three = database.getAssetGuid("assets/three.material");
+    EXPECT_FALSE(three.isNull() || three == one || three == two);
+
+    // deleted with nothing in its place, by the editor too
+    write("assets/last.material", "name: Last\n");
+    database.refresh();
+    fs::remove(dir.path / "assets/last.material");
+    database.removeAssets("assets/last.material");
+    later(2000);
+    database.refresh();
+    EXPECT_FALSE(fs::exists(dir.path / "assets/last.material"));
+    EXPECT_TRUE(database.waitingIdentities().empty());
+}
+
+// A file that never becomes a document is looked at once more, then left until it changes
+TEST_F(AssetSettling, AFileThatDoesNotParseDoesNotKeepTheEditorBusy) {
+    write("assets/gold.material", "name: [");
+    database.refresh();
+    later(2000);
+    EXPECT_TRUE(database.identitiesDue());
+    database.refresh();
+    later(10000);
+    EXPECT_FALSE(database.identitiesDue());
+    EXPECT_TRUE(database.waitingIdentities().empty());
+    EXPECT_EQ(read("assets/gold.material"), "name: [");
+    // completed at last
+    writeLater("assets/gold.material", "name: [Gold]\n");
+    database.refresh();
+    later(2000);
+    database.refresh();
+    EXPECT_EQ(read("assets/gold.material"), withGuid(database.getAssetGuid("assets/gold.material"), "name: [Gold]\n"));
+}
+
+// A reference made while the file was being written holds the GUID the database had for it
+TEST_F(AssetSettling, AReferenceToAGuidThatWasDroppedFindsTheAsset) {
+    const std::string file = "assets/gold.material";
+    write(file, "name: Gold\n");
+    database.refresh();
+    const Guid made = database.getAssetGuid(file);
+    EXPECT_TRUE(database.replacementOf(made).isNull());
+    writeLater(file, withGuid(own, "name: Gold\n"));
+    EXPECT_TRUE(database.changedWhileWaiting(file));
+    database.refresh();
+    ASSERT_EQ(database.getAssetGuid(file), own);
+    EXPECT_EQ(database.replacementOf(made), own);
+    const AssetDatabase::Resolution found = database.resolve(made, file, AssetType::Material, true);
+    EXPECT_EQ(found.guid, own);
+    EXPECT_EQ(found.by, AssetDatabase::ResolvedBy::PathFallback);
+}
+
+// Another program's change with the same size and time as what was read is still another change
+TEST(AssetFileWrite, ARewriteComparesTheContentToo) {
+    AssetTestDir dir;
+    const fs::path file = dir.path / "a.material";
+    assetIdentityWrite(file, "name: Gold\n");
+    const assetio::ReadStamp read = assetio::stampOf(file);
+    const std::string before = assetIdentityRead(file);
+    assetIdentityWrite(file, "name: Rust\n");
+    fs::last_write_time(file, read.modified);
+    ASSERT_EQ(assetio::stampOf(file), read);
+    bool superseded = false;
+    EXPECT_FALSE(assetio::rewriteFile(file, "guid: x\n" + before, assetio::Durability::Document, read, &superseded, nullptr, &before));
+    EXPECT_TRUE(superseded);
+    EXPECT_EQ(assetIdentityRead(file), "name: Rust\n");
+}
+
 // AC6: a copy made outside the editor gets a new GUID, its sub-assets derived from it
 TEST(AssetDatabase, DuplicateMetaResolution) {
     AssetTestDir dir;
@@ -572,6 +1162,72 @@ TEST(SubAssets, StableKeys) {
     after = subAssetGuids(database, "assets/ship.gltf");
     EXPECT_EQ(after.count("mesh#2"), 0u);
     EXPECT_EQ(after.at("mesh:Keel"), before.at("mesh#2"));
+}
+
+// A pull brings a model and its meta together: the meta says the GUIDs. A mesh it does not name (the program
+// that renamed it writes no metas) is still found by its index
+TEST(SubAssets, AMetaPulledWithItsModelSaysTheGuids) {
+    AssetTestDir dir;
+    const fs::path model = dir.path / "assets/ship.gltf", meta = dir.path / "assets/ship.gltf.meta";
+    assetIdentityWrite(model, assetIdentityGltf({"Hull", "Mast"}));
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    const std::map<std::string, Guid> before = subAssetGuids(database, "assets/ship.gltf");
+    ASSERT_EQ(before.size(), 3u);
+
+    const Guid keel = Guid::parse("fedcba9876543210fedcba9876543210");
+    std::string pulled = assetIdentityRead(meta);
+    const std::string hullLine = "{key: \"mesh:Hull\", guid: " + before.at("mesh:Hull").str() + ", name: Hull}";
+    ASSERT_NE(pulled.find(hullLine), std::string::npos) << pulled;
+    pulled.replace(pulled.find(hullLine), hullLine.size(), "{key: \"mesh:Keel\", guid: " + keel.str() + ", name: Keel}");
+    assetIdentityWrite(model, assetIdentityGltf({"Keel", "Mast"}, " "));
+    assetIdentityWrite(meta, pulled);
+    touchLater(model);
+    touchLater(meta);
+    database.refresh();
+    EXPECT_EQ(subAssetGuids(database, "assets/ship.gltf").at("mesh:Keel"), keel);
+    EXPECT_EQ(assetIdentityRead(meta), pulled) << "the pulled meta was written over";
+
+    assetIdentityWrite(model, assetIdentityGltf({"Stern", "Mast"}, "  "));
+    assetIdentityWrite(meta, pulled + "labels: [hero]\n");
+    touchLater(model);
+    touchLater(meta);
+    database.refresh();
+    const std::map<std::string, Guid> after = subAssetGuids(database, "assets/ship.gltf");
+    EXPECT_EQ(after.count("mesh:Keel"), 0u);
+    EXPECT_EQ(after.at("mesh:Stern"), keel);
+    EXPECT_EQ(after.at("mesh:Mast"), before.at("mesh:Mast"));
+}
+
+// A model's meta deleted alone and the editor gone without close() (a crash) before anything wrote it
+// again: the next open gives it the identity the session cache kept, its GUID and every sub-asset
+// GUID, a carried one (not derived from the key) included, so references to its meshes still resolve
+TEST(SubAssets, CrashAfterAMetaDeletedAloneKeepsEverySubAssetGuid) {
+    AssetTestDir dir;
+    assetIdentityWrite(dir.path / "assets/ship.gltf", assetIdentityGltf({"Hull", "Mast", ""}));
+    AssetDatabase database;
+    database.setBackgroundHashing(false);
+    database.open(dir.path, "assets");
+    // the unnamed mesh named: mesh:Keel carries mesh#2's GUID (by index), not one derived from its key
+    assetIdentityWrite(dir.path / "assets/ship.gltf", assetIdentityGltf({"Hull", "Mast", "Keel"}, " "));
+    touchLater(dir.path / "assets/ship.gltf");
+    database.refresh();
+    const Guid ship = database.getAssetGuid("assets/ship.gltf");
+    const std::map<std::string, Guid> before = subAssetGuids(database, "assets/ship.gltf");
+    ASSERT_EQ(before.size(), 4u);
+    ASSERT_NE(before.at("mesh:Keel"), Guid::derive(ship, "mesh:Keel"));
+
+    fs::remove(dir.path / "assets/ship.gltf.meta");
+    database.refresh();
+    ASSERT_FALSE(fs::exists(dir.path / "assets/ship.gltf.meta"));
+
+    AssetDatabase afterCrash;
+    afterCrash.setBackgroundHashing(false);
+    afterCrash.open(dir.path, "assets");
+    EXPECT_EQ(afterCrash.getAssetGuid("assets/ship.gltf"), ship);
+    EXPECT_EQ(subAssetGuids(afterCrash, "assets/ship.gltf"), before);
+    EXPECT_TRUE(fs::exists(dir.path / "assets/ship.gltf.meta"));
 }
 
 // AC9: path fallback for non-prefab types only (PREFABS.md §3)
@@ -738,6 +1394,149 @@ TEST(AssetIndex, HtmlUiPathsFromTheAssetsRoot) {
     index.close();
 }
 
+// #261 reopened: an image named only in a style="" attribute is a reference, read through the same
+// CSS scan and path resolution as a stylesheet's (the port's two documents, then the other forms)
+TEST(AssetIndex, HtmlUiInlineStylePaths) {
+    AssetTestDir dir;
+    const fs::path project = dir.path / "project";
+    assetIdentityWrite(project / "project.yaml", "name: inlinestyles\nassetsDir: assets\n");
+    for (const char* texture : {"Textures/white_root.png", "Textures/img_root.png", "Textures/b_style_blk.png", "Textures/a_inl_unq.png",
+                                "ui/t/d_inl_rel.png", "ui/img/up.png", "ui/t/my pic.png", "ui/t/deco.png", "Textures/deco_root.png",
+                                "ui/t/sheet.png", "Textures/cursor.png", "ui/t/css_deco.png"}) {
+        assetIdentityWrite(project / "assets" / texture, "png");
+    }
+    assetIdentityWrite(project / "assets/ui/t/rootref.html",
+                       "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>U127</title></head>\n<body>\n"
+                       "  <div style=\"width:100px;height:100px;background-image:url('/Textures/white_root.png')\"></div>\n"
+                       "  <img src=\"/Textures/img_root.png\" style=\"width:50px;height:50px\">\n</body>\n</html>\n");
+    assetIdentityWrite(project / "assets/ui/t/rootref2.html",
+                       "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>U127b</title>\n"
+                       "<style> .x { background-image: url(\"/Textures/b_style_blk.png\"); } </style></head>\n<body>\n"
+                       "<div style=\"background-image:url(/Textures/a_inl_unq.png)\"></div>\n<div class=\"x\"></div>\n"
+                       "<div style=\"background-image:url(d_inl_rel.png)\"></div>\n</body></html>\n");
+    assetIdentityWrite(project / "assets/ui/t/forms.html",
+                       "<body>\n<div style='background: url(\"../img/up.png\") no-repeat'></div>\n"
+                       "<div style=\"background-image: url(&quot;my%20pic.png&quot;)\"></div>\n"
+                       "<div style=\"decorator: image(deco.png)\"></div>\n"
+                       "<div style=\"decorator: image( /Textures/deco_root.png contain ); cursor: url(/Textures/cursor.png), auto\"></div>\n"
+                       "</body>\n");
+    assetIdentityWrite(project / "assets/ui/t/forms.css",
+                       ".d { decorator: image(css_deco.png); }\n@spritesheet icons { src: sheet.png; a: 0px 0px 8px 8px; }\n");
+    AssetDatabase database;
+    database.open(project, "assets");
+    AssetIndex index;
+    index.open(&database, project, {"assets"});
+    index.waitUntilReady();
+
+    auto referrers = [&](const std::string& path) {
+        std::set<std::string> owners;
+        for (const DepEdge& edge : index.referencesTo(database.getAssetGuid(path), path, false, 1000)) {
+            owners.insert(index.referrerPath(edge.referrer) + "|" + edge.field + "|" + depEdgeKindName(edge.kind));
+        }
+        return owners;
+    };
+    // the port's counts: these were 1, 1, 1 and 0, 0, 0
+    EXPECT_EQ(referrers("assets/Textures/img_root.png"), (std::set<std::string>{"assets/ui/t/rootref.html|text:6|ui_image"}));
+    EXPECT_EQ(referrers("assets/Textures/b_style_blk.png"), (std::set<std::string>{"assets/ui/t/rootref2.html|text:3|ui_image"}));
+    EXPECT_EQ(referrers("assets/Textures/white_root.png"), (std::set<std::string>{"assets/ui/t/rootref.html|text:5|ui_image"}));
+    EXPECT_EQ(referrers("assets/Textures/a_inl_unq.png"), (std::set<std::string>{"assets/ui/t/rootref2.html|text:5|ui_image"}));
+    EXPECT_EQ(referrers("assets/ui/t/d_inl_rel.png"), (std::set<std::string>{"assets/ui/t/rootref2.html|text:7|ui_image"}));
+    // '..', an entity-quoted percent-encoded name, RCSS decorators (beside the file and from the
+    // root), a cursor, and a stylesheet's decorator and sprite sheet
+    EXPECT_EQ(referrers("assets/ui/img/up.png"), (std::set<std::string>{"assets/ui/t/forms.html|text:2|ui_image"}));
+    EXPECT_EQ(referrers("assets/ui/t/my pic.png"), (std::set<std::string>{"assets/ui/t/forms.html|text:3|ui_image"}));
+    EXPECT_EQ(referrers("assets/ui/t/deco.png"), (std::set<std::string>{"assets/ui/t/forms.html|text:4|ui_image"}));
+    EXPECT_EQ(referrers("assets/Textures/deco_root.png"), (std::set<std::string>{"assets/ui/t/forms.html|text:5|ui_image"}));
+    EXPECT_EQ(referrers("assets/Textures/cursor.png"), (std::set<std::string>{"assets/ui/t/forms.html|text:5|ui_image"}));
+    EXPECT_EQ(referrers("assets/ui/t/css_deco.png"), (std::set<std::string>{"assets/ui/t/forms.css|text:1|ui_image"}));
+    EXPECT_EQ(referrers("assets/ui/t/sheet.png"), (std::set<std::string>{"assets/ui/t/forms.css|text:2|ui_image"}));
+    index.close();
+}
+
+// #261 reopened: a script's path joined from literals (and locals assigned one literal once) is a
+// reference; one with a runtime part is a pattern that may name textures, never a reference, and
+// only when it names a folder below the root
+namespace luapaths {
+    const char* const kTextures[] = {"Layer Lab/GUI/IconMisc/Icon_Sword03.png", "Layer Lab/GUI/IconMisc/Icon_Shield.png", "TeamSeasRTX/Sprites/UI/fish.png",
+                                     "TeamSeasRTX/Sprites/UI/fish.jpg", "ui/joined.png", "ui/moved.png", "ui/top.png", "ui/css/bg_1.png",
+                                     "ui/in_call.png", "ui/icons/gem.png"};
+    const char* const kCards =
+        "local LL = \"/Layer Lab/GUI/\"\n"                                             // 1
+        "local card = { icon = LL .. \"IconMisc/Icon_Sword03.png\" }\n"                 // 2
+        "local function sprite(name) return \"/TeamSeasRTX/Sprites/UI/\" .. name .. \".png\" end\n"  // 3
+        "local joined = \"/ui/\" .. \"joined.png\"\n"                                  // 4
+        "local MOVED = \"/ui/\"\n"                                                      // 5
+        "MOVED = \"/elsewhere/\"\n"                                                     // 6
+        "local moved = MOVED .. \"moved.png\"\n"                                        // 7
+        "local any = \"/ui/\" .. name\n"                                               // 8
+        "el.style = \"background-image: url('/ui/css/bg_\" .. n .. \".png')\"\n"       // 9
+        "img:setAttribute(\"src\", \"/ui/\" .. \"in_call.png\")\n"                       // 10
+        "Texture(\"/ui/icons/\" .. kind .. \".png\")\n";                                // 11
+
+    void write(const fs::path& project) {
+        assetIdentityWrite(project / "project.yaml", "name: luapaths\nassetsDir: assets\n");
+        for (const char* texture : kTextures) assetIdentityWrite(project / "assets" / texture, "png");
+        assetIdentityWrite(project / "scripts/Cards.lua", kCards);
+    }
+}
+
+TEST(AssetIndex, LuaPathsJoinedFromLiterals) {
+    AssetTestDir dir;
+    const fs::path project = dir.path / "project";
+    luapaths::write(project);
+    AssetDatabase database;
+    database.open(project, "assets");
+    AssetIndex index;
+    index.open(&database, project, {"assets", "scripts"});
+    index.waitUntilReady();
+    auto referrers = [&](const std::string& path) {
+        std::set<std::string> owners;
+        for (const DepEdge& edge : index.referencesTo(database.getAssetGuid(path), path, false, 1000)) {
+            owners.insert(index.referrerPath(edge.referrer) + "|" + edge.field);
+        }
+        return owners;
+    };
+    EXPECT_EQ(referrers("assets/Layer Lab/GUI/IconMisc/Icon_Sword03.png"), (std::set<std::string>{"scripts/Cards.lua|text:2"}));
+    EXPECT_EQ(referrers("assets/ui/joined.png"), (std::set<std::string>{"scripts/Cards.lua|text:4"}));
+    // a join inside a call's arguments
+    EXPECT_EQ(referrers("assets/ui/in_call.png"), (std::set<std::string>{"scripts/Cards.lua|text:10"}));
+    // a local assigned twice is no constant, and a runtime-built path is no reference
+    EXPECT_TRUE(referrers("assets/ui/moved.png").empty());
+    EXPECT_TRUE(referrers("assets/TeamSeasRTX/Sprites/UI/fish.png").empty());
+    EXPECT_TRUE(referrers("assets/ui/css/bg_1.png").empty());
+    index.close();
+}
+
+TEST(AssetIndex, LuaRuntimeBuiltPathsArePatterns) {
+    AssetTestDir dir;
+    const fs::path project = dir.path / "project";
+    luapaths::write(project);
+    AssetDatabase database;
+    database.open(project, "assets");
+    AssetIndex index;
+    index.open(&database, project, {"assets", "scripts"});
+    index.waitUntilReady();
+    auto runtime = [&](const std::string& path) {
+        std::set<std::string> patterns;
+        size_t total = 0;
+        for (const AssetIndex::RuntimePathMatch& match : index.runtimePathsTo(path, 100, total)) {
+            patterns.insert(match.referrerPath + "|" + std::to_string(match.pattern.line) + "|" + match.pattern.prefix + "*" + match.pattern.suffix);
+        }
+        EXPECT_EQ(total, patterns.size());
+        return patterns;
+    };
+    EXPECT_EQ(runtime("assets/TeamSeasRTX/Sprites/UI/fish.png"), (std::set<std::string>{"scripts/Cards.lua|3|assets/TeamSeasRTX/Sprites/UI/*.png"}));
+    EXPECT_TRUE(runtime("assets/TeamSeasRTX/Sprites/UI/fish.jpg").empty());
+    EXPECT_EQ(runtime("assets/ui/css/bg_1.png"), (std::set<std::string>{"scripts/Cards.lua|9|assets/ui/css/bg_*.png"}));
+    // a runtime path built inside a call's arguments
+    EXPECT_EQ(runtime("assets/ui/icons/gem.png"), (std::set<std::string>{"scripts/Cards.lua|11|assets/ui/icons/*.png"}));
+    // "/ui/" alone names half a project; a joined path is no pattern
+    EXPECT_TRUE(runtime("assets/ui/top.png").empty());
+    EXPECT_TRUE(runtime("assets/ui/moved.png").empty());
+    EXPECT_TRUE(runtime("assets/Layer Lab/GUI/IconMisc/Icon_Shield.png").empty());
+    index.close();
+}
+
 // ==================================================================== AssetRefSchema
 
 // AC12: every Catalog property that holds a reference, of every component, is a row. (The rows come
@@ -800,6 +1599,7 @@ TEST(AssetRefSchema, VisitorRewritesAndFlags) {
 // An Animation Player's clip entries are references (Find References, Missing Assets, renames):
 // an .anim by GUID and path, a sub-clip by its model's path, the clip part kept
 TEST(AssetRefSchema, AnimationPlayerClipEntries) {
+    PathOnlyGuids::clear(); // no project is open: nothing says which file the model is
     EntityRegistry registry;
     const Entity entity = registry.createEntity();
     AnimationPlayerComponent player;
@@ -1263,13 +2063,14 @@ TEST(AssetIdentityLinks, WalkThroughLinksIsBounded) {
     for (int i = 0; i < 40; i++) assetIdentityWrite(p.outside / "big" / ("f" + std::to_string(i) + ".txt"), "x");
     if (!makeDirLink(p.outside / "big", p.project / "assets" / "big")) GTEST_SKIP() << "no symbolic links here";
     assetIdentityWrite(p.project / "assets" / "own.txt", "mine");
-    AssetDatabase::setLinkedEntryLimitForTesting(10);
-    p.open();
+    {
+        const jasperengine::editor::test::LinkedEntryLimit limit(10);
+        p.open();
+    }
     size_t linked = 0;
     p.database.forEachAsset([&](const AssetDatabase::AssetInfo& info) {
         if (info.path.rfind("assets/big/", 0) == 0) linked++;
     });
-    AssetDatabase::setLinkedEntryLimitForTesting(0);
     EXPECT_LE(linked, 10u);
     EXPECT_FALSE(p.database.getGuid("assets/own.txt").empty());
 }

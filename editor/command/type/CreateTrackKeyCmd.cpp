@@ -9,6 +9,7 @@
 #include "component/RotateTracksComponent.h"
 #include "component/ScaleTracksComponent.h"
 #include "component/TranslateTracksComponent.h"
+#include "project/ProjectPrefabs.h"
 
 using namespace jasperengine;
 
@@ -80,7 +81,7 @@ bool editor::CreateTrackKeyCmd::execute(){
     *actionsRef = newActions;
     Catalog::updateEntity(scene, animEntity, prop.updateFlags);
     // Unity: the animation of a prefab instance's GameObject edited is an override of it
-    project->recordPrefabEdit(sceneId, animEntity, ComponentType::AnimationComponent, {"actions"});
+    project->prefabs().recordPrefabEdit(sceneId, animEntity, ComponentType::AnimationComponent, {"actions"});
 
     sceneProject->isModified = true;
     return true;

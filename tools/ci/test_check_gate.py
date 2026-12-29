@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("check_gate", HERE / "check_gate.py")
@@ -63,6 +64,9 @@ class GateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="check-gate-test-")
         self.dir = Path(self.tmp.name)
+        summary = patch.dict(check_gate.os.environ, GITHUB_STEP_SUMMARY=str(self.dir / "summary"))
+        summary.start()
+        self.addCleanup(summary.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -107,8 +111,7 @@ class GateTest(unittest.TestCase):
         self.assertRegex(out, r"(?m)^linux\s+skipped\s+FAIL: skipped, but the plan needed it$")
 
     def test_skip_without_a_plan_fails(self):
-        p = plan(off=("htmlui",))
-        status, out = self.gate(needs_for(p), None, reports_for(p))
+        status, out = self.gate({"htmlui": {"result": "skipped"}}, None, [])
         self.assertEqual(status, 1, out)
         self.assertIn("no usable lanes.json", out)
         self.assertRegex(out, r"(?m)^htmlui\s+skipped\s+FAIL")
@@ -120,6 +123,21 @@ class GateTest(unittest.TestCase):
         status, out = self.gate(needs, p, reports_for(p))
         self.assertEqual(status, 1, out)
         self.assertRegex(out, r"(?m)^players\s+skipped\s+FAIL: not in lanes\.json")
+
+    def test_the_sample_project_gates(self):
+        # linux-project, the half of linux no job waits for: only Check sees it fail
+        p = plan()
+        p["lanes"]["linux-project"] = dict(p["lanes"]["linux"])
+        self.assertEqual(self.gate(needs_for(p), p, reports_for(p), "unit asan htmlui mcp smoke")[0], 0)
+        for result, verdict in (("failure", "FAIL"), ("cancelled", "FAIL: cancelled"),
+                                ("skipped", "FAIL: skipped, but the plan needed it")):
+            for event in ("pull_request", "merge_group"):
+                q = dict(p, event=event)
+                status, out = self.gate(needs_for(q, **{"linux-project": result}), q, reports_for(q), "unit asan htmlui mcp smoke")
+                self.assertEqual(status, 1, (event, out))
+                self.assertRegex(out, rf"(?m)^linux-project\s+{result}\s+{verdict}$")
+        q = dict(p, lanes=dict(p["lanes"], **{"linux-project": {"run": False, "why": "not needed"}}))
+        self.assertEqual(self.gate(needs_for(q), q, reports_for(q), "unit asan htmlui mcp smoke")[0], 0)
 
     def test_windows_compile_is_part_of_the_windows_lane(self):
         # its own job (the editor leg's install), not a lane of lanes.json: planned with windows
@@ -204,6 +222,11 @@ class GateTest(unittest.TestCase):
             status, out = self.gate(needs_for(p), p, reports_for(p, ran={"htmlui": 0}), advisory=advisory)
             self.assertEqual(status, 1, out)
             self.assertRegex(out, r"(?m)^htmlui\s+success\s+FAIL: 0 tests ran$")
+            # an MCP shard is judged by its lane's name (mcp, blocking), not its own (mcp-1): one whose
+            # every planned test skipped ran nothing, and that fails (PR #957's shard of slow-build files)
+            status, out = self.gate(needs_for(p), p, reports_for(p, ran={"mcp-1": 0}), advisory=advisory)
+            self.assertEqual(status, 1, out)
+            self.assertRegex(out, r"(?m)^mcp-1\s+success\s+FAIL: 0 tests ran$")
             # asan stays advisory
             status, out = self.gate(needs_for(p, asan="failure"), p, reports_for(p), advisory=advisory)
             self.assertEqual(status, 0, out)
@@ -300,6 +323,45 @@ class GateTest(unittest.TestCase):
         status, out = self.gate(needs_for(p, unit="failure"), p, reps(core=40, editor_1=30, editor_2=31))
         self.assertEqual(status, 1, out)
 
+    def test_every_htmlui_and_core_half_must_run_tests(self):
+        # the core and HTML UI tests run in two halves each (unit-core-1, -2; htmlui-1, -2): each must
+        # report tests and pass, and a plan of one htmlui job (a push's, an older plan) still means htmlui
+        p = plan()
+        p["unit_jobs"] = ["core-1", "core-2", "editor-1", "editor-2"]
+        p["htmlui_jobs"] = ["htmlui-1", "htmlui-2"]
+
+        def reps(**ran):
+            out = [r for r in reports_for(p) if r["lane"] not in ("unit", "htmlui")]
+            for job, n in ran.items():
+                out.append({"lane": job.replace("_", "-"), "status": "success", "sha": "", "commands": [],
+                            "failures": [], "artifacts": [], "tests": {"ran": n, "failed": 0, "skipped": 0, "disabled": 0}})
+            return out
+
+        every = dict(unit_core_1=3600, unit_core_2=3599, unit_editor_1=30, unit_editor_2=31, htmlui_1=900, htmlui_2=2700)
+        status, out = self.gate(needs_for(p), p, reps(**every))
+        self.assertEqual(status, 0, out)
+        self.assertRegex(out, r"(?m)^unit-core-2\s+success\s+ok \(3599 tests\)$")
+        self.assertRegex(out, r"(?m)^htmlui-1\s+success\s+ok \(900 tests\)$")
+        self.assertRegex(out, r"(?m)^htmlui-2\s+success\s+ok \(2700 tests\)$")
+        self.assertNotRegex(out, r"(?m)^htmlui\s")
+        for job, problem in (("htmlui_2", "0 tests ran"), ("unit_core_1", "0 tests ran")):
+            status, out = self.gate(needs_for(p), p, reps(**dict(every, **{job: 0})))
+            self.assertEqual(status, 1, out)
+            self.assertRegex(out, rf"(?m)^{job.replace('_', '-')}\s+success\s+FAIL: {problem}$")
+        for job in ("htmlui_1", "unit_core_2"):
+            status, out = self.gate(needs_for(p), p, reps(**{k: v for k, v in every.items() if k != job}))
+            self.assertEqual(status, 1, out)
+            self.assertRegex(out, rf"(?m)^{job.replace('_', '-')}\s+success\s+FAIL: no report, so no proof tests ran$")
+        # advisory during rollout (htmlui-<k> is the htmlui lane's): listed, not failing
+        status, out = self.gate(needs_for(p), p, reps(**dict(every, htmlui_2=0)), advisory="htmlui")
+        self.assertEqual(status, 0, out)
+        self.assertRegex(out, r"(?m)^htmlui-2\s+success\s+advisory \(rollout\): 0 tests ran$")
+        # one job
+        p["htmlui_jobs"] = ["htmlui"]
+        status, out = self.gate(needs_for(p), p, reps(**{k: v for k, v in every.items() if not k.startswith("htmlui")}, htmlui=50))
+        self.assertEqual(status, 0, out)
+        self.assertRegex(out, r"(?m)^htmlui\s+success\s+ok \(50 tests\)$")
+
     def test_every_asan_job_must_run_tests(self):
         # ASan runs one job per test binary (asan-core, asan-editor): each planned one must report tests
         p = plan()
@@ -379,6 +441,39 @@ class GateTest(unittest.TestCase):
         p = plan(event="merge_group", off=tuple(n for n in LANES if n != "changes"))
         status, out = self.gate(needs_for(p), p, reports_for(p))
         self.assertEqual(status, 0, out)
+
+    def test_the_queue_gates_the_website_lane_as_planned(self):
+        # tools/ci/plan_lanes.py's merge-queue plans of the site alone and of its deploy workflow alone: the
+        # lane it runs gates, every lane it skips is a planned skip (queue_off)
+        sys.path.insert(0, str(HERE))
+        import plan_lanes
+        advisory = "unit asan htmlui mcp smoke windows-editor-tests prebuilt-enginelib-linux"
+
+        def queue(files):
+            p = {"files": files, "builds": [], "unit": {"core": [], "editor": [], "htmlui": []}, "mcp": [],
+                 "mcp_selected": [], "fallbacks": []}
+            r = plan_lanes.decide("merge_group", p, "", [], {}, {}, advisory=advisory.split())
+            return dict(r, event="merge_group", full=False, mcp=dict(r["mcp"], shards=[]))
+
+        for files, ran in ((["website/src/App.tsx"], "website"), ([plan_lanes.WEBSITE_WORKFLOW], "lint")):
+            p = queue(files)
+            self.assertEqual([n for n, e in p["lanes"].items() if e["run"]], ["changes", ran], files)
+            status, out = self.gate(needs_for(p), p, reports_for(p), advisory)
+            self.assertEqual(status, 0, out)
+            # the windows lane's second job, which Check also needs, is planned off with its lane (#820's queue
+            # run 47742215447 failed Check with "windows-compile skipped FAIL: the merge queue skips no lane")
+            status, out = self.gate(needs_for(p, **{"windows-compile": "skipped"}), p, reports_for(p), advisory)
+            self.assertEqual(status, 0, out)
+            self.assertRegex(out, r"(?m)^windows-compile\s+skipped\s+ok \(not planned: ")
+            status, out = self.gate(needs_for(p, **{ran: "failure"}), p, reports_for(p), advisory)
+            self.assertEqual(status, 1, out)
+            # without the planned skips, Check would fail the group
+            status, out = self.gate(needs_for(p), dict(p, queue_off=[]), reports_for(p), advisory)
+            self.assertRegex(out, r"(?m)^linux\s+skipped\s+FAIL: the merge queue skips no lane$")
+        # planned, not skipped
+        p = queue(["website/src/App.tsx"])
+        status, out = self.gate(needs_for(p, website="skipped"), p, reports_for(p), advisory)
+        self.assertRegex(out, r"(?m)^website\s+skipped\s+FAIL: skipped, but the plan needed it$")
 
     def test_merge_group_skips_the_advisory_lanes_it_planned_off(self):
         # the queue leaves ADVISORY_LANES to the push to main (tools/ci/plan_lanes.py advisory_off): Check
@@ -460,7 +555,8 @@ class GateTest(unittest.TestCase):
         self.assertEqual(rc, 1, text)
 
     def test_cli_exit_codes(self):
-        p = plan()
+        # Only the failed build should turn this invocation red. No test reports are expected.
+        p = plan(off=LANES[3:])
         (self.dir / "needs.json").write_text(json.dumps(needs_for(p, linux="failure")))
         (self.dir / "lanes.json").write_text(json.dumps(p))
         cmd = [sys.executable, str(HERE / "check_gate.py"), "--needs", str(self.dir / "needs.json"),
@@ -533,6 +629,34 @@ class WorkflowEnvTest(unittest.TestCase):
             m = re.fullmatch(r"needs\.changes\.outputs\.(\w+)", ref)
             size += len(self.outputs.get(m.group(1), "")) if m else 9 if ref.endswith(".result") else 1024
         return size
+
+    def test_a_checkout_of_the_whole_tree_gives_up_on_a_stalled_download(self):
+        # 13 of about 2,400 jobs of 2026-12-25 and 26 sat 9 to 26 min in it. A partial fetch (filter, sparse) is small
+        # enough for its server to be silent longer than it sends, so it keeps git's default.
+        limits = re.search(r"env: &checkout-guard\n +GIT_HTTP_LOW_SPEED_LIMIT: (\d+)\n +GIT_HTTP_LOW_SPEED_TIME: (\d+)\n", self.text)
+        self.assertTrue(limits, "no checkout-guard")
+        self.assertTrue(all(int(v) > 0 for v in limits.groups()), "git needs both to be set")
+        # Three slow tries in a row made 2 of its 4,899 checkouts red (2026-12-26 to 28): the last try has no limit.
+        last = re.search(r"^      - &checkout-last\n((?:        .*\n)*)", self.text, re.M)
+        self.assertTrue(last, "no checkout-last")
+        whole = 0
+        for job, block in self.jobs.items():
+            steps = re.findall(r"^      - (.*)\n((?:        .*\n)*)", block, re.M)
+            for (head, step), after in zip(steps, steps[1:] + [("", "")]):
+                if not head.startswith("uses: actions/checkout@") or re.search("filter:|sparse-checkout:|steps.checkout.outcome", step):
+                    continue
+                whole += 1
+                self.assertRegex(step, r"env: [&*]checkout-guard\n", f"{job}: the checkout has no checkout-guard")
+                self.assertIn("id: checkout\n", step, job)
+                self.assertIn("continue-on-error: true\n", step, job)
+                second = last.group(1) if after[0] == "*checkout-last" else f"        {after[0]}\n{after[1]}"
+                self.assertIn("if: steps.checkout.outcome == 'failure'\n", second, f"{job}: no last try after its checkout")
+                self.assertIn(f"        {head}\n", second, f"{job}: the last try is another action")
+                self.assertNotIn("checkout-guard", second, job)
+                self.assertNotIn("continue-on-error", second, f"{job}: a checkout that failed must stop the job")
+                options = [re.findall(r"^        with:\n(?:          .*\n)*", x, re.M) for x in (step, second)]
+                self.assertEqual(options[0], options[1], f"{job}: the last try fetches something else")
+        self.assertGreater(whole, 10)
 
     def test_every_env_value_fits_one_environment_string(self):
         blocks = {"(workflow)": self.text[:self.text.index("\njobs:\n")], **self.jobs}

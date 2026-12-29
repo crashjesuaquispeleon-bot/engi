@@ -17,6 +17,8 @@
 #include "component/PixelPerfectCameraComponent.h"
 #include "component/TextEffectComponent.h"
 #include "component/TextComponent.h"
+#include "component/TextMeshComponent.h"
+#include "pixelart/BitmapFont.h"
 #include "component/FogComponent.h"
 #include "component/InstancedMeshComponent.h"
 #include "component/Light2DComponent.h"
@@ -33,6 +35,10 @@
 #include "particles/ParticleEffectCodec.h"
 #include "vfx/VfxCompiled.h"
 #include "subsystem/ParticleSubsystem.h"
+#include "render/AtmosphereQuality.h"
+#include "shader/ShaderManifest.h"
+#include "shader/ShaderVariantCompiler.h"
+#include "texture/MaterialPbr.h"
 #include "component/PointsComponent.h"
 #include "component/ReflectionProbeComponent.h"
 #include "component/ShadowCaster2DComponent.h"
@@ -41,12 +47,17 @@
 #include "component/WaterWakeComponent.h"
 #include "component/CameraComponent.h"
 #include "render/LightingTiers.h"
+#include "render/PostProcessingResolve.h"
+#include "render/SSAOVariants.h"
 #include "device/QualityResolver.h"
 #include "component/SkyboxComponent.h"
 #include "component/SpriteBatchComponent.h"
 #include "component/TilemapLayerComponent.h"
 #include "component/SpriteComponent.h"
 #include "component/SpriteSkinComponent.h"
+#include "component/SplineComponent.h"
+#include "component/SplineExtrudeComponent.h"
+#include "subsystem/SplineSystem.h"
 #include "component/TerrainComponent.h"
 #include "component/VoxelVolumeComponent.h"
 #include "voxel/TransvoxelMesher.h"
@@ -78,6 +89,10 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
 #include <unordered_set>
 
 using namespace jasperengine;
@@ -291,6 +306,10 @@ namespace {
         // RenderSystem::update: the height fog variants, the atmosphere's depth programs
         environment.atmosphereDepth = (facts & (FACT_VOLUMETRIC_FOG | FACT_CLOUDS)) != 0 &&
                                       QualityResolver::volumetrics(AtmosphereQuality::HIGH) != AtmosphereQuality::OFF;
+        // what draws after the volumetric fog reads its slices at a quality that has them (reachableEnvironments
+        // adds the state without: a lower quality, the volumetric fog switched off)
+        environment.fogSlices = (facts & FACT_VOLUMETRIC_FOG) != 0 &&
+                                AtmosphereTiers::get(QualityResolver::volumetrics(AtmosphereQuality::HIGH)).fogSlices > 0;
         environment.lights2D = (facts & FACT_LIGHTS_2D) != 0;
         // RenderSystem::loadLights2D: a shadow-casting 2D light with an occluder to cast
         environment.shadows2D = (facts & FACT_SHADOW_LIGHTS_2D) && (facts & FACT_OCCLUDERS_2D);
@@ -311,7 +330,7 @@ namespace {
             readsSceneDepth(scene->getDefaultCustomShader(ShaderType::POINTS), {}) ||
             postProcessReadsDepth(scene) ||
             // depth of field's pre-pass (docs/specs/depth-of-field.md)
-            scene->getPostProcessing().depthOfFieldEnabled;
+            PostProcessingScene::passSettings(scene).depthOfFieldEnabled;
         environment.litQualityHigh = QualityResolver::litQuality(scene->getLitQuality()) == LitQuality::HIGH;
         // S57: capsule shadows of a scene enabling them; Tiled and contact shadows follow the
         // device's tier as well (lightingStates adds their other state); OIT a camera asking
@@ -329,8 +348,8 @@ namespace {
         environment.iesProfiles = (facts & FACT_IES_PROFILES) != 0;
         environment.lightPatterns = (facts & FACT_LIGHT_PATTERNS) != 0;
         environment.bakedDepthTiles = (facts & FACT_BAKED_DEPTH_TILES) != 0;
-        // S100: Cavity's depth programs with normals ('Cvn'; collectSceneUnderTier adds a script's switch)
-        environment.cavityNormals = scene->getPostProcessing().cavityEnabled;
+        // collectSceneUnderTier adds 'Cvn' for CORTAO and for scripted Cavity switches.
+        environment.cavityNormals = PostProcessingScene::passSettings(scene).cavityEnabled;
         return environment;
     }
 
@@ -345,7 +364,7 @@ namespace {
             (e.directionalLightsOnly ? (1ull << 32) : 0ull) |
             (e.areaLights ? (1ull << 36) : 0ull) | (e.iesProfiles ? (1ull << 37) : 0ull) |
             (e.ambient2D ? (1ull << 40) : 0ull) | (e.light2DSteps ? (1ull << 41) : 0ull) | (e.cavityNormals ? (1ull << 38) : 0ull) |
-            (e.lightsWithoutLight ? (1ull << 39) : 0ull) |
+            (e.lightsWithoutLight ? (1ull << 39) : 0ull) | (e.fogSlices ? (1ull << 42) : 0ull) |
             // T3 R34: the tier a build may force
             (e.terrainForced ? (1ull << (static_cast<int>(e.terrainForcedTier) + 33)) : 0ull);
     }
@@ -375,9 +394,10 @@ namespace {
     }
 
     // the states of the post-processing colour bit (RenderSystem::getPostProcessingTiers) the
-    // scene's variants can be in: its settings', and both when a script changes them
+    // scene's variants can be in: its settings' (with what its Post-processing Volumes turn on),
+    // and both when a script changes them
     std::vector<bool> postColorStates(Scene* scene, bool scriptsSetPostProcessing){
-        const bool own = RenderSystem::getPostProcessingTiers(scene->getPostProcessing()).tailColor;
+        const bool own = RenderSystem::getPostProcessingTiers(PostProcessingScene::passSettings(scene)).tailColor;
         if (scriptsSetPostProcessing)
             return {own, !own};
         return {own};
@@ -493,6 +513,19 @@ namespace {
                 }
             }
         }
+        // S12: the volumetric fog's slices come and go with its quality and its switch
+        {
+            const size_t sliced = environments.size();
+            for (size_t e = 0; e < sliced; e++){
+                if (!environments[e].fogSlices)
+                    continue;
+                MeshShaderEnvironment other = environments[e];
+                other.fogSlices = false;
+                if (distinct.insert(environmentBits(other)).second){
+                    environments.push_back(other);
+                }
+            }
+        }
         if (mobilePbrTier != PbrTier::FULL){
             const size_t full = environments.size();
             for (size_t e = 0; e < full; e++){
@@ -548,6 +581,30 @@ namespace {
         return buffers;
     }
 
+    // The FBX models the probes met without their import since the last takeModelsAwaitingImport
+    struct ImportWaits {
+        std::mutex mutex;
+        size_t pending = 0;
+        std::set<std::string> notImported;
+    };
+
+    ImportWaits& importWaits(){
+        static ImportWaits* waits = new ImportWaits();
+        return *waits;
+    }
+
+    // The import gate (the editor's) queues a pending one; a source that is there without its import
+    // and no import to come failed; a source that is gone is the load's to report
+    void noteMissingImport(const std::string& filename){
+        const bool pending = MeshSystem::isModelImportPending(filename);
+        std::error_code ec;
+        const bool sourceThere = !pending && std::filesystem::is_regular_file(FileData::getSystemPath(filename), ec);
+        ImportWaits& waits = importWaits();
+        std::lock_guard<std::mutex> lock(waits.mutex);
+        if (pending) waits.pending++;
+        else if (sourceThere) waits.notImported.insert(filename);
+    }
+
     // What a model file loads into its meshes: the submeshes of the GameObject's own mesh and
     // of each node's, attribute flags scanned (RenderSystem::scanSubmeshAttributes)
     struct ModelProbe {
@@ -587,6 +644,17 @@ namespace {
         std::error_code sizeError;
         const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(path, timeError);
         const uintmax_t size = std::filesystem::file_size(path, sizeError);
+
+        // An FBX not imported yet (a fresh clone's first open) has nothing to read: a load would only
+        // log that its import is missing, at every read, and its variants would be missing from the
+        // list without a word. It is counted as waiting (the gate queues its import) or, its import
+        // failed, as left out; the import queue says why. A read once the import is there probes it.
+        if (timeError && editor::FbxImporter::isFbxFile(filename)){
+            noteMissingImport(filename);
+            static ModelProbe notImported;
+            notImported = ModelProbe();
+            return notImported;
+        }
 
         const std::string key = MeshSystem::getModelFilenameKey(filename) + (mergeStaticMeshes ? "|merged" : "") + (placed ? "|placed" : "");
         auto cached = modelProbes().find(key);
@@ -764,10 +832,11 @@ namespace {
                         const FluidSimulationComponent* fluid = registry->isComponentRegistered<FluidSimulationComponent>()
                                                                 ? registry->findComponent<FluidSimulationComponent>(entity) : nullptr;
                         lentBaseColor = fluid && fluid->output == FluidOutput::MATERIAL;
+                        lentTransparent = lentBaseColor && fluid->transparent;
                         // a Title Art Renderer lends its Sprite the title's image the same way (S81 R2)
                         const TitleArtRendererComponent* title = registry->isComponentRegistered<TitleArtRendererComponent>()
                                                                  ? registry->findComponent<TitleArtRendererComponent>(entity) : nullptr;
-                        if (title && registry->findComponent<SpriteComponent>(entity)) lentBaseColor = true;
+                        if (title && registry->findComponent<SpriteComponent>(entity)) lentBaseColor = lentTransparent = true;
                                                 pixelSnapKeys = scenePixelSnap && (registry->findComponent<SpriteComponent>(entity) ||
                                                            registry->findComponent<TilemapComponent>(entity));
                         // S52: a Sprite's batching inputs and its Sprite Batch as MeshSystem::update gives
@@ -811,6 +880,13 @@ namespace {
                         spriteInstancedKeys = false;
                         spriteAttributes = 0;
                         lentBaseColor = false;
+                        lentTransparent = false;
+                    }
+                }
+                if (const MeshComponent* owner = registry->findComponent<MeshComponent>(entity)){
+                    if (registry->isComponentRegistered<SplineExtrudeComponent>() && registry->findComponent<SplineExtrudeComponent>(entity) &&
+                            registry->findComponent<SplineComponent>(entity)){
+                        collectSplineExtrude(*owner);
                     }
                 }
                 if (const TerrainComponent* terrain = registry->findComponent<TerrainComponent>(entity)){
@@ -822,7 +898,8 @@ namespace {
                 if (const UIComponent* ui = registry->findComponent<UIComponent>(entity)){
                     pixelSnapKeys = scenePixelSnap;
                     collectUI(*ui, registry->findComponent<TextComponent>(entity),
-                              registry->isComponentRegistered<TextEffectComponent>() && registry->findComponent<TextEffectComponent>(entity));
+                              registry->isComponentRegistered<TextEffectComponent>() && registry->findComponent<TextEffectComponent>(entity),
+                              registry->isComponentRegistered<TextMeshComponent>() ? registry->findComponent<TextMeshComponent>(entity) : nullptr);
                     // a Title Art Renderer's Live Effects draw its Image with library:title_fx (S81 R33)
                     if (registry->isComponentRegistered<TitleArtRendererComponent>()){
                         if (const TitleArtRendererComponent* title = registry->findComponent<TitleArtRendererComponent>(entity)){
@@ -873,6 +950,7 @@ namespace {
     private:
         Scene* scene;
         bool lentBaseColor = false;     // the mesh being collected shows a fluid's output
+        bool lentTransparent = false;   // and blends it: the mesh draws after the volumetric fog
         // the mesh being collected is a 3D mesh that may get detail levels (not a terrain,
         // sprite, tilemap or polygon: RenderSystem::updateMeshLods)
         bool meshHasLevels = false;
@@ -913,6 +991,8 @@ namespace {
         std::set<ShaderKey>& keys;
         // where a Title Art Renderer's document is read (its animations' variants)
         const fs::path& projectRoot;
+        // a project's and a library's shaders by base reference (readsFogSlices)
+        std::map<std::string, bool> fogSliceReaders;
         // S105: the scene's bake, and the receiver field of the submesh being collected (receiverField)
         std::shared_ptr<const BakedLightingData> bake;
         uint8_t bakedInput = 0;
@@ -925,6 +1005,30 @@ namespace {
                 customShader.empty() ? scene->getDefaultCustomShader(type) : customShader, features, blendMode));
         }
 
+        // S12: whether a shader applies the scene's fog through the engine's include. Without it the
+        // FOG_SLICES variant would be the plain one a second time (a build that lacks it draws the
+        // plain one: ShaderPool::get)
+        bool readsFogSlices(const std::string& reference){
+            const std::string base = ShaderReference::getBase(reference);
+            if (base.empty() || ShaderReference::isBuiltin(base))
+                return true;
+            auto known = fogSliceReaders.find(base);
+            if (known == fogSliceReaders.end()){
+                known = fogSliceReaders.emplace(base, ShaderVariantCompiler::reachesFogSlices(
+                    ShaderVariantCompiler::resolveCustomShaderSources(base, ShaderManifests::readForkFile, ShaderType::MESH))).first;
+            }
+            return known->second;
+        }
+
+        // the engine's defines of a variant, without the slices where its shader does not read them
+        std::vector<std::string> engineDefines(const std::string& reference, const SubmeshShaderVariant& variant){
+            std::vector<std::string> defines = variant.litDefines;
+            const auto slices = std::find(defines.begin(), defines.end(), MaterialPbr::FOG_SLICES_DEFINE);
+            if (slices != defines.end() && !readsFogSlices(reference))
+                defines.erase(slices);
+            return defines;
+        }
+
         // A custom shader that fails to build falls back to the built-in variant at runtime
         void insertKeys(ShaderType type, uint64_t properties, uint16_t customId){
             // the pixel-snapped twin of a snapping scene's drawable (its depth program too)
@@ -935,8 +1039,9 @@ namespace {
                 if (pivotBit)
                     insertKeys(type, properties | pixelSnapBit | pivotBit, customId);
             }
-            // a mesh's post colour bit comes with its environment; the others take it here
-            const uint64_t postColorBit = type == ShaderType::MESH ? 0 : ShaderPool::getPostColorProperty(type);
+            // a mesh's post colour bit comes with its environment, a Text Mesh's with collectUI (no
+            // other UI element has it); the others take it here
+            const uint64_t postColorBit = (type == ShaderType::MESH || type == ShaderType::UI) ? 0 : ShaderPool::getPostColorProperty(type);
             for (bool postColorOn : postColor){
                 const uint64_t variant = properties | (postColorOn ? postColorBit : uint64_t(0));
                 keys.insert(ShaderPool::getShaderKey(type, variant, customId));
@@ -988,11 +1093,15 @@ namespace {
             inputs.instanced = instmesh || spriteInstancedKeys;
             inputs.tileClamp = tileLayerKeys;
             inputs.batchAttributes = spriteAttributes;
+            // (as RenderSystem::lendsTransparentFluid)
+            if (lentTransparent && mesh.submeshes[0].material.alphaMode == MaterialAlphaMode::AUTO &&
+                    mesh.submeshes[0].material.blendMode == MaterialBlendMode::AUTO)
+                inputs.transparentQueue = true;
 
             const std::string depthShaderSrc = RenderSystem::getSubmeshDepthShaderReference(mesh, submesh, sceneMeshShader);
             const uint16_t depthShaderId = ShaderPool::registerCustomShader(depthShaderSrc);
             const bool hasPass = RenderSystem::hasExtraPass(submesh, terrain != nullptr);
-            const uint16_t passShaderId = hasPass ? ShaderPool::registerCustomShader(RenderSystem::getSubmeshExtraPassReference(submesh)) : 0;
+            const std::string submeshShader = RenderSystem::getSubmeshShader(mesh, submesh, sceneMeshShader);
             // (a terrain is never deformed)
             const bool latticeVariants = lattice && !terrain;
             // (a terrain never plays one)
@@ -1019,7 +1128,8 @@ namespace {
                 for (const MeshShaderEnvironment& environment : environments){
                     const SubmeshShaderVariant variant = RenderSystem::getSubmeshShaderVariant(environment, inputs);
                     // the reference takes the variant's built-in Lit defines (lobes, Lit Quality)
-                    const std::string meshShader = RenderSystem::getSubmeshShaderReference(mesh, submesh, sceneMeshShader, variant.litDefines);
+                    const std::string meshShader = RenderSystem::getSubmeshShaderReference(mesh, submesh, sceneMeshShader,
+                                                                                                    engineDefines(submeshShader, variant));
                     const uint16_t meshShaderId = ShaderPool::registerCustomShader(meshShader);
                     insertKeys(ShaderType::MESH, variant.properties, meshShaderId);
                     // its LOD cross-fade variant (spec S54 R10): only for a mesh that can fade,
@@ -1053,7 +1163,9 @@ namespace {
                 if (hasPass){
                     const SubmeshShaderInputs passInputs = RenderSystem::getExtraPassShaderInputs(inputs, submesh.material.extraPass);
                     for (const MeshShaderEnvironment& environment : environments){
-                        keys.insert(ShaderPool::getShaderKey(ShaderType::MESH, RenderSystem::getSubmeshShaderVariant(environment, passInputs).properties, passShaderId));
+                        const SubmeshShaderVariant pass = RenderSystem::getSubmeshShaderVariant(environment, passInputs);
+                        keys.insert(ShaderPool::getShaderKey(ShaderType::MESH, pass.properties, ShaderPool::registerCustomShader(
+                            RenderSystem::getSubmeshExtraPassReference(submesh, engineDefines(submesh.material.extraPass->shader, pass)))));
                     }
                 }
                 // an Outline's pass, as RenderSystem::loadOutlineRender picks it, in both width
@@ -1061,8 +1173,9 @@ namespace {
                 if (outlineKeys && !terrain && submesh.primitiveType == PrimitiveType::TRIANGLES){
                     for (OutlineWidthUnits units : {OutlineWidthUnits::PIXELS, OutlineWidthUnits::WORLD}){
                         const SubmeshShaderInputs outlineInputs = RenderSystem::getExtraPassShaderInputs(inputs, RenderSystem::getOutlinePass(units));
-                        const uint16_t outlineShaderId = ShaderPool::registerCustomShader(RenderSystem::getOutlineReference(units));
                         for (const MeshShaderEnvironment& environment : environments){
+                            const uint16_t outlineShaderId = ShaderPool::registerCustomShader(
+                                RenderSystem::getOutlineReference(units, environment.fogSlices && environment.fog));
                             keys.insert(ShaderPool::getShaderKey(ShaderType::MESH, RenderSystem::getSubmeshShaderVariant(environment, outlineInputs).properties, outlineShaderId));
                         }
                     }
@@ -1092,6 +1205,18 @@ namespace {
                 // (MeshComponent::voxelTier: High 1, Medium 2, Low 3, the order of the quality enum)
                 chunk->voxelTier = static_cast<uint8_t>(quality);
                 collectSubmesh(*chunk, chunk->submeshes[0], &buffers, nullptr, nullptr, false);
+            }
+        }
+
+        // S18: a Spline Extrude's chunks are GameObjects SplineSystem makes as the scene runs, never
+        // saved: their vertex layout and their owner's materials, as it gives them
+        void collectSplineExtrude(const MeshComponent& owner){
+            auto chunk = std::make_unique<MeshComponent>();
+            SplineSystem::prepareExtrudeChunkMesh(*chunk, owner);
+            const std::vector<const Buffer*> buffers{&chunk->buffer};
+            meshHasLevels = true;
+            for (unsigned int s = 0; s < chunk->numSubmeshes; s++){
+                collectSubmesh(*chunk, chunk->submeshes[s], &buffers, nullptr, nullptr, false);
             }
         }
 
@@ -1295,17 +1420,55 @@ namespace {
         // A Text with a Text Effect also draws its atlas with a vertex colour, one with an outline or a
         // shadow from a distance field (ui-scaling-text; scripts turning them on later rely on the
         // runtime shader compiler)
-        void collectUI(const UIComponent& ui, const TextComponent* text = nullptr, bool textEffect = false){
+        // A Text Mesh takes each of them with the scene fog it can be in and each post colour
+        // state (RenderSystem::getTextMeshShaderProperties, S107 R17), fogged and unfogged in a
+        // scene with fog whatever its saved Receive Fog: a clip or a script can switch it (S107 R14)
+        void collectUI(const UIComponent& ui, const TextComponent* text = nullptr, bool textEffect = false,
+                       const TextMeshComponent* textMesh = nullptr){
             const uint16_t id = shaderId(ui.customShader, ShaderType::UI, ui.shaderFeatures, ui.blendMode);
-            insertKeys(ShaderType::UI, ShaderPool::getUIProperties(false, false, false, true), id);
-            insertKeys(ShaderType::UI, ShaderPool::getUIProperties(true, false, false, true), id);
-            insertKeys(ShaderType::UI, ShaderPool::getUIProperties(false, true, false, false), id);
+            std::set<uint64_t> worldBits;
+            if (textMesh){
+                // (the fog, and with it the volumetric fog's slices)
+                std::set<std::pair<bool, bool>> fogStates;
+                for (const MeshShaderEnvironment& environment : environments)
+                    fogStates.insert({environment.fog, environment.fogSlices && readsFogSlices(ui.customShader)});
+                if (fogStates.empty())
+                    fogStates.insert({false, false});
+                const uint64_t fogBits = ShaderPool::getUIWorldFogProperty() | ShaderPool::getFogSlicesProperty(ShaderType::UI);
+                for (const auto& [fog, slices] : fogStates){
+                    for (bool postColorOn : postColor){
+                        const uint64_t bits = RenderSystem::getTextMeshShaderProperties(textMesh, fog, postColorOn, slices);
+                        if (fog){
+                            worldBits.insert(bits | ShaderPool::getUIWorldFogProperty() |
+                                             (slices ? ShaderPool::getFogSlicesProperty(ShaderType::UI) : 0));
+                            worldBits.insert(bits & ~fogBits);
+                        }else{
+                            worldBits.insert(bits);
+                        }
+                    }
+                }
+            }
+            if (worldBits.empty())
+                worldBits.insert(0);
+            auto insertUI = [&](uint64_t properties){
+                for (uint64_t bits : worldBits)
+                    insertKeys(ShaderType::UI, properties | bits, id);
+            };
+            insertUI(ShaderPool::getUIProperties(false, false, false, true));
+            insertUI(ShaderPool::getUIProperties(true, false, false, true));
+            insertUI(ShaderPool::getUIProperties(false, true, false, false));
             if (text){
-                const bool sdf = (std::isfinite(text->outlineWidth) && text->outlineWidth > 0.0f) || text->shadowEnabled;
+                // a bitmap font's RGBA art (a coloured font, which its pixels may decide) draws as a
+                // texture, without a vertex colour unless it has a Text Effect (UISystem::createBitmapText)
+                if (::jasperengine::pixelart::isBitmapFontPath(text->font[0].path))
+                    insertUI(ShaderPool::getUIProperties(true, false, false, false));
+                // a Text Mesh's vector font is always a distance field (S107 R4)
+                const bool sdf = (std::isfinite(text->outlineWidth) && text->outlineWidth > 0.0f) || text->shadowEnabled ||
+                                 (textMesh && !::jasperengine::pixelart::isBitmapFontPath(text->font[0].path));
                 if (textEffect)
-                    insertKeys(ShaderType::UI, ShaderPool::getUIProperties(false, true, false, true), id);
+                    insertUI(ShaderPool::getUIProperties(false, true, false, true));
                 if (sdf)
-                    insertKeys(ShaderType::UI, ShaderPool::getUIProperties(false, true, false, textEffect, true), id);
+                    insertUI(ShaderPool::getUIProperties(false, true, false, textEffect, true));
             }
         }
 
@@ -1321,8 +1484,11 @@ namespace {
             const std::shared_ptr<particles::CompiledEffect> effect = particles::ParticleCompiler::compile(document);
             if (!effect->valid)
                 return;
-            for (bool fog : {false, true}){
-                const RenderSystem::ParticleVariantSet set = RenderSystem::getParticleVariants(*effect, fog);
+            const bool sceneSlices = std::any_of(environments.begin(), environments.end(),
+                                                 [](const MeshShaderEnvironment& environment){ return environment.fogSlices; });
+            // without the scene fog, with it, and with the volumetric fog's slices
+            for (int fogState = 0; fogState < (sceneSlices && readsFogSlices(document.renderer.shader) ? 3 : 2); fogState++){
+                const RenderSystem::ParticleVariantSet set = RenderSystem::getParticleVariants(*effect, fogState > 0, fogState == 2);
                 const uint16_t id = set.reference.empty() ? 0 : ShaderPool::registerCustomShader(set.reference);
                 if (set.quads) insertKeys(ShaderType::PARTICLES, set.quadProperties, id);
                 if (set.meshes) insertKeys(ShaderType::PARTICLES, set.meshProperties, id);
@@ -1666,6 +1832,34 @@ void editor::ShaderVariantCollector::addDirectionalOnlyTwins(std::set<ShaderKey>
     keys.insert(twins.begin(), twins.end());
 }
 
+size_t editor::ShaderVariantCollector::takeModelsAwaitingImport(std::vector<std::string>* notImported){
+    ImportWaits& waits = importWaits();
+    std::lock_guard<std::mutex> lock(waits.mutex);
+    const size_t pending = waits.pending;
+    if (notImported) notImported->assign(waits.notImported.begin(), waits.notImported.end());
+    waits.pending = 0;
+    waits.notImported.clear();
+    return pending;
+}
+
+bool editor::ShaderVariantCollector::waitsForModelImports(Scene* scene){
+    if (!scene || !scene->isComponentRegistered<ModelComponent>()){
+        return false;
+    }
+    auto models = scene->getComponentArray<ModelComponent>();
+    for (size_t i = 0; i < models->size(); i++){
+        const std::string filename = models->getComponentFromIndex(i).filename.str();
+        if (filename.empty() || !editor::FbxImporter::isFbxFile(filename)){
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(MeshSystem::getImportedModelPath(filename), ec) && MeshSystem::isModelImportPending(filename)){
+            return true;
+        }
+    }
+    return false;
+}
+
 void editor::ShaderVariantCollector::addBuildRequiredKeys(std::set<ShaderKey>& keys){
     keys.insert(ShaderPool::getShaderKey(ShaderType::HTMLUI_POST, ShaderPool::getHtmlUIPostProperties(HtmlUIPostVariant::PASSTHROUGH)));
 }
@@ -1687,13 +1881,47 @@ void editor::ShaderVariantCollector::addFluidKeys(std::set<ShaderKey>& keys){
     keys.insert(ShaderPool::getShaderKey(ShaderType::FLUID, 3u));
 }
 
+void editor::ShaderVariantCollector::addSSAOKeys(const Scene& scene, std::set<ShaderKey>& keys, const ScriptedSSAO& scriptedSSAO){
+    if (!QualityResolver::ssao(scene.isSSAOEnabled() || scriptedSSAO.enabled))
+        return;
+
+    // Classic also draws while CORTAO is unavailable.
+    keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO, 0));
+    keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, 0));
+    if (scene.getSSAOMethod() != SSAOMethod::CORTAO && !scriptedSSAO.method)
+        return;
+
+    const SSAOQuality requested = scriptedSSAO.quality ? SSAOQuality::HIGH : scene.getSSAOQuality();
+    const int maximum = QualityResolver::ssaoQuality(static_cast<int>(requested));
+    for (bool pyramid : {false, true}){
+        if (!scriptedSSAO.depthPyramid && pyramid != scene.isSSAODepthPyramid())
+            continue;
+        for (bool bent : {false, true}){
+            if (!scriptedSSAO.bentNormals && bent != scene.isSSAOBentNormals())
+                continue;
+            for (int quality = 0; quality <= maximum; ++quality)
+                keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO, ssao::estimatorKey(quality, pyramid, bent)));
+        }
+    }
+    keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, ssao::FILTER));
+    if (scene.isSSAODepthPyramid() || scriptedSSAO.depthPyramid)
+        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, ssao::REDUCE));
+    if (scene.isSSAOBentNormals() || scriptedSSAO.bentNormals)
+        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, ssao::PUBLISH));
+    if (scene.isSSAOTemporal() || scriptedSSAO.temporal){
+        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, ssao::TEMPORAL));
+        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, ssao::HISTORY));
+    }
+}
+
 void editor::ShaderVariantCollector::collectScene(Scene* scene, const ShaderVariantContent& sceneContent,
                                                   const std::vector<ShaderVariantContent>& prefabContents,
                                                   std::set<ShaderKey>& keys, const fs::path& projectRoot,
                                                   bool allLightCapacities, bool scriptsSetPostProcessing,
                                                   const std::vector<std::string>& scriptPostProcessingFields,
                                                   bool scriptsSetShadowQuality, bool scriptsSetLitQuality,
-                                                  PbrTier mobilePbrTier, uint32_t terrainTiers, bool scriptsSetLight2D, bool scriptsAddOutlines){
+                                                  PbrTier mobilePbrTier, uint32_t terrainTiers, bool scriptsSetLight2D, bool scriptsAddOutlines,
+                                                  const ScriptedSSAO& scriptedSSAO){
     if (!scene || !sceneContent.registry){
         return;
     }
@@ -1703,10 +1931,13 @@ void editor::ShaderVariantCollector::collectScene(Scene* scene, const ShaderVari
     // project's settings decide which states exist; each distinct one is collected once.
     QualityResolver::pushState();
     std::set<std::string> resolved;
+    // the pass set's settings: the scene's, with what its Post-processing Volumes turn on
+    // (scene-rendering-controls R3), whatever the camera
+    const PostProcessingSettings passSettings = PostProcessingScene::passSettings(scene);
     auto collectUnderTier = [&](){
-        const PostProcessingTiers tiers = RenderSystem::getPostProcessingTiers(scene->getPostProcessing());
+        const PostProcessingTiers tiers = RenderSystem::getPostProcessingTiers(passSettings);
         const std::string signature = std::to_string(tiers.uberFeatures) + (tiers.uber ? "u" : "") + (tiers.tailColor ? "t" : "") +
-            (QualityResolver::ssao(true) ? "s" : "") + (QualityResolver::bloom(true) ? "b" : "") +
+            (QualityResolver::ssao(scene->isSSAOEnabled() || scriptedSSAO.enabled) ? "s" : "") + (QualityResolver::bloom(true) ? "b" : "") +
             std::to_string((int)QualityResolver::litQuality(LitQuality::HIGH)) +
             std::to_string((int)QualityResolver::shadowTier(ShadowTier::ULTRA)) +
             std::to_string(QualityResolver::maxPixelLights(scene->getMaxLightsPerObject())) +
@@ -1715,10 +1946,13 @@ void editor::ShaderVariantCollector::collectScene(Scene* scene, const ShaderVari
             return;
         collectSceneUnderTier(scene, sceneContent, prefabContents, keys, projectRoot, scriptsSetPostProcessing, scriptPostProcessingFields,
                               allLightCapacities, scriptsSetShadowQuality, scriptsSetLitQuality, mobilePbrTier, terrainTiers, scriptsSetLight2D,
-                              scriptsAddOutlines);
+                              scriptsAddOutlines, scriptedSSAO);
     };
     QualityResolver::setTier(std::nullopt);
     QualityResolver::forceThermalResponse(ThermalState::Nominal);
+    // Collect the uncapped count and every lower cap before deduplicating tiers. Only AO
+    // on/off affects the mesh signature, so a sample cap alone never rescans a scene.
+    addSSAOKeys(*scene, keys, scriptedSSAO);
     collectUnderTier();
     for (int g = 0; g < DEVICE_PLATFORM_GROUP_COUNT; g++){
         QualityResolver::setPlatformGroup((DevicePlatformGroup)g);
@@ -1744,7 +1978,8 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
                                                            const std::vector<std::string>& scriptPostProcessingFields,
                                                            bool allLightCapacities, bool scriptsSetShadowQuality,
                                                            bool scriptsSetLitQuality, PbrTier mobilePbrTier, uint32_t terrainTiers,
-                                                           bool scriptsSetLight2D, bool scriptsAddOutlines){
+                                                           bool scriptsSetLight2D, bool scriptsAddOutlines,
+                                                           const ScriptedSSAO& scriptedSSAO){
     const std::vector<bool> postColor = postColorStates(scene, scriptsSetPostProcessing);
 
     // S105: the scene's bake (its receivers and depth tiles decide variants of their own)
@@ -1774,7 +2009,7 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
         return scriptsSetPostProcessing &&
                std::find(scriptPostProcessingFields.begin(), scriptPostProcessingFields.end(), field) != scriptPostProcessingFields.end();
     };
-    const bool cavity = scene->getPostProcessing().cavityEnabled;
+    const bool cavity = PostProcessingScene::passSettings(scene).cavityEnabled;
     const bool scriptsSwitchCavity = scriptsName(getScriptableCavityFields()[0]);
     const bool scriptsPickCavityType = scriptsName(getScriptableCavityFields()[1]);
     // depth of field's pre-pass: a script naming its switch may turn it on (depth programs for all)
@@ -1788,9 +2023,23 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
             environments.push_back(other);
         }
     }
-    if (scriptsSwitchCavity){
+    // Switching AO also changes Lit's 'Sao' variant and which meshes need depth.
+    if (scriptedSSAO.enabled && QualityResolver::ssao(true)){
         const size_t own = environments.size();
         for (size_t e = 0; e < own; e++){
+            MeshShaderEnvironment other = environments[e];
+            other.ssao = !other.ssao;
+            environments.push_back(other);
+        }
+    }
+    // If the device rejects 'Cvn', Classic fallback needs ordinary depth even with
+    // Cavity always on. Resolve both environments since the vertex inputs can differ.
+    const bool cortao = scene->getSSAOMethod() == SSAOMethod::CORTAO || scriptedSSAO.method;
+    if (scriptsSwitchCavity || cortao){
+        const size_t own = environments.size();
+        for (size_t e = 0; e < own; e++){
+            if (!scriptsSwitchCavity && !environments[e].ssao)
+                continue;
             MeshShaderEnvironment other = environments[e];
             other.cavityNormals = !other.cavityNormals;
             environments.push_back(other);
@@ -1807,10 +2056,6 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
     }
 
     // Scene passes
-    if (scene->isSSAOEnabled()){
-        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO, 0));
-        keys.insert(ShaderPool::getShaderKey(ShaderType::SSAO_BLUR, 0));
-    }
     // S57's passes: the contact shadows' mask, the OIT resolve
     if (allFacts & FACT_CONTACT_LIGHT){
         keys.insert(ShaderPool::getShaderKey(ShaderType::LIGHTING_PASS, 0));
@@ -1831,7 +2076,7 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
     // leave them); a script naming the switches (none: all, as plausibleUberFeatures) may turn
     // them on
     {
-        const PostProcessingSettings& post = scene->getPostProcessing();
+        const PostProcessingSettings post = PostProcessingScene::passSettings(scene);
         const PostProcessingTiers tiers = RenderSystem::getPostProcessingTiers(post);
         const bool vignetteOrDither = (post.vignetteEnabled && post.vignetteIntensity > 0.0f) || post.ditherEnabled;
         bool namesEffect = false;
@@ -1882,7 +2127,7 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
     }
     if (stretchFill)
         keys.insert(ShaderPool::getShaderKey(ShaderType::BLIT, UBER_SHARP_BILINEAR));
-    for (uint32_t features : plausibleUberFeatures(scene->getPostProcessing(), scriptsSetPostProcessing, scriptPostProcessingFields)){
+    for (uint32_t features : plausibleUberFeatures(PostProcessingScene::passSettings(scene), scriptsSetPostProcessing, scriptPostProcessingFields)){
         keys.insert(ShaderPool::getShaderKey(ShaderType::BLIT, features));
         if (stretchFill)
             keys.insert(ShaderPool::getShaderKey(ShaderType::BLIT, features | UBER_SHARP_BILINEAR));
@@ -1898,7 +2143,7 @@ void editor::ShaderVariantCollector::collectSceneUnderTier(Scene* scene, const S
         for (const std::string& name : scriptPostProcessingFields)
             namesEffect = namesEffect || std::find(getScriptableEffectFields().begin(), getScriptableEffectFields().end(), name) !=
                                          getScriptableEffectFields().end();
-        depthOfField = scene->getPostProcessing().depthOfFieldEnabled ||
+        depthOfField = PostProcessingScene::passSettings(scene).depthOfFieldEnabled ||
                        (scriptsSetPostProcessing && (!namesEffect || scriptsName("depthOfFieldEnabled")));
     }
     if (bloom || blur || halation || depthOfField){

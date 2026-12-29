@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "save/SaveGameStore.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
 
 #include "Engine.h"
 #include "Log.h"
@@ -17,6 +20,7 @@
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <system_error>
 
 #ifndef JASPERENGINE_VERSION_STRING
 #define JASPERENGINE_VERSION_STRING ""
@@ -75,6 +79,7 @@ namespace {
 
     std::atomic<size_t> fullReads{0};
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
     // setFileFaultInjector's (tests); read on the store's jobs too
     std::mutex& saveFaultMutex(){
         static std::mutex mutex;
@@ -89,6 +94,21 @@ namespace {
         return saveFaultInjector() ? saveFaultInjector()(step, path) : std::error_code();
     }
 
+    // setAfterWorkerWriteForTesting's
+    std::function<void()>& afterWorkerWriteHook(){
+        static std::function<void()> hook;
+        return hook;
+    }
+    void afterWorkerWrite(){
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(saveFaultMutex());
+            hook = afterWorkerWriteHook();
+        }
+        if (hook) hook();
+    }
+#endif
+
     Migrator& registeredMigrator(){
         static Migrator migrator;
         return migrator;
@@ -96,8 +116,10 @@ namespace {
 
     // A file of the saves folder deleted (false with `ec` when it is still there)
     bool removeSaveFile(const fs::path& path, std::error_code& ec){
+#ifdef JASPERENGINE_TEST_RECEIPTS
         ec = injectedSaveFault("remove", path);
         if (ec) return false;
+#endif
         return fs::remove(path, ec) || !ec;
     }
 
@@ -108,10 +130,12 @@ namespace {
 
     // Whole file, refusing above `cap` before allocating
     ReadOutcome readSaveFile(const fs::path& path, size_t cap, std::string& out, std::string& problem){
+#ifdef JASPERENGINE_TEST_RECEIPTS
         if (const std::error_code fault = injectedSaveFault("read", path)){
             problem = "cannot read (" + fault.message() + ")";
             return ReadOutcome::Unreadable;
         }
+#endif
         std::error_code ec;
         const uintmax_t size = fs::file_size(path, ec);
         if (ec){
@@ -601,15 +625,22 @@ namespace jasperengine::savegame {
                     self->holdChanged.wait(lock, [self]{ return !self->held; });
                 }
                 if (!job->claim()) return;
-                self->run(*job);
-                jobs::postToMain([self, job]{
-                    if (job->epoch == self->epoch) self->land(job->slot, job);
+                // the landing is queued before the job counts as done: a flush that waited for it
+                // returns with the landing already queued, so the drain after the flush runs it
+                self->run(*job, [self, job]{
+#ifdef JASPERENGINE_TEST_RECEIPTS
+                    afterWorkerWrite();
+#endif
+                    jobs::postToMain([self, job]{
+                        if (job->epoch == self->epoch) self->land(job->slot, job);
+                    });
                 });
             }, "SaveGame write");
         }
 
-        // The file of a claimed job (a worker or a flush)
-        void run(WriteJob& job){
+        // The file of a claimed job (a worker or a flush); `beforeDone` runs once the result is set and
+        // before the job counts as done (what waits for it then sees what it did)
+        void run(WriteJob& job, const std::function<void()>& beforeDone = nullptr){
             const std::string bytes = buildSaveFile(job.file);
             const fs::path target = job.folder / slotFileName(job.slot, job.file.generation);
             const io::WriteResult result = io::writeFileAtomic(target, bytes);
@@ -624,6 +655,10 @@ namespace jasperengine::savegame {
                 std::lock_guard<std::mutex> lock(job.mutex);
                 job.result = error;
                 job.size = bytes.size();
+            }
+            if (beforeDone) beforeDone();
+            {
+                std::lock_guard<std::mutex> lock(job.mutex);
                 job.state.store(2);
             }
             job.done.notify_all();
@@ -1481,10 +1516,17 @@ void setMigrator(Migrator migrator){
     registeredMigrator() = std::move(migrator);
 }
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
+void setAfterWorkerWriteForTesting(std::function<void()> hook){
+    std::lock_guard<std::mutex> lock(saveFaultMutex());
+    afterWorkerWriteHook() = std::move(hook);
+}
+
 void setFileFaultInjector(FileFaultInjector injector){
     std::lock_guard<std::mutex> lock(saveFaultMutex());
     saveFaultInjector() = std::move(injector);
 }
+#endif
 
 void SaveGameStore::setHold(bool held){
     {

@@ -45,6 +45,9 @@
 #include "window/MainToolbar.h"
 #include "window/PaletteWindow.h"
 #include "window/PixelArtCheckWindow.h"
+#include "window/SceneCheckWindow.h"
+#include "export/PlayContentCheck.h"
+#include "io/StrippedAssets.h"
 #include "window/PixelArtCleanupWindow.h"
 #include "tilemap/CreateTilemap.h"
 #include "tilemap/import/MapImportDialog.h"
@@ -69,6 +72,10 @@
 #include "window/SpritePreviewWindow.h"
 #include "window/SkinningEditorWindow.h"
 #include "window/StatusBar.h"
+#include "window/dialog/DialogFrame.h"
+#include "window/InspectorRows.h"
+#include "util/Responsive.h"
+#include "util/TextFit.h"
 #include "window/SystemsWindow.h"
 #include "window/NoiseGraphWindow.h"
 #include "window/dialog/CreateTerrainDialog.h"
@@ -81,6 +88,7 @@
 #include "spline/SplineEditor.h"
 #include "particles/ParticleEffectLibrary.h"
 #include "render/FogProfile.h"
+#include "render/PostProcessingProfile.h"
 #include "pixelart/PaletteSwap.h"
 #include "util/ParticleMigrationReport.h"
 #include "AppMenuCommand.h"
@@ -100,6 +108,7 @@
 #include "Backend.h"
 #include "manager/SceneManager.h"
 #include "Engine.h"
+#include "debug/PlayBreak.h"
 #include "device/Device.h"
 #include "device/GpuQuirks.h"
 #include "cli/CommandLine.h"
@@ -109,6 +118,7 @@
 #include "audio/AudioMixerDocument.h"
 #include "audio/LoudnessMonitor.h"
 #include "command/CommandHandle.h"
+#include "command/UndoPrompt.h"
 #include "command/UndoTimeline.h"
 #include "command/type/AddComponentCmd.h"
 #include "command/type/DeleteEntityCmd.h"
@@ -130,6 +140,7 @@
 #include "window/profiler/FrameDebuggerWindow.h"
 #include "window/profiler/ProfilerWindow.h"
 #include "profiler/FrameTimes.h"
+#include "profiler/LoadTiming.h"
 #include "profiler/PerfSampler.h"
 #include "profiler/ThreadCpuClock.h"
 #include "profiler/Profiler.h"
@@ -153,6 +164,8 @@
 #include "recorder/RecordInput.h"
 #include "recorder/RecorderSession.h"
 #include "test/PlayData.h"
+#include "test/ReplayTimings.h"
+#include "bundle/BundlePlaySession.h"
 #include "test/TestRun.h"
 #include "window/TestRunnerWindow.h"
 #include "hub/HubPaths.h"
@@ -182,6 +195,7 @@
 
 #include "util/CrashHandler.h"
 #include "util/EditorDiagnostics.h"
+#include "util/UpdateCheck.h"
 #include "diag/HangWatchdog.h"
 #include "util/FileDialogs.h"
 #include "util/ProjectUtils.h"
@@ -209,6 +223,7 @@
 #include "component/TrailRendererComponent.h"
 #include "subsystem/UISystem.h"
 #include "subsystem/UIDocumentSystem.h"
+#include "subsystem/VoxelSystem.h"
 #include "htmlui/HtmlUiAutoImport.h"
 #include "render/preview/PoseRender.h"
 #include "render/preview/VatPreviewRender.h"
@@ -228,6 +243,12 @@
 #include "animation/AnimationClipAppHooks.h"
 #include "animation/AnimationClipController.h"
 #include "unity/UnityParticleImport.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
+#include "project/ProjectShaders.h"
+#include "organisation/AssetLabels.h"
+#include "project/ProjectPrefabs.h"
 
 #include <filesystem>
 #include <cstdlib>
@@ -238,6 +259,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -303,6 +325,19 @@ editor::App::App(){
     mainThreadId = std::this_thread::get_id();
     inspectorWindow = new InspectorWindow(&project);
     consoleWindow = new ConsoleWindow();
+    // Check Build Content in Play's warnings (scene-check-presets-build-content R16): Add to Always
+    // Include for a file stripping leaves out, the Exclude From Build list for an excluded one
+    ConsoleWindow::addMessageCommand(PlayContentCheck::PREFIX, ICON_FA_THUMBTACK " Add to Always Include",
+        [this](const std::string& message) {
+            const std::string path = PlayContentCheck::pathOfMessage(message);
+            const std::vector<std::string>& include = project.settings().getAssetStripping().alwaysInclude;
+            return !path.empty() && message.find("(unreferenced)") != std::string::npos &&
+                   std::find(include.begin(), include.end(), path) == include.end();
+        },
+        [this](const std::string& message) { PlayContentCheck::addToAlwaysInclude(project, PlayContentCheck::pathOfMessage(message)); });
+    ConsoleWindow::addMessageCommand(PlayContentCheck::PREFIX, ICON_FA_BAN " Show Exclude From Build",
+        [](const std::string& message) { return message.find("(excluded: ") != std::string::npos; },
+        [this](const std::string&) { projectSettingsWindow.open(&project, "Player", "Exclude From Build"); });
     playInput = new PlayInput(&project);
     sceneWindow = new SceneWindow(&project);
     gameWindow = new GameWindow(&project, playInput);
@@ -336,6 +371,7 @@ editor::App::App(){
     applyPaletteDialog = new ApplyPaletteDialog(&project);
     paletteWindow = new PaletteWindow(&project, projectWindow, applyPaletteDialog);
     pixelArtCheckWindow = new PixelArtCheckWindow(&project, projectWindow);
+    sceneCheckWindow = new SceneCheckWindow(&project);
     pixelArtCleanupWindow = new PixelArtCleanupWindow(&project);
     tilePaletteWindow = new tilemap::TilePaletteWindow(&project);
     tilesetEditorWindow = new tilemap::TilesetEditorWindow(&project);
@@ -379,9 +415,9 @@ editor::App::App(){
     undoHistoryWindow = new UndoHistoryWindow(&project);
     vcsUi = new vcs::VcsUi(&project);
     StatusBar::setVersionControlSegment([this]() { vcsUi->drawStatusBarSegment(); });
-    // the scenes cooking for the project's CMake build, a scene a frame (Project::updateGeneratedSources)
+    // the scenes cooking for the project's CMake build, a step a frame (ProjectCook::updateGeneratedSources)
     StatusBar::setProjectWorkSegment([this]() {
-        const Project::CookProgress cooks = project.getCookProgress();
+        const ProjectCook::CookProgress cooks = project.cook().getCookProgress();
         if (!cooks.active || cooks.total < 2) return;
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Cooking scenes %zu/%zu", cooks.done, cooks.total);
@@ -391,7 +427,7 @@ editor::App::App(){
         }
         ImGui::SameLine();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
-        if (ImGui::SmallButton("Cancel##scene_cooks")) project.cancelCookPass();
+        if (ImGui::SmallButton("Cancel##scene_cooks")) project.cook().cancelCookPass();
         ImGui::PopStyleVar();
         ImGui::SameLine();
     });
@@ -444,7 +480,8 @@ void editor::App::saveFunc(){
         return;
     }
     if (lastFocusedWindow == LastFocusedWindow::Code) {
-        if (!codeEditor->saveLastFocused()) {
+        // (a file another program changed has its own prompt)
+        if (!codeEditor->saveLastFocused() && codeEditor->filesChangedOnDisk().empty()) {
             registerAlert("Save Failed", "The script could not be saved. Check its file permissions and try again.");
         }
     }else if (!project.isAnyScenePlaying()) {
@@ -459,7 +496,8 @@ void editor::App::saveAllFunc(std::function<void(bool)> callback, bool includeUn
     }
     codeEditor->saveAll();
     if (codeEditor->hasUnsavedChanges()) {
-        registerAlert("Save Failed", "Some scripts could not be saved. Check their file permissions and try again.");
+        if (codeEditor->filesChangedOnDisk().empty())
+            registerAlert("Save Failed", "Some scripts could not be saved. Check their file permissions and try again.");
         if (callback) callback(false);
         return;
     }
@@ -472,7 +510,12 @@ void editor::App::saveAllFunc(std::function<void(bool)> callback, bool includeUn
             registerProjectSaveDialog([callback](bool saved) { if (callback) callback(saved); });
         } else {
             const bool saved = project.saveProject(true);
-            if (!saved) registerAlert("Save Failed", "The project could not be saved. Check its directory and try again.");
+            if (!saved && project.isProjectFileReplaced()) {
+                registerAlert("Project Settings Not Saved", "The scenes were saved, but project.yaml was not: another program changed it. "
+                              "Choose Reload or Keep Mine in the Scene view.");
+            } else if (!saved) {
+                registerAlert("Save Failed", "The project could not be saved. Check its directory and try again.");
+            }
             if (callback) callback(saved);
         }
     }, includeUntitled);
@@ -493,11 +536,7 @@ void editor::App::openProjectFunc(){
     // the Project Hub's Open page (S27 R17)
     auto openProject = [this]() { openProjectHub(ProjectHubWindow::Page::Open); };
     if (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges() || project.isTempUnsavedProject()) {
-        registerConfirmAlert(
-            "Unsaved Changes",
-            "There are unsaved changes. Do you want to save them before opening another project?",
-            [this, openProject]() { saveAllAndProject(openProject); },
-            openProject);
+        askToSave("before opening another project", [this, openProject]() { saveAllAndProject(openProject); }, openProject);
     } else {
         openProject();
     }
@@ -887,7 +926,7 @@ editor::PlatformMenuModel editor::App::buildMenuModel(){
     // Camera Shaker on the scene's main camera (camera shake spec 9), after the create items
     std::vector<PlatformMenuItem> gameObjectItems = gameObjectMenuItems(selectedScene, canCreate);
     {
-        const Entity mainCamera = hasSelectedScene ? project.getGameCamera(selectedSceneId) : NULL_ENTITY;
+        const Entity mainCamera = hasSelectedScene ? project.getMainCamera(selectedSceneId) : NULL_ENTITY;
         const bool canAddShaker = hasSelectedScene && !isProjectBusy && mainCamera != NULL_ENTITY && selectedScene->scene &&
                                   !selectedScene->scene->findComponent<CameraShakerComponent>(mainCamera);
         gameObjectItems.push_back(menuSeparator());
@@ -900,6 +939,8 @@ editor::PlatformMenuModel editor::App::buildMenuModel(){
     }));
 
     menu.menus.push_back(menuSubmenu("Window", {
+        catalogItem("edit.searchWindows"),
+        menuSeparator(),
         menuSubmenu("General", {
             catalogItem("window.scene"),
             catalogItem("window.game"),
@@ -908,6 +949,7 @@ editor::PlatformMenuModel editor::App::buildMenuModel(){
             catalogItem("window.project", windowMenuLabel(ProjectWindow::WINDOW_NAME)),
             catalogItem("window.console", windowMenuLabel(ConsoleWindow::WINDOW_NAME)),
             catalogItem("window.bookmarks", windowMenuLabel(BookmarksWindow::WINDOW_NAME)),
+            catalogItem("window.sceneCheck", windowMenuLabel(SceneCheckWindow::WINDOW_NAME)),
             catalogItem("window.savedData", windowMenuLabel(SavedDataWindow::WINDOW_NAME)),
             catalogItem("window.undoHistory", windowMenuLabel(UndoHistoryWindow::WINDOW_NAME)),
             catalogItem("window.playModeChanges", windowMenuLabel(PlayModeChangesWindow::WINDOW_NAME)),
@@ -932,6 +974,9 @@ editor::PlatformMenuModel editor::App::buildMenuModel(){
         }),
         menuSubmenu("Terrain", {
             catalogItem("window.terrain", windowMenuLabel(TerrainEditWindow::WINDOW_NAME)),
+#if JASPERENGINE_TERRAIN_WORLD
+            catalogItem("window.terrainWorld", windowMenuLabel(TerrainWorldPanel::WINDOW_NAME)),
+#endif
             catalogItem("window.noiseGraph", windowMenuLabel(NoiseGraphWindow::WINDOW_NAME)),
             catalogItem("window.voxelVolume", windowMenuLabel(VoxelEditWindow::WINDOW_NAME)),
             catalogItem("window.voxelSlice", windowMenuLabel(VoxelSliceView::WINDOW_NAME))
@@ -971,6 +1016,7 @@ editor::PlatformMenuModel editor::App::buildMenuModel(){
             catalogItem("window.palette", windowMenuLabel(PaletteWindow::WINDOW_NAME)),
             catalogItem("window.pixelArtCheck", windowMenuLabel(PixelArtCheckWindow::WINDOW_NAME)),
             catalogItem("window.pixelArtCleanup", windowMenuLabel(PixelArtCleanupWindow::WINDOW_NAME)),
+            catalogItem("window.contactSheet", "Contact Sheet"),
             catalogItem("window.tilePalette", windowMenuLabel(tilemap::TilePaletteWindow::WINDOW_NAME)),
             catalogItem("window.tilesetEditor", windowMenuLabel(tilemap::TilesetEditorWindow::WINDOW_NAME)),
             catalogItem("window.tileRules", windowMenuLabel(tilemap::TileRulesWindow::WINDOW_NAME))
@@ -1033,6 +1079,10 @@ std::vector<editor::PlatformMenuItem> editor::App::layoutMenuItems(){
     return items;
 }
 
+void editor::App::openSearch(){
+    searchPalette->open();
+}
+
 void editor::App::drawLayoutsMenu(){
     showImGuiMenuItems(layoutMenuItems());
 }
@@ -1042,6 +1092,11 @@ template <typename W>
 static void showEditorWindow(W* window) {
     window->setOpen(true);
     ImGui::SetWindowFocus(W::WINDOW_NAME);
+}
+
+static void showVcsWindow(editor::vcs::VcsUi& ui, const char* name) {
+    if (!ui.isWindowOpen(name)) ui.toggleWindow(name);
+    ImGui::SetWindowFocus(name);
 }
 
 void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
@@ -1073,11 +1128,7 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             auto startFreshProject = [this]() { openProjectHub(ProjectHubWindow::Page::NewProject); };
             if (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges() ||
                 project.isTempUnsavedProject()) {
-                registerConfirmAlert(
-                    "Unsaved Changes",
-                    "There are unsaved changes. Do you want to save them before creating a new project?",
-                    [this, startFreshProject]() { saveAllAndProject(startFreshProject); },
-                    startFreshProject);
+                askToSave("before creating a new project", [this, startFreshProject]() { saveAllAndProject(startFreshProject); }, startFreshProject);
             } else {
                 startFreshProject();
             }
@@ -1085,11 +1136,11 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
         }
         case AppMenuCommand::NewScene3D:
             if (!project.isAnyScenePlaying())
-                project.createNewScene("New Scene", SceneType::SCENE_3D);
+                project.createNewScene("New Scene", SceneType::SCENE_3D, true);
             break;
         case AppMenuCommand::NewScene2D:
             if (!project.isAnyScenePlaying())
-                project.createNewScene("New Scene", SceneType::SCENE_2D);
+                project.createNewScene("New Scene", SceneType::SCENE_2D, true);
             break;
         case AppMenuCommand::NewSceneUI:
             if (!project.isAnyScenePlaying())
@@ -1102,8 +1153,7 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             if (project.isAnyScenePlaying()) return;
             auto openHub = [this]() { openProjectHub(ProjectHubWindow::Page::Projects); };
             if (!hubOverTemp && (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges())) {
-                registerConfirmAlert("Unsaved Changes", "There are unsaved changes. Do you want to save them before opening the Project Hub?",
-                                     [this, openHub]() { saveAllAndProject(openHub); }, openHub);
+                askToSave("before opening the Project Hub", [this, openHub]() { saveAllAndProject(openHub); }, openHub);
             } else {
                 openHub();
             }
@@ -1113,10 +1163,13 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             ui::ColorPickerWindow::get().openStandalone();
             break;
         case AppMenuCommand::ToggleRecorder:
-            recorderWindow.setOpen(!recorderWindow.isOpen());
+            showEditorWindow(&recorderWindow);
+            break;
+        case AppMenuCommand::ToggleContactSheet:
+            gameWindow->openContactSheet();
             break;
         case AppMenuCommand::ToggleTestRunner:
-            TestRunnerWindow::get().setOpen(!TestRunnerWindow::get().isOpen());
+            showEditorWindow(&TestRunnerWindow::get());
             break;
         case AppMenuCommand::ToggleRecording:
             toggleRecording();
@@ -1139,11 +1192,7 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             };
             if (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges() ||
                 project.isTempUnsavedProject()) {
-                registerConfirmAlert(
-                    "Unsaved Changes",
-                    "There are unsaved changes. Do you want to save them before opening another project?",
-                    [this, openRecentProject]() { saveAllAndProject(openRecentProject); },
-                    openRecentProject);
+                askToSave("before opening another project", [this, openRecentProject]() { saveAllAndProject(openRecentProject); }, openRecentProject);
             } else {
                 openRecentProject();
             }
@@ -1217,6 +1266,12 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             break;
         case AppMenuCommand::ToggleAnimator:
             showEditorWindow(animatorWindow);
+            break;
+        case AppMenuCommand::ToggleTerrainWorld:
+#if JASPERENGINE_TERRAIN_WORLD
+            TerrainWorldPanel::instance().open(&project);
+            ImGui::SetWindowFocus(TerrainWorldPanel::WINDOW_NAME);
+#endif
             break;
         case AppMenuCommand::ToggleTerrain:
             showEditorWindow(terrainEditWindow);
@@ -1307,6 +1362,9 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             break;
         case AppMenuCommand::TogglePixelArtCheck:
             pixelArtCheckWindow->open();
+            break;
+        case AppMenuCommand::ToggleSceneCheck:
+            sceneCheckWindow->open();
             break;
         case AppMenuCommand::TogglePixelArtCleanup:
             if (command.payload.empty()) {
@@ -1538,6 +1596,9 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
         case AppMenuCommand::AssetsCreateFogProfile:
             projectWindow->createAsset(AssetCreateKind::FogProfile, projectWindow->createTargetDirectory());
             break;
+        case AppMenuCommand::AssetsCreatePostProcessingProfile:
+            projectWindow->createAsset(AssetCreateKind::PostProcessingProfile, projectWindow->createTargetDirectory());
+            break;
         case AppMenuCommand::AssetsCreateTileset:
             projectWindow->createAsset(AssetCreateKind::Tileset, projectWindow->createTargetDirectory());
             break;
@@ -1587,7 +1648,7 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             break;
         case AppMenuCommand::AddCameraShakerToMainCamera: {
             SceneProject* scene = project.getSelectedScene();
-            const Entity mainCamera = scene ? project.getGameCamera(scene->id) : NULL_ENTITY;
+            const Entity mainCamera = scene ? project.getMainCamera(scene->id) : NULL_ENTITY;
             if (scene && scene->scene && !project.isAnyScenePlaying() && mainCamera != NULL_ENTITY &&
                 !scene->scene->findComponent<CameraShakerComponent>(mainCamera)) {
                 CommandHandle::get(scene->id)->addCommandNoMerge(
@@ -1650,20 +1711,23 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             vcsUi->run(vcs::VcsAction::Refresh, {});
             break;
         case AppMenuCommand::ToggleVcsCommit:
-            vcsUi->toggleWindow(vcs::VcsUi::COMMIT_WINDOW);
+            showVcsWindow(*vcsUi, vcs::VcsUi::COMMIT_WINDOW);
             break;
         case AppMenuCommand::ToggleVcsHistory:
-            vcsUi->toggleWindow(vcs::VcsUi::HISTORY_WINDOW);
+            showVcsWindow(*vcsUi, vcs::VcsUi::HISTORY_WINDOW);
             break;
         case AppMenuCommand::ToggleVcsSceneDiff:
-            vcsUi->toggleWindow(vcs::VcsUi::SCENE_DIFF_WINDOW);
+            showVcsWindow(*vcsUi, vcs::VcsUi::SCENE_DIFF_WINDOW);
             break;
         case AppMenuCommand::ToggleVcsConflicts:
-            vcsUi->toggleWindow(vcs::VcsUi::CONFLICTS_WINDOW);
+            showVcsWindow(*vcsUi, vcs::VcsUi::CONFLICTS_WINDOW);
             break;
         case AppMenuCommand::AssetsRefresh:
-            // what changed on disk (the journal with Auto Refresh off), then the open folder
+            // what changed on disk (the journal with Auto Refresh off), the metas deleted alone
+            // written back as the disk is now (no automatic refresh does), then the open folder
             HotReloadService::get().refresh();
+            project.refreshAssetDatabase(true);
+            project.getAssetDatabase().writeMissingMetas();
             projectWindow->assetsRefresh();
             break;
         case AppMenuCommand::AssetsReimportTextures:
@@ -1724,6 +1788,9 @@ void editor::App::executeMenuCommand(const PlatformMenuCommand& command){
             break;
         case AppMenuCommand::SearchAll:
             searchPalette->open();
+            break;
+        case AppMenuCommand::SearchWindows:
+            searchPalette->open("/");
             break;
         case AppMenuCommand::ToggleSavedData:
             showEditorWindow(savedDataWindow);
@@ -1854,8 +1921,10 @@ void editor::App::undoRedo(bool undo){
         if (undo) spriteNormalsWindow->dropPaintRedo();
         uint32_t routedScene = 0;
         if (undo ? spriteNormalsWindow->undoGoesToScene(routedScene) : spriteNormalsWindow->redoGoesToScene(routedScene)) {
-            if (undo) CommandHandle::get(routedScene)->undo();
-            else CommandHandle::get(routedScene)->redo();
+            UndoPrompt::run([routedScene, undo](std::string*) {
+                CommandHistory* history = CommandHandle::get(routedScene);
+                return undo ? history->undo() : history->redo();
+            }, false);
             return;
         }
     }
@@ -1871,7 +1940,7 @@ void editor::App::undoRedo(bool undo){
     const bool dragging = CommandHistory::anyInteractiveOpen();
     std::string why;
     const uint32_t sceneId = project.getSelectedScene() ? project.getSelectedSceneId() : NULL_PROJECT_SCENE;
-    const bool done = undo ? UndoTimeline::undo(sceneId, &why) : UndoTimeline::redo(sceneId, &why);
+    const bool done = undo ? UndoPrompt::undo(sceneId, &why) : UndoPrompt::redo(sceneId, &why);
     if (dragging) {
         // the cancelled drag's widget lets go of the mouse
         ImGui::ClearActiveID();
@@ -1958,236 +2027,206 @@ void editor::App::showMenu(){
 }
 
 void editor::App::showFooter(){
-    ImGuiViewport* viewport = ImGui::GetMainViewport();
-    if (!viewport) {
-        return;
-    }
-
     // Unity greys the whole editor while in Play mode. Set here, before the
     // dockspace and panels draw, so the tint lands in the same frame.
-    Theme::setPlayModeTint(project.isPlaySessionActive());
+    const bool inPlay = project.isPlaySessionActive();
+    Theme::setPlayModeTint(inPlay);
 
-    const float fontScale = 0.9f;
-    const float footerHeight = std::floor((ImGui::GetTextLineHeight() * fontScale) + Theme::dpi(8.0f));
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
-                            ImGuiWindowFlags_NoMove |
-                            ImGuiWindowFlags_NoDocking |
-                            ImGuiWindowFlags_NoSavedSettings |
-                            ImGuiWindowFlags_NoNav |
-                            ImGuiWindowFlags_NoScrollbar |
-                            ImGuiWindowFlags_NoFocusOnAppearing;
+    const float fps = footerFramerate;
+    const float deltaMs = footerDeltaMs;
+    const size_t queuedResources = Engine::getQueuedResourceCount();
+    SceneProject* selectedScene = project.getSelectedScene();
+    const ScenePlayState playState = selectedScene ? selectedScene->playState : ScenePlayState::STOPPED;
 
-    // Position at the bottom of the main viewport
-    ImGui::SetNextWindowViewport(viewport->ID);
-    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x, viewport->Pos.y + viewport->Size.y - footerHeight));
-    ImGui::SetNextWindowSize(ImVec2(viewport->Size.x, footerHeight));
-    ImGui::SetNextWindowBgAlpha(1.0f);
+    const ImVec4 textCol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const ImVec4 dimCol = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    const ImVec4 busyCol = ImVec4(0.48f, 0.68f, 0.98f, 1.0f);
+    // the priorities say what stays in a narrow window: what runs now, then what is wrong, then stats
+    std::vector<StatusBar::Item> items;
+    auto add = [&items](int priority, std::string text, const ImVec4& color, std::string tooltip = {}, std::function<void()> click = nullptr) -> StatusBar::Item& {
+        StatusBar::Item item;
+        item.priority = priority;
+        item.text = std::move(text);
+        item.color = color;
+        item.tooltip = std::move(tooltip);
+        item.click = std::move(click);
+        items.push_back(std::move(item));
+        return items.back();
+    };
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Theme::dpi(ImVec2(6.0f, 4.0f)));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, Theme::dpi(ImVec2(6.0f, 0.0f)));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_TitleBg));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-
-    if (ImGui::Begin("##Footer", nullptr, flags)) {
-        ImGui::SetWindowFontScale(fontScale);
-
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImVec2 winPos = ImGui::GetWindowPos();
-        const ImVec2 winSize = ImGui::GetWindowSize();
-        // Separator line along the top, like Unity's status bar.
-        drawList->AddLine(winPos, ImVec2(winPos.x + winSize.x, winPos.y),
-                          ImGui::GetColorU32(ImGuiCol_Border), Theme::dpi(1.0f));
-
-        const float fps = footerFramerate;
-        const float deltaMs = footerDeltaMs;
-        const size_t queuedResources = Engine::getQueuedResourceCount();
-        SceneProject* selectedScene = project.getSelectedScene();
-        const bool hasSelectedScene = selectedScene != nullptr;
-        const bool isSaving = hasSelectedScene && selectedScene->playState == ScenePlayState::SAVING;
-        const bool isLoading = hasSelectedScene && selectedScene->playState == ScenePlayState::LOADING;
-        const bool isCancelling = hasSelectedScene && selectedScene->playState == ScenePlayState::CANCELLING;
-        const bool isAnySaving = project.isAnySceneSaving();
-
-        // Right side, built first so the console message knows how much room it has.
-        std::vector<std::pair<std::string, ImVec4>> indicators;
-        const ImVec4 textCol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-        const ImVec4 dimCol = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-        const ImVec4 busyCol = ImVec4(0.48f, 0.68f, 0.98f, 1.0f);
-        if (isSaving || isAnySaving) {
-            indicators.emplace_back(ICON_FA_FLOPPY_DISK " Saving scene", busyCol);
-        } else if (isLoading) {
-            indicators.emplace_back(ICON_FA_SPINNER " Loading scene", busyCol);
-        } else if (isCancelling) {
-            indicators.emplace_back(ICON_FA_STOP " Stopping", Theme::Colors::WarningText);
-        }
-        if (queuedResources > 0) {
-            indicators.emplace_back(std::string(ICON_FA_SPINNER " Loading resources: ") + std::to_string(queuedResources), busyCol);
-        }
-        // S04 R27: the Missing Assets badge, a click opens the panel
-        size_t missingIndicator = SIZE_MAX;
-        if (project.getAssetIndex().isReady()) {
-            const size_t missing = project.getMissingAssets().count();
-            if (missing > 0) {
-                missingIndicator = indicators.size();
-                indicators.emplace_back(std::string(ICON_FA_TRIANGLE_EXCLAMATION " ") + std::to_string(missing) +
-                                        (missing == 1 ? " missing asset" : " missing assets"), Theme::Colors::WarningText);
-            }
-        }
-        if (selectedScene) {
-            indicators.emplace_back(std::string(ICON_FA_CUBE " ") + selectedScene->name, dimCol);
-            const size_t selectionCount = selectedScene->selectedEntities.size();
-            if (selectionCount == 1) {
-                indicators.emplace_back("1 GameObject selected", dimCol);
-            } else if (selectionCount > 1) {
-                indicators.emplace_back(std::to_string(selectionCount) + " GameObjects selected", dimCol);
-            }
-        }
-        char statText[160];
-        const Engine::FrameStats& frameStats = Engine::getFrameStats();
-        snprintf(statText, sizeof(statText), ICON_FA_GAUGE_HIGH " %.1f FPS  %.2f ms", fps, deltaMs);
-        const size_t fpsIndicator = indicators.size();
-        indicators.emplace_back(statText, textCol);
-        snprintf(statText, sizeof(statText), ICON_FA_CUBES " %u  " ICON_FA_DRAW_POLYGON " %llu",
-                 frameStats.drawCalls, (unsigned long long)frameStats.triangles);
-        indicators.emplace_back(statText, textCol);
-
-        // S99 R16: the running MCP jobs that have an estimate (record_game, build_project...): their
-        // progress, or the share of the estimate elapsed, and the time left
-        struct JobBar {
-            float share = 0.0f;
-            std::string overlay;
-            std::string tooltip;
+    // S99 R16: the running MCP jobs that have an estimate (record_game, build_project...): their
+    // progress, or the share of the estimate elapsed, and the time left
+    struct JobBar {
+        float share = 0.0f;
+        std::string overlay;
+        std::string tooltip;
+    };
+    std::vector<JobBar> jobBars;
+    for (const mcp::JobPtr& job : mcp::McpServer::get().jobs().list()) {
+        if (job->finished() || jobBars.size() == 2) break;   // the running ones come first
+        mcp::JobEstimate estimate;
+        if (!job->estimate(estimate)) continue;
+        const double elapsed = job->elapsedSeconds();
+        const double progress = job->progress();
+        const double left = mcp::jobRemainingSeconds(estimate.seconds, elapsed, progress);
+        JobBar bar;
+        bar.share = static_cast<float>(progress >= 0.0 ? progress : (estimate.seconds > 0.0 ? std::min(0.99, elapsed / estimate.seconds) : 0.0));
+        bar.overlay = job->title() + " \xC2\xB7 " + (left >= 0.5 ? mcp::formatJobDuration(left) + " left" : std::string("finishing"));
+        bar.tooltip = job->title() + " (MCP " + job->id() + ")\nEstimated " + mcp::formatJobDuration(estimate.seconds) + " from the " +
+                      (estimate.basis == "history" ? "last runs" : "cost model") + ", " + estimate.confidence + " confidence; " +
+                      mcp::formatJobDuration(elapsed) + " elapsed";
+        jobBars.push_back(std::move(bar));
+    }
+    // S105 R72: a light bake the Lighting window or the Inspector started, like a job with an
+    // estimate; one bake_lighting started is an MCP job already, shown above
+    LightBakeEditor& lightBakes = LightBakeEditor::get();
+    bool mcpLightBake = false;
+    for (const mcp::JobPtr& job : mcp::McpServer::get().jobs().list()) {
+        if (!job->finished() && job->kind() == "bake_lighting") mcpLightBake = true;
+    }
+    for (uint32_t bakingScene : mcpLightBake || !lightBakes.isBusy() ? std::vector<uint32_t>() : lightBakes.runningScenes()) {
+        LightBakeProgress bake;
+        if (jobBars.size() == 2 || !lightBakes.progress(bakingScene, bake)) continue;
+        JobBar bar;
+        bar.share = bake.fraction;
+        bar.overlay = bake.title + " \xC2\xB7 " + (bake.remaining >= 0.5 ? mcp::formatJobDuration(bake.remaining) + " left" : std::string("finishing"));
+        bar.tooltip = bake.title + " (" + lightingui::bakePhaseLabel(bake.phase) + ")\nEstimated " + mcp::formatJobDuration(bake.estimate.seconds) +
+                      " from the " + (bake.estimate.basis == "history" ? "last runs" : "cost model") + ", " + bake.estimate.confidence +
+                      " confidence; " + mcp::formatJobDuration(bake.elapsed) + " elapsed\nCancel: Window > Rendering > Lighting";
+        jobBars.push_back(std::move(bar));
+    }
+    for (const JobBar& bar : jobBars) {
+        StatusBar::Item item;
+        item.priority = 95;
+        item.draw = [bar]() {
+            const float width = std::clamp(ImGui::CalcTextSize(bar.overlay.c_str()).x + Theme::dpi(16.0f), Theme::dpi(140.0f), Theme::dpi(300.0f));
+            ImGui::ProgressBar(bar.share, ImVec2(width, ImGui::GetTextLineHeight()), textfit::line(bar.overlay, width - Theme::dpi(8.0f)).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", bar.tooltip.c_str());
         };
-        std::vector<JobBar> jobBars;
-        for (const mcp::JobPtr& job : mcp::McpServer::get().jobs().list()) {
-            if (job->finished() || jobBars.size() == 2) break;   // the running ones come first
-            mcp::JobEstimate estimate;
-            if (!job->estimate(estimate)) continue;
-            const double elapsed = job->elapsedSeconds();
-            const double progress = job->progress();
-            const double left = mcp::jobRemainingSeconds(estimate.seconds, elapsed, progress);
-            JobBar bar;
-            bar.share = static_cast<float>(progress >= 0.0 ? progress : (estimate.seconds > 0.0 ? std::min(0.99, elapsed / estimate.seconds) : 0.0));
-            bar.overlay = job->title() + " \xC2\xB7 " + (left >= 0.5 ? mcp::formatJobDuration(left) + " left" : std::string("finishing"));
-            bar.tooltip = job->title() + " (MCP " + job->id() + ")\nEstimated " + mcp::formatJobDuration(estimate.seconds) + " from the " +
-                          (estimate.basis == "history" ? "last runs" : "cost model") + ", " + estimate.confidence + " confidence; " +
-                          mcp::formatJobDuration(elapsed) + " elapsed";
-            jobBars.push_back(std::move(bar));
-        }
-        // S105 R72: a light bake the Lighting window or the Inspector started, like a job with an
-        // estimate; one bake_lighting started is an MCP job already, shown above
-        LightBakeEditor& lightBakes = LightBakeEditor::get();
-        bool mcpLightBake = false;
-        for (const mcp::JobPtr& job : mcp::McpServer::get().jobs().list()) {
-            if (!job->finished() && job->kind() == "bake_lighting") mcpLightBake = true;
-        }
-        for (uint32_t bakingScene : mcpLightBake || !lightBakes.isBusy() ? std::vector<uint32_t>() : lightBakes.runningScenes()) {
-            LightBakeProgress bake;
-            if (jobBars.size() == 2 || !lightBakes.progress(bakingScene, bake)) continue;
-            JobBar bar;
-            bar.share = bake.fraction;
-            bar.overlay = bake.title + " \xC2\xB7 " + (bake.remaining >= 0.5 ? mcp::formatJobDuration(bake.remaining) + " left" : std::string("finishing"));
-            bar.tooltip = bake.title + " (" + lightingui::bakePhaseLabel(bake.phase) + ")\nEstimated " + mcp::formatJobDuration(bake.estimate.seconds) +
-                          " from the " + (bake.estimate.basis == "history" ? "last runs" : "cost model") + ", " + bake.estimate.confidence +
-                          " confidence; " + mcp::formatJobDuration(bake.elapsed) + " elapsed\nCancel: Window > Rendering > Lighting";
-            jobBars.push_back(std::move(bar));
-        }
-        const float jobBarWidth = Theme::dpi(300.0f);
+        items.push_back(std::move(item));
+    }
 
-        const float gap = Theme::dpi(14.0f);
-        float indicatorsWidth = static_cast<float>(jobBars.size()) * (jobBarWidth + gap);
-        for (const auto& indicator : indicators) {
-            indicatorsWidth += ImGui::CalcTextSize(indicator.first.c_str()).x + gap;
-        }
-        const float rightStart = ImGui::GetWindowContentRegionMax().x - indicatorsWidth + gap;
-
-        // Left side: the newest Console message; a click brings up the Console.
-        LogType latestType = LogType::Info;
-        std::string latestMessage;
-        if (consoleWindow && consoleWindow->getLatestLog(latestType, latestMessage)) {
-            const size_t lineEnd = latestMessage.find_first_of("\r\n");
-            if (lineEnd != std::string::npos) latestMessage.resize(lineEnd);
-
-            const char* icon = ICON_FA_CIRCLE_INFO;
-            ImVec4 iconCol = Theme::Colors::LogIcon;
-            if (latestType == LogType::Warning) {
-                icon = ICON_FA_TRIANGLE_EXCLAMATION;
-                iconCol = Theme::Colors::WarningText;
-            } else if (latestType == LogType::Error) {
-                icon = ICON_FA_CIRCLE_EXCLAMATION;
-                iconCol = Theme::Colors::ErrorText;
-            } else if (latestType == LogType::Success) {
-                icon = ICON_FA_CIRCLE_CHECK;
-                iconCol = ImVec4(0.45f, 0.80f, 0.45f, 1.0f);
-            } else if (latestType == LogType::Build) {
-                icon = ICON_FA_HAMMER;
-                iconCol = ImVec4(0.55f, 0.72f, 0.90f, 1.0f);
-            }
-
-            const ImVec2 start = ImGui::GetCursorScreenPos();
-            const float maxWidth = std::max(0.0f, rightStart - ImGui::GetCursorPosX() - gap);
-            ImGui::InvisibleButton("##FooterConsole", ImVec2(maxWidth, ImGui::GetTextLineHeight()));
-            const bool hovered = ImGui::IsItemHovered();
-            if (ImGui::IsItemClicked()) {
-                consoleWindow->requestFocus();
-            }
-            if (hovered) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("Open the Console");
-            }
-            drawList->AddText(start, ImGui::GetColorU32(iconCol), icon);
-            const float textX = start.x + ImGui::CalcTextSize(icon).x + Theme::dpi(6.0f);
-            const ImVec4 clip(textX, start.y, start.x + maxWidth, start.y + ImGui::GetTextLineHeight());
-            drawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(textX, start.y),
-                              ImGui::GetColorU32(hovered ? textCol : ImVec4(textCol.x, textCol.y, textCol.z, 0.85f)),
-                              latestMessage.c_str(), nullptr, 0.0f, &clip);
-        }
-
-        // Right side: status indicators and render stats.
-        if (rightStart > ImGui::GetCursorPosX()) {
-            ImGui::SameLine(rightStart);
-        } else {
-            ImGui::SameLine();
-        }
-        for (size_t i = 0; i < jobBars.size(); i++) {
-            if (i > 0) ImGui::SameLine(0.0f, gap);
-            // no frame padding: the bar sits on the footer's text line
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
-            ImGui::ProgressBar(jobBars[i].share, ImVec2(jobBarWidth, ImGui::GetTextLineHeight()), jobBars[i].overlay.c_str());
-            ImGui::PopStyleVar();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", jobBars[i].tooltip.c_str());
-        }
-        for (size_t i = 0; i < indicators.size(); i++) {
-            if (i > 0 || !jobBars.empty()) ImGui::SameLine(0.0f, gap);
-            ImGui::TextColored(indicators[i].second, "%s", indicators[i].first.c_str());
-            if (i == missingIndicator) {
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::SetTooltip("Open Window > Assets > Missing Assets");
-                }
-                if (ImGui::IsItemClicked()) {
-                    showEditorWindow(missingAssetsWindow);
-                }
-            }
-            if (i == fpsIndicator) {
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::SetTooltip("Open Window > Analysis > Profiler");
-                }
-                if (ImGui::IsItemClicked()) {
-                    showEditorWindow(profilerWindow);
-                }
-            }
+    if (playState == ScenePlayState::SAVING || project.isAnySceneSaving()) {
+        add(100, ICON_FA_FLOPPY_DISK " Saving scene", busyCol);
+    } else if (playState == ScenePlayState::LOADING) {
+        add(100, ICON_FA_SPINNER " Loading scene", busyCol);
+    } else if (playState == ScenePlayState::CANCELLING) {
+        add(100, ICON_FA_STOP " Stopping", Theme::Colors::WarningText);
+    } else if (inPlay) {
+        // Unity's most expensive habit: hours of edits in Play that Stop throws away
+        const bool paused = mainToolbar->isPaused();
+        add(97, paused ? ICON_FA_PAUSE " Paused: changes are temporary" : ICON_FA_PLAY " Playing: changes are temporary", busyCol,
+            "Stop puts the scene back as it was. Click: Play Mode Changes, which keeps the ones you pick.",
+            [this]() { showEditorWindow(playModeChangesWindow); });
+    }
+    if (queuedResources > 0) {
+        add(72, std::string(ICON_FA_SPINNER " Loading resources: ") + std::to_string(queuedResources), busyCol);
+    }
+    // S04 R27: the Missing Assets badge, a click opens the panel
+    if (project.getAssetIndex().isReady()) {
+        const size_t missing = project.getMissingAssets().count();
+        if (missing > 0) {
+            add(65, std::string(ICON_FA_TRIANGLE_EXCLAMATION " ") + std::to_string(missing) + (missing == 1 ? " missing asset" : " missing assets"),
+                Theme::Colors::WarningText, "Open Window > Assets > Missing Assets", [this]() { showEditorWindow(missingAssetsWindow); });
         }
     }
-    ImGui::End();
+    if (selectedScene) {
+        add(25, std::string(ICON_FA_CUBE " ") + selectedScene->name, dimCol);
+        const size_t selectionCount = selectedScene->selectedEntities.size();
+        if (selectionCount > 0) {
+            add(30, selectionCount == 1 ? std::string("1 GameObject selected") : std::to_string(selectionCount) + " GameObjects selected", dimCol);
+        }
+    }
+    char statText[160];
+    const Engine::FrameStats& frameStats = Engine::getFrameStats();
+    snprintf(statText, sizeof(statText), ICON_FA_GAUGE_HIGH " %.1f FPS  %.2f ms", fps, deltaMs);
+    // 0.9: the bar's font scale
+    add(40, statText, textCol, "Open Window > Analysis > Profiler", [this]() { showEditorWindow(profilerWindow); }).leastWidth =
+        ImGui::CalcTextSize(ICON_FA_GAUGE_HIGH " 000.0 FPS  00.00 ms").x * 0.9f;
+    snprintf(statText, sizeof(statText), ICON_FA_CUBES " %u  " ICON_FA_DRAW_POLYGON " %llu",
+             frameStats.drawCalls, (unsigned long long)frameStats.triangles);
+    add(20, statText, textCol, "Draw calls and triangles of the last frame");
 
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(3);
+    // Left side: the newest Console message; a click brings up the Console.
+    StatusBar::Message message;
+    LogType latestType = LogType::Info;
+    std::string latestMessage;
+    if (consoleWindow && consoleWindow->getLatestLog(latestType, latestMessage)) {
+        const size_t lineEnd = latestMessage.find_first_of("\r\n");
+        if (lineEnd != std::string::npos) latestMessage.resize(lineEnd);
+        message.icon = ICON_FA_CIRCLE_INFO;
+        message.iconColor = Theme::Colors::LogIcon;
+        if (latestType == LogType::Warning) {
+            message.icon = ICON_FA_TRIANGLE_EXCLAMATION;
+            message.iconColor = Theme::Colors::WarningText;
+        } else if (latestType == LogType::Error) {
+            message.icon = ICON_FA_CIRCLE_EXCLAMATION;
+            message.iconColor = Theme::Colors::ErrorText;
+        } else if (latestType == LogType::Success) {
+            message.icon = ICON_FA_CIRCLE_CHECK;
+            message.iconColor = ImVec4(0.45f, 0.80f, 0.45f, 1.0f);
+        } else if (latestType == LogType::Build) {
+            message.icon = ICON_FA_HAMMER;
+            message.iconColor = ImVec4(0.55f, 0.72f, 0.90f, 1.0f);
+        }
+        message.text = std::move(latestMessage);
+        message.tooltip = "Click: open the Console";
+        message.click = [this]() { consoleWindow->requestFocus(); };
+    }
+    statusBar->show(std::move(items), std::move(message));
+}
 
-    // Reserve space from the viewport work area so dockspace doesn't overlap
-    viewport->WorkSize.y -= footerHeight;
+namespace {
+
+    struct NoticeAction {
+        const char* label;
+        std::string tooltip;
+        std::function<void()> run;
+    };
+
+    // A strip under the menu bar: an icon, one line of text and its actions. In a narrow window the text
+    // ends with an ellipsis, then the actions go into a menu; Dismiss, the last one, always stays.
+    void drawNotice(const char* id, const ImVec4& background, const char* icon, const ImVec4& iconColor, const std::string& text,
+                    const std::vector<NoticeAction>& actions) {
+        const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse;
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, background);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, editor::Theme::dpi(ImVec2(8.0f, 4.0f)));
+        if (ImGui::BeginViewportSideBar(id, ImGui::GetMainViewport(), ImGuiDir_Up, ImGui::GetFrameHeight() + editor::Theme::dpi(8.0f), flags)) {
+            const ImGuiStyle& style = ImGui::GetStyle();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(iconColor, "%s", icon);
+            ImGui::SameLine();
+            const float right = ImGui::GetWindowContentRegionMax().x;
+            const float room = right - ImGui::GetCursorPosX();
+            float all = 0.0f;
+            for (const NoticeAction& action : actions) all += editor::textfit::buttonWidth(action.label) + style.ItemSpacing.x;
+            // the text keeps 16 em (or all it needs) before the actions get a line of their own
+            const float textWidth = ImGui::CalcTextSize(text.c_str()).x;
+            const bool inMenu = actions.size() > 2 && room - all < std::min(textWidth, ImGui::GetFontSize() * 16.0f);
+            const float buttons = inMenu ? editor::textfit::buttonWidth("Options...") + editor::textfit::buttonWidth(actions.back().label) + style.ItemSpacing.x * 2.0f : all;
+            editor::textfit::text(text.c_str(), std::max(ImGui::GetFontSize() * 2.0f, room - buttons));
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - buttons + style.ItemSpacing.x));
+            if (inMenu) {
+                if (ImGui::Button("Options...")) ImGui::OpenPopup("##noticeActions");
+                if (ImGui::BeginPopup("##noticeActions")) {
+                    for (size_t i = 0; i + 1 < actions.size(); i++) {
+                        if (ImGui::MenuItem(actions[i].label)) actions[i].run();
+                    }
+                    ImGui::EndPopup();
+                }
+                ImGui::SameLine();
+            }
+            for (size_t i = inMenu ? actions.size() - 1 : 0; i < actions.size(); i++) {
+                if (ImGui::Button(actions[i].label)) actions[i].run();
+                if (!actions[i].tooltip.empty()) ImGui::SetItemTooltip("%s", actions[i].tooltip.c_str());
+                if (i + 1 < actions.size()) ImGui::SameLine();
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
+
 }
 
 void editor::App::showCrashNotice(){
@@ -2195,48 +2234,38 @@ void editor::App::showCrashNotice(){
     if (dataSafetyDialogs.isShowing()) return;
     const std::optional<diag::crash::ReportInfo> notice = EditorDiagnostics::notice();
     if (!notice) return;
-    const std::string text = EditorDiagnostics::noticeText(*notice);
-    ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoScrollWithMouse;
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.36f, 0.27f, 0.08f, 1.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Theme::dpi(ImVec2(8.0f, 4.0f)));
-    if (ImGui::BeginViewportSideBar("##CrashNotice", viewport, ImGuiDir_Up, ImGui::GetFrameHeight() + Theme::dpi(8.0f), flags)) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-        ImGui::SameLine();
-        ImGui::TextUnformatted(text.c_str());
-        const ImGuiStyle& style = ImGui::GetStyle();
-        const char* labels[] = {"Open Report", "Show in Folder", "Copy Report Path", "Dismiss"};
-        float buttons = 0.0f;
-        for (const char* label : labels) buttons += ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f + style.ItemSpacing.x;
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - buttons + style.ItemSpacing.x));
-        if (ImGui::Button("Open Report")) {
-            EditorSettingsWindow::openInFileManager(EditorDiagnostics::primaryFile(*notice));
+    drawNotice("##CrashNotice", ImVec4(0.36f, 0.27f, 0.08f, 1.0f), ICON_FA_TRIANGLE_EXCLAMATION, Theme::Colors::WarningText,
+               EditorDiagnostics::noticeText(*notice), {
+        {"Open Report", "", [&notice]() { EditorSettingsWindow::openInFileManager(EditorDiagnostics::primaryFile(*notice)); }},
+        {"Show in Folder", "", [&notice]() { EditorSettingsWindow::openInFileManager(notice->folder); }},
+        {"Copy Report Path", "", [&notice]() { ImGui::SetClipboardText(notice->folder.string().c_str()); }},
+        {"Dismiss", "", [&notice]() { EditorDiagnostics::dismiss(notice->id); }}
+    });
+}
+
+void editor::App::showUpdateNotice(){
+    const std::optional<updates::Notice> notice = updates::Checker::get().notice();
+    if (!notice) return;
+    auto openInBrowser = [this](const std::string& url) {
+        auto openInShell = ImGui::GetPlatformIO().Platform_OpenInShellFn;
+        if (!openInShell || !openInShell(ImGui::GetCurrentContext(), url.c_str())) {
+            registerAlert("Open in Browser", std::string("Could not open your browser. Visit:\n") + url);
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Show in Folder")) {
-            EditorSettingsWindow::openInFileManager(notice->folder);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Copy Report Path")) {
-            ImGui::SetClipboardText(notice->folder.string().c_str());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Dismiss")) {
-            EditorDiagnostics::dismiss(notice->id);
-        }
-    }
-    ImGui::End();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
+    };
+    drawNotice("##UpdateNotice", ImVec4(0.12f, 0.27f, 0.42f, 1.0f), ICON_FA_CIRCLE_ARROW_UP, ImGui::GetStyleColorVec4(ImGuiCol_Text),
+               "JasperEngine " + notice->latest + " is available (you have " + notice->current + ").", {
+        {"Download", updates::DOWNLOAD_PAGE, [&openInBrowser]() { openInBrowser(updates::DOWNLOAD_PAGE); }},
+        {"Release Notes", notice->pageUrl, [&openInBrowser, &notice]() { openInBrowser(notice->pageUrl); }},
+        {"Dismiss", "Not shown again for " + notice->latest + " (Preferences > General > Network > Check for Updates turns the check off)",
+         []() { updates::Checker::get().dismiss(); }}
+    });
 }
 
 void editor::App::showHangToast(){
     const std::optional<EditorDiagnostics::Toast> toast = EditorDiagnostics::activeToast();
     if (!toast) return;
     ImGuiViewport* viewport = ImGui::GetMainViewport();
-    // the work area ends at the footer's top (showFooter reserved it)
+    // the work area ends at the footer's top
     const ImVec2 corner(viewport->WorkPos.x + viewport->WorkSize.x - Theme::dpi(12.0f),
                         viewport->WorkPos.y + viewport->WorkSize.y - Theme::dpi(12.0f));
     ImGui::SetNextWindowViewport(viewport->ID);
@@ -2248,7 +2277,9 @@ void editor::App::showHangToast(){
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
         ImGui::SameLine();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::min(ImGui::GetFontSize() * 32.0f, viewport->WorkSize.x - ImGui::GetFontSize() * 14.0f));
         ImGui::TextUnformatted(toast->text.c_str());
+        ImGui::PopTextWrapPos();
         if (!toast->file.empty()) {
             ImGui::SameLine();
             if (ImGui::Button("Open")) {
@@ -2281,7 +2312,7 @@ void editor::App::migrateAssetReferences(){
     for (const std::string& file : files) {
         bool unsaved = false;
         for (SceneProject* sceneProject : project.getScenesAndPrefabStages()) {
-            const PrefabStage* stage = project.getPrefabStage(sceneProject->id);
+            const PrefabStage* stage = project.prefabs().getPrefabStage(sceneProject->id);
             const fs::path path = stage ? stage->assetPath : sceneProject->filepath;
             unsaved |= sceneProject->scene && sceneProject->isModified && !path.empty() &&
                        project.normalizeToProjectRelative(path).generic_string() == file;
@@ -2324,8 +2355,7 @@ void editor::App::showAlert(){
     if (alert.needShow) {
         ImGui::OpenPopup((alert.title + "##AlertModal").c_str());
 
-        ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 
         ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
                                 ImGuiWindowFlags_NoMove |
@@ -2333,78 +2363,61 @@ void editor::App::showAlert(){
                                 ImGuiWindowFlags_Modal;
 
         if (EditorModal::begin((alert.title + "##AlertModal").c_str(), nullptr, flags)) {
-            ImGui::Text("%s", alert.message.c_str());
+            // the last button is the one Escape stands for
+            std::vector<std::string> labels;
+            size_t initial = 0;
+            switch (alert.type) {
+                case AlertType::Info: labels = {"OK"}; break;
+                // most of these throw something away: Enter answers No until the user moves to Yes
+                case AlertType::Confirm: labels = {alert.yesLabel, alert.noLabel}; initial = 1; break;
+                case AlertType::ThreeButton:
+                    labels = {alert.yesLabel, alert.noLabel, "Cancel"};
+                    if (alert.defaultCancel) initial = 2;
+                    break;
+            }
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            float buttonWidth = responsive::em(7.0f);
+            for (const std::string& label : labels) buttonWidth = std::max(buttonWidth, textfit::buttonWidth(label.c_str()));
+            const float rowWidth = buttonWidth * labels.size() + spacing * (labels.size() - 1);
+            // a long path or message wraps instead of making the dialog as wide as the screen
+            const float widest = std::min(responsive::em(34.0f), ImGui::GetMainViewport()->WorkSize.x - responsive::em(3.0f));
+            const bool oneRow = rowWidth <= widest;
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + widest);
+            ImGui::TextUnformatted(alert.message.c_str());
             if (!alert.note.empty()) {
                 ImGui::Spacing();
                 ImGui::TextColored(Theme::Colors::WarningText, "%s", alert.note.c_str());
             }
+            ImGui::PopTextWrapPos();
+            if (!alert.checkboxLabel.empty()) {
+                ImGui::Spacing();
+                ImGui::Checkbox(alert.checkboxLabel.c_str(), &alert.checkboxValue);
+                if (!alert.checkboxTooltip.empty() && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", alert.checkboxTooltip.c_str());
+                }
+            }
+            // the dialog is never narrower than its buttons
+            ImGui::Dummy(ImVec2(oneRow ? rowWidth : buttonWidth, 0.0f));
             ImGui::Separator();
 
-            if (alert.type == AlertType::Info) {
-                // For info alerts, just show OK button
-                ImGui::SetCursorPosX((ImGui::GetWindowSize().x - 120) * 0.5f);
-                if (ImGui::Button("OK", ImVec2(120, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                }
-            } else if (alert.type == AlertType::Confirm) {
-                // For confirmation alerts, show Yes and No buttons
-                float windowWidth = ImGui::GetWindowSize().x;
-                float buttonsWidth = 250; // Total width for both buttons and spacing
-                ImGui::SetCursorPosX((windowWidth - buttonsWidth) * 0.5f);
-
-                if (ImGui::Button("Yes", ImVec2(120, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                    // a copy: the callback may open another alert, which replaces alert.onYes while it runs
-                    if (const std::function<void()> callback = alert.onYes) {
-                        callback();
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("No", ImVec2(120, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                    // a copy: the callback may open another alert, which replaces alert.onNo while it runs
-                    if (const std::function<void()> callback = alert.onNo) {
-                        callback();
-                    }
-                }
-            } else if (alert.type == AlertType::ThreeButton) {
-                // For three-button alerts, show Yes, No and Cancel buttons (or their labels)
-                float windowWidth = ImGui::GetWindowSize().x;
-                const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-                const float yesWidth = std::max(120.0f, ImGui::CalcTextSize(alert.yesLabel.c_str()).x + padding);
-                const float noWidth = std::max(120.0f, ImGui::CalcTextSize(alert.noLabel.c_str()).x + padding);
-                float buttonsWidth = yesWidth + noWidth + 120.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-                ImGui::SetCursorPosX(std::max(0.0f, (windowWidth - buttonsWidth) * 0.5f));
-
-                if (ImGui::Button(alert.yesLabel.c_str(), ImVec2(yesWidth, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                    // a copy: the callback may open another alert, which replaces alert.onYes while it runs
-                    if (const std::function<void()> callback = alert.onYes) {
-                        callback();
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button(alert.noLabel.c_str(), ImVec2(noWidth, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                    // a copy: the callback may open another alert, which replaces alert.onNo while it runs
-                    if (const std::function<void()> callback = alert.onNo) {
-                        callback();
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Cancel", ImVec2(120, 0))) {
-                    alert.needShow = false;
-                    ImGui::CloseCurrentPopup();
-                    // a copy: the callback may open another alert, which replaces alert.onCancel while it runs
-                    if (const std::function<void()> callback = alert.onCancel) {
-                        callback();
-                    }
-                }
+            const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsWindowAppearing();
+            int pressed = escape ? static_cast<int>(labels.size()) - 1 : -1;
+            if (oneRow) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - rowWidth) * 0.5f));
+            for (size_t i = 0; i < labels.size(); i++) {
+                if (i > 0 && oneRow) ImGui::SameLine();
+                if (textfit::button(labels[i].c_str(), ImVec2(std::min(buttonWidth, widest), 0.0f))) pressed = static_cast<int>(i);
+                if (i == initial) ImGui::SetItemDefaultFocus();
+            }
+            // Enter presses the focused button only while the keyboard's cursor shows, which until a key
+            // moves it is not so; gone again with the dialog, or Enter would press what is behind it
+            if (alert.defaultCancel && (ImGui::IsWindowAppearing() || pressed >= 0)) ImGui::SetNavCursorVisible(pressed < 0);
+            if (pressed >= 0) {
+                alert.needShow = false;
+                ImGui::CloseCurrentPopup();
+                // a copy: the callback may open another alert, which replaces the alert's own while it runs
+                const std::function<void()> callback = alert.type == AlertType::Info ? nullptr
+                                                       : pressed == 0 ? alert.onYes : pressed == 1 ? alert.onNo : alert.onCancel;
+                if (callback) callback();
             }
             ImGui::EndPopup();
         }
@@ -2424,6 +2437,11 @@ void editor::App::buildDockspace(bool resetLayout){
     } else {
         buildDefaultLayout();
         cappedDockSizes.clear();
+        // Built for this window: a tiny one still leaves the Scene view its room
+        const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+        if (ImGuiDockNode* root = ImGui::DockBuilderGetNode(dockspace_id)) dockarrange::refit(root, work, ImVec2(0.0f, 0.0f), cappedDockSizes);
+        layoutWork = work;
+        fittedWork = ImVec2(0.0f, 0.0f);
         // Built from the current font size, so it needs no DPI correction.
         layoutUiScale = mainViewportScale();
         layoutScaleApplied = true;
@@ -2434,6 +2452,192 @@ void editor::App::buildDockspace(bool resetLayout){
     ImGui::DockBuilderFinish(dockspace_id);
 
     forceDockTabs = false;
+    homedNodes = -1;
+}
+
+// The panels around the Scene view keep absolute pixels, so a layout from a bigger monitor, or a window
+// made smaller, would leave the Scene view a sliver. They shrink to what fits, and get their size back
+// with the room.
+void editor::App::fitLayoutToWindow(){
+    ImGuiDockNode* root = ImGui::DockBuilderGetNode(dockspace_id);
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    if (!root || !layoutScaleApplied || work.x < 1.0f || work.y < 1.0f) return;
+    // a tool window opened in its column beside the Scene view: the panels make room, and take it back
+    std::vector<ImGuiID> visible = dockarrange::visibleSides(root);
+    const bool opened = !fittedVisible.empty() && !visible.empty() && visible != fittedVisible;
+    if (work.x == fittedWork.x && work.y == fittedWork.y && !opened && fittedVisible.empty() == visible.empty()) return;
+    layoutWork = sizedWork();
+    dockarrange::refit(root, work, layoutWork, cappedDockSizes, opened);
+    fittedVisible = std::move(visible);
+    fittedWork = work;
+    fittedSides = dockarrange::sideSizes(root);
+}
+
+// The work area the panels' sizes were made for: the one of the layout, or this window's once the user
+// moved a splitter in it
+ImVec2 editor::App::sizedWork() const {
+    if (fittedWork.x <= 0.0f) return layoutWork;
+    for (const auto& [id, size] : dockarrange::sideSizes(ImGui::DockBuilderGetNode(dockspace_id))) {
+        const auto it = fittedSides.find(id);
+        if (it == fittedSides.end() || std::fabs(it->second - size) >= 1.0f) return fittedWork;
+    }
+    return layoutWork;
+}
+
+// The scale changed: every size, and the work area they belong to, is in the new pixels
+void editor::App::rescaleFittedWork(const ImVec2& work, float ratio){
+    layoutWork = ImVec2(work.x * ratio, work.y * ratio);
+    fittedWork = ImVec2(0.0f, 0.0f);
+}
+
+namespace {
+
+    enum class DockHome { Tools, Bottom, Centre };
+
+    struct HomedWindow {
+        const char* name;
+        DockHome home;
+    };
+
+    // Where each window docks before the user puts it anywhere. One that opens never covers the panel it was
+    // opened from, nor the Inspector: the tall tools have a column of their own beside the Scene view, and a
+    // window the Project window opens is not a tab in front of it. What is not here floats: the small
+    // companions of another window (Color, Curve, Gradient Editor, Palette, Tile Palette, Vertex Paint, Contact
+    // Sheet, Avatar Configuration), the editors opened from an asset (Tileset Editor, Tile Rules, Dialogue,
+    // Localization Tables, Input Actions, References), and the big tools used beside the Scene and Game views,
+    // which a bottom strip would crush (Profiler, Frame Debugger, Build Report, Crash Reports, Mesh
+    // Optimization Audit, Audio Captures, Sound Browser).
+    const std::vector<HomedWindow>& homedWindows() {
+        using namespace editor;
+        static const std::vector<HomedWindow> windows = {
+            {TerrainEditWindow::WINDOW_NAME, DockHome::Tools},
+            {VoxelEditWindow::WINDOW_NAME, DockHome::Tools},
+#if JASPERENGINE_TERRAIN_WORLD
+            {TerrainWorldPanel::WINDOW_NAME, DockHome::Tools},
+#endif
+            {PhysicsPlacementWindow::WINDOW_NAME, DockHome::Tools},
+            {LightingWindow::WINDOW_NAME, DockHome::Tools},
+            {NavigationWindow::WINDOW_NAME, DockHome::Tools},
+            {RecorderWindow::WINDOW_NAME, DockHome::Tools},
+            {vcs::VcsUi::COMMIT_WINDOW, DockHome::Tools},
+
+            {mcp::McpActivityWindow::WINDOW_NAME, DockHome::Bottom},
+            {UndoHistoryWindow::WINDOW_NAME, DockHome::Bottom},
+            {PlayModeChangesWindow::WINDOW_NAME, DockHome::Bottom},
+            {BookmarksWindow::WINDOW_NAME, DockHome::Bottom},
+            {SavedDataWindow::WINDOW_NAME, DockHome::Bottom},
+            // Systems: an eight-column table, wide enough only here (in the Inspector's column the
+            // system names and the Enabled checkboxes were cut off)
+            {SystemsWindow::WINDOW_NAME, DockHome::Bottom},
+            {AnimationWindow::WINDOW_NAME, DockHome::Bottom},
+            {AnimatorWindow::WINDOW_NAME, DockHome::Bottom},
+            {NoiseGraphWindow::WINDOW_NAME, DockHome::Bottom},
+            {PoseAnimationWindow::WINDOW_NAME, DockHome::Bottom},
+            {TestRunnerWindow::WINDOW_NAME, DockHome::Bottom},
+            {MissingAssetsWindow::WINDOW_NAME, DockHome::Bottom},
+            {JobsMemoryWindow::WINDOW_NAME, DockHome::Bottom},
+            {SceneCheckWindow::WINDOW_NAME, DockHome::Bottom},
+            {PixelArtCheckWindow::WINDOW_NAME, DockHome::Bottom},
+
+            // Texture Synthesis is mostly a preview: a tab next to the Scene and Game views
+            {TextureSynthesisWindow::WINDOW_NAME, DockHome::Centre},
+            // the Audio Mixer's strips want the width of the views
+            {AudioMixerWindow::WINDOW_NAME, DockHome::Centre},
+            // the Particle Effect window: a preview and its timing, as wide as the views
+            {ParticleEffectWindow::WINDOW_NAME, DockHome::Centre},
+            // the Visual Effect Designer: preview-first, beside Scene and Game (VFX R78), docked here only
+            {VisualEffectDesignerWindow::WINDOW_NAME, DockHome::Centre},
+            // the baker too (its preview), so the Inspector entries that open it stay in view
+            {VertexAnimationBakerWindow::WINDOW_NAME, DockHome::Centre},
+            // the Sprite Normal Map window: a preview too
+            {SpriteNormalsWindow::WINDOW_NAME, DockHome::Centre},
+            // the Title Designer: preview-first, beside Scene and Game (S82 R2)
+            {TitleDesignerWindow::WINDOW_NAME, DockHome::Centre},
+            // a graph wants the width of the views
+            {GraphEditorWindow::WINDOW_NAME, DockHome::Centre},
+            {ProceduralMaterialWindow::WINDOW_NAME, DockHome::Centre},
+            {SpritePreviewWindow::WINDOW_NAME, DockHome::Centre},
+            {SkinningEditorWindow::WINDOW_NAME, DockHome::Centre},
+            {PixelArtCleanupWindow::WINDOW_NAME, DockHome::Centre},
+        };
+        return windows;
+    }
+
+    ImGuiID dockIdOf(const char* name) {
+        if (const ImGuiWindow* window = ImGui::FindWindowByName(name)) return window->DockId;
+        const ImGuiWindowSettings* settings = ImGui::FindWindowSettingsByID(ImHashStr(name));
+        return settings ? settings->DockId : 0;
+    }
+
+}
+
+// A window the layout never placed docks at its home the first time it opens, whatever opens it; so does
+// one whose dock node is gone. One the user placed, docked or floating, stays where it is.
+void editor::App::homeNewWindows(){
+    const int nodes = layouts.dockNodeCount();
+    if (nodes == homedNodes) return;
+    auto inDockspace = [this](ImGuiID id) {
+        ImGuiDockNode* node = id ? ImGui::DockBuilderGetNode(id) : nullptr;
+        return node && ImGui::DockNodeGetRootNode(node)->ID == dockspace_id;
+    };
+    auto nodeBeside = [&](std::initializer_list<const char*> names) {
+        for (const char* name : names) {
+            const ImGuiID id = dockIdOf(name);
+            if (inDockspace(id)) return id;
+        }
+        return getCentralDockId();
+    };
+    auto unplaced = [](const HomedWindow& homed) {
+        const ImGuiWindow* window = ImGui::FindWindowByName(homed.name);
+        if (window && window->WasActive) return false;
+        const ImGuiID id = dockIdOf(homed.name);
+        if (!window && !ImGui::FindWindowSettingsByID(ImHashStr(homed.name))) return true;
+        return id != 0 && !ImGui::DockBuilderGetNode(id);
+    };
+    // the tools' column: where one of them is, unless that is a tab in front of a panel they must not cover
+    // (a layout of an older editor put some there); a layout without it gets it
+    ImGuiID tools = 0;
+    bool wanted = false;
+    for (const HomedWindow& homed : homedWindows()) {
+        if (homed.home != DockHome::Tools) continue;
+        wanted |= unplaced(homed);
+        const ImGuiID id = dockIdOf(homed.name);
+        if (tools == 0 && inDockspace(id) && id != getCentralDockId() && id != dockIdOf(InspectorWindow::WINDOW_NAME) &&
+            id != dockIdOf(HierarchyWindow::WINDOW_NAME) && id != dockIdOf(ProjectWindow::WINDOW_NAME)) tools = id;
+    }
+    if (wanted && tools == 0) {
+        tools = dockarrange::splitTools(getCentralDockId());
+        if (tools != 0) {
+            // the Scene view's half is a new node
+            dock_id_middle_top = getCentralDockId();
+            ImGui::DockBuilderFinish(dockspace_id);
+        }
+    }
+    const ImGuiID bottom = nodeBeside({ProjectWindow::WINDOW_NAME, ConsoleWindow::WINDOW_NAME});
+    const ImGuiID centre = getCentralDockId();
+    for (const HomedWindow& homed : homedWindows()) {
+        if (!unplaced(homed)) continue;
+        const ImGuiID home = homed.home == DockHome::Tools ? tools : homed.home == DockHome::Bottom ? bottom : centre;
+        // (no room for the column: it floats)
+        if (home != 0) ImGui::DockBuilderDockWindow(homed.name, home);
+    }
+    homedNodes = layouts.dockNodeCount();
+}
+
+// A floating window that opened for the first time where ImGui puts every one of them: the next ones
+// step down and right from the last, so none hides another's title bar
+void editor::App::cascadeNewWindows(){
+    const ImGuiViewport* screen = ImGui::GetMainViewport();
+    for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+        if (!window->Appearing || !window->Active || window->DockIsActive || window->DockNodeAsHost || window->SettingsOffset != -1) continue;
+        if (window->Flags & (ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoTitleBar |
+                             ImGuiWindowFlags_NoSavedSettings)) continue;
+        // set by the window itself: its own place
+        if (window->Pos.x != screen->Pos.x + 60.0f || window->Pos.y != screen->Pos.y + 60.0f) continue;
+        const float step = ImGui::GetFrameHeight() * 1.5f * static_cast<float>(cascadedWindows++ % 6);
+        ImGui::SetWindowPos(window, ImVec2(std::floor(screen->WorkPos.x + screen->WorkSize.x * 0.2f + step),
+                                           std::floor(screen->WorkPos.y + screen->WorkSize.y * 0.12f + step)));
+    }
 }
 
 // The ini stores dock sizes in absolute pixels and ImGui never converts them, so
@@ -2451,6 +2655,7 @@ void editor::App::rescaleRestoredLayout(){
     layoutScaleApplied = true;
 
     const float ratio = currentScale / savedScale;
+    rescaleFittedWork(layoutWork, ratio);
     if (ratio > 0.99f && ratio < 1.01f) return;
 
     // The root node is pinned to the viewport, so only its descendants move.
@@ -2499,15 +2704,25 @@ void editor::App::registerLayoutSettings(){
     handler.TypeName = "JasperEngineLayout";
     handler.TypeHash = ImHashStr("JasperEngineLayout");
     handler.UserData = this;
-    handler.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char*) -> void* {
+    auto forget = [](ImGuiContext*, ImGuiSettingsHandler* handler) {
+        App* app = static_cast<App*>(handler->UserData);
+        app->cappedDockSizes.clear();
+        app->layoutWork = app->fittedWork = ImVec2(0.0f, 0.0f);
+    };
+    handler.ClearAllFn = forget;
+    handler.ReadOpenFn = [](ImGuiContext* context, ImGuiSettingsHandler* handler, const char*) -> void* {
+        handler->ClearAllFn(context, handler);
         return reinterpret_cast<void*>(1);
     };
     handler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler* handler, void*, const char* line) {
         App* app = static_cast<App*>(handler->UserData);
         ImGuiID id;
         float scale, capped, uncapped;
+        ImVec2 work;
         if (std::sscanf(line, "Scale=%f", &scale) == 1) {
             app->layoutUiScale = scale;
+        } else if (std::sscanf(line, "Work=%fx%f", &work.x, &work.y) == 2) {
+            app->layoutWork = work;
         } else if (std::sscanf(line, "Panel=0x%08X Capped=%f Uncapped=%f", &id, &capped, &uncapped) == 3) {
             app->cappedDockSizes[id] = { capped, uncapped };
         }
@@ -2516,6 +2731,7 @@ void editor::App::registerLayoutSettings(){
         const App* app = static_cast<const App*>(handler->UserData);
         buf->appendf("[%s][Data]\n", handler->TypeName);
         buf->appendf("Scale=%g\n", sanitizeLayoutScale(app->layoutUiScale));
+        if (const ImVec2 work = app->sizedWork(); work.x > 0.0f && work.y > 0.0f) buf->appendf("Work=%.0fx%.0f\n", work.x, work.y);
         for (const auto& [id, size] : app->cappedDockSizes) {
             buf->appendf("Panel=0x%08X Capped=%.1f Uncapped=%.1f\n", id, size.capped, size.uncapped);
         }
@@ -2533,7 +2749,9 @@ void editor::App::applyUiScale(){
     if (layoutScaleApplied) {
         const float ratio = uiScale / Theme::uiScale();
         if (ImGuiDockNode* root = ImGui::DockBuilderGetNode(dockspace_id)) {
+            const ImVec2 sized = sizedWork();
             scaleDockChildren(root, ratio);
+            rescaleFittedWork(sized, ratio);
         }
         layoutUiScale *= ratio;
     }
@@ -2542,80 +2760,27 @@ void editor::App::applyUiScale(){
 
 void editor::App::buildDefaultLayout(){
     // WorkSize is what DockSpaceOverViewport() sizes the root node to, so the
-    // caps below measure against the room the panels actually get.
-    const ImVec2 viewport = ImGui::GetMainViewport()->WorkSize;
-    ImGuiID dock_id_left, dock_id_left_top, dock_id_right, dock_id_middle, dock_id_middle_bottom;
-    // dock_id_middle_top is a member: dockTabWindow() reads it after this runs.
+    // sizes are shares of the room the panels actually get.
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    const float em = std::max(1.0f, ImGui::GetFontSize());
+    const ImVec2 ems(work.x / em, work.y / em);
+    dockarrange::Arrangement arrangement = dockarrange::forScreen(ems);
+    dockarrange::fromName(builtinLayout, ems, arrangement);
+    const dockarrange::Nodes nodes = dockarrange::build(dockspace_id, work, arrangement);
+    // a member: dockTabWindow() reads it after this runs
+    dock_id_middle_top = nodes.scene;
 
-    ImGui::DockBuilderRemoveNode(dockspace_id);
-    ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
-    ImGui::DockBuilderSetNodeSize(dockspace_id, viewport);
-
-    // Unity's "Default" layout, as shares of the window: Inspector down the
-    // whole right side, Project/Console across the bottom of the rest,
-    // Hierarchy top-left and the Scene/Game tabs in the centre. Each share is
-    // held to a minimum in font sizes so small windows keep readable panels.
-    auto share = [](float fraction, float available, float minFontSizes){
-        return std::min(std::max(fraction * available, minFontSizes * ImGui::GetFontSize()), available * panelMaxShare);
-    };
-    const float rightWidth = share(0.22f, viewport.x, 16);
-    const float leftWidth = share(0.18f, viewport.x, 12);
-    const float bottomHeight = share(0.30f, viewport.y, 10);
-
-    // Inspector on the right, full height; MCP, Terrain and Physics Placement behind it.
-    ImGui::DockBuilderSplitNode(dockspace_id, ImGuiDir_Right, 0.0f, &dock_id_right, &dock_id_middle);
-    ImGui::DockBuilderSetNodeSize(dock_id_right, ImVec2(rightWidth, viewport.y));
-    ImGui::DockBuilderSetNodeSize(dock_id_middle, ImVec2(viewport.x - rightWidth, viewport.y));
-    ImGui::DockBuilderDockWindow(InspectorWindow::WINDOW_NAME, dock_id_right);
-    ImGui::DockBuilderDockWindow(mcp::McpActivityWindow::WINDOW_NAME, dock_id_right);
-    ImGui::DockBuilderDockWindow(TerrainEditWindow::WINDOW_NAME, dock_id_right);
-    ImGui::DockBuilderDockWindow(VoxelEditWindow::WINDOW_NAME, dock_id_right);
-    ImGui::DockBuilderDockWindow(PhysicsPlacementWindow::WINDOW_NAME, dock_id_right);
-
-    // Project, Console and Animation across the bottom, under Hierarchy + Scene.
-    ImGui::DockBuilderSplitNode(dock_id_middle, ImGuiDir_Down, 0.0f, &dock_id_middle_bottom, &dock_id_left);
-    ImGui::DockBuilderSetNodeSize(dock_id_middle_bottom, ImVec2(viewport.x - rightWidth, bottomHeight));
-    ImGui::DockBuilderSetNodeSize(dock_id_left, ImVec2(viewport.x - rightWidth, viewport.y - bottomHeight));
-    ImGui::DockBuilderDockWindow(ProjectWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(ConsoleWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(UndoHistoryWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(PlayModeChangesWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(BookmarksWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(SavedDataWindow::WINDOW_NAME, dock_id_middle_bottom);
-    // Systems: an eight-column table, wide enough only here (in the Inspector's column the
-    // system names and the Enabled checkboxes were cut off)
-    ImGui::DockBuilderDockWindow(SystemsWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(AnimationWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(AnimatorWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(NoiseGraphWindow::WINDOW_NAME, dock_id_middle_bottom);
-    ImGui::DockBuilderDockWindow(PoseAnimationWindow::WINDOW_NAME, dock_id_middle_bottom);
-
-    // Hierarchy top-left; the Scene tabs and Game view fill the centre.
-    ImGui::DockBuilderSplitNode(dock_id_left, ImGuiDir_Left, 0.0f, &dock_id_left_top, &dock_id_middle_top);
-    ImGui::DockBuilderSetNodeSize(dock_id_left_top, ImVec2(leftWidth, viewport.y - bottomHeight));
-    ImGui::DockBuilderSetNodeSize(dock_id_middle_top, ImVec2(viewport.x - rightWidth - leftWidth, viewport.y - bottomHeight));
-    ImGui::DockBuilderDockWindow(HierarchyWindow::WINDOW_NAME, dock_id_left_top);
-    ImGui::DockBuilderDockWindow("Game", dock_id_middle_top);
-    // Texture Synthesis is mostly a preview: a tab next to the Scene and Game views
-    ImGui::DockBuilderDockWindow(TextureSynthesisWindow::WINDOW_NAME, dock_id_middle_top);
-    // the Audio Mixer's strips want the width of the views
-    ImGui::DockBuilderDockWindow(AudioMixerWindow::WINDOW_NAME, dock_id_middle_top);
-    // the Particle Effect window: a preview and its timing, as wide as the views
-    ImGui::DockBuilderDockWindow(ParticleEffectWindow::WINDOW_NAME, dock_id_middle_top);
-    // the Visual Effect Designer: preview-first, beside Scene and Game (VFX R78), docked here only
-    ImGui::DockBuilderDockWindow(VisualEffectDesignerWindow::WINDOW_NAME, dock_id_middle_top);
-    // the baker too (its preview), so the Inspector entries that open it stay in view
-    ImGui::DockBuilderDockWindow(VertexAnimationBakerWindow::WINDOW_NAME, dock_id_middle_top);
-    // the Sprite Normal Map window: a preview too
-    ImGui::DockBuilderDockWindow(SpriteNormalsWindow::WINDOW_NAME, dock_id_middle_top);
-    // the Title Designer: preview-first, beside Scene and Game (S82 R2)
-    ImGui::DockBuilderDockWindow(TitleDesignerWindow::WINDOW_NAME, dock_id_middle_top);
-    // a graph wants the width of the views
-    ImGui::DockBuilderDockWindow(GraphEditorWindow::WINDOW_NAME, dock_id_middle_top);
-    ImGui::DockBuilderDockWindow(ProceduralMaterialWindow::WINDOW_NAME, dock_id_middle_top);
-    ImGui::DockBuilderDockWindow(SpritePreviewWindow::WINDOW_NAME, dock_id_middle_top);
-    ImGui::DockBuilderDockWindow(SkinningEditorWindow::WINDOW_NAME, dock_id_middle_top);
-    ImGui::DockBuilderDockWindow(PixelArtCleanupWindow::WINDOW_NAME, dock_id_middle_top);
+    ImGui::DockBuilderDockWindow(HierarchyWindow::WINDOW_NAME, nodes.hierarchy);
+    ImGui::DockBuilderDockWindow(InspectorWindow::WINDOW_NAME, nodes.inspector);
+    ImGui::DockBuilderDockWindow(ProjectWindow::WINDOW_NAME, nodes.project);
+    ImGui::DockBuilderDockWindow(ConsoleWindow::WINDOW_NAME, nodes.console);
+    ImGui::DockBuilderDockWindow("Game", nodes.game);
+    for (const HomedWindow& homed : homedWindows()) {
+        const ImGuiID home = homed.home == DockHome::Tools ? nodes.tools : homed.home == DockHome::Bottom ? nodes.project : nodes.scene;
+        // no room for the tools' column: one that is open floats, another opens as a new window does
+        if (home == 0 && !ImGui::FindWindowByName(homed.name)) ImGui::ClearWindowSettings(homed.name);
+        else ImGui::DockBuilderDockWindow(homed.name, home);
+    }
 
     // Tab order inside the shared nodes (first one is the visible tab).
     auto stampPanelDockOrder = [](const char* windowName, short order) {
@@ -2627,26 +2792,14 @@ void editor::App::buildDefaultLayout(){
             window->DockOrder = order;
         }
     };
-    stampPanelDockOrder(InspectorWindow::WINDOW_NAME, 0);
-    stampPanelDockOrder(mcp::McpActivityWindow::WINDOW_NAME, 1);
-    stampPanelDockOrder(TerrainEditWindow::WINDOW_NAME, 2);
-    stampPanelDockOrder(PhysicsPlacementWindow::WINDOW_NAME, 3);
-    stampPanelDockOrder(ProjectWindow::WINDOW_NAME, 0);
-    stampPanelDockOrder(ConsoleWindow::WINDOW_NAME, 1);
-    stampPanelDockOrder(AnimationWindow::WINDOW_NAME, 2);
-    stampPanelDockOrder(PoseAnimationWindow::WINDOW_NAME, 3);
-    stampPanelDockOrder(UndoHistoryWindow::WINDOW_NAME, 4);
-    stampPanelDockOrder(PlayModeChangesWindow::WINDOW_NAME, 5);
-    stampPanelDockOrder(SystemsWindow::WINDOW_NAME, 6);
-    stampPanelDockOrder(AnimatorWindow::WINDOW_NAME, 7);
-    stampPanelDockOrder(BookmarksWindow::WINDOW_NAME, 8);
-
-    // Mark the scene area as the central node. CentralNode is a saved flag, so it
-    // persists in the ini and lets getCentralDockId() recover this node on the
-    // next launch without rebuilding the layout.
-    if (ImGuiDockNode* centerNode = ImGui::DockBuilderGetNode(dock_id_middle_top)) {
-        centerNode->SetLocalFlags(centerNode->LocalFlags | ImGuiDockNodeFlags_CentralNode);
-    }
+    // small screens put them in one strip: Hierarchy, Inspector, then the bottom panels
+    const char* const order[] = {HierarchyWindow::WINDOW_NAME, InspectorWindow::WINDOW_NAME, mcp::McpActivityWindow::WINDOW_NAME,
+                                 TerrainEditWindow::WINDOW_NAME, PhysicsPlacementWindow::WINDOW_NAME, ProjectWindow::WINDOW_NAME,
+                                 ConsoleWindow::WINDOW_NAME, AnimationWindow::WINDOW_NAME, PoseAnimationWindow::WINDOW_NAME,
+                                 UndoHistoryWindow::WINDOW_NAME, PlayModeChangesWindow::WINDOW_NAME, SystemsWindow::WINDOW_NAME,
+                                 AnimatorWindow::WINDOW_NAME, BookmarksWindow::WINDOW_NAME};
+    short dockOrder = 0;
+    for (const char* name : order) stampPanelDockOrder(name, dockOrder++);
 }
 
 void editor::App::dockProjectTabs(){
@@ -2656,7 +2809,7 @@ void editor::App::dockProjectTabs(){
 
     auto dockSceneTab = [&](const TabEntry& tab) {
         for (auto& sceneProject : project.getScenes()) {
-            if (sceneProject.opened && sceneProject.filepath.string() == tab.filepath) {
+            if (sceneProject.opened && FileUtils::portablePath(sceneProject.filepath.string()) == tab.filepath) {
                 addNewSceneToDock(sceneProject.id);
                 break;
             }
@@ -2762,7 +2915,7 @@ void editor::App::dockProjectTabs(){
 std::string editor::App::tabWindowName(const TabEntry& tab) const {
     if (tab.type == TabType::SCENE) {
         for (const auto& sceneProject : project.getScenes()) {
-            if (sceneProject.opened && sceneProject.filepath.string() == tab.filepath) {
+            if (sceneProject.opened && FileUtils::portablePath(sceneProject.filepath.string()) == tab.filepath) {
                 return "###Scene" + std::to_string(sceneProject.id);
             }
         }
@@ -2923,6 +3076,10 @@ void editor::App::setup() {
     // the Animation window's saved label width and view: an ImGui settings handler, in the
     // layout's ini text (before the first layout loads)
     AnimationWindowClip::registerSettingsHandler();
+    // the Inspector's label width
+    inspectorrow::registerSettingsHandler();
+    // before any ini is read: the splitters' places come with the layout
+    responsive::registerSplitSettings();
     layouts.loadGlobalIni();
     setupLayouts();
     // the command catalog and the user's rebindings (shortcuts.yaml, next to settings.yaml)
@@ -2930,6 +3087,7 @@ void editor::App::setup() {
     // the Palette context's commands (a later add takes the user's stored binding too)
     paletteWindow->bindCommands(CommandCatalog::editor());
     pixelArtCheckWindow->bindCommands(CommandCatalog::editor());
+    sceneCheckWindow->bindCommands(CommandCatalog::editor());
     pixelArtCleanupWindow->bindCommands(CommandCatalog::editor());
     tilePaletteWindow->bindCommands(CommandCatalog::editor());
     tileRulesWindow->bindCommands(CommandCatalog::editor());
@@ -3268,6 +3426,7 @@ void editor::App::show(){
             hubMessage.clear();
         }
         showAlert();
+        responsive::keepWindowsOnScreen();
         mcp::McpServer::get().tick();
         return;
     }
@@ -3344,8 +3503,9 @@ void editor::App::show(){
         showMenu();
         EditorDiagnostics::pollNotices();
         showCrashNotice();
+        updates::Checker::get().update();
+        showUpdateNotice();
         mainToolbar->show();
-        statusBar->show();
         showFooter();
         showHangToast();
     }
@@ -3365,7 +3525,12 @@ void editor::App::show(){
         dockspaceNeedsRebuild = false;
     }
 
+    fitLayoutToWindow();
+    homeNewWindows();
+    // no splitter squeezes a panel below a readable size (only the dock space's own: dialogs keep theirs)
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, dockarrange::leastPanel());
     ImGui::DockSpaceOverViewport(dockspace_id, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::PopStyleVar();
 
     showAlert();
     // Open in Aseprite (S44 R32): a request waiting on detection, the Aseprite Not Found dialog
@@ -3445,6 +3610,7 @@ void editor::App::show(){
     // also the tick of its workers (Lospec, Usage, From Texture) with the window closed
     paletteWindow->show();
     pixelArtCheckWindow->show();
+    sceneCheckWindow->show();
     pixelArtCleanupWindow->show();
     tilePaletteWindow->show();
     // a tile sheet dropped (S106 R94): once the tilemap is made, the palette opens (Paint is armed)
@@ -3500,7 +3666,7 @@ void editor::App::show(){
         gameWindow->show();
     }
     // Prefab Mode's tab docks with the scene tabs the first time a stage shows
-    if (project.getActivePrefabStage()) {
+    if (project.prefabs().getActivePrefabStage()) {
         dockTabWindow(SceneWindow::PREFAB_STAGE_WINDOW_ID);
     }
     {
@@ -3559,6 +3725,8 @@ void editor::App::show(){
     searchPalette->show();
     shortcutsWindow->show();
     layouts.drawDialogs();
+    cascadeNewWindows();
+    responsive::keepWindowsOnScreen();
     layouts.endFrame();
 
     LoudnessMonitor::get().update(project.isAnyScenePlaying());
@@ -3583,8 +3751,8 @@ void editor::App::reportLoadingProgress(const std::string& status) {
     mcp::McpServer::get().reportProjectLoading(getLoadingStatus());
     if (!loadingPump) return;
 
-    const auto now = std::chrono::steady_clock::now();
-    if (lastLoadingFrame.time_since_epoch().count() != 0 &&
+    const std::chrono::nanoseconds now(loadtiming::nowNs());
+    if (lastLoadingFrame.count() != 0 &&
         now - lastLoadingFrame < std::chrono::milliseconds(33)) return;
 
     // Project loading stays on the main thread. Pump only native events and the
@@ -3598,7 +3766,7 @@ void editor::App::reportLoadingProgress(const std::string& status) {
     }
     pumpingLoading = false;
     // Leave time for loading work even when rendering one frame exceeds the interval.
-    lastLoadingFrame = std::chrono::steady_clock::now();
+    lastLoadingFrame = std::chrono::nanoseconds(loadtiming::nowNs());
 }
 
 static std::string jsonEscape(const std::string& text) {
@@ -3642,8 +3810,16 @@ void editor::App::parseBenchmarkArgs(int argc, char** argv) {
             if (const char* value = requireValue(i, "--scene"))
                 benchmarkScene = value;
         } else if (arg == "--frames") {
+            benchmarkFramesGiven = true;
             if (const char* value = requireValue(i, "--frames"))
                 benchmarkMeasureFrames = std::max(1, std::atoi(value));
+        } else if (arg == "--input") {
+            // a recording replayed unpaced at its fixed delta (replay-transport-and-benchmark.md R12)
+            if (const char* value = requireValue(i, "--input"))
+                benchmarkInputArg = value;
+        } else if (arg == "--compare") {
+            if (const char* value = requireValue(i, "--compare"))
+                benchmarkCompare = CommandLine::absoluteArgPath(value);
         } else if (arg == "--warmup") {
             if (const char* value = requireValue(i, "--warmup"))
                 benchmarkWarmupFrames = std::max(0, std::atoi(value));
@@ -3707,6 +3883,50 @@ void editor::App::parseBenchmarkArgs(int argc, char** argv) {
     if (benchmarkProject.empty()) {
         failBenchmark("--project is required");
     }
+    if (!benchmarkInputArg.empty()) {
+        benchmarkPlay = true;
+        if (benchmarkFramesGiven) failBenchmark("--input measures the whole recording: drop --frames");
+    }
+    // the earlier result, read before the run: a bad one fails now, not after minutes of measuring
+    if (!benchmarkCompare.empty() && !benchmarkExit) {
+        std::ifstream in(benchmarkCompare, std::ios::binary);
+        std::ostringstream text;
+        if (in) text << in.rdbuf();
+        benchmarkCompareText = text.str();
+        const nlohmann::json previous = nlohmann::json::parse(benchmarkCompareText, nullptr, false);
+        if (!in || previous.is_discarded() || !previous.is_object())
+            failBenchmark("--compare: " + benchmarkCompare.string() + " is not a readable result.json (a JSON object)");
+    }
+}
+
+// --input: the recording, read once the project is loaded (a path relative to the working
+// directory, else to the project); its scene unless --scene names one
+bool editor::App::startBenchmarkReplay() {
+    std::error_code ec;
+    fs::path path = CommandLine::absoluteArgPath(benchmarkInputArg);
+    if (fs::path(benchmarkInputArg).is_relative() && !fs::is_regular_file(path, ec))
+        path = project.getProjectPath() / benchmarkInputArg;
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream text;
+    if (in) text << in.rdbuf();
+    if (!in) {
+        failBenchmark("--input: no recording at " + path.string());
+        return false;
+    }
+    input::ParsedScript script;
+    std::string error;
+    if (!input::parseScript(text.str(), script, error)) {
+        failBenchmark("--input " + path.string() + ": " + error);
+        return false;
+    }
+    if (script.header.kind != input::ScriptKind::Recording) {
+        failBenchmark("--input needs a recording (kind \"recording\"): " + path.string() + " is a script");
+        return false;
+    }
+    benchmarkInputPath = path;
+    benchmarkInputText = text.str();
+    if (benchmarkScene.empty() && !script.header.scene.empty()) benchmarkScene = script.header.scene;
+    return true;
 }
 
 // the project's start scene unless --scene names another; true once it is the selected one
@@ -3797,7 +4017,7 @@ void editor::App::engineInit(int argc, char** argv) {
             }
         }
         // a prefab stage's Auto Save writes after its changes
-        project.notePrefabStageChange((uint32_t)sceneId);
+        project.prefabs().notePrefabStageChange((uint32_t)sceneId);
     };
     // An undo puts back the modified flag of before its step; a save since wrote the step to
     // the file, so the scene now differs from it (and the next save writes the undone state)
@@ -3829,6 +4049,18 @@ void editor::App::engineInit(int argc, char** argv) {
     // idles otherwise. An undo or redo of an asset step refreshes the Project window.
     UndoTimeline::onChanged = [this](){
         requestRedraw();
+    };
+    UndoPrompt::ask = [this](UndoPrompt::Question question){
+        if (question.skip.empty()) {
+            registerConfirmAlert(std::move(question.title), std::move(question.message), std::move(question.onAnyway), nullptr);
+            alert.noLabel = "Cancel";
+        } else {
+            registerThreeButtonAlert(std::move(question.title), std::move(question.message), std::move(question.onAnyway), std::move(question.onSkip));
+            alert.noLabel = std::move(question.skip);
+        }
+        alert.yesLabel = std::move(question.anyway);
+        // it can lose another program's work: Enter answers Cancel until the user moves
+        alert.defaultCancel = true;
     };
     UndoTimeline::onProjectChanged = [this](){
         if (projectWindow) {
@@ -3873,7 +4105,7 @@ void editor::App::engineInit(int argc, char** argv) {
     // the builder's cache too, so they compile from the new source (and what draws with a forked
     // shader the registry's reset reached re-binds, as after any shader edit)
     ::jasperengine::htmlui::EffectRegistry::get().setProjectEffectListener([this](const std::string&) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
     });
 
     Engine::setAsyncLoading(true);
@@ -3919,12 +4151,14 @@ void editor::App::loadStartupProject() {
             return;
         }
 
+        if (!benchmarkInputArg.empty() && !startBenchmarkReplay())
+            return;
         if (!selectBenchmarkScene()) {
             failBenchmark(benchmarkScene.empty() ? "the project has no start scene" : "scene '" + benchmarkScene + "' is not in the project");
             return;
         }
 
-        project.setVSyncEnabled(false);
+        project.settings().setVSyncEnabled(false);
         if (SceneProject* selected = project.getScene(benchmarkSceneId)) {
             selected->displaySettings.showGrid3D = false;
             selected->displaySettings.showOrigin = false;
@@ -4028,6 +4262,12 @@ void editor::App::playStarting(uint32_t) {
     if (pixelart::PixelArtMode::get().playHookRegistered()) pixelart::PixelArtMode::get().playStarting(&project);
 }
 
+void editor::App::applyPlayViewSize() {
+    // until the game's first frame the Engine's view is the last one drawn (a Scene view's)
+    Platform::setShownOrientation(gameWindow->getLayoutOrientation());
+    Platform::setSizes(gameWindow->getRenderWidth(), gameWindow->getRenderHeight());
+}
+
 void editor::App::setupRecorder() {
     recorder::Host host;
     auto playScene = [this]() -> SceneProject* { return project.getScene(project.getPlaySessionSceneId()); };
@@ -4056,7 +4296,7 @@ void editor::App::setupRecorder() {
         SceneProject* main = project.getScene(project.getPlaySessionSceneId());
         if (!main) main = project.getSelectedScene();
         std::vector<uint32_t> sceneIds;
-        if (main) project.collectStartActiveScenesForExport(main->id, sceneIds);
+        if (main) project.cook().collectStartActiveScenesForExport(main->id, sceneIds);
         for (uint32_t id : sceneIds) {
             SceneProject* source = project.getScene(id);
             if (!source || !source->scene) continue;
@@ -4072,6 +4312,16 @@ void editor::App::setupRecorder() {
         const SceneProject* scene = playScene();
         return scene ? scene->scene : nullptr;
     };
+    host.sceneToPlay = [this]() -> Scene* {
+        const SceneProject* scene = project.getSelectedScene();
+        return scene ? scene->scene : nullptr;
+    };
+    host.captureLinearScene = [](bool on) { RenderSystem::setFloatSceneCapture(on); };
+    host.linearScene = [](Scene& scene) {
+        RenderSystem& render = *scene.getSystem<RenderSystem>();
+        return recorder::LinearScene{render.getFloatSceneRefusal(), render.getFloatScene(), render.getFloatSceneLeftOut()};
+    };
+    host.setProjectionJitter = [](const Vector2& offset) { RenderSystem::setProjectionJitter(offset); };
     host.isEditScene = [this](Scene* scene) {
         for (const SceneProject& open : project.getScenes()) {
             if (open.scene == scene) return true;
@@ -4102,7 +4352,7 @@ void editor::App::setupRecorder() {
         height = static_cast<int>(framebuffer->getHeight());
         return true;
     };
-    input.assetsIdle = []() { return ShaderPool::isCreationIdle() && TextureDataPool::getLoadingCount() == 0; };
+    input.assetsIdle = []() { return Engine::isSettledForCapture(); };
     // one undo step (Edit > Undo removes the recording)
     input.writer = [this](const std::filesystem::path& path, const std::string& text, std::string& error) {
         return ProjectFileWrites::writeUndoable(&project, {{path, text}}, error, nullptr, nullptr, {}, false,
@@ -4163,8 +4413,7 @@ void editor::App::hubOpenProject(const std::filesystem::path& dir, bool withoutL
         });
     };
     if (!hubOverTemp && (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges())) {
-        registerConfirmAlert("Unsaved Changes", "There are unsaved changes. Do you want to save them before opening another project?",
-                             [this, open]() { saveAllAndProject(open); }, open);
+        askToSave("before opening another project", [this, open]() { saveAllAndProject(open); }, open);
     } else {
         open();
     }
@@ -4254,18 +4503,20 @@ void editor::App::updateHubCreation() {
             project.setName(done.name);
             // S42 R21: the New Project form's Base Resolution of a pixel-art template
             if (done.info.pixelArt && done.info.baseWidth > 0 && done.info.baseHeight > 0) {
-                project.setCanvasSize(done.info.baseWidth, done.info.baseHeight);
-                project.setWindowSize(done.info.baseWidth * 4, done.info.baseHeight * 4);
+                project.settings().setCanvasSize(done.info.baseWidth, done.info.baseHeight);
+                project.settings().setWindowSize(done.info.baseWidth * 4, done.info.baseHeight * 4);
             }
-            VcsProjectSettings vcs = project.getVcsProjectSettings();
+            VcsProjectSettings vcs = project.settings().getVcsProjectSettings();
             vcs.lfs = true;   // S29 R21: a new project's binaries are LFS objects
-            project.setVcsProjectSettings(vcs, false);
+            project.settings().setVcsProjectSettings(vcs, false);
             // S77 R38: a new project places a model of many clips without an Animation entity per clip
-            ModelProjectSettings models = project.getModelSettings();
+            ModelProjectSettings models = project.models().getModelSettings();
             models.animationEntities = AnimationEntitiesMode::Auto;
             // S94 F44: and keeps every model's node hierarchy, as Unity's Preserve Hierarchy
             models.preserveHierarchyForNewModels = true;
-            project.setModelSettings(models);
+            // S94 F51: and imports an FBX of one top node as Unity does (Preserve Hierarchy off)
+            models.collapseSingleRoot = true;
+            project.models().setModelSettings(models);
             project.saveProject();
             project.writeVersionControlMetadata();
             const std::filesystem::path start = done.dir / (done.info.startScene + ".scene");
@@ -4277,8 +4528,7 @@ void editor::App::updateHubCreation() {
         });
     };
     if (prompt && !hubOverTemp && (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges())) {
-        registerConfirmAlert("Unsaved Changes", "There are unsaved changes. Do you want to save them before opening the new project?",
-                             [this, open]() { saveAllAndProject(open); }, open);
+        askToSave("before opening the new project", [this, open]() { saveAllAndProject(open); }, open);
     } else {
         open();
     }
@@ -4300,14 +4550,16 @@ void editor::App::drawSaveProjectAsTemplate() {
         ImGui::OpenPopup("Save Project as Template##saveTemplate");
         saveTemplatePopup = false;
     }
-    if (!EditorModal::begin("Save Project as Template##saveTemplate", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (!EditorModal::begin("Save Project as Template##saveTemplate", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) return;
+    dialogui::beginBody(24.0f);
     ImGui::TextUnformatted("Name");
-    ImGui::SetNextItemWidth(Theme::dpi(320.0f));
-    EditorModal::inputText("##templateName", "name", saveTemplateName.data(), saveTemplateName.size());
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const bool enter = EditorModal::inputText("##templateName", "name", saveTemplateName.data(), saveTemplateName.size(), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::TextUnformatted("Description");
     EditorModal::field("description", saveTemplateDescription.data(), saveTemplateDescription.size());
     ImGui::InputTextMultiline("##templateDescription", saveTemplateDescription.data(), saveTemplateDescription.size(),
-                              ImVec2(Theme::dpi(320.0f), Theme::dpi(70.0f)));
+                              ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() * 4.5f), ImGuiInputTextFlags_WordWrap);
     const std::string id = hub::slugify(saveTemplateName.data());
     const std::filesystem::path userDir = hub::templates::userDirectory(AppSettings::getConfigDirectory());
     std::error_code ec;
@@ -4315,11 +4567,13 @@ void editor::App::drawSaveProjectAsTemplate() {
     if (problem.empty() && std::filesystem::exists(userDir / id, ec)) problem = "A template \"" + id + "\" exists.";
     EditorModal::message("Save this project as a template of the Project Hub.");
     EditorModal::error(!saveTemplateMessage.empty() ? saveTemplateMessage : problem);
-    if (!problem.empty()) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", problem.c_str());
-    else ImGui::TextDisabled("%s", (userDir / id).string().c_str());
-    if (!saveTemplateMessage.empty()) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", saveTemplateMessage.c_str());
-    ImGui::BeginDisabled(!problem.empty());
-    if (EditorModal::button("Save", "ok", ImVec2(Theme::dpi(100.0f), 0))) {
+    const ImVec4 warning(1.0f, 0.6f, 0.3f, 1.0f);
+    if (!problem.empty()) textfit::wrappedColored(warning, problem.c_str());
+    else responsive::pathText((userDir / id).string().c_str(), 0.0f, true);
+    if (!saveTemplateMessage.empty()) textfit::wrappedColored(warning, saveTemplateMessage.c_str());
+    dialogui::endBody();
+    const int pressed = dialogui::footer({{"Save", "ok"}, {"Cancel", "cancel"}}, problem, enter);
+    if (pressed == 0) {
         // the thumbnail is the Scene view (480 wide)
         std::vector<uint8_t> png;
         if (SceneProject* scene = project.getSelectedScene(); scene && scene->sceneRender) {
@@ -4335,10 +4589,9 @@ void editor::App::drawSaveProjectAsTemplate() {
         } else {
             saveTemplateMessage = error;
         }
+    } else if (pressed == 1) {
+        ImGui::CloseCurrentPopup();
     }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (EditorModal::button("Cancel", "cancel", ImVec2(Theme::dpi(100.0f), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 
@@ -4367,6 +4620,9 @@ bool editor::App::loadMcpStartupProject(const mcp::McpLaunchOptions& options) {
 }
 
 void editor::App::quitWithoutPrompts(const std::string& reason, bool keepBackupsOfUnsaved) {
+    // the MCP calls still waiting when the server stops say why (#706)
+    mcp::McpServer::get().setShutdownReason(reason);
+    stoppedBySignal = keepBackupsOfUnsaved;
     // Nothing is saved for the agent: report what is left unsaved instead
     std::vector<std::string> unsaved;
     for (const SceneProject& sceneProject : project.getScenes()) {
@@ -4400,12 +4656,17 @@ bool editor::App::getOpenDialog(EditorDialogInfo& out) const {
         out.title = alert.title;
         out.message = alert.message;
         if (!alert.note.empty()) out.message += " (" + alert.note + ")";
+        if (!alert.checkboxLabel.empty()) {
+            out.message += " [checkbox \"" + alert.checkboxLabel + "\": " + (alert.checkboxValue ? "on" : "off") + ", what yes uses" +
+                           (alert.checkboxAgentNote.empty() ? std::string() : "; " + alert.checkboxAgentNote) + "]";
+        }
         switch (alert.type) {
             case AlertType::Info:
                 out.choices = {"ok"};
                 break;
             case AlertType::Confirm:
                 out.choices = {"yes", "no"};
+                if (alert.yesLabel != "Yes") out.message += " [yes = " + alert.yesLabel + ", no = " + alert.noLabel + "]";
                 break;
             case AlertType::ThreeButton:
                 out.choices = {"yes", "no", "cancel"};
@@ -4602,6 +4863,19 @@ void editor::App::engineRender(){
 
     // S27: the game frame the last editor frame drew, read back before this one updates
     recorder::RecorderSession::get().captureFrame();
+
+    // Debug.breakPlay() or a breakpoint hit in the last game frame: Play pauses before the next
+    // one, whichever path ran it (Unity's Debug.Break; docs/specs/script-debugging.md R21, R25)
+    if (PlayBreak::take()) {
+        for (SceneProject& scene : project.getScenes()) {
+            if (scene.playState == ScenePlayState::PLAYING) project.pause(scene.id);
+        }
+    } else if (PlayBreak::pausedBy()) {
+        // once Play runs on (Resume, Step, Stop), the pause it caused is over
+        bool paused = false;
+        for (const SceneProject& scene : project.getScenes()) paused = paused || scene.playState == ScenePlayState::PAUSED;
+        if (!paused) PlayBreak::clearPausedBy();
+    }
     // the thumbnails wait while a take records: their preview scenes and the shaders they make
     // would keep its frames from settling (a large project's first open makes them for minutes)
     if (projectWindow) projectWindow->setThumbnailWorkPaused(recorder::RecorderSession::get().recording());
@@ -4616,7 +4890,7 @@ void editor::App::engineRender(){
     processMainThreadTasks();
     // upstream's FBX reimports: their own throttled check, hashing on a Background job
     // (not the hot reload's watcher yet)
-    project.refreshFbxImports();
+    project.models().refreshFbxImports();
     // scripts saved while a scene plays swap in here, at the frame boundary (no Lua runs now)
     ScriptStatus::get().update();
     ScriptReloadService::get().update();
@@ -4640,7 +4914,9 @@ void editor::App::engineRender(){
     spriteNormalsWatcher->tick();
     // Pixel Art Mode's checks on import and at Play (S42 R1, R25): nothing while the mode is off
     pixelart::PixelArtMode::get().tick(&project);
-    project.updateGeneratedSources();
+    project.cook().updateGeneratedSources(ImGui::GetFrameCount());
+    // the cook pass steps a scene a frame: it asks for the next one, so an idle editor finishes it
+    if (project.cook().isCookPassActive()) requestFrame();
     // screen transitions (S48): the Engine draws them over the game's frame while a game runs; in
     // edit mode the Game view's preview draws them itself (never the Scene view) on the editor's clock
     {
@@ -4655,7 +4931,7 @@ void editor::App::engineRender(){
         animationClipAppHooks().frame(&project, ImGui::GetIO().DeltaTime, ImGui::GetFrameCount());
     }
     // Prefab Mode's Auto Save waits for the edit in progress (a drag, a field being typed)
-    project.updatePrefabStages(ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsAnyItemActive()
+    project.prefabs().updatePrefabStages(ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsAnyItemActive()
         || ImGui::GetIO().WantTextInput || physicsPlacementWindow->isAnyBusy());
     // scene Auto Save (backups only), never in the middle of a drag, a field being typed or a
     // Physics Placement gesture (its preview poses are in the scene)
@@ -4671,7 +4947,7 @@ void editor::App::engineRender(){
             installTerrainWorldHost(&project);
             hostInstalled = true;
         }
-        updateTerrainWorlds(TerrainMapPersistence::clockSeconds());
+        updateTerrainWorlds(project, TerrainMapPersistence::clockSeconds());
     }
 #endif
     // the title says when the scene shown did not load completely (its tab does too)
@@ -4715,6 +4991,11 @@ void editor::App::engineRender(){
             // A parsed model still has per-mesh work that only runs while drawing.
             auto rs = sp.scene->getSystem<RenderSystem>();
             if (rs && !rs->isAllLoaded()) active = true;
+            // A Voxel Volume's builds and uploads move on only in the scene's frames (T6 R15-R18)
+            if (auto vs = sp.scene->findSystem<VoxelSystem>(); vs && vs->hasPendingWork()) active = true;
+            // a Post-processing Volume's colour LUT held back by its rebake throttle: its final,
+            // exact bake needs a frame after the throttle's interval (scene-rendering-controls R8)
+            if (rs && !rs->isPostLutSettled()) active = true;
             // isAllLoaded skips empty UIs, and an image builds its geometry only once its texture loads
             auto us = sp.scene->getSystem<UISystem>();
             if (us && us->hasPendingImages()) active = true;
@@ -4752,7 +5033,7 @@ void editor::App::engineRender(){
     for (auto& openScene : project.getScenes()) {
         if (openScene.opened) viewScenes.push_back(&openScene);
     }
-    if (PrefabStage* prefabStage = project.getActivePrefabStage()) {
+    if (PrefabStage* prefabStage = project.prefabs().getActivePrefabStage()) {
         viewScenes.push_back(&prefabStage->sceneProject);
     }
 
@@ -4772,7 +5053,9 @@ void editor::App::engineRender(){
             if (Platform::isViewLostSimulated()) continue;
             // send_input app hide, or play render false: the game updates without drawing, its
             // Game view keeps the last frame
-            if ((Platform::isGameHiddenSimulated() || gameRenderOff) && runningGameScene() == &sceneProject) {
+            // a replay's Fast Forward (replay-transport-and-benchmark.md R10) updates the same way, unpaced
+            if ((Platform::isGameHiddenSimulated() || gameRenderOff || recordinput::RecordInput::get().fastForwarding()) &&
+                runningGameScene() == &sceneProject) {
                 runHiddenGameFrame();
                 continue;
             }
@@ -4838,7 +5121,7 @@ void editor::App::engineRender(){
             }
             sceneProject.sceneRender->setChildSceneLayers(childLayers);
             // Prefab Mode In Context: the context scene under the stage (no-op for a scene)
-            project.preparePrefabStageView(sceneProject.id, width, height);
+            project.prefabs().preparePrefabStageView(sceneProject.id, width, height);
 
             // activate() reloads this scene and every layer, so it runs only on a scene
             // change. Anything else needing it calls resetLastActivatedScene().
@@ -4903,11 +5186,11 @@ void editor::App::engineRender(){
             // A paused game advances one frame here when Step was pressed
             const bool steppingFrame = project.beginStepFrame(sceneProject.id);
 
-            project.beginPrefabStageDraw(sceneProject.id);
+            project.prefabs().beginPrefabStageDraw(sceneProject.id);
             Engine::systemDraw();
             // Split and Quad: the other panes, after the frame (only those that changed)
             sceneWindow->renderInactivePanes(sceneProject);
-            project.endPrefabStageDraw(sceneProject.id);
+            project.prefabs().endPrefabStageDraw(sceneProject.id);
 
             if (steppingFrame) {
                 project.endStepFrame(sceneProject.id);
@@ -5042,8 +5325,23 @@ void editor::App::renderRunningScene(SceneProject& sceneProject) {
         }
     }
 
-    // to avoid delay when move objects with gizmo
-    sceneRender->updateRenderSystem();
+    // A frame that updates the played scene (Engine::systemDraw: the simulation not held, the app
+    // not paused) runs these systems itself before it draws, and the gizmos follow after it: an
+    // update here as well did every object's work twice a frame (#104), and the frame drew what a
+    // built game draws all the same. A held or paused game draws without an update, so an edit
+    // meanwhile (a gizmo's drag) is updated here, as in edit mode.
+    // JASPER_EDITOR_PLAY_EARLY_UPDATE=1 updates here every frame (a benchmark's comparison)
+    static const bool earlyUpdateAlways = [](){
+        const char* value = std::getenv("JASPER_EDITOR_PLAY_EARLY_UPDATE");
+        return value && value[0] == '1';
+    }();
+    // A played scene a game load replaced is out of the Engine's frame, but the Scene view still
+    // picks through its editor camera: it is updated here, or a click in the view casts the ray of
+    // the camera as it was at the load
+    const std::vector<Scene*> frameScenes = Engine::getSceneLayers();
+    const bool frameUpdatesIt = std::find(frameScenes.begin(), frameScenes.end(), sceneProject.scene) != frameScenes.end();
+    if (earlyUpdateAlways || !frameUpdatesIt || Engine::isSimulationHeld() || Engine::isPaused())
+        sceneRender->updateRenderSystem();
     // A held game (a recording waiting for a frame's loads, auto_pause) runs no scene update, and
     // the line above serves the played scene only: the other scenes the game runs (its layers, a
     // scene a load put in its place) would keep a pending load or variant swap until the hold ends,
@@ -5070,7 +5368,24 @@ void editor::App::renderRunningScene(SceneProject& sceneProject) {
     const bool steppingFrame = project.beginStepFrame(sceneProject.id);
 
     recorder::RecorderSession::get().prepareFrame();
-    Engine::systemDraw();
+    {
+        // the game's frame: what it opens is the game's (the Play trace, content bundles R41), its
+        // loads are checked against the build's content (PlayContentCheck), and a load's first frame is
+        // this one presented, when the Game view shows it (drawn into a hidden tab it is not presented:
+        // docs/specs/profiler-attribution.md R13)
+        const bundleplay::GameScope game;
+        const StrippedAssets::GameScope gameScope;
+        // a replay above 1x (replay-transport-and-benchmark.md R9): the extra frames update without
+        // drawing before the drawn one, each at the fixed delta; a pause point reached stops them
+        Engine::setDrawEventsWithoutDraw(true);
+        for (int extra = recordinput::RecordInput::get().extraUpdates(); extra > 0 && !steppingFrame && runningGameScene() == &sceneProject; extra--)
+            Engine::systemUpdate();
+        Engine::setDrawEventsWithoutDraw(false);
+        std::optional<loadtiming::GameFrameScope> gameFrame;
+        if (gameWindow->isVisible())
+            gameFrame.emplace();
+        Engine::systemDraw();
+    }
 
     if (steppingFrame) {
         project.endStepFrame(sceneProject.id);
@@ -5140,7 +5455,8 @@ const editor::SceneProject* editor::App::runningGameScene() const {
 }
 
 bool editor::App::isHiddenGameRunning() const {
-    return (!windowVisible || Platform::isGameHiddenSimulated() || gameRenderOff) && runningGameScene();
+    return (!windowVisible || Platform::isGameHiddenSimulated() || gameRenderOff || recordinput::RecordInput::get().fastForwarding()) &&
+           runningGameScene();
 }
 
 // An exported game minimized keeps running without drawing (Engine::getHiddenUpdateFps), and so
@@ -5154,8 +5470,10 @@ bool editor::App::runHiddenGameFrame() {
         return false;
     }
     SceneProject* sceneProject = project.getScene(running->id);
+    // a replay's Fast Forward is not paced: as many frames as fit in its slice of the editor frame
+    const bool fastForward = recordinput::RecordInput::get().fastForwarding();
     // a wake-up a millisecond early counts (the loop sleeps until this deadline)
-    if (!hiddenGameClock.isDue(Engine::getHiddenUpdateFps(), 0.001))
+    if (!fastForward && !hiddenGameClock.isDue(Engine::getHiddenUpdateFps(), 0.001))
         return false;
 
     // scripts saved meanwhile swap in at the frame boundary, as in engineRender
@@ -5167,7 +5485,24 @@ bool editor::App::runHiddenGameFrame() {
     }
     // waits for the GPU on Metal first
     recorder::RecorderSession::get().prepareFrame();
-    Engine::systemUpdate();
+    const bundleplay::GameScope game;
+    {
+        // a frame run without drawing (hidden window, render off, a replay's Fast Forward): the
+        // game's loads are checked too
+        const StrippedAssets::GameScope gameScope;
+        // Fast Forward skips the GPU work only: onDraw, which scripts subscribe to, still runs
+        Engine::setDrawEventsWithoutDraw(fastForward);
+        Engine::systemUpdate();
+        if (fastForward) {
+            // until a pause point holds the game (runningGameScene: none then) or the slice is spent
+            constexpr double FAST_FORWARD_SLICE_MS = 25.0;
+            const auto start = std::chrono::steady_clock::now();
+            while (recordinput::RecordInput::get().fastForwarding() && runningGameScene() == running &&
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() < FAST_FORWARD_SLICE_MS)
+                Engine::systemUpdate();
+        }
+        Engine::setDrawEventsWithoutDraw(false);
+    }
     return true;
 }
 
@@ -5198,7 +5533,7 @@ void editor::App::renderSceneBesideGame(SceneProject& sceneProject) {
         }
     }
     sceneRender->setChildSceneLayers(childLayers);
-    project.preparePrefabStageView(sceneProject.id, width, height);
+    project.prefabs().preparePrefabStageView(sceneProject.id, width, height);
 
     sceneRender->setOverlayScale(sceneWindow->getOverlayScale(sceneProject.id));
     if (sceneRender->getViewWidth() != width || sceneRender->getViewHeight() != height) {
@@ -5208,10 +5543,10 @@ void editor::App::renderSceneBesideGame(SceneProject& sceneProject) {
     sceneRender->updateRenderSystem();
     sceneProject.scene->update(Engine::getDeltatime());
 
-    project.beginPrefabStageDraw(sceneProject.id);
+    project.prefabs().beginPrefabStageDraw(sceneProject.id);
     sceneRender->drawSceneView(width, height, childLayers, false);
     sceneWindow->renderInactivePanes(sceneProject);
-    project.endPrefabStageDraw(sceneProject.id);
+    project.prefabs().endPrefabStageDraw(sceneProject.id);
 
     renderedSceneThisFrame = true;
     sceneProject.needUpdateRender = false;
@@ -5240,7 +5575,7 @@ void editor::App::renderGameViewSecondary(SceneProject& sceneProject) {
     int canvasWidth = 0;
     int canvasHeight = 0;
     Rect viewRect;
-    Engine::computeViewLayout(width, height, (int)project.getCanvasWidth(), (int)project.getCanvasHeight(), project.getScalingMode(),
+    Engine::computeViewLayout(width, height, (int)project.settings().getCanvasWidth(), (int)project.settings().getCanvasHeight(), project.settings().getScalingMode(),
                               canvasWidth, canvasHeight, viewRect);
     // a Pixel Perfect Camera on the game camera lays the view out as Play does (S41 R20); its layer
     // scenes draw on the same viewport and canvas
@@ -5248,8 +5583,8 @@ void editor::App::renderGameViewSecondary(SceneProject& sceneProject) {
     if (Engine::getPixelPerfectRequest(sceneProject.scene, cameraEntity, pixelRequest)) {
         // Use Project Canvas is the project's canvas (the Engine's is the editor's view here)
         if (pixelRequest.referenceWidth <= 0 || pixelRequest.referenceHeight <= 0) {
-            pixelRequest.referenceWidth = (int)project.getCanvasWidth();
-            pixelRequest.referenceHeight = (int)project.getCanvasHeight();
+            pixelRequest.referenceWidth = (int)project.settings().getCanvasWidth();
+            pixelRequest.referenceHeight = (int)project.settings().getCanvasHeight();
         }
         const jasperengine::pixelart::PixelPerfectLayout layout = Engine::computePixelPerfectView(pixelRequest, width, height,
                                                                                     Engine::getPixelPerfectForcedScale());
@@ -5328,7 +5663,7 @@ void editor::App::renderGameViewPass(SceneProject& sceneProject) {
             childScene->sceneRender->hideAllGizmos();
         }
         childCameras.push_back({childScene->scene, childScene->scene->getCamera()});
-        childScene->scene->setCamera(childCamera);
+        childScene->scene->switchCamera(childCamera);
         childLayers.push_back(childScene->scene);
         // its own view draws its editor camera again
         childScene->needUpdateRender = true;
@@ -5343,8 +5678,8 @@ void editor::App::renderGameViewPass(SceneProject& sceneProject) {
     const int editCanvasWidth = Engine::getPreferredCanvasWidth();
     const int editCanvasHeight = Engine::getPreferredCanvasHeight();
     const Scaling editScaling = Engine::getScalingMode();
-    Engine::setCanvasSize(project.getCanvasWidth(), project.getCanvasHeight());
-    Engine::setScalingMode(project.getScalingMode());
+    Engine::setCanvasSize(project.settings().getCanvasWidth(), project.settings().getCanvasHeight());
+    Engine::setScalingMode(project.settings().getScalingMode());
 
     Platform::setSizes(width, height);
     Engine::systemViewChanged();
@@ -5365,9 +5700,15 @@ void editor::App::renderGameViewPass(SceneProject& sceneProject) {
 
     // the Game view's transition preview: this frame is the game's, the Engine draws it over the scenes
     jasperengine::pixelart::ScreenTransition::setEngineDrawEnabled(true);
-    Engine::systemDraw();
+    {
+        // in Play this frame runs the game: its loads are checked (PlayContentCheck)
+        const StrippedAssets::GameScope gameScope;
+        Engine::systemDraw();
+    }
     jasperengine::pixelart::ScreenTransition::setEngineDrawEnabled(false);
     renderSystem->keepAtmosphereInfo(GAME_VIEW_ID);
+    // and its Post-processing Volume resolve, at the game camera (get_post_processing_status)
+    renderSystem->keepPostProcessingResolve(GAME_VIEW_ID);
 
     // the game camera's Pixel Perfect Camera laid this pass out; the editor's views lay out
     // without it (their next systemViewChanged would apply it over the editor's canvas)
@@ -5377,7 +5718,7 @@ void editor::App::renderGameViewPass(SceneProject& sceneProject) {
 
     sceneRender->endGameViewPass();
     for (const auto& [childScene, editorCamera] : childCameras) {
-        childScene->setCamera(editorCamera);
+        childScene->switchCamera(editorCamera);
     }
     gameWindow->markEditPassRendered(sceneProject.id);
     renderedSceneThisFrame = true;
@@ -5400,9 +5741,21 @@ void editor::App::tickBenchmark() {
     if (benchmarkPlay) {
         // Play first, then measure the running scene (scripts, animation, physics) once it plays
         if (!benchmarkPlayStarted) {
-            project.start(benchmarkSceneId);
             benchmarkPlayStarted = true;
             benchmarkWaitStart = std::chrono::steady_clock::now();
+            if (!benchmarkInputPath.empty()) {
+                // the recording's session (its seed and fixed delta), held at its frame 0 until the
+                // warm-up drew; no pause and no shot: the whole run is measured
+                auto script = std::make_shared<input::ParsedScript>();
+                std::string error;
+                input::parseScript(benchmarkInputText, *script, error);
+                script->header.scene = FileUtils::pathToGenericUtf8(project.normalizeToProjectRelative(project.getScene(benchmarkSceneId)->filepath));
+                recordinput::RecordInput::get().setStartGate([this]() { return benchmarkReplayGate; });
+                if (!recordinput::RecordInput::get().startSession(script, FileUtils::pathToGenericUtf8(benchmarkInputPath), {}, false, error))
+                    failBenchmark("--input: " + error);
+                return;
+            }
+            project.start(benchmarkSceneId);
             return;
         }
         if (selected->playState != ScenePlayState::PLAYING) {
@@ -5485,6 +5838,11 @@ void editor::App::tickBenchmark() {
         if (++benchmarkPhaseFrames >= benchmarkWarmupFrames) {
             benchmarkPhase = 2;
             benchmarkPhaseFrames = 0;
+            // --input: the warm-up drew the held frame 0; the replay runs from the next frame on
+            benchmarkReplayGate = true;
+            benchmarkTimedFrames = 0;
+            benchmarkTimedAt = std::chrono::steady_clock::now();
+            benchmarkReplayMs.clear();
             benchmarkFps.clear();
             benchmarkDraws.clear();
             benchmarkRenderStats.clear();
@@ -5533,7 +5891,34 @@ void editor::App::tickBenchmark() {
             });
         }
         collectBenchmarkGpuFrame();
-        if (static_cast<int>(benchmarkFps.size()) >= benchmarkMeasureFrames) {
+        bool measured = static_cast<int>(benchmarkFps.size()) >= benchmarkMeasureFrames;
+        if (!benchmarkInputPath.empty()) {
+            // each replay frame's wall time: from the last look to this one, shared by the frames
+            // that ran meanwhile (one per editor frame: nothing paces or skips them)
+            const recordinput::RecordInput& replay = recordinput::RecordInput::get();
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t ran = replay.replayFrame();
+            if (ran > benchmarkTimedFrames) {
+                const double each = std::chrono::duration<double, std::milli>(now - benchmarkTimedAt).count() / static_cast<double>(ran - benchmarkTimedFrames);
+                for (int64_t frame = benchmarkTimedFrames; frame < ran; frame++) benchmarkReplayMs.emplace_back(static_cast<uint32_t>(frame), each);
+                benchmarkTimedFrames = ran;
+            }
+            if (ran >= 0) benchmarkTimedAt = now;
+            measured = replay.replayStarted() && !replay.replayRunning();
+            // a replay that failed on an event did not run the recording's work: no result
+            if (measured) {
+                const nlohmann::json replaying = replay.replayingJson();
+                if (replaying.is_object() && replaying.contains("error")) {
+                    failBenchmark("--input: the replay failed: " + replaying["error"].get<std::string>());
+                    return;
+                }
+            }
+            if (project.getPlaySessionSceneId() == NULL_PROJECT_SCENE) {
+                failBenchmark("Play ended before the recording did (see the log)");
+                return;
+            }
+        }
+        if (measured) {
             benchmarkThreadCpuEnd = ThreadCpuClock::nowMs();
             benchmarkLastFrame = FrameTimes::currentFrame();
             benchmarkPhase = 3;
@@ -5630,15 +6015,8 @@ void editor::App::finishBenchmark() {
         if (sample.frame >= benchmarkFirstFrame && (benchmarkLastFrame == 0 || sample.frame <= benchmarkLastFrame))
             benchmarkCpuMs.push_back(sample.cpuMs);
     }
-    auto stat = [](std::vector<double> values, double p) {
-        if (values.empty())
-            return 0.0;
-        std::sort(values.begin(), values.end());
-        const double position = p * static_cast<double>(values.size() - 1);
-        const size_t low = static_cast<size_t>(position);
-        const size_t high = std::min(low + 1, values.size() - 1);
-        return values[low] + (values[high] - values[low]) * (position - static_cast<double>(low));
-    };
+    // linear between ranks, as the replay numbers below are (test/ReplayTimings.h)
+    auto stat = [](std::vector<double> values, double p) { return gametest::percentile(std::move(values), p); };
     auto mean = [](const std::vector<double>& values) {
         double sum = 0.0;
         for (double value : values)
@@ -5778,6 +6156,42 @@ void editor::App::finishBenchmark() {
         if (!benchmarkGpuPasses)
             SystemRender::releaseGpuTiming();
     }
+    if (!benchmarkInputPath.empty()) {
+        // the replay's own numbers (replay-transport-and-benchmark.md R13): every replayed frame from the
+        // first input frame, its segments at the checkpoints and markers, the worst frames by number
+        auto script = std::make_shared<input::ParsedScript>();
+        std::string error;
+        input::parseScript(benchmarkInputText, *script, error);
+        std::vector<gametest::FrameTime> frames;
+        frames.reserve(benchmarkReplayMs.size());
+        for (const auto& [frame, ms] : benchmarkReplayMs) frames.push_back({frame, ms});
+        const uint32_t end = script->lastFrame();
+        nlohmann::json replaying = recordinput::RecordInput::get().replayingJson();
+        if (!replaying.is_object()) replaying = nlohmann::json::object();
+        nlohmann::json inputJson = {{"file", FileUtils::pathToGenericUtf8(benchmarkInputPath)}, {"frames", end},
+                                    {"fixedFps", script->header.fixedFps}, {"warmupFrames", benchmarkWarmupFrames},
+                                    {"comparable", replaying.value("comparable", false)}, {"compared", replaying.value("compared", 0)},
+                                    {"divergedAtFrame", replaying.contains("diverged_at_frame") ? replaying["diverged_at_frame"] : nlohmann::json(nullptr)}};
+        nlohmann::json segments = nlohmann::json::array();
+        for (const gametest::Segment& seg : gametest::segmentsOf(frames, gametest::boundariesOf(script->header), 0, end))
+            segments.push_back({{"from", seg.from}, {"to", seg.to}, {"label", seg.label}, {"frames", seg.stats.frames},
+                                {"frameMs", gametest::statsJson(seg.stats)}});
+        json << ",\n  \"input\": " << inputJson.dump()
+             << ",\n  \"frameMs\": " << gametest::statsJson(gametest::timeStats(frames)).dump()
+             << ",\n  \"segments\": " << segments.dump()
+             << ",\n  \"worstFrames\": " << gametest::framesJson(gametest::worstFrames(frames, 10)).dump();
+        if (inputJson["divergedAtFrame"].is_number())
+            std::cerr << "benchmark: the replay diverged at frame " << inputJson["divergedAtFrame"].dump()
+                      << ": the timed work differs from the recording's\n";
+    }
+    if (!benchmarkCompare.empty()) {
+        // the deltas against the earlier result (R14): in the result, and as a table on stderr
+        const nlohmann::json current = nlohmann::json::parse(json.str() + "\n}", nullptr, false);
+        const nlohmann::json previous = nlohmann::json::parse(benchmarkCompareText, nullptr, false);
+        const nlohmann::json compare = gametest::compareResults(previous, current, benchmarkCompare.string());
+        json << ",\n  \"compare\": " << compare.dump();
+        std::cerr << gametest::comparisonText(compare);
+    }
     json << "\n}\n";
 
     const std::string text = json.str();
@@ -5810,9 +6224,10 @@ bool editor::App::hasPendingMainThreadTasks() {
 double editor::App::idleWaitSeconds(double maxSeconds) const {
     const double next = scheduler().nextDueRealTime();
     double wait = next < 0.0 ? maxSeconds : std::min(maxSeconds, next);
-    // a hidden game's next update (runHiddenGameFrame); a paused or held one keeps the idle sleep
+    // a hidden game's next update (runHiddenGameFrame); a paused or held one keeps the idle sleep;
+    // a replay's Fast Forward never waits
     if (isHiddenGameRunning())
-        wait = std::min(wait, hiddenGameClock.secondsUntilDue());
+        wait = std::min(wait, recordinput::RecordInput::get().fastForwarding() ? 0.0 : hiddenGameClock.secondsUntilDue());
     return wait;
 }
 
@@ -5888,7 +6303,7 @@ void editor::App::shutdownBackgroundWork() {
     flushVertexColorFiles();
     // a clean quit: this session's crash backups and the project lock go (the backups stay after
     // a stop by signal that left changes unsaved)
-    project.endProjectSession(keepSessionBackups);
+    project.endProjectSession(keepSessionBackups, stoppedBySignal);
     loadingPump = nullptr;
     pendingProjectChange = nullptr;
     // Before glfwTerminate/SDL_Quit: pending MCP calls fail, the HTTP listener closes.
@@ -6005,6 +6420,8 @@ void editor::App::clearSceneWindowState(uint32_t sceneId) {
 
 void editor::App::prepareForProjectSwitch() {
     inspectorWindow->resetMaterialAsset();
+    // a lock names a scene and GameObjects by ids the next project may use for others
+    inspectorWindow->setLocked(false);
     // the Project Hub's picture of the project closing (S27 R21)
     writeHubThumbnail();
     // the project's working layout, before another project's replaces it (S25 R19)
@@ -6034,6 +6451,7 @@ void editor::App::prepareForProjectSwitch() {
     // a Lospec fetch is cancelled; the palette, its selection and the dialogs are forgotten
     paletteWindow->resetForProjectSwitch();
     pixelArtCheckWindow->resetForProjectSwitch();
+    sceneCheckWindow->resetForProjectSwitch();
     pixelArtCleanupWindow->resetForProjectSwitch();
     tilePaletteWindow->resetForProjectSwitch();
     // S106 R92: the Level thumbnails' textures
@@ -6077,6 +6495,8 @@ void editor::App::prepareForProjectSwitch() {
     jasperengine::pixelart::PaletteLibrary::clear();
     // and its fog profiles (docs/specs/S101-vapor.md R5)
     FogProfileLibrary::clear();
+    // and its post-processing profiles (docs/specs/scene-rendering-controls.md R10)
+    PostProcessingProfileLibrary::clear();
     ParticleMigrationReport::clear();
     dockspaceNeedsRebuild = true;
 }
@@ -6147,6 +6567,10 @@ bool editor::App::shouldSyncEngineApi() const {
 bool editor::App::recordsRecentProjects() const {
     const mcp::McpLaunchOptions& options = mcp::mcpLaunchOptions();
     return !options.stdio && !options.headless && !benchmarkEnabled;
+}
+
+bool editor::App::drawsScenes() const {
+    return true;
 }
 
 void editor::App::updateResourcesPath(){
@@ -6234,7 +6658,7 @@ void editor::App::importUnityParticles() {
     const std::string file = FileDialogs::openFileDialog("", FILE_DIALOG_UNITY_PREFAB_SCENE);
     if (file.empty()) return;
     unity::ImportOptions options;
-    options.file = fs::u8path(file);
+    options.file = jasperengine::editor::FileUtils::pathFromUtf8(file);
     const unity::ImportResult result = unity::importParticlesIntoProject(&project, options);
     if (!result.ok) {
         Out::error("Import Unity Particle System: %s", result.error.c_str());
@@ -6270,6 +6694,8 @@ void editor::App::registerAlert(std::string title, std::string message, std::str
     alert.title = title;
     alert.message = message;
     alert.note = note;
+    alert.checkboxLabel.clear();
+    alert.defaultCancel = false;
     alert.type = AlertType::Info;
     alert.onYes = nullptr;
     alert.onNo = nullptr;
@@ -6278,7 +6704,7 @@ void editor::App::registerAlert(std::string title, std::string message, std::str
 void editor::App::registerOutsideAssetsAlert(const std::string& path) {
     registerAlert(
         "File outside the assets directory",
-        "Only files inside \"" + project.getAssetsDir().generic_string() + "\" can be used.\n"
+        "Only files inside \"" + project.settings().getAssetsDir().generic_string() + "\" can be used.\n"
         "Move or copy it there and drop it again.",
         project.normalizeToProjectRelative(path).generic_string());
 }
@@ -6290,9 +6716,32 @@ void editor::App::registerConfirmAlert(std::string title, std::string message, s
     alert.title = title;
     alert.message = message;
     alert.note.clear();
+    alert.checkboxLabel.clear();
+    alert.defaultCancel = false;
     alert.type = AlertType::Confirm;
+    alert.yesLabel = "Yes";
+    alert.noLabel = "No";
     alert.onYes = onYes;
     alert.onNo = onNo;
+}
+
+void editor::App::registerCheckboxConfirmAlert(std::string title, std::string message, ConfirmCheckbox checkbox, std::function<void(bool)> onYes,
+                                       std::function<void()> onNo) {
+    // the value at the press: the Yes button, or an agent's respond_dialog yes
+    // a No that does something is an answer of its own: Cancel is there to do nothing
+    const bool answers = onNo != nullptr;
+    registerConfirmAlert(std::move(title), std::move(message),
+                         [this, onYes = std::move(onYes)]() { if (onYes) onYes(alert.checkboxValue); }, std::move(onNo));
+    if (answers) {
+        alert.type = AlertType::ThreeButton;
+        alert.yesLabel = checkbox.yesLabel;
+        alert.noLabel = checkbox.noLabel;
+        alert.onCancel = nullptr;
+    }
+    alert.checkboxLabel = checkbox.label;
+    alert.checkboxTooltip = checkbox.tooltip;
+    alert.checkboxAgentNote = checkbox.agentNote;
+    alert.checkboxValue = checkbox.value;
 }
 
 void editor::App::registerThreeButtonAlert(std::string title, std::string message, std::function<void()> onYes, std::function<void()> onNo, std::function<void()> onCancel) {
@@ -6302,12 +6751,28 @@ void editor::App::registerThreeButtonAlert(std::string title, std::string messag
     alert.title = title;
     alert.message = message;
     alert.note.clear();
+    alert.checkboxLabel.clear();
+    alert.defaultCancel = false;
     alert.type = AlertType::ThreeButton;
     alert.yesLabel = "Yes";
     alert.noLabel = "No";
     alert.onYes = onYes;
     alert.onNo = onNo;
     alert.onCancel = onCancel;
+}
+
+void editor::App::askToSave(const std::string& when, std::function<void()> onSave, std::function<void()> onDontSave) {
+    // what would be lost, by name
+    std::string message = "There are unsaved changes. Do you want to save them " + when + "?";
+    std::vector<std::string> names;
+    for (const SceneProject& scene : project.getScenes()) {
+        if (scene.isModified) names.push_back(scene.name);
+    }
+    for (size_t i = 0; i < names.size() && i < 6; i++) message += (i == 0 ? "\n\n" : "\n") + ("- " + names[i]);
+    if (names.size() > 6) message += "\n- and " + std::to_string(names.size() - 6) + " more scenes";
+    registerThreeButtonAlert("Unsaved Changes", std::move(message), std::move(onSave), std::move(onDontSave));
+    alert.yesLabel = "Save";
+    alert.noLabel = "Don't Save";
 }
 
 void editor::App::registerSaveDiscardAlert(std::string title, std::string message, std::function<void()> onSave, std::function<void()> onDiscard, std::function<void()> onCancel) {
@@ -6324,7 +6789,7 @@ void editor::App::openInputActions(const std::filesystem::path& path) {
 void editor::App::openPrefabAsset(const std::filesystem::path& path, uint32_t contextSceneId, uint32_t contextRoot, bool inContext) {
     // Next frame: the window asking is in the middle of drawing the scene it may replace
     enqueueMainThreadTask([this, path, contextSceneId, contextRoot, inContext]() {
-        project.openPrefabStage(path, contextSceneId, contextRoot, inContext);
+        project.prefabs().openPrefabStage(path, contextSceneId, contextRoot, inContext);
     });
 }
 
@@ -6642,7 +7107,11 @@ std::filesystem::path editor::App::getUserShaderCacheDir(){
     //      effect on its bound path, PARTICLES 'Pth' 15 (PARTICLE_PATH: u_vs_particlesPath, the Path shape and Follow
     //      Path in includes/particles_analytic_vs.glsl); the VFX_SCREEN type (vfx_screen.frag); and the lines
     //      manifests that may @require scenedepth (a library:vfx_ribbon variant's SURFACE_SCENE_DEPTH).
-    return App::getUserCacheBaseDir() / "jasperengine" / "shaders" / "v81";
+    // v82: the mesh, G-buffer and SSR composite programs read the new AO settings under
+    //      their existing keys. CORTAO's fullscreen passes use new SSAO and SSAO_BLUR properties.
+    // v83: the volumetric fog's slices (S12): FOG_SLICES of a mesh shader's reference, PARTICLES 'Fsl' 16 and
+    //      UI 'Fsl' 8, and the slices' march under VOLUMETRIC_FOG's existing key.
+    return App::getUserCacheBaseDir() / "jasperengine" / "shaders" / "v83";
 }
 
 void editor::App::pushTabNotificationStyle(){
@@ -6955,7 +7424,8 @@ void editor::App::applyPanelStates(const std::map<std::string, bool>& panels){
                  audioMixerWindow, particleEffectWindow, vfxDesignerWindow, graphEditorWindow, proceduralMaterialWindow, noiseGraphWindow, voxelEditWindow, voxelSliceView);
 }
 
-void editor::App::applyDefaultLayout(){
+void editor::App::applyBuiltinLayout(const std::string& name){
+    builtinLayout = name;
     hierarchyWindow->setOpen(true);
     inspectorWindow->setOpen(true);
     projectWindow->setOpen(true);
@@ -6984,12 +7454,13 @@ void editor::App::setupLayouts(){
     LayoutManager::Host host;
     host.panelStates = [this]() { return panelStates(); };
     host.applyPanels = [this](const std::map<std::string, bool>& panels) { applyPanelStates(panels); };
-    host.applyDefault = [this]() { applyDefaultLayout(); };
+    host.applyBuiltin = [this](const std::string& name) { applyBuiltinLayout(name); };
     host.afterIniLoaded = [this](float uiScale) {
         if (ImGui::DockBuilderGetNode(dockspace_id) == nullptr) return false;
         // sizes in the ini are pixels at the layout's scale (rescaleRestoredLayout)
         layoutUiScale = uiScale;
         layoutScaleApplied = false;
+        homedNodes = -1;
         rescaleRestoredLayout();
         // the central node, then the open documents (not in a layout) into it
         forceDockTabs = false;
@@ -7059,7 +7530,7 @@ void editor::App::processNextSaveDialog() {
             initialDirectory,
             defaultName,
             [this, sceneId, finish](const fs::path& fullPath) {
-                // the scene takes the path only once the file is written (saveSceneFile)
+                // the scene takes the path only once the file is written (finishSceneSave)
                 if (!project.getScene(sceneId)) {
                     finish(false);
                     return;
@@ -7108,6 +7579,15 @@ void editor::App::cancelSaveDialogs() {
 
 void editor::App::processMainThreadTasks() {
     if (projectLoading) return;
+    // the assets that arrived while the editor was closed are imported first, a few per frame with
+    // the bar saying so: what runs here next (an MCP call too) sees them imported, as after a load
+    if (!project.applyOpenAssetChanges(OPEN_IMPORT_FRAME_MS)) {
+        const size_t total = project.getOpenAssetChangesTotal();
+        StatusBar::setTransientMessage("Importing assets added while the editor was closed: " +
+                                       std::to_string(total - project.getOpenAssetChangesLeft()) + "/" + std::to_string(total), 1.0);
+        requestRedraw();
+        return;
+    }
 
     // FIFO, one failing task neither drops the ones behind it (an MCP call waiting for its
     // turn would never be answered) nor takes the editor down (Scheduler logs it)
@@ -7257,22 +7737,7 @@ void editor::App::exit() {
     }
 
     if (project.hasScenesUnsavedChanges() || codeEditor->hasUnsavedChanges() || project.isTempUnsavedProject()) {
-        registerThreeButtonAlert(
-            "Unsaved Changes",
-            "There are unsaved changes. Do you want to save them before exiting?",
-            [this]() {
-                saveAllAndProject([this]() {
-                    closeWindow();
-                });
-            },
-            [this]() {
-                // No callback - just exit without saving
-                closeWindow();
-            },
-            []() {
-                // Cancel callback - do nothing, just close the dialog
-            }
-        );
+        askToSave("before exiting", [this]() { saveAllAndProject([this]() { closeWindow(); }); }, [this]() { closeWindow(); });
     } else {
         // No unsaved changes, proceed with exit
         closeWindow();

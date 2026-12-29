@@ -314,6 +314,9 @@ namespace jasperengine{
         // the velocities the following set: a part stops with them unless a script changed them
         b2Vec2 followedLinearVelocity = b2Vec2_zero;
         float followedAngularVelocity = 0.0f;
+        // the part of followedLinearVelocity that a followed turn about the origin gives the centre
+        // of mass when the position is not followed (it stops with the turn)
+        b2Vec2 followedTurnVelocity = b2Vec2_zero;
         // pose before the last step, drawn towards the current one
         b2Transform previousTransform = b2Transform_identity;
         // linear velocity before the last step (m/s): Collision2D.relativeVelocity of an Enter
@@ -327,6 +330,9 @@ namespace jasperengine{
         bool hasSyncedPose = false;
         Vector3 syncedPosition;
         Quaternion syncedRotation;
+        // and its local pose then: a write before the next transform pass changes it
+        Vector3 syncedLocalPosition;
+        Quaternion syncedLocalRotation;
         // the state of the body it had in another scene (persistence moves a GameObject with
         // its body), in Box2D units: the next body made for it starts with these, once
         bool hasPendingVelocity = false;

@@ -52,6 +52,8 @@
 #include "util/Util.h"
 
 #include "stb_image.h"
+#include "asset/AssetTypes.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -437,7 +439,7 @@ namespace jasperengine::editor::tilemapimport {
 
             // R74: the prefab of each identifier
             const std::vector<ObjectSite> sites = objectSites(plan, selection);
-            std::vector<fs::path> projectPrefabs = project->findPrefabFiles();
+            std::vector<fs::path> projectPrefabs = project->prefabs().findPrefabFiles();
             std::sort(projectPrefabs.begin(), projectPrefabs.end());
             std::set<std::string> plannedScripts;
             for (const ObjectSite& site : sites) {
@@ -1683,7 +1685,7 @@ namespace jasperengine::editor::tilemapimport {
                     const MapImportComponent* component = sceneProject->scene->findComponent<MapImportComponent>(entity);
                     if (!component || !component->linked) continue;
                     PrefabObjectRef ref;
-                    if (project.findPrefabObject(sceneProject->id, entity, ref)) continue;   // an instance follows its prefab
+                    if (project.prefabs().findPrefabObject(sceneProject->id, entity, ref)) continue;   // an instance follows its prefab
                     out.emplace_back(sceneProject->id, entity);
                 }
             }

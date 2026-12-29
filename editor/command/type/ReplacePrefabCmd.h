@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "component/PrefabComponent.h"
+#include "project/PrefabRecords.h"
 
 namespace jasperengine::editor{
 
@@ -44,7 +45,7 @@ namespace jasperengine::editor{
         ReplacePrefabCmd(Project* project, uint32_t sceneId, std::vector<Entity> roots, const std::filesystem::path& newPath,
             const PrefabReplaceSettings& settings = PrefabReplaceSettings());
 
-        // The roots of `targets` Replace Prefab can swap (Project::canReplacePrefab)
+        // The roots of `targets` Replace Prefab can swap (ProjectPrefabs::canReplacePrefab)
         static std::vector<Entity> replaceableRoots(const Project* project, uint32_t sceneId, const std::vector<Entity>& targets);
 
         bool execute() override;

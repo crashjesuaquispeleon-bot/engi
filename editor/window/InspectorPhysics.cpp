@@ -5,8 +5,11 @@
 // draw them: per-collider-type rows, shape previews, body-picking rows).
 
 #include "InspectorWindow.h"
+#include "InspectorNotes.h"
+#include "InspectorRows.h"
 #include "util/TextFit.h"
 #include "component/MeshComponent.h"
+#include "util/MeshTriangles.h"
 #include "component/TerrainComponent.h"
 #include "Engine.h"
 #include "object/physics/Joint3D.h"
@@ -22,6 +25,7 @@
 
 #include "util/Util.h"
 #include "util/UIUtils.h"
+#include "util/Responsive.h"
 #include "util/FileDialogs.h"
 #include "window/CodeEditor.h"
 #include "subsystem/UIDocumentSystem.h"
@@ -89,6 +93,7 @@
 #include "subsystem/ActionSystem.h"
 #include "subsystem/PhysicsSystem.h"
 #include "physics/AttachedColliders.h"
+#include "physics/ColliderMeshSource.h"
 #include "util/WaterEditorUtils.h"
 #include "component/BuoyancyComponent.h"
 #include "component/CharacterController2DComponent.h"
@@ -195,9 +200,9 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         attachedToParent = joined != NULL_ENTITY;
         propertyHeader("");
         if (attachedToParent){
-            ImGui::TextDisabled("Joins the body of \"%s\"", sceneProject->scene->getEntityName(joined).c_str());
+            editor::inspectornotes::dim("Joins the body of \"%s\"", sceneProject->scene->getEntityName(joined).c_str());
         }else{
-            ImGui::TextDisabled("No parent body: this is its own body");
+            editor::inspectornotes::dim("No parent body: this is its own body");
         }
     }
     if (attachedToParent){
@@ -211,7 +216,7 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
             PhysicsSystem::MassInfo3D info;
             if (sceneProject->scene->getSystem<PhysicsSystem>()->computeMassProperties3D(entities[0], body, info)){
                 propertyHeader("");
-                ImGui::TextDisabled("Automatic: %.3f kg", info.mass);
+                editor::inspectornotes::dim("Automatic: %.3f kg", info.mass);
             }
         }
         propertyRow(RowPropertyType::FloatPositive, cpType, "linearDamping", "Linear Damping", sceneProject, entities, settingsDamping);
@@ -234,8 +239,10 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         RowSettings settingsSensor;
         settingsSensor.help = "Old body-wide trigger: prefer Is Trigger on the colliders";
         propertyRow(RowPropertyType::Bool, cpType, "sensor", "Is Trigger (body)", sceneProject, entities, settingsSensor);
-        propertyHeader("");
-        if (ImGui::SmallButton("Convert to collider triggers##rigidbody")){
+        const char* convertLabel = "Convert to collider triggers##rigidbody";
+        const float convertWidth = editor::textfit::buttonWidth(convertLabel);
+        propertyHeader("", -1, false, false, false, convertWidth);
+        if (editor::textfit::button(convertLabel, ImVec2(std::min(convertWidth, ImGui::GetContentRegionAvail().x), 0))){
             MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
             for (Entity entity : entities){
                 if (RigidbodyComponent* bodyComp = sceneProject->scene->findComponent<RigidbodyComponent>(entity)){
@@ -253,6 +260,75 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
 
     if (attachedToParent){
         ImGui::EndDisabled();
+    }
+
+    // Unity's Constraints: the frozen axes, the inverse of the allowed DOFs the body stores
+    if (!attachedToParent && body.type != BodyType::STATIC &&
+        ImGui::TreeNodeEx("Constraints##rigidbody3d", ImGuiTreeNodeFlags_DefaultOpen)){
+        struct Axis { uint8_t allowed; const char* label; };
+        static constexpr Axis position[] = {{RigidbodyAllowedDOF_TranslationX, "X"}, {RigidbodyAllowedDOF_TranslationY, "Y"}, {RigidbodyAllowedDOF_TranslationZ, "Z"}};
+        static constexpr Axis rotation[] = {{RigidbodyAllowedDOF_RotationX, "X"}, {RigidbodyAllowedDOF_RotationY, "Y"}, {RigidbodyAllowedDOF_RotationZ, "Z"}};
+        auto allowedOf = [&](Entity entity){
+            return sceneProject->scene->getComponent<RigidbodyComponent>(entity).allowedDOFs;
+        };
+        // every selected body takes the new state of the axis (one undo step); a body keeps one
+        // free axis (Jolt makes none without), so the last one cannot be frozen
+        auto setFrozen = [&](uint8_t bits, bool frozen){
+            MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
+            bool any = false;
+            for (Entity entity : entities){
+                const uint8_t allowed = allowedOf(entity);
+                const uint8_t next = frozen ? static_cast<uint8_t>(allowed & ~bits) : static_cast<uint8_t>(allowed | bits);
+                if (next != 0 && next != allowed){
+                    multiCmd->addPropertyCmd<unsigned int>(project, sceneProject->id, entity, cpType, "constraints", next);
+                    any = true;
+                }
+            }
+            if (!any){
+                delete multiCmd;
+                return;
+            }
+            multiCmd->setNoMerge();
+            CommandHandle::get(project->getSelectedSceneId())->addCommand(multiCmd);
+        };
+        auto axesRow = [&](const char* label, const Axis (&axes)[3], uint8_t group){
+            bool anyFrozen = false;
+            for (Entity entity : entities){
+                anyFrozen = anyFrozen || (allowedOf(entity) & group) != group;
+            }
+            prefabRowProperty = "constraints";
+            if (propertyHeader(label, -1, anyFrozen)){
+                setFrozen(group, false);
+            }
+            for (const Axis& axis : axes){
+                bool frozen = (allowedOf(entities[0]) & axis.allowed) == 0;
+                bool mixed = false;
+                bool last = true;
+                for (Entity entity : entities){
+                    const uint8_t allowed = allowedOf(entity);
+                    mixed = mixed || (((allowed & axis.allowed) == 0) != frozen);
+                    last = last && allowed == axis.allowed;
+                }
+                ImGui::BeginDisabled(last);
+                ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, mixed);
+                if (ImGui::Checkbox((std::string(axis.label) + "##" + label).c_str(), &frozen)){
+                    setFrozen(axis.allowed, frozen);
+                }
+                ImGui::PopItemFlag();
+                ImGui::EndDisabled();
+                if (last){
+                    ImGui::SetItemTooltip("A Rigidbody keeps one free axis: to freeze it all, set Body Type to Static or Kinematic");
+                }
+                if (&axis != &axes[2]){
+                    ImGui::SameLine();
+                }
+            }
+        };
+        beginTable(cpType, getLabelSize("Contacts With Static/Kinematic"), "rigidbody_constraints");
+        axesRow("Freeze Position", position, static_cast<uint8_t>(RigidbodyAllowedDOF_TranslationX | RigidbodyAllowedDOF_TranslationY | RigidbodyAllowedDOF_TranslationZ));
+        axesRow("Freeze Rotation", rotation, static_cast<uint8_t>(RigidbodyAllowedDOF_RotationX | RigidbodyAllowedDOF_RotationY | RigidbodyAllowedDOF_RotationZ));
+        endTable();
+        ImGui::TreePop();
     }
 
     if (!attachedToParent && ImGui::TreeNode("Advanced##rigidbody3d")){
@@ -284,13 +360,12 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         Rigidbody live(sceneProject->scene, entities[0]);
         const Vector3 velocity = live.getLinearVelocity();
         const Vector3 angular = live.getAngularVelocity();
-        ImGui::TextDisabled("Mass %.3f kg   %s", live.getMass(), live.isSleeping() ? "asleep" : "awake");
-        ImGui::TextDisabled("Velocity (%.2f, %.2f, %.2f) m/s", velocity.x, velocity.y, velocity.z);
-        ImGui::TextDisabled("Angular (%.2f, %.2f, %.2f) rad/s", angular.x, angular.y, angular.z);
+        editor::inspectornotes::dim("Mass %.3f kg   %s", live.getMass(), live.isSleeping() ? "asleep" : "awake");
+        editor::inspectornotes::dim("Velocity (%.2f, %.2f, %.2f) m/s", velocity.x, velocity.y, velocity.z);
+        editor::inspectornotes::dim("Angular (%.2f, %.2f, %.2f) rad/s", angular.x, angular.y, angular.z);
     }
 
-    separatorText("Colliders");
-    ImGui::Text("Colliders: %zu", body.colliders.size());
+    separatorText(("Colliders (" + std::to_string(body.colliders.size()) + ")").c_str());
 
     static int createCollider3DType = (int)Collider3DType::BOX;
     const char* createCollider3DLabel = "Unknown";
@@ -301,8 +376,10 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         }
     }
 
-    ImGui::SetNextItemWidth(9 * ImGui::GetFontSize());
-    if (ImGui::BeginCombo("##shape3d_create_type", createCollider3DLabel)){
+    editor::responsive::Flow addTools;
+    addTools.next(9 * ImGui::GetFontSize());
+    ImGui::SetNextItemWidth(addTools.fieldWidth(9 * ImGui::GetFontSize()));
+    if (inspectorrow::beginCombo("##shape3d_create_type", createCollider3DLabel)){
         for (const EnumEntry& entry : (*enumEntries(reflect::enums::kCollider3DType))){
             bool selected = (createCollider3DType == entry.value);
             if (ImGui::Selectable(entry.name, selected)){
@@ -314,7 +391,7 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         }
         ImGui::EndCombo();
     }
-    ImGui::SameLine();
+    addTools.nextButton("Add Collider");
     if (ImGui::Button("Add Collider##rigidbody")){
         MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
 
@@ -339,6 +416,11 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                     if (sceneProject->scene->findComponent<TerrainComponent>(entity)){
                         shape.sourceEntity = entity;
                     }
+                }
+
+                // a model with one active mesh node of several gives that node, as edit_colliders does (#1041)
+                if (shape.source == Collider3DSource::ENTITY_MESH && shape.sourceEntity == entity){
+                    shape.sourceEntity = defaultColliderMeshSource(sceneProject->scene, entity).source;
                 }
 
                 // the whole list: one undo step
@@ -386,6 +468,14 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         return source;
     };
 
+    // a model Source GameObject whose switched-off mesh nodes the physics still reads (#1041)
+    auto drawMeshSourceWarning = [&](Entity source){
+        const ColliderMeshSource nodes = colliderMeshNodes(sceneProject->scene, source);
+        if (nodes.inactive == 0) return;
+        propertyHeader("");
+        editor::inspectornotes::colored(Theme::Colors::WarningText, "%s", colliderMeshSourceHint(sceneProject->scene, source, nodes, "Source GameObject").c_str());
+    };
+
     for (size_t s = 0; s < numColliders; s++){
         RigidbodyComponent& bodyRef = sceneProject->scene->getComponent<RigidbodyComponent>(entities[0]);
         Collider3D& shape = bodyRef.colliders[s];
@@ -394,9 +484,20 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         const float physicsOffset = (shape.position * bodyScale).length();
         const bool suspiciousSingleShapeOffset = bodyRef.colliders.size() == 1 && physicsOffset > Stream::MAX_SINGLE_SHAPE_PHYSICS_OFFSET;
 
-        separatorText(("Collider " + std::to_string(s + 1)).c_str());
+        const char* shapeName = "";
+        for (const EnumEntry& entry : (*enumEntries(reflect::enums::kCollider3DType))){
+            if (entry.value == (int)shape.type) shapeName = entry.name;
+        }
+        const std::string title = "Collider " + std::to_string(s + 1) + ": " + shapeName;
+        // the group of the rows below (get_inspector_layout)
+        if (layoutRecording){
+            if (layoutGroups.empty()) layoutGroups.emplace_back();
+            layoutGroups.back() = "Collider " + std::to_string(s + 1);
+        }
         ImGui::PushID((int)s);
-        if (ImGui::Button("Remove Collider")){
+        bool removeCollider = false;
+        const bool shown = inspectornotes::itemHeader(title.c_str(), "Remove Collider", removeCollider);
+        if (removeCollider){
             MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
 
             for (Entity entity : entities){
@@ -417,6 +518,9 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
             break;
         }
         ImGui::PopID();
+        if (!shown){
+            continue;
+        }
 
         std::string shapeKey = "colliders[" + std::to_string(s) + "]";
 
@@ -522,14 +626,8 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
         propertyRow(RowPropertyType::Vector3, cpType, shapeKey + ".position", "Position", sceneProject, entities, settingsShapeValue);
 
         if (suspiciousSingleShapeOffset){
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted("Warning");
-            ImGui::TableSetColumnIndex(1);
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 196, 64, 255));
-            ImGui::TextUnformatted("Large scaled collider offset can destabilize joints.");
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
+            editor::inspectorrow::noteRow();
+            editor::inspectornotes::warning("Large scaled collider offset can destabilize joints.");
 
             std::string resetButtonId = "Reset##shape3d_pos_reset_" + std::to_string(s);
             if (ImGui::SmallButton(resetButtonId.c_str())){
@@ -573,11 +671,11 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
             propertyRow(RowPropertyType::Enum, cpType, shapeKey + ".source", "Source", sceneProject, entities, settingsShapeSourceConvexHull);
             if (normalizedSourceUI == Collider3DSource::ENTITY_MESH){
                 propertyRow(RowPropertyType::LocalEntity, cpType, shapeKey + ".sourceEntity", "Source GameObject", sceneProject, entities, settingsShapeValue);
+                drawMeshSourceWarning(shape.sourceEntity == NULL_ENTITY ? entities[0] : shape.sourceEntity);
             }else if (normalizedSourceUI == Collider3DSource::RAW_VERTICES){
                 propertyHeader("Vertices");
                 ImGui::Text("%zu", shape.vertices.size());
-                ImGui::SameLine();
-                if (ImGui::Button(("Add Vertex##convex_" + std::to_string(s)).c_str())){
+                if (drawSummaryAddButton(("Add Vertex##convex_" + std::to_string(s)).c_str())){
                     MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
                     for (Entity entity : entities){
                         if (RigidbodyComponent* bodyComp = sceneProject->scene->findComponent<RigidbodyComponent>(entity)){
@@ -599,13 +697,10 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                 }
 
                 float clearButtonFramePadding = ImGui::GetStyle().FramePadding.x / 4.0f;
-                float clearButtonWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x;
-                ImVec2 inputVerSize = ImVec2(ImGui::GetContentRegionAvail().x - clearButtonWidth - ImGui::GetStyle().ItemSpacing.x - clearButtonFramePadding * 2, 0);
-                if (inputVerSize.x < 100.0f){
-                    inputVerSize.x = 100.0f;
-                }
+                // the room of the remove button after each field
+                const float removeWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x + ImGui::GetStyle().ItemSpacing.x + clearButtonFramePadding * 2;
                 RowSettings settingsVertex = settingsShapeValue;
-                settingsVertex.secondColSize = inputVerSize.x;
+                settingsVertex.secondColSize = -removeWidth;
 
                 for (int v = 0; v < (int)shape.vertices.size(); v++){
                     propertyRow(RowPropertyType::Vector3, cpType, shapeKey + ".vertices[" + std::to_string(v) + "]", "Vertex " + std::to_string(v + 1), sceneProject, entities, settingsVertex);
@@ -640,10 +735,11 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
             propertyRow(RowPropertyType::Enum, cpType, shapeKey + ".source", "Source", sceneProject, entities, settingsShapeSourceMesh);
             // S96 WP-C: Jolt moves no mesh; its convex hulls (V-HACD, on a job) a body can move with
             if (entities.size() == 1 && !playing){
-                propertyHeader("");
+                const float decomposeWidth = editor::textfit::buttonWidth("Decompose Into Convex Hulls");
+                propertyHeader("", -1, false, false, false, decomposeWidth);
                 if (std::shared_ptr<ColliderDecomposition> running = ColliderDecomposition::find(sceneProject->id, entities[0], s)){
                     const std::string stage = running->stage();
-                    ImGui::ProgressBar((float)running->progress(), ImVec2(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() * 3.0f, 0.0f),
+                    ImGui::ProgressBar((float)running->progress(), ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x - editor::textfit::buttonWidth("Cancel") - ImGui::GetStyle().ItemSpacing.x), 0.0f),
                                        stage.empty() ? "Decomposing" : stage.c_str());
                     ImGui::SameLine();
                     if (ImGui::SmallButton(("Cancel##decompose_" + std::to_string(s)).c_str())){
@@ -651,7 +747,7 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                     }
                 }else{
                     const std::string popupId = "decompose_collider_" + std::to_string(s);
-                    if (ImGui::Button(("Decompose Into Convex Hulls##" + std::to_string(s)).c_str())){
+                    if (editor::textfit::button(("Decompose Into Convex Hulls##" + std::to_string(s)).c_str(), ImVec2(std::min(decomposeWidth, ImGui::GetContentRegionAvail().x), 0))){
                         ImGui::OpenPopup(popupId.c_str());
                     }
                     if (ImGui::IsItemHovered()){
@@ -687,12 +783,56 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
             }
             if (normalizedSourceUI == Collider3DSource::ENTITY_MESH){
                 propertyRow(RowPropertyType::LocalEntity, cpType, shapeKey + ".sourceEntity", "Source GameObject", sceneProject, entities, settingsShapeValue);
-            }else if (normalizedSourceUI == Collider3DSource::RAW_MESH){
+                drawMeshSourceWarning(shape.sourceEntity == NULL_ENTITY ? entities[0] : shape.sourceEntity);
+            }
+            // docs/specs/physics-gameplay-volumes.md R29: a physics material per submesh slot, named
+            // by the slot's render material (one undo step each)
+            if (entities.size() == 1){
+                std::vector<std::string> slotNames;
+                if (normalizedSourceUI == Collider3DSource::RAW_MESH){
+                    slotNames.push_back("Mesh");
+                }else{
+                    const Entity meshEntity = shape.sourceEntity == NULL_ENTITY ? entities[0] : shape.sourceEntity;
+                    for (Entity source : MeshTriangles::meshSourceEntities(sceneProject->scene, meshEntity)){
+                        const MeshComponent* mesh = sceneProject->scene->findComponent<MeshComponent>(source);
+                        for (unsigned int sub = 0; mesh && sub < mesh->numSubmeshes; sub++){
+                            slotNames.push_back(mesh->submeshes[sub].material.name);
+                        }
+                    }
+                }
+                ImGui::PushID(("physics_materials_" + std::to_string(s)).c_str());
+                propertyHeader("Physics Materials");
+                if (slotNames.empty()){
+                    editor::inspectornotes::dim("No submesh yet (the source mesh is loading or empty)");
+                }else{
+                    editor::inspectornotes::dim("%zu slot%s", slotNames.size(), slotNames.size() == 1 ? "" : "s");
+                }
+                const Entity entity = entities[0];
+                for (size_t slot = 0; slot < slotNames.size(); slot++){
+                    const std::string current = slot < shape.physicsMaterials.size() ? shape.physicsMaterials[slot] : std::string();
+                    const std::string label = "  Element " + std::to_string(slot) + (slotNames[slot].empty() ? "" : " (" + slotNames[slot] + ")");
+                    physicsMaterialField("slot_" + std::to_string(slot), label,
+                                         "The physics material of this slot's triangles; None: the collider's Material", current, false,
+                                         [&, slot](const std::string& value){
+                        RigidbodyComponent* bodyComp = sceneProject->scene->findComponent<RigidbodyComponent>(entity);
+                        if (!bodyComp || s >= bodyComp->colliders.size()) return;
+                        Collider3D shapeValue = bodyComp->colliders[s];
+                        if (shapeValue.physicsMaterials.size() <= slot) shapeValue.physicsMaterials.resize(slot + 1);
+                        shapeValue.physicsMaterials[slot] = value;
+                        while (!shapeValue.physicsMaterials.empty() && shapeValue.physicsMaterials.back().empty()) shapeValue.physicsMaterials.pop_back();
+                        MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
+                        multiCmd->addPropertyCmd<Collider3D>(project, sceneProject->id, entity, cpType, shapeKey, shapeValue);
+                        multiCmd->setNoMerge();
+                        CommandHandle::get(project->getSelectedSceneId())->addCommand(multiCmd);
+                    });
+                }
+                ImGui::PopID();
+            }
+            if (normalizedSourceUI == Collider3DSource::RAW_MESH){
                 // Vertices
                 propertyHeader("Vertices");
                 ImGui::Text("%zu", shape.vertices.size());
-                ImGui::SameLine();
-                if (ImGui::Button(("Add Vertex##mesh_" + std::to_string(s)).c_str())){
+                if (drawSummaryAddButton(("Add Vertex##mesh_" + std::to_string(s)).c_str())){
                     MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
                     for (Entity entity : entities){
                         if (RigidbodyComponent* bodyComp = sceneProject->scene->findComponent<RigidbodyComponent>(entity)){
@@ -714,13 +854,10 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                 }
 
                 float clearButtonFramePadding = ImGui::GetStyle().FramePadding.x / 4.0f;
-                float clearButtonWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x;
-                ImVec2 inputVerSize = ImVec2(ImGui::GetContentRegionAvail().x - clearButtonWidth - ImGui::GetStyle().ItemSpacing.x - clearButtonFramePadding * 2, 0);
-                if (inputVerSize.x < 100.0f){
-                    inputVerSize.x = 100.0f;
-                }
+                // the room of the remove button after each field
+                const float removeWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x + ImGui::GetStyle().ItemSpacing.x + clearButtonFramePadding * 2;
                 RowSettings settingsVertex = settingsShapeValue;
-                settingsVertex.secondColSize = inputVerSize.x;
+                settingsVertex.secondColSize = -removeWidth;
 
                 for (int v = 0; v < (int)shape.vertices.size(); v++){
                     propertyRow(RowPropertyType::Vector3, cpType, shapeKey + ".vertices[" + std::to_string(v) + "]", "Vertex " + std::to_string(v + 1), sceneProject, entities, settingsVertex);
@@ -755,8 +892,7 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                 const int triangleCount = (int)(shape.indices.size() / 3);
                 propertyHeader("Triangles");
                 ImGui::Text("%d", triangleCount);
-                ImGui::SameLine();
-                if (ImGui::Button(("Add Triangle##mesh_tri_" + std::to_string(s)).c_str())){
+                if (drawSummaryAddButton(("Add Triangle##mesh_tri_" + std::to_string(s)).c_str())){
                     MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
                     for (Entity entity : entities){
                         if (RigidbodyComponent* bodyComp = sceneProject->scene->findComponent<RigidbodyComponent>(entity)){
@@ -776,12 +912,11 @@ void editor::InspectorWindow::drawRigidbodyComponent(ComponentType cpType, Scene
                 for (int t = 0; t < triangleCount; t++){
                     int baseIdx = t * 3;
                     std::string triLabel = "Triangle " + std::to_string(t + 1);
-                    propertyHeader(triLabel);
+                    propertyHeader(triLabel, -removeWidth, false, false, false, editor::inspectorrow::need(editor::inspectorrow::Field::Vector3));
 
                     int triIndices[3] = { (int)shape.indices[baseIdx], (int)shape.indices[baseIdx + 1], (int)shape.indices[baseIdx + 2] };
                     std::string triId = "##mesh_tri_" + std::to_string(s) + "_" + std::to_string(t);
 
-                    ImGui::SetNextItemWidth(inputVerSize.x);
                     if (ImGui::InputInt3(triId.c_str(), triIndices)){
                         for (int k = 0; k < 3; k++){
                             triIndices[k] = std::max(0, std::min(triIndices[k], (int)shape.vertices.size() - 1));
@@ -1119,10 +1254,7 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
         propertyRow(RowPropertyType::Vector3, cpType, "pathPosition", "Position", sceneProject, entities, settingsJointValue);
         propertyRow(RowPropertyType::Bool, cpType, "isLooping", "Looping", sceneProject, entities, settingsJointValue);
 
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        ImGui::TextUnformatted("Points");
-        ImGui::TableSetColumnIndex(1);
+        editor::inspectorrow::row("Points", editor::textfit::buttonWidth("Add Point") + 2.0f * ImGui::GetFontSize());
 
         ImGui::Text("%zu", joint.pathPoints.size());
         if (drawSummaryAddButton("Add Point##joint3d_path_add")) {
@@ -1146,18 +1278,14 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
 
         bool removedPoint = false;
         float clearButtonFramePadding = ImGui::GetStyle().FramePadding.x / 4.0f;
-        float clearButtonWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x;
-        ImVec2 inputSize = ImVec2(ImGui::GetContentRegionAvail().x - clearButtonWidth - ImGui::GetStyle().ItemSpacing.x - clearButtonFramePadding * 2, 0);
-        if (inputSize.x < 100.0f){
-            inputSize.x = 100.0f;
-        }
+        const float removeWidth = ImGui::CalcTextSize(ICON_FA_TRASH_CAN).x + ImGui::GetStyle().ItemSpacing.x + clearButtonFramePadding * 2;
 
         for (size_t pointIndex = 0; pointIndex < joint.pathPoints.size(); pointIndex++){
             std::string pointId = "pathPoints[" + std::to_string(pointIndex) + "]";
             std::string pointLabel = "Point " + std::to_string(pointIndex);
 
             RowSettings settingsPathPoint = settingsJointValue;
-            settingsPathPoint.secondColSize = inputSize.x;
+            settingsPathPoint.secondColSize = -removeWidth;
             propertyRow(RowPropertyType::Vector3, cpType, pointId, pointLabel, sceneProject, entities, settingsPathPoint);
 
             ImGui::SameLine();
@@ -1224,7 +1352,7 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
             propertyRow(RowPropertyType::FloatPositive, cpType, "limitsSpringDamping", "Spring Damping", sceneProject, entities, settingsParam);
             if (!local && ((joint.limitsMin > 0.0f && joint.limitsMax > 0.0f) || (joint.limitsMin < 0.0f && joint.limitsMax < 0.0f))){
                 propertyHeader("");
-                ImGui::TextColored(Theme::Colors::WarningText, "World joints start at 0: convert to Local for a range not containing 0");
+                editor::inspectornotes::colored(Theme::Colors::WarningText, "World joints start at 0: convert to Local for a range not containing 0");
             }
         }
         endTable();
@@ -1266,7 +1394,7 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
             propertyRow(RowPropertyType::FloatPositive, cpType, "motorMaxForce", "Max Force", sceneProject, entities, settingsForce);
             if (joint.useSpring && !swingTwist){
                 propertyHeader("");
-                ImGui::TextColored(Theme::Colors::WarningText, "Motor and spring are both on: the motor drives it");
+                editor::inspectornotes::colored(Theme::Colors::WarningText, "Motor and spring are both on: the motor drives it");
             }
         }
         endTable();
@@ -1303,25 +1431,30 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
 
     separatorText("Break");
     beginTable(cpType, getLabelSize("Break Torque"), "joint3d_break");
+    // infinite thresholds never break it: said by a box, not by "inf" in a field
+    const bool breaks = std::isfinite(joint.breakForce) || std::isfinite(joint.breakTorque);
+    editor::inspectorrow::row("Unbreakable", 0.0f, "No force or torque breaks it (Unity: Infinity in both)");
+    bool unbreakable = !breaks;
+    if (ImGui::Checkbox("##joint3d_unbreakable", &unbreakable)){
+        const float threshold = unbreakable ? std::numeric_limits<float>::infinity() : 1000.0f;
+        MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
+        for (Entity entity : entities){
+            multiCmd->addPropertyCmd<float>(project, sceneProject->id, entity, cpType, "breakForce", threshold);
+            multiCmd->addPropertyCmd<float>(project, sceneProject->id, entity, cpType, "breakTorque", threshold);
+        }
+        multiCmd->setNoMerge();
+        CommandHandle::get(project->getSelectedSceneId())->addCommand(multiCmd);
+    }
+    editor::inspectorrow::help();
     RowSettings settingsBreak;
-    settingsBreak.help = "Breaks past this force (N) / torque (N m); empty or infinite: never";
+    settingsBreak.help = breaks ? "Breaks past this force (N) / torque (N m)" : "Breaks past this force (N) / torque (N m). inf: never; type a number to let it break";
     propertyRow(RowPropertyType::Float, cpType, "breakForce", "Break Force", sceneProject, entities, settingsBreak);
     propertyRow(RowPropertyType::Float, cpType, "breakTorque", "Break Torque", sceneProject, entities, settingsBreak);
-    if (std::isfinite(joint.breakForce) || std::isfinite(joint.breakTorque)){
+    if (breaks){
         RowSettings settingsAction;
         settingsAction.enumEntries = &entriesJointBreakAction3D;
         settingsAction.help = "Ignore: nothing. Callback Only: onJointBreak(force, joint). Disable: the joint is disabled, then the callback.\nDestroy: the callback, then the component is removed (Unity)";
         propertyRow(RowPropertyType::Enum, cpType, "breakAction", "Action", sceneProject, entities, settingsAction);
-        propertyHeader("");
-        if (ImGui::SmallButton("Never##joint3d_break")){
-            MultiPropertyCmd* multiCmd = new MultiPropertyCmd();
-            for (Entity entity : entities){
-                multiCmd->addPropertyCmd<float>(project, sceneProject->id, entity, cpType, "breakForce", std::numeric_limits<float>::infinity());
-                multiCmd->addPropertyCmd<float>(project, sceneProject->id, entity, cpType, "breakTorque", std::numeric_limits<float>::infinity());
-            }
-            multiCmd->setNoMerge();
-            CommandHandle::get(project->getSelectedSceneId())->addCommand(multiCmd);
-        }
     }
     endTable();
 
@@ -1330,17 +1463,17 @@ void editor::InspectorWindow::drawJoint3DComponent(ComponentType cpType, ScenePr
         separatorText("Runtime");
         Joint3D live(sceneProject->scene, entities[0]);
         if (!live.isLive()){
-            ImGui::TextDisabled(joint.broken ? "Broken" : "Not made (see the console)");
+            editor::inspectornotes::dim(joint.broken ? "Broken" : "Not made (see the console)");
         }else{
             const Vector3 force = live.getCurrentForce();
             const Vector3 torque = live.getCurrentTorque();
-            ImGui::TextDisabled("Force %.1f N   Torque %.1f N m", force.length(), torque.length());
+            editor::inspectornotes::dim("Force %.1f N   Torque %.1f N m", force.length(), torque.length());
             if (hinge){
-                ImGui::TextDisabled("Angle %.2f   Velocity %.2f /s", live.getAngle(), live.getVelocity());
+                editor::inspectornotes::dim("Angle %.2f   Velocity %.2f /s", live.getAngle(), live.getVelocity());
             }else if (slider){
-                ImGui::TextDisabled("Position %.3f m   Speed %.3f m/s", live.getPosition(), live.getSpeed());
+                editor::inspectornotes::dim("Position %.3f m   Speed %.3f m/s", live.getPosition(), live.getSpeed());
             }else if (distance){
-                ImGui::TextDisabled("Length %.3f m", live.getCurrentLength());
+                editor::inspectornotes::dim("Length %.3f m", live.getCurrentLength());
             }
         }
     }
@@ -1352,7 +1485,6 @@ void editor::InspectorWindow::drawCharacterController2DComponent(ComponentType c
     Scene* scene = sceneProject->scene;
 
     RowSettings settings;
-    settings.secondColSize = 6 * ImGui::GetFontSize();
     RowSettings settingsSlope = settings;
     settingsSlope.help = "Surfaces steeper than this (degrees) are not walked on: they act as walls";
     RowSettings settingsStep = settings;
@@ -1375,13 +1507,18 @@ void editor::InspectorWindow::drawCharacterController2DComponent(ComponentType c
     propertyRow(RowPropertyType::FloatPositive, cpType, "pushStrength", "Push Strength", sceneProject, entities, settingsPush);
     propertyRow(RowPropertyType::Bool, cpType, "pushBodies", "Push Bodies", sceneProject, entities, settings);
     propertyRow(RowPropertyType::Bool, cpType, "movingPlatforms", "Moving Platforms", sceneProject, entities, settingsPlatforms);
+    // docs/specs/physics-gameplay-volumes.md R16
+    RowSettings settingsEffectors2D = settings;
+    settingsEffectors2D.help = "Area and Surface Effectors 2D push it: the push moves it after each physics step, beside its own moves";
+    propertyRow(RowPropertyType::Bool, cpType, "affectedByEffectors", "Affected By Effectors", sceneProject, entities, settingsEffectors2D);
+    RowSettings settingsMass2D = settings;
+    settingsMass2D.help = "kg: an Area Effector 2D's force moves it by force / mass";
+    propertyRow(RowPropertyType::FloatPositive, cpType, "mass", "Mass", sceneProject, entities, settingsMass2D);
     endTable();
 
     for (Entity entity : entities){
         if (scene->findComponent<Rigidbody2DComponent>(entity)){
-            ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-            ImGui::SameLine();
-            ImGui::TextWrapped("A Character Controller 2D does nothing on a GameObject with a Rigidbody 2D: remove one of them.");
+            editor::inspectornotes::warning("A Character Controller 2D does nothing on a GameObject with a Rigidbody 2D: remove one of them.");
             break;
         }
     }
@@ -1394,10 +1531,10 @@ void editor::InspectorWindow::drawCharacterController2DComponent(ComponentType c
         if (controller.collisionFlags & CharacterCollision_Above) flags += " Above";
         if (controller.collisionFlags & CharacterCollision_Below) flags += " Below";
         ImGui::SeparatorText("Runtime");
-        ImGui::TextDisabled("Grounded: %s   On Steep Slope: %s", controller.isGrounded ? "yes" : "no", controller.isOnSteepSlope ? "yes" : "no");
-        ImGui::TextDisabled("Collision Flags:%s", flags.empty() ? " None" : flags.c_str());
-        ImGui::TextDisabled("Velocity: %.1f, %.1f", controller.velocity.x, controller.velocity.y);
-        ImGui::TextDisabled("Ground Velocity: %.1f, %.1f", controller.groundVelocity.x, controller.groundVelocity.y);
+        editor::inspectornotes::dim("Grounded: %s   On Steep Slope: %s", controller.isGrounded ? "yes" : "no", controller.isOnSteepSlope ? "yes" : "no");
+        editor::inspectornotes::dim("Collision Flags:%s", flags.empty() ? " None" : flags.c_str());
+        editor::inspectornotes::dim("Velocity: %.1f, %.1f", controller.velocity.x, controller.velocity.y);
+        editor::inspectornotes::dim("Ground Velocity: %.1f, %.1f", controller.groundVelocity.x, controller.groundVelocity.y);
     }
 }
 
@@ -1405,7 +1542,6 @@ void editor::InspectorWindow::drawCharacterControllerComponent(ComponentType cpT
     Scene* scene = sceneProject->scene;
 
     RowSettings settings;
-    settings.secondColSize = 6 * ImGui::GetFontSize();
     RowSettings settingsSlope = settings;
     settingsSlope.help = "Surfaces steeper than this (degrees) are not walked on: they act as walls";
     RowSettings settingsStep = settings;
@@ -1443,13 +1579,15 @@ void editor::InspectorWindow::drawCharacterControllerComponent(ComponentType cpT
     propertyRow(RowPropertyType::Bool, cpType, "detectCollisions", "Detect Collisions", sceneProject, entities, settingsDetect);
     propertyRow(RowPropertyType::Bool, cpType, "characterCollisions", "Character Collisions", sceneProject, entities, settingsCharacters);
     propertyRow(RowPropertyType::Bool, cpType, "enhancedEdgeRemoval", "Enhanced Edge Removal", sceneProject, entities, settingsEdges);
+    // docs/specs/physics-gameplay-volumes.md R16
+    RowSettings settingsEffectors;
+    settingsEffectors.help = "Area and Surface Effectors push it: the push moves it after each physics step, beside its own moves";
+    propertyRow(RowPropertyType::Bool, cpType, "affectedByEffectors", "Affected By Effectors", sceneProject, entities, settingsEffectors);
     endTable();
 
     for (Entity entity : entities){
         if (scene->findComponent<RigidbodyComponent>(entity)){
-            ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-            ImGui::SameLine();
-            ImGui::TextWrapped("A Character Controller does nothing on a GameObject with a Rigidbody: remove one of them.");
+            editor::inspectornotes::warning("A Character Controller does nothing on a GameObject with a Rigidbody: remove one of them.");
             break;
         }
     }
@@ -1462,10 +1600,12 @@ void editor::InspectorWindow::drawCharacterControllerComponent(ComponentType cpT
         if (controller.collisionFlags & CharacterCollision_Above) flags += " Above";
         if (controller.collisionFlags & CharacterCollision_Below) flags += " Below";
         ImGui::SeparatorText("Runtime");
-        ImGui::TextDisabled("Grounded: %s   On Steep Slope: %s", controller.isGrounded ? "yes" : "no", controller.isOnSteepSlope ? "yes" : "no");
-        ImGui::TextDisabled("Collision Flags:%s", flags.empty() ? " None" : flags.c_str());
-        ImGui::TextDisabled("Velocity: %.2f, %.2f, %.2f", controller.velocity.x, controller.velocity.y, controller.velocity.z);
-        ImGui::TextDisabled("Ground Velocity: %.2f, %.2f, %.2f", controller.groundVelocity.x, controller.groundVelocity.y, controller.groundVelocity.z);
+        editor::inspectornotes::dim("Grounded: %s   On Steep Slope: %s", controller.isGrounded ? "yes" : "no", controller.isOnSteepSlope ? "yes" : "no");
+        editor::inspectornotes::dim("Collision Flags:%s", flags.empty() ? " None" : flags.c_str());
+        editor::inspectornotes::dim("Velocity: %.2f, %.2f, %.2f", controller.velocity.x, controller.velocity.y, controller.velocity.z);
+        editor::inspectornotes::dim("Ground Velocity: %.2f, %.2f, %.2f", controller.groundVelocity.x, controller.groundVelocity.y, controller.groundVelocity.z);
+        editor::inspectornotes::dim("External Velocity: %.2f, %.2f, %.2f%s", controller.externalVelocity.x, controller.externalVelocity.y,
+                            controller.externalVelocity.z, controller.isLaunched ? " (launched)" : "");
     }
 }
 
@@ -1474,7 +1614,6 @@ void editor::InspectorWindow::drawWaterVolumeComponent(ComponentType cpType, Sce
     const WaterVolumeComponent& volume = scene->getComponent<WaterVolumeComponent>(entities[0]);
 
     RowSettings settings;
-    settings.secondColSize = 6 * ImGui::GetFontSize();
     RowSettings settingsSize = settings;
     settingsSize.help = "Local box under the surface: X and Z its extent, Y the depth";
     RowSettings settingsOffset = settings;
@@ -1539,7 +1678,6 @@ void editor::InspectorWindow::drawWaterExcluderComponent(ComponentType cpType, S
     const WaterExcluderComponent& excluder = scene->getComponent<WaterExcluderComponent>(entities[0]);
 
     RowSettings settings;
-    settings.secondColSize = 6 * ImGui::GetFontSize();
     RowSettings settingsShape;
     settingsShape.enumEntries = enumEntries(reflect::enums::kWaterExcluderShape);
     settingsShape.help = "Convex Hull: the hull of this GameObject's mesh (or its model's meshes); Box and Sphere: Center and Size";
@@ -1556,11 +1694,7 @@ void editor::InspectorWindow::drawWaterExcluderComponent(ComponentType cpType, S
     }
     endTable();
 
-    auto warning = [](const char* text){
-        ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", text);
-    };
+    const auto warning = editor::inspectornotes::warning;
 
     if (excluder.shape != WaterExcluderShape::CONVEX_HULL){
         // Fit to Mesh: the box over the GameObject's mesh (or its model's meshes)
@@ -1581,10 +1715,10 @@ void editor::InspectorWindow::drawWaterExcluderComponent(ComponentType cpType, S
         const WaterInteractionSystem::HullInfo hull = system ? system->getHullInfo(entities[0]) : WaterInteractionSystem::HullInfo();
         switch (hull.status){
             case WaterHullStatus::READY:
-                ImGui::TextDisabled("Convex hull: %zu faces from %zu vertices", hull.faces, hull.sourceVertices);
+                editor::inspectornotes::dim("Convex hull: %zu faces from %zu vertices", hull.faces, hull.sourceVertices);
                 break;
             case WaterHullStatus::PENDING:
-                ImGui::TextDisabled("Waiting for the model to load");
+                editor::inspectornotes::dim("Waiting for the model to load");
                 break;
             case WaterHullStatus::NO_MESH:
                 warning("No mesh on this GameObject: it keeps nothing out. Choose Box or Sphere, or add a mesh.");
@@ -1616,14 +1750,12 @@ void editor::InspectorWindow::drawWaterWakeComponent(ComponentType cpType, Scene
     const WaterWakeComponent& wake = scene->getComponent<WaterWakeComponent>(entities[0]);
 
     RowSettings settingsFoam;
-    settingsFoam.secondColSize = 6 * ImGui::GetFontSize();
     settingsFoam.floatMin = 0.0f;
     settingsFoam.floatMax = 2.0f;
     RowSettings settingsWaves = settingsFoam;
     settingsFoam.help = "Churn behind the stern, spray along the hull and breaking bow waves";
     settingsWaves.help = "The diverging and transverse waves of the wake";
     RowSettings settingsSize;
-    settingsSize.secondColSize = 6 * ImGui::GetFontSize();
     settingsSize.help = "Waterline extent along local X (Width) and Z (Length), metres; 0: Auto, from the Water Excluder or the mesh";
 
     beginTable(cpType, getLabelSize("Length"));
@@ -1645,7 +1777,7 @@ void editor::InspectorWindow::drawWaterWakeComponent(ComponentType cpType, Scene
             bounds = WaterEditorUtils::meshSourceLocalBounds(scene, entities[0]);
         if (const Transform* transform = scene->findComponent<Transform>(entities[0]); transform && !bounds.isNull()){
             const Vector3 size = bounds.getSize();
-            ImGui::TextDisabled("Auto: %.2f m wide, %.2f m long", size.x * std::fabs(transform->worldScale.x),
+            editor::inspectornotes::dim("Auto: %.2f m wide, %.2f m long", size.x * std::fabs(transform->worldScale.x),
                                 size.z * std::fabs(transform->worldScale.z));
         }else if (bounds.isNull()){
             editor::textfit::wrappedDisabled("Auto: 1 m wide, 1 m long (no Water Excluder or mesh)");
@@ -1656,15 +1788,13 @@ void editor::InspectorWindow::drawWaterWakeComponent(ComponentType cpType, Scene
         std::shared_ptr<WaterInteractionSystem> system = scene->findSystem<WaterInteractionSystem>();
         const WaterInteractionSystem::EmitterInfo info = system ? system->getEmitterInfo(entities[0]) : WaterInteractionSystem::EmitterInfo();
         if (info.emitting)
-            ImGui::TextDisabled("Emitting at %.1f m/s on %s", info.speed, scene->getEntityName(info.water).c_str());
+            editor::inspectornotes::dim("Emitting at %.1f m/s on %s", info.speed, scene->getEntityName(info.water).c_str());
         else
-            ImGui::TextDisabled("Not on water");
+            editor::inspectornotes::dim("Not on water");
     }
 
     if (!WaterEditorUtils::sceneDrawsWaterInteraction(scene, true)){
-        ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-        ImGui::SameLine();
-        ImGui::TextWrapped("No water in this scene shows Water Wakes: use library:water (or a shader that requires waterwake).");
+        editor::inspectornotes::warning("No water in this scene shows Water Wakes: use library:water (or a shader that requires waterwake).");
     }
 }
 
@@ -1673,7 +1803,6 @@ void editor::InspectorWindow::drawBuoyancyComponent(ComponentType cpType, SceneP
     const BuoyancyComponent& buoyancy = scene->getComponent<BuoyancyComponent>(entities[0]);
 
     RowSettings settings;
-    settings.secondColSize = 6 * ImGui::GetFontSize();
     RowSettings settingsColumns;
     settingsColumns.enumEntries = enumEntries(reflect::enums::kBuoyancyColumns);
     settingsColumns.help = "Where it samples the water: a grid on the bottom of its colliders, or the points below";
@@ -1691,21 +1820,25 @@ void editor::InspectorWindow::drawBuoyancyComponent(ComponentType cpType, SceneP
     if (buoyancy.columns == BuoyancyColumns::CUSTOM && entities.size() == 1){
         const Entity entity = entities[0];
         auto setPoints = [&](const std::vector<Vector3>& points){
-            auto* cmd = new editor::PropertyCmd<std::vector<Vector3>>(project, sceneProject->id, entity, cpType, "customPoints", points);
-            cmd->setNoMerge();
-            CommandHandle::get(project->getSelectedSceneId())->addCommand(cmd);
+            CommandHandle::get(project->getSelectedSceneId())->addCommandNoMerge(
+                new editor::PropertyCmd<std::vector<Vector3>>(project, sceneProject->id, entity, cpType, "customPoints", points));
         };
         ImGui::SeparatorText("Column Points (local, at most 9)");
         std::vector<Vector3> points = buoyancy.customPoints;
         for (size_t i = 0; i < points.size(); i++){
             ImGui::PushID((int)i);
             Vector3 point = points[i];
-            ImGui::SetNextItemWidth(-3.0f * ImGui::GetFontSize());
-            if (ImGui::DragFloat3("##point", &point.x, 0.01f) ){
+            ImGui::SetNextItemWidth(-(editor::textfit::buttonWidth(ICON_FA_XMARK) + ImGui::GetStyle().ItemSpacing.x));
+            if (editor::inspectorrow::dragVector("##point", &point.x, 3, 0.01f)){
                 points[i] = point;
+                // a drag is one undo step: its commands merge until the field is let go
+                cmd = new editor::PropertyCmd<std::vector<Vector3>>(project, sceneProject->id, entity, cpType, "customPoints", points);
+                CommandHandle::get(project->getSelectedSceneId())->addCommand(cmd);
             }
-            if (ImGui::IsItemDeactivatedAfterEdit())
-                setPoints(points);
+            if (ImGui::IsItemDeactivatedAfterEdit() && cmd){
+                cmd->setNoMerge();
+                cmd = nullptr;
+            }
             ImGui::SameLine();
             if (ImGui::Button(ICON_FA_XMARK)){
                 points.erase(points.begin() + (long)i);
@@ -1723,11 +1856,7 @@ void editor::InspectorWindow::drawBuoyancyComponent(ComponentType cpType, SceneP
         ImGui::EndDisabled();
     }
 
-    auto warning = [](const char* text){
-        ImGui::TextColored(Theme::Colors::WarningText, ICON_FA_TRIANGLE_EXCLAMATION);
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", text);
-    };
+    const auto warning = editor::inspectornotes::warning;
     for (Entity entity : entities){
         const RigidbodyComponent* body = scene->findComponent<RigidbodyComponent>(entity);
         if (!body || body->type != BodyType::DYNAMIC){
@@ -1744,7 +1873,7 @@ void editor::InspectorWindow::drawBuoyancyComponent(ComponentType cpType, SceneP
         const float water = WaterEditorUtils::waterDensity(scene, entities[0]);
         if (WaterEditorUtils::colliderMass(scene, entities[0], volume, mass) && water > 0.0f){
             const float effective = mass / (volume * std::max(buoyancy.volumeScale, 1e-6f));
-            ImGui::TextDisabled("Effective density %.0f kg/m3 (water %.0f)", effective, water);
+            editor::inspectornotes::dim("Effective density %.0f kg/m3 (water %.0f)", effective, water);
             if (effective >= water)
                 warning("At least as dense as the water: it will sink or hover.");
         }
@@ -1781,7 +1910,7 @@ void editor::InspectorWindow::drawPhysicsContacts(SceneProject* sceneProject, En
     const std::string title = "Contacts (" + std::to_string(view.contacts.size()) + ")##physics_contacts_" + std::string(is2D ? "2d" : "3d");
     if (ImGui::TreeNode(title.c_str())){
         if (view.contacts.empty()){
-            ImGui::TextDisabled("Touching nothing");
+            editor::inspectornotes::dim("Touching nothing");
         }
         for (const ContactSummary& contact : view.contacts){
             const std::string other = scene->isEntityCreated(contact.other) ? scene->getEntityName(contact.other) : ("#" + std::to_string(contact.other));

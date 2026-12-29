@@ -22,8 +22,8 @@ to commit, the few things a script has to change, and how the upgrade is tested
 |---|---|---|
 | `*.scene` | `formatVersion: 7` written first, a `guid` | scene formats 0 -> 7 ([data-safety](data-safety.md)): a version stamp; light shadow bias in shadow texels (S10: a light's Bias is reset to 1); the scene's shadow quality Low (the old default) becomes Auto; the old Particle System actions become inline effects on their targets (S20), and so do main's module (`version: 2`) Particle Systems, every module value kept (S20, Upstream absorption); the derived transform keys (`worldPosition`, `worldRotation`, `worldScale`, `localMatrix`, `modelMatrix`, `normalMatrix`) are no longer written (S29); splines (S18: nothing to convert); an Animation Player's `controller` moves to an Animator on the same GameObject, which plays it while the player is disabled (S21, Upstream absorption); the Line and Trail Renderers' width curves and colour gradients in the editor's curve form (S27, Upstream absorption: the same values) |
 | `*.prefab` | `version: 8` | prefab versions 3 -> 8: the same shadow bias, particle, transform, Animation Player controller and curve changes; a prefab is written again by the first save of a scene that uses it |
-| every asset (`.png`, `.gltf`, `.wav`, `.html`, `.css`, `.lua`, `.poseanim`, ...) | a `<file>.meta` next to it, holding its GUID | S04: references survive renames and moves |
-| references in scenes and prefabs | a `pathGuid` next to every asset path (textures, models, sounds, scripts, clips, documents) | S04 |
+| every asset (`.png`, `.gltf`, `.wav`, `.webm`, `.html`, `.css`, `.lua`, `.poseanim`, `.physicsmaterial`, `.shake`, ...) | a `<file>.meta` next to it, holding its GUID | S04: references survive renames and moves |
+| references in scenes and prefabs | a GUID next to every asset path: `pathGuid`, or `<key>Guid` beside another key (textures, models, sounds, scripts, clips, documents, an Animator's clip overrides, the images and fonts of a Title Art Renderer's overrides). The GUID wins over the path: to point a reference at another file by hand, change the path and delete its GUID. A Video Player's clip, a Camera Shaker's start preset and a physics material have `<key>Guid: {guid, path}`: that GUID counts only while the path beside it is the same, so changing the field's path is enough | S04 |
 | `project.yaml` | `formatVersion: 1` written first | the project format's version stamp |
 | `*.material`, `*.anim` | nothing: their GUID is already in the file; a material is written in the current format (`formatVersion: 1`) only when it changes | |
 
@@ -130,8 +130,9 @@ behaviour and are not written while at their defaults.
 - Rigs whose bones are named with a `B-` prefix (`B-hips`, `B-spine`, `B-upperArm.L`) are detected as humanoids
   with no `.humanoid` map when they are imported from now on, and a bone named `proxy` is never mapped. A model
   already in the project keeps what it was (a `B-` rig: not a humanoid, its masks' body parts fall back to their
-  default weight) until you reimport it (Project window > Reimport); its Avatar notes say so. The import writes
-  `"name_rules": 2` into the model's `.humanoid` file; commit it with the model.
+  default weight) until you reimport it (Project window > Reimport); its Avatar notes say so. A model copied into
+  the project while the editor was closed is an import too, once this editor has opened the project before. The
+  import writes `"name_rules": 2` into the model's `.humanoid` file; commit it with the model.
 
 ## Fixed for the upgrade
 
@@ -188,8 +189,9 @@ Two more that origin/main has are fixed in this editor (also found by the upgrad
   `open_scene`) added a scene file project.yaml did not list to `scenes:`, so a scene opened to look
   at shipped. Now it opens out of the build, as Unity leaves Build Settings alone: Build Settings
   shows it greyed with **Add Open Scenes**, and `edit_build_scenes add` adds it. The workspace
-  reopens it with the project. A scene a listed scene uses as a child scene, and one `create_scene`
-  makes (unless `in_build: false`), are in the build as before. Taking a scene out of the build
+  reopens it with the project. A scene a listed scene uses as a child scene is in the build as
+  before; one MCP `create_scene` makes is out of it unless `in_build: true`, so an agent script that
+  makes a game scene passes `in_build: true` or runs `edit_build_scenes add`. Taking a scene out of the build
   (Build Settings, `edit_build_scenes remove`) leaves an open one open with its changes; a closed one
   leaves the editor until it is opened again.
 - **Stop writes no scene file.** origin/main's Stop saved the shader variants a Play session drew

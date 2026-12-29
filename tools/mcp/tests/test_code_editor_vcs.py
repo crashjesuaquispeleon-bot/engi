@@ -7,7 +7,6 @@ preference turns the markers off. A local temp git repository, no remote.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import subprocess
 
@@ -37,6 +36,12 @@ def git(ed: Editor, *args: str) -> str:
 async def setup(ed: Editor) -> None:
     if S:
         return
+    # The editor answers the handshake before its main thread has made the --create project: a call
+    # waits for it. Earlier, this file's .gitignore would be the test's alone, without the editor's
+    # *.je-tmp, and "git add -A" would stat project.yaml's atomic-write temp as it is renamed away.
+    await ed.call("editor_status")
+    ignore = ed.project / ".gitignore"
+    ed.check("*.je-tmp" in ignore.read_text().splitlines(), "the new project's .gitignore ignores the editor's temps")
     script = ed.project / SCRIPT
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(BASE)
@@ -44,7 +49,7 @@ async def setup(ed: Editor) -> None:
     git(ed, "config", "user.name", "Agent")
     git(ed, "config", "user.email", "agent@example.com")
     git(ed, "config", "commit.gpgsign", "false")
-    with (ed.project / ".gitignore").open("a") as f:
+    with ignore.open("a") as f:
         f.write("\n.jasperengine/\n")
     git(ed, "add", "-A")
     git(ed, "commit", "-q", "-m", "initial")
@@ -61,16 +66,13 @@ def buffer(status: dict, path: str) -> dict | None:
     return None
 
 
-async def buffer_when(ed: Editor, path: str, done, what: str, timeout: float = 30.0) -> dict:
+async def buffer_when(ed: Editor, path: str, done, what: str) -> dict:
     """code_editor status until the buffer satisfies done (the baseline is read off the main thread)."""
-    loop = asyncio.get_running_loop()
-    end = loop.time() + timeout
-    last = None
-    while loop.time() < end:
+    for _ in range(150):
         last = buffer(await ed.call("code_editor", action="status"), path)
         if last is not None and done(last):
             return last
-        await asyncio.sleep(0.2)
+        await ed.call("wait", frames=2)
     ed.fail(f"{what}: {last}")
     return {}
 

@@ -48,6 +48,8 @@
 #include "util/Prefab.h"
 #include "util/ProjectUtils.h"
 #include "util/PrefabPlacement.h"
+#include "project/ProjectScripts.h"
+#include "project/ProjectPrefabs.h"
 
 #include <gtest/gtest.h>
 
@@ -259,7 +261,7 @@ namespace {
             entry.path = script;
             entry.className = fs::path(script).stem().string();
             std::vector<ScriptEntry> scripts{entry};
-            project->updateScriptProperties(sceneProject(), entity, scripts);
+            project->scripts().updateScriptProperties(sceneProject(), entity, scripts);
             ScriptComponent component;
             component.scripts = scripts;
             s->addComponent<ScriptComponent>(entity, component);
@@ -435,7 +437,7 @@ TEST_F(LevelImportApplyTest, LevelsAsPrefabsAreInstancesOfTheirFiles) {
     ASSERT_EQ(result.levelPrefabs.size(), 3u);
     for (const std::string& file : result.levelPrefabs) EXPECT_TRUE(fs::exists(root / file)) << file;
     for (Entity level : result.levels) {
-        EXPECT_TRUE(project->isPrefabInstanceRoot(sceneId, level)) << scene()->getEntityName(level);
+        EXPECT_TRUE(project->prefabs().isPrefabInstanceRoot(sceneId, level)) << scene()->getEntityName(level);
         EXPECT_NE(scene()->findComponent<LevelComponent>(level), nullptr);
     }
 }
@@ -569,7 +571,7 @@ TEST_F(LevelImportApplyTest, ObjectsCarryEveryFieldTypeAndReferencesAcrossLevels
     EXPECT_NEAR(elementAt<Vector4>(listOf(player, "palette"), 1, "palette").z, 1.0, 1e-5);
     EXPECT_EQ(elementAt<std::string>(listOf(player, "lines"), 1, "lines"), "b\nc");
     // per-property overrides (R47): the instance overrides the fields the file set
-    const std::set<std::string> overridden = project->getOverriddenProperties(sceneId, player, ComponentType::ScriptComponent);
+    const std::set<std::string> overridden = project->prefabs().getOverriddenProperties(sceneId, player, ComponentType::ScriptComponent);
     EXPECT_TRUE(std::any_of(overridden.begin(), overridden.end(), [](const std::string& p) { return p.find(".life") != std::string::npos; }));
     // the plan's reports stay: the Tile field and the reference out of the import
     EXPECT_TRUE(reported(result, "field", "Start/Player.icon"));
@@ -661,7 +663,7 @@ TEST_F(LevelImportApplyTest, GeneratedScriptsEnumsAndPlacementMatchTheGolden) {
 
     // the prefab: its root runs the script; its placement block from the definition
     const ScriptComponent* scripts = nullptr;
-    if (Prefab* asset = project->loadPrefabAsset("assets/maps/Player.prefab")) scripts = asset->registry->findComponent<ScriptComponent>(asset->root);
+    if (Prefab* asset = project->prefabs().loadPrefabAsset("assets/maps/Player.prefab")) scripts = asset->registry->findComponent<ScriptComponent>(asset->root);
     ASSERT_NE(scripts, nullptr);
     ASSERT_EQ(scripts->scripts.size(), 1u);
     EXPECT_EQ(scripts->scripts[0].className, "Player");

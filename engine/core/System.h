@@ -271,6 +271,10 @@ namespace jasperengine {
         // string (headless runs, tests); every platform layer replaces it.
         virtual void setClipboardText(const std::string& utf8);
         virtual std::string getClipboardText();
+        // The character the user's keyboard layout prints on the key at this position (a D_KEY_*
+        // of the letters, digits and punctuation), UTF-8, without Shift; "" when the platform
+        // cannot say. For Input::getKeyLabel
+        virtual std::string getKeyLabel(int key);
         // Where text is being typed, in screen pixels from the top-left of the view: places
         // the IME candidate window or the platform's text field. The base does nothing.
         virtual void setTextInputArea(float x, float y, float width, float height);
@@ -392,6 +396,19 @@ namespace jasperengine {
         virtual ScreenOrientation getScreenOrientation();
         // How the device is held; Unknown where nothing reports it (desktops)
         virtual DeviceOrientation getDeviceOrientation();
+        // Input.acceleration's platform part (docs/specs/input-device-awareness.md, "Device
+        // motion"): whether the device has an accelerometer, asked without starting it
+        virtual bool hasAccelerometer();
+        // Input starts the sensor at the first read and stops it when the game stops reading, the
+        // app pauses or Play ends: nothing runs before. Samples go to Engine::systemAcceleration
+        // (g, device frame, Unity's convention: PlatformRules::accelerationFromReaction)
+        virtual void setAccelerometerActive(bool active);
+        // while it is active, before each running frame's input latch: the samples since the last
+        // call (a platform whose samples come as events sends them there instead)
+        virtual void pollAccelerometer();
+        // the degrees the interface is shown counterclockwise from the device's natural
+        // orientation (Input.compensateSensors); the base: 0
+        virtual int getDisplayRotation();
         // Engine.targetFrameRate / vSyncCount: Engine computes the pacing, the platform applies
         // the swap interval and mobile frame rate (its loop reads Engine::getFramePacing for the limiter)
         virtual void applyFramePacing(const FramePacing& pacing);
@@ -441,6 +458,11 @@ namespace jasperengine {
         // The user data directory holds what earlier runs saved there. The web build
         // restores it from IndexedDB after it starts; what is written before that is lost.
         virtual bool isUserDataLoaded();
+        // A folder of user data the game can download again (data://bundles/) is kept out of the
+        // platform's backups: iOS and macOS mark it excluded (Apple's storage guidelines; creating
+        // it, so what is written into it later is excluded with it). Elsewhere nothing: Android
+        // excludes it by the backup rules of the app's manifest
+        virtual void excludeFromBackup(const std::string& folder);
 
         // The engine logs through Logger (log/Logger.h), not through this: it is only called
         // by a PlatformSink, which an override of installLogSinks adds. The default prints

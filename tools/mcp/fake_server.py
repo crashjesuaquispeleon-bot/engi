@@ -24,6 +24,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 from pathlib import Path
 
@@ -31,6 +32,8 @@ from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+# the protocol's stdout in stdio mode (go_away close_stdout)
+PROTO_FD: int | None = None
 TYPES = ("object", "empty", "box", "sphere", "plane", "sprite", "camera", "text")
 INSTRUCTIONS = "Fake JasperEngine editor. Inspect, edit with tools, save, play, screenshot, read the console, fix."
 
@@ -128,8 +131,9 @@ def build(args: argparse.Namespace) -> MCPServer:
         return {"scene_id": scene_id or 1, "entity_id": eid, "path": name}
 
     @server.tool(description="List GameObjects of a scene.")
-    def find_entities(scene_id: int | None = None, limit: int = 1000) -> dict:
-        return {"scene_id": scene_id or 1, "entities": list(st.entities.values())[:limit]}
+    def find_entities(scene_id: int | None = None, limit: int = 1000, name: str | None = None) -> dict:
+        found = [e for e in st.entities.values() if name is None or e["name"] == name]
+        return {"scene_id": scene_id or 1, "entities": found[:limit]}
 
     @server.tool(description="Undo the last editor command.")
     def undo(scope: str = "scene", scene_id: int | None = None) -> str:
@@ -150,7 +154,7 @@ def build(args: argparse.Namespace) -> MCPServer:
         return "Redid last scene command."
 
     @server.tool(description="Run several tool calls in one round trip: calls=[{tool, arguments}].")
-    def batch(calls: list[dict], undo_group: bool = False, stop_on_error: bool = True) -> dict:
+    def batch(calls: list[dict], undo_group: bool = False, stop_on_error: bool = True) -> types.CallToolResult:
         impl = {"create_entity": create_entity, "find_entities": find_entities, "undo": undo,
                 "editor_status": editor_status}
         results = []
@@ -169,7 +173,13 @@ def build(args: argparse.Namespace) -> MCPServer:
             merged = [eid for step in st.undo[depth:] for eid in step]
             del st.undo[depth:]
             st.undo.append(merged)
-        return {"results": results}
+        # as the editor's (#578): a failed call makes the batch an error result that keeps its results
+        failed = sum(1 for r in results if not r["ok"])
+        data = {"results": results, "succeeded": len(results) - failed, "failed": failed,
+                "stopped_early": bool(failed and stop_on_error and len(results) < len(calls))}
+        text = f"batch: {len(results) - failed} ok, {failed} failed."
+        return types.CallToolResult(is_error=failed > 0, content=[types.TextContent(type="text", text=text)],
+                                    structured_content=data)
 
     @server.tool(description="Screenshot the Scene or Game view as a PNG image.")
     def screenshot(view: str = "game", width: int | None = None, height: int | None = None) -> types.CallToolResult:
@@ -186,6 +196,33 @@ def build(args: argparse.Namespace) -> MCPServer:
     def read_console(since: int | None = None, limit: int = 200) -> dict:
         items = [e for e in st.console if since is None or e["id"] > since][:limit]
         return {"entries": items, "next_cursor": items[-1]["id"] if items else since}
+
+    @server.tool(description="Harness self-test: lose the connection mid-call. how: exit (code 3), signal "
+                             "(SIGKILL), crash (a crash line, then SIGSEGV), close_stdout (keep running), hang.")
+    def go_away(how: str) -> str:
+        with open("editor.log", "a") as editor_log:
+            editor_log.write(f"fake editor log: going away ({how})\n")
+        log(f"going away: {how}")
+        if how == "exit":
+            os._exit(3)
+        if how == "signal":
+            os.kill(os.getpid(), signal.SIGKILL)
+        if how == "crash":
+            # where the engine's handler writes its report: <working directory>/reports/<session>/
+            folder = Path("reports") / f"fake-{os.getpid()}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "crash.txt").write_text("JasperEngine crash report v1\nreason: SIGSEGV (fake)\nbacktrace:\n")
+            print(f"JASPERENGINE CRASH: SIGSEGV (fake) report={folder.resolve()}", file=sys.stderr, flush=True)
+            # (a tool runs off the main thread, where Python cannot set a handler: SIGSEGV's default kills)
+            os.kill(os.getpid(), signal.SIGSEGV)
+        if how == "close_stdout" and PROTO_FD is not None:
+            os.close(PROTO_FD)
+            threading.Event().wait()
+        if how == "hang":
+            if started := os.environ.get("FAKE_HANG_STARTED"):
+                Path(started).write_text("ready")
+            threading.Event().wait()
+        raise ToolError(f"unknown how {how!r}: exit, signal, crash, close_stdout or hang")
 
     @server.tool(description="Always fails, with a message that says how to fix the call.")
     def fail_always(reason: str = "because") -> str:
@@ -244,8 +281,41 @@ def main() -> None:
             os.environ["DISPLAY"] = disp
             log(f"started Xvfb on {disp}")
 
+    # FAKE_SLOW_EXIT: a busy editor stays alive until the harness asks it to stop. Its
+    # display (a child in its process group, like Xvfb) has to outlive it.
+    slow_exit = os.environ.get("FAKE_SLOW_EXIT")
+    if slow_exit:
+        display = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, preexec_fn=die_with_parent)
+        stopped = threading.Event()
+
+        def request_stop(*_):
+            log("SIGTERM: stopping after the draw")
+            stopped.set()
+
+        signal.signal(signal.SIGTERM, request_stop)
+
     server = build(args)
-    port = args.http_port or args.mcp_port
+    port = args.http_port if args.http_port is not None else args.mcp_port
+    if port == 0:
+        # Tell the client the chosen port only once connections can queue, even on a busy runner.
+        import asyncio
+        import socket
+        from unittest.mock import patch
+
+        async def serve():
+            loop = asyncio.get_running_loop()
+            create_server = loop.create_server
+
+            async def announce(*args, **kwargs):
+                listener = await create_server(*args, **kwargs)
+                print(next(s.getsockname()[1] for s in listener.sockets if s.family == socket.AF_INET), flush=True)
+                return listener
+
+            with patch.object(loop, "create_server", announce):
+                await server.run_streamable_http_async(port=0)
+
+        asyncio.run(serve())
+        return
     log(f"serving {'http :' + str(port) if port else 'stdio'}; project={args.project or args.create}")
     if port:
         import anyio
@@ -260,6 +330,8 @@ def main() -> None:
     import mcp.server.stdio as sstdio
 
     proto = os.fdopen(os.dup(1), "wb", buffering=0)
+    global PROTO_FD
+    PROTO_FD = proto.fileno()
     os.dup2(2, 1)
     if os.environ.get("FAKE_DIRTY_STDOUT"):  # harness self-test: a server that corrupts stdout
         proto.write(b"Loading project...\n")
@@ -272,6 +344,24 @@ def main() -> None:
             await low.run(r, w, low.create_initialization_options())
 
     anyio.run(run)
+    # FAKE_EXIT_CRASH (harness self-test): it dies as it exits, once its stdin has closed, after leaving a
+    # crash report where the engine's handler writes one: segv (a crash), deliberate (a debug_crash's),
+    # display (the X display lost while closing: a report with no signal, then an abort)
+    exit_crash = os.environ.get("FAKE_EXIT_CRASH", "")
+    if exit_crash:
+        folder = Path("reports") / f"fake-exit-{os.getpid()}"
+        folder.mkdir(parents=True, exist_ok=True)
+        report = {"segv": "reason: SIGSEGV (fake, at exit)\nsignal: 11\nfault_address: 0x58\nbacktrace:\n#0 fake+0x58\n",
+                  "deliberate": "reason: SIGSEGV (fake, at exit)\nsignal: 11\ndeliberate: true\n",
+                  "display": "reason: the X display connection was lost (:0)\n"
+                             "stack: none (no signal: the editor ends itself when the X display is lost, by design)\n"}[exit_crash]
+        (folder / "crash.txt").write_text("JasperEngine crash report v1\n" + report + "modules:\nfake maps\n")
+        signal.signal(signal.SIGSEGV, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGABRT if exit_crash == "display" else signal.SIGSEGV)
+    if slow_exit:
+        stopped.wait()
+        with open("editor.log", "a") as editor_log:
+            editor_log.write(f"fake editor log: display alive at exit: {display.poll() is None}\n")
 
 if __name__ == "__main__":
     main()

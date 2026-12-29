@@ -7,6 +7,7 @@
 #include "component/FogComponent.h"
 #include "component/LightComponent.h"
 #include "component/Transform.h"
+#include "component/ModelComponent.h"
 #include "component/PrefabComponent.h"
 #include "pose/PoseEditSession.h"
 
@@ -19,14 +20,19 @@
 #include "component/VideoPlayerComponent.h"
 #include "component/SkyboxComponent.h"
 #include "util/ProjectUtils.h"
+#include "subsystem/MeshSystem.h"
 #include "util/BackgroundRelease.h"
 #include "util/EntityClipboard.h"
 #include "util/ScriptReferences.h"
 #include "command/type/PropertyCmd.h"
+#include "command/type/ModelLoadCmd.h"
 #include "component/ScriptComponent.h"
+#include "util/Prefab.h"
+#include "project/ProjectPrefabs.h"
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -255,7 +261,7 @@ std::vector<size_t> editor::DeleteEntityCmd::prepareDeleteSet(){
             if (const PrefabComponent* component = scene->findComponent<PrefabComponent>(entity);
                 component && !component->path.empty()) {
                 // every level rooted here (an instance of a variant roots its bases' too)
-                for (const PrefabInstanceLevel& level : project->getInstanceLevels(project->getScene(sceneId), entity)) {
+                for (const PrefabInstanceLevel& level : project->prefabs().getInstanceLevels(project->getScene(sceneId), entity)) {
                     for (const Prefab::EntityMember& member : level.instance->members) {
                         addEntity(member.localEntity, root);
                     }
@@ -391,7 +397,7 @@ std::vector<size_t> editor::DeleteEntityCmd::prepareDeleteSet(){
             }) != prefabInstanceSnapshots.end()) {
             return;
         }
-        const Prefab* prefab = project->getPrefab(path);
+        const Prefab* prefab = project->prefabs().getPrefab(path);
         const Prefab::Instance* instance = prefab ? prefab->getInstance(sceneId, root) : nullptr;
         if (instance && instance->rootEntity == root) {
             prefabInstanceSnapshots.push_back({path, root, instance->members});
@@ -400,7 +406,7 @@ std::vector<size_t> editor::DeleteEntityCmd::prepareDeleteSet(){
 
     for (Entity entity : coverage.allEntities) {
         if (scene->findComponent<PrefabComponent>(entity)) {
-            for (const PrefabInstanceLevel& level : project->getInstanceLevels(project->getScene(sceneId), entity)) {
+            for (const PrefabInstanceLevel& level : project->prefabs().getInstanceLevels(project->getScene(sceneId), entity)) {
                 rememberPrefabInstance(level.path, entity);
             }
         }
@@ -471,13 +477,18 @@ void editor::DeleteEntityCmd::snapshotEntities(){
         entityData.removedFromInstance = PrefabBranchRecovery();
         entityData.isPrefabRoot = false;
         entityData.prefabPath.clear();
+        entityData.unusedParent.reset();
 
         if (!sceneProject->scene->isEntityCreated(entityData.entity)) {
             continue;
         }
 
-        entityData.prefabPath = project->findPrefabPathFor(sceneId, entityData.entity);
-        Prefab* prefab = project->getPrefab(entityData.prefabPath);
+        if (const PrefabInstanceLevel level = project->prefabs().findUnusedParentLevel(sceneProject, entityData.entity); level.instance) {
+            entityData.unusedParent = level.instance->unusedParents.at(entityData.entity);
+            entityData.unusedParentPrefab = level.path;
+        }
+        entityData.prefabPath = project->prefabs().findPrefabPathFor(sceneId, entityData.entity);
+        Prefab* prefab = project->prefabs().getPrefab(entityData.prefabPath);
 
         if (prefab) {
             entityData.isPrefabRoot = entityData.entity == prefab->getRootEntity(sceneId, entityData.entity);
@@ -564,7 +575,7 @@ bool editor::DeleteEntityCmd::execute(){
 
     // Prefab Mode: a prefab has its root (Unity refuses to delete it there)
     for (Entity requested : requestedEntities) {
-        if (project->isPrefabStageRoot(sceneId, requested)) {
+        if (project->prefabs().isPrefabStageRoot(sceneId, requested)) {
             Out::warning("The root GameObject of a prefab cannot be deleted in Prefab Mode");
             return false;
         }
@@ -579,6 +590,16 @@ bool editor::DeleteEntityCmd::execute(){
 
     // indexed once: a scan of the scene's models for each entity made deleting many quadratic
     const editor::LockedParentIndex lockedParents(sceneProject->scene);
+    // #1061: the parts of models asked for, by model in the order met: each model's Removed Parts
+    // gain them (the first execute; a redo runs the same commands)
+    struct PendingPart { Entity part; std::string path; std::string name; };
+    std::vector<std::pair<Entity, std::vector<PendingPart>>> pendingParts;
+    auto goesWith = [&](Entity model) {
+        for (Entity requested : requestedEntities) {
+            if (requested == model || sceneProject->scene->isParentOf(requested, model)) return true;
+        }
+        return false;
+    };
     detachedLabels.clear();
     auto it = entities.begin();
     while (it != entities.end()) {
@@ -605,8 +626,60 @@ bool editor::DeleteEntityCmd::execute(){
                 || entitiesToDeleteSet.count(modelOwner);
         }
 
+        if (!canDelete && !allowLockedRoots && isRequestedEntity(it->entity)){
+            // #1061: a node of a loaded model asked for leaves its model (the model's Removed Parts);
+            // one whose model goes too goes with it
+            std::string path;
+            const Entity model = ModelLoadCmd::findModelPart(sceneProject->scene, it->entity, &path);
+            if (model != NULL_ENTITY && !path.empty()){
+                if (!goesWith(model)){
+                    auto pending = std::find_if(pendingParts.begin(), pendingParts.end(), [model](const auto& entry) { return entry.first == model; });
+                    if (pending == pendingParts.end()){
+                        pendingParts.emplace_back(model, std::vector<PendingPart>());
+                        pending = std::prev(pendingParts.end());
+                    }
+                    pending->second.push_back({it->entity, path, sceneProject->scene->getEntityName(it->entity)});
+                }
+                it = entities.erase(it);
+                continue;
+            }
+        }
+
         if (!canDelete){
-             Out::warning("Cannot delete entity '%u'. It is a locked child of another component.", it->entity);
+            // #1061: a model's own GameObjects name their model and what can be done instead
+            Scene* scene = sceneProject->scene;
+            const Entity model = ProjectUtils::getParentModel(scene, it->entity);
+            const bool part = model != NULL_ENTITY && ProjectUtils::getModelBranchOwner(scene, it->entity) == model;
+            const bool ofModel = part || (model != NULL_ENTITY && lockedParent != NULL_ENTITY &&
+                                          (lockedParent == model || scene->isParentOf(model, lockedParent)));
+            const std::string name = scene->getEntityName(it->entity);
+            const std::string modelName = ofModel ? scene->getEntityName(model) : std::string();
+            // the node's path in the file, which the model's Removed Parts name (#1061)
+            std::string nodePath;
+            if (ofModel){
+                const ModelComponent& modelComponent = scene->getComponent<ModelComponent>(model);
+                for (const auto* mapping : {&modelComponent.nodesIdMapping, &modelComponent.meshNodesMapping}) {
+                    for (const auto& [node, mapped] : *mapping) {
+                        if (mapped == it->entity && modelComponent.gltfModel && nodePath.empty()) {
+                            nodePath = MeshSystem::getModelNodePath(*modelComponent.gltfModel, node);
+                        }
+                    }
+                }
+            }
+            const std::string leaveOut = nodePath.empty() ? std::string() :
+                "Leave it out of this model (its GameObject and meshes go, the file stays as it is): MCP set_properties "
+                "{model: {removedParts: [\"" + nodePath + "\"]}} on \"" + modelName + "\", added to the paths it lists. ";
+            if (part){
+                Out::warning("Cannot delete \"%s\" (%u): it is part of the model \"%s\" (%u), whose imported parts go only with "
+                             "the whole model. %sHide it instead: untick its Active box (MCP set_entity_state {active: false}); "
+                             "or delete \"%s\".", name.c_str(), it->entity, modelName.c_str(), model, leaveOut.c_str(), modelName.c_str());
+            } else if (ofModel){
+                Out::warning("Cannot delete \"%s\" (%u): it is a node of the model \"%s\" (%u) and goes only with the whole "
+                             "model. %sOr delete \"%s\".", name.c_str(), it->entity, modelName.c_str(), model, leaveOut.c_str(),
+                             modelName.c_str());
+            } else {
+                Out::warning("Cannot delete entity '%u'. It is a locked child of another component.", it->entity);
+            }
              it = entities.erase(it);
         } else {
              entitiesToDelete.push_back(it->entity);
@@ -615,8 +688,36 @@ bool editor::DeleteEntityCmd::execute(){
         }
     }
 
+    if (!partRemovalsBuilt){
+        partRemovalsBuilt = true;
+        for (const auto& [model, parts] : pendingParts){
+            std::vector<std::string> list = sceneProject->scene->getComponent<ModelComponent>(model).removedParts;
+            for (const PendingPart& part : parts){
+                if (std::find(list.begin(), list.end(), part.path) == list.end()) list.push_back(part.path);
+            }
+            std::string error;
+            Command* removal = ModelLoadCmd::setRemovedParts(project, sceneId, model, list, error);
+            if (!removal){
+                // the list's refusal: the reason and the way on
+                for (const PendingPart& part : parts){
+                    Out::warning("Cannot delete \"%s\" (%u), a part of the model \"%s\" (%u): %s", part.name.c_str(), part.part,
+                                 sceneProject->scene->getEntityName(model).c_str(), model, error.c_str());
+                }
+                continue;
+            }
+            partRemovals.emplace_back(removal);
+            for (const PendingPart& part : parts){
+                removedModelParts.push_back({part.part, model, part.path});
+            }
+        }
+    }
+
     if (entities.empty()){
-        return false;
+        if (partRemovals.empty()){
+            return false;
+        }
+        lastSelected = project->getSelectedEntities(sceneId);
+        return runPartRemovals();
     }
 
     for (const auto& detached : detachedLabels){
@@ -670,7 +771,7 @@ bool editor::DeleteEntityCmd::execute(){
             continue;
         }
 
-        Prefab* prefab = project->getPrefab(entityData.prefabPath);
+        Prefab* prefab = project->prefabs().getPrefab(entityData.prefabPath);
 
         if (prefab) {
             if (entityData.isPrefabRoot) {
@@ -681,18 +782,18 @@ bool editor::DeleteEntityCmd::execute(){
                         memberEntities.push_back(member.localEntity);
                     }
                 }
-                project->unimportPrefab(sceneId, entityData.prefabPath, entityData.entity, memberEntities, false);
+                project->prefabs().unimportPrefab(sceneId, entityData.prefabPath, entityData.entity, memberEntities, false);
                 reconcilePending = true;
             } else if (prefabMemberDelete == PrefabMemberDelete::RemoveFromInstance) {
                 // Unity's removed GameObject: this instance only, the Prefab keeps it
                 reconcile();
-                entityData.removedFromInstance = project->removePrefabBranch(sceneId, entityData.entity, true);
+                entityData.removedFromInstance = project->prefabs().removePrefabBranch(sceneId, entityData.entity, true);
             } else {
                 reconcile();
                 if (!entityData.hasTransform) {
                     entityData.parent = prefab->getRootEntity(sceneId, entityData.entity);
                 }
-                entityData.recoveryPrefabData = project->removeEntityFromPrefab(sceneId, entityData.entity, true);
+                entityData.recoveryPrefabData = project->prefabs().removeEntityFromPrefab(sceneId, entityData.entity, true);
             }
         } else {
             std::vector<Entity> allEntities;
@@ -707,7 +808,7 @@ bool editor::DeleteEntityCmd::execute(){
                     continue;
                 }
                 fs::path nestedPath = component->path;
-                Prefab* nestedPrefab = project->getPrefab(nestedPath);
+                Prefab* nestedPrefab = project->prefabs().getPrefab(nestedPath);
                 const Prefab::Instance* instance = nestedPrefab ? nestedPrefab->getInstance(sceneId, nestedRoot) : nullptr;
                 if (!instance || instance->rootEntity != nestedRoot) {
                     continue;
@@ -717,7 +818,7 @@ bool editor::DeleteEntityCmd::execute(){
                 for (const Prefab::EntityMember& member : instance->members) {
                     members.push_back(member.localEntity);
                 }
-                project->unimportPrefab(sceneId, nestedPath, nestedRoot, members, false);
+                project->prefabs().unimportPrefab(sceneId, nestedPath, nestedRoot, members, false);
                 reconcilePending = true;
             }
 
@@ -741,6 +842,37 @@ bool editor::DeleteEntityCmd::execute(){
     // a delete leaves no holes behind it (ComponentArray): the next step finds packed arrays
     scene->compactComponents();
 
+    // the models' parts asked for, after the GameObjects (the reloads pair what is left)
+    if (!partRemovals.empty() && !runPartRemovals()){
+        Out::warning("%s: the models' parts could not be left out (the other GameObjects were deleted)", describe().c_str());
+    }
+    return true;
+}
+
+bool editor::DeleteEntityCmd::runPartRemovals(){
+    partRemovalsRun = 0;
+    for (std::unique_ptr<Command>& removal : partRemovals){
+        if (!removal->execute()){
+            for (size_t i = partRemovalsRun; i-- > 0;){
+                partRemovals[i]->undo();
+            }
+            partRemovalsRun = 0;
+            return false;
+        }
+        partRemovalsRun++;
+    }
+    // the parts that went leave the selection
+    SceneProject* sceneProject = project->getScene(sceneId);
+    if (sceneProject && sceneProject->scene){
+        std::vector<Entity> selected = project->getSelectedEntities(sceneId);
+        const size_t before = selected.size();
+        selected.erase(std::remove_if(selected.begin(), selected.end(), [&](Entity entity) {
+            return !sceneProject->scene->isEntityCreated(entity);
+        }), selected.end());
+        if (selected.size() != before){
+            project->replaceSelectedEntities(sceneId, selected);
+        }
+    }
     return true;
 }
 
@@ -805,6 +937,17 @@ void editor::DeleteEntityCmd::unsetDeletedReferences(SceneProject* sceneProject)
 
 void editor::DeleteEntityCmd::undo(){
     SceneProject* sceneProject = project->getScene(sceneId);
+    // the models' parts first: they were left out last
+    for (size_t i = partRemovalsRun; i-- > 0;){
+        partRemovals[i]->undo();
+    }
+    partRemovalsRun = 0;
+    if (entities.empty()){
+        if (!lastSelected.empty()){
+            project->replaceSelectedEntities(sceneId, lastSelected);
+        }
+        return;
+    }
     if (snapshotsShared) {
         // Decoding is not only reads: it runs once the clipboard's worker is done with them
         EntityClipboard::finishPendingWrite();
@@ -830,7 +973,7 @@ void editor::DeleteEntityCmd::undo(){
 
         if (entityData.removedFromInstance.valid()) {
             sortTracked();
-            if (!project->restorePrefabBranch(sceneId, entityData.removedFromInstance, &entityRemap, &restoredEntities)) {
+            if (!project->prefabs().restorePrefabBranch(sceneId, entityData.removedFromInstance, &entityRemap, &restoredEntities)) {
                 Out::error("Could not restore removed prefab GameObject %u in scene %u", entityData.entity, sceneId);
             }
         } else if (entityData.recoveryPrefabData.size() == 0){
@@ -882,6 +1025,15 @@ void editor::DeleteEntityCmd::undo(){
                     transform->scale = saved.scale;
                     transform->needUpdate = true;
                 }
+                // the instance can have been made again since, without it
+                if (entityData.unusedParent) {
+                    for (const PrefabInstanceLevel& level : project->prefabs().getInstanceLevels(sceneProject, restoredParent)) {
+                        if (level.path == entityData.unusedParentPrefab && level.prefab->registry &&
+                            !level.prefab->registry->isEntityCreated(entityData.unusedParent->parentRegistryEntity)) {
+                            level.instance->unusedParents[entityData.entity] = *entityData.unusedParent;
+                        }
+                    }
+                }
                 sortPending = true;
             } else {
                 // Its index is a position in the sorted list
@@ -893,7 +1045,7 @@ void editor::DeleteEntityCmd::undo(){
         }else{
 
             sortTracked();
-            if (!project->addEntityToPrefab(sceneId, entityData.recoveryPrefabData, restoredParent,
+            if (!project->prefabs().addEntityToPrefab(sceneId, entityData.recoveryPrefabData, restoredParent,
                 true, &entityRemap, &restoredEntities)) {
                 Out::error("Could not restore deleted prefab entity %u in scene %u; undo stopped before remapping",
                     entityData.entity, sceneId);
@@ -918,7 +1070,7 @@ void editor::DeleteEntityCmd::undo(){
             root = rootRemap->second;
         }
 
-        const Prefab* prefab = project->getPrefab(saved.path);
+        const Prefab* prefab = project->prefabs().getPrefab(saved.path);
         const Prefab::Instance* instance = prefab ? prefab->getInstance(sceneId, root) : nullptr;
         if (!instance || instance->rootEntity != root) {
             continue;
@@ -1023,7 +1175,11 @@ void editor::DeleteEntityCmd::undo(){
 
 bool editor::DeleteEntityCmd::mergeWith(editor::Command* otherCommand){
     DeleteEntityCmd* otherCmd = dynamic_cast<DeleteEntityCmd*>(otherCommand);
-    if (otherCmd != nullptr){
+    // a delete that left models' parts out is a step of its own
+    if (otherCmd != nullptr && !partRemovals.empty()){
+        return false;
+    }
+    if (otherCmd != nullptr && otherCmd->partRemovals.empty()){
         if (project == otherCmd->project && sceneId == otherCmd->sceneId && allowLockedRoots == otherCmd->allowLockedRoots &&
             prefabMemberDelete == otherCmd->prefabMemberDelete){
 
@@ -1086,6 +1242,10 @@ size_t editor::DeleteEntityCmd::memoryBytes() const{
     for (const auto& [entity, node] : preEncoded) {
         bytes += yamlFootprint(node);
     }
+    for (const std::unique_ptr<Command>& removal : partRemovals) {
+        bytes += removal->memoryBytes();
+    }
+    bytes += removedModelParts.capacity() * sizeof(RemovedModelPart);
     for (const PrefabInstanceSnapshot& instance : prefabInstanceSnapshots) {
         bytes += sizeof(instance) + instance.members.size() * sizeof(Prefab::EntityMember);
     }

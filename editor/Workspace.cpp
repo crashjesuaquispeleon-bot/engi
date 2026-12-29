@@ -10,6 +10,9 @@
 #include "Stream.h"
 #include "render/SceneRender2D.h"
 #include "render/SceneRender3D.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectScripts.h"
 
 #include <fstream>
 
@@ -41,7 +44,9 @@ std::vector<TabEntry> decodeTabs(const YAML::Node& node) {
         if (!tabNode.IsMap() || !tabNode["type"] || !tabNode["filepath"]) continue;
         TabType type;
         if (!stringToTabType(tabNode["type"].as<std::string>(), type)) continue;
-        tabs.push_back({type, tabNode["filepath"].as<std::string>()});
+        const std::string filepath = tabNode["filepath"].as<std::string>();
+        // a scene or code tab is a project path, with '/' whatever wrote it
+        tabs.push_back({type, type == TabType::IMAGE_VIEWER ? filepath : FileUtils::portablePath(filepath)});
     }
     return tabs;
 }
@@ -123,7 +128,7 @@ fs::path Workspace::getWorkspaceFile(const fs::path& projectPath) {
 }
 
 std::string Workspace::sceneKey(const fs::path& sceneFilepath) {
-    return sceneFilepath.lexically_normal().generic_string();
+    return FileUtils::portablePath(sceneFilepath.lexically_normal().generic_string());
 }
 
 void Workspace::clear() {
@@ -138,6 +143,7 @@ void Workspace::clear() {
     simulateTouch = false;
     inputScheme = "auto";
     customResolutions.clear();
+    breakpoints.clear();
     sceneStates.clear();
     adoptedLegacy = false;
 }
@@ -225,6 +231,11 @@ void Workspace::load(const fs::path& projectPath) {
             if (!resolution.name.empty() && isValidGameResolution(resolution.width, resolution.height, resolution.dpi))
                 customResolutions.push_back(resolution);
         }
+    });
+
+    readSection("the Lua breakpoints", source, [&]() {
+        if (!root["breakpoints"] || !root["breakpoints"].IsSequence()) return;
+        breakpoints = ScriptBreakpoints::decode(root["breakpoints"]);
     });
 
     if (root["scenes"] && root["scenes"].IsMap()) {
@@ -332,7 +343,7 @@ bool Workspace::save(const Project* project) {
 
     YAML::Node root;
     // Prefab Mode is not reopened: the scene it was entered from is the one to come back to
-    root["selectedScene"] = project->getSceneBehindPrefabStage(project->getSelectedSceneId());
+    root["selectedScene"] = project->prefabs().getSceneBehindPrefabStage(project->getSelectedSceneId());
 
     YAML::Node tabsNode(YAML::NodeType::Sequence);
     for (const TabEntry& tab : project->getTabs()) {
@@ -343,14 +354,14 @@ bool Workspace::save(const Project* project) {
     }
     root["tabs"] = tabsNode;
 
-    root["terrainEditor"] = Stream::encodeTerrainEditorSettings(project->getTerrainEditorSettings());
-    root["physicsPlacement"] = Stream::encodePhysicsPlacementSettings(project->getPhysicsPlacementSettings());
-    root["spriteNormals"] = Stream::encodeSpriteNormalsSettings(project->getSpriteNormalsSettings());
-    root["simulateTouch"] = project->isSimulateTouch();
-    root["inputScheme"] = project->getInputSchemeOverride();
-    if (!project->getCustomResolutions().empty()) {
+    root["terrainEditor"] = Stream::encodeTerrainEditorSettings(project->settings().getTerrainEditorSettings());
+    root["physicsPlacement"] = Stream::encodePhysicsPlacementSettings(project->settings().getPhysicsPlacementSettings());
+    root["spriteNormals"] = Stream::encodeSpriteNormalsSettings(project->settings().getSpriteNormalsSettings());
+    root["simulateTouch"] = project->settings().isSimulateTouch();
+    root["inputScheme"] = project->settings().getInputSchemeOverride();
+    if (!project->settings().getCustomResolutions().empty()) {
         YAML::Node resolutions(YAML::NodeType::Sequence);
-        for (const GameResolution& resolution : project->getCustomResolutions()) {
+        for (const GameResolution& resolution : project->settings().getCustomResolutions()) {
             YAML::Node entry;
             entry["name"] = resolution.name;
             entry["width"] = resolution.width;
@@ -359,6 +370,10 @@ bool Workspace::save(const Project* project) {
             resolutions.push_back(entry);
         }
         root["gameResolutions"] = resolutions;
+    }
+    // the user's Lua breakpoints: per user, never in the project (script-debugging R27)
+    if (!project->scripts().getScriptBreakpoints().list().empty()) {
+        root["breakpoints"] = ScriptBreakpoints::encode(project->scripts().getScriptBreakpoints().list());
     }
 
     YAML::Node scenesNode(YAML::NodeType::Map);

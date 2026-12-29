@@ -53,6 +53,11 @@
 #include "window/CodeEditor.h"
 #include "window/ConsoleWindow.h"
 #include "window/ProjectWindow.h"
+#include "util/Prefab.h"
+#include "project/ProjectPrefabs.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -178,16 +183,16 @@ Json projectSummary(McpContext& ctx) {
     const uint32_t start = effectiveStartScene(project);
     data["start_scene_id"] = start == NULL_PROJECT_SCENE ? Json(nullptr) : Json(start);
     data["selected_scene_id"] = project->getSelectedSceneId();
-    data["assets_dir"] = FileUtils::pathToGenericUtf8(project->getAssetsDir());
-    data["lua_dir"] = FileUtils::pathToGenericUtf8(project->getLuaDir());
+    data["assets_dir"] = FileUtils::pathToGenericUtf8(project->settings().getAssetsDir());
+    data["lua_dir"] = FileUtils::pathToGenericUtf8(project->settings().getLuaDir());
     data["script_dirs"] = Json::array();
-    for (const fs::path& dir : project->getScriptDirs()) data["script_dirs"].push_back(FileUtils::pathToGenericUtf8(dir));
-    data["cxx_standard"] = project->getCxxStandard();
+    for (const fs::path& dir : project->settings().getScriptDirs()) data["script_dirs"].push_back(FileUtils::pathToGenericUtf8(dir));
+    data["cxx_standard"] = project->settings().getCxxStandard();
     data["standalone_prefabs"] = Json::array();
-    for (const fs::path& prefab : project->getStandalonePrefabs()) data["standalone_prefabs"].push_back(FileUtils::pathToGenericUtf8(prefab));
+    for (const fs::path& prefab : project->prefabs().getStandalonePrefabs()) data["standalone_prefabs"].push_back(FileUtils::pathToGenericUtf8(prefab));
     std::error_code ec;
     data["has_project_build_file"] = fs::exists(project->getProjectPath() / "ProjectBuild.cmake", ec);
-    data["physics"] = {{"enabled_2d", project->isPhysics2DEnabled()}, {"enabled_3d", project->isPhysics3DEnabled()}};
+    data["physics"] = {{"enabled_2d", project->settings().isPhysics2DEnabled()}, {"enabled_3d", project->settings().isPhysics3DEnabled()}};
     data["engine_version"] = JASPERENGINE_EDITOR_VERSION;
     data["platform"] = hostPlatformName();
     data["playing"] = ctx.isPlaying();
@@ -233,30 +238,38 @@ fs::path untitledScenePath(Project* project, const SceneProject& scene, const fs
 
 // Saves prefab stages, scenes with unsaved changes (untitled ones into untitledDir) and the
 // code editor's buffers. Fills `saved` with what it saved.
-// saveUntitled: also untitled scenes without changes (a new project's scene), so they reach the build.
+// saveUntitled (save_project): the untitled scenes without changes too while no saved scene is in
+// the build, so a new project's scene reaches it (create, save, build). Once one is, an untitled
+// scene without changes stays unsaved and out of the build, as save_scene all leaves it (#970):
+// writing it would add a file nobody asked for, and the build would ship it as it is.
 bool saveEverything(McpContext& ctx, const fs::path& untitledDir, bool saveUntitled, Json& saved, std::string& error,
         DegradedSavePolicy policy = DegradedSavePolicy::Refuse, Json* refused = nullptr) {
     Project* project = ctx.project();
     saved = {{"scenes", Json::array()}, {"prefab_stages", Json::array()}, {"scripts", false}};
+    if (saveUntitled) saved["skipped"] = Json::array();
 
     if (CodeEditor* code = ctx.codeEditor(); code && code->hasUnsavedChanges()) {
         code->saveAll();
         if (code->hasUnsavedChanges()) {
-            error = "Some scripts open in the code editor could not be saved (file permissions?).";
+            const std::string changed = code->filesChangedOnDisk();
+            code->agentToldOfChanges();
+            error = changed.empty() ? std::string("Some scripts open in the code editor could not be saved (file permissions?).")
+                                    : "Another program changed " + changed + " while the code editor has unsaved edits: nothing was saved over it. "
+                                      "Resolve with code_editor (action reload = take the disk version, save = keep the buffer), then save again.";
             return false;
         }
         saved["scripts"] = true;
     }
 
-    for (size_t i = 0; i < project->getPrefabStageCount(); i++) {
-        PrefabStage* stage = project->getPrefabStageAt(i);
-        if (!stage || !project->hasUnsavedPrefabStage(stage->sceneProject.id)) continue;
+    for (size_t i = 0; i < project->prefabs().getPrefabStageCount(); i++) {
+        PrefabStage* stage = project->prefabs().getPrefabStageAt(i);
+        if (!stage || !project->prefabs().hasUnsavedPrefabStage(stage->sceneProject.id)) continue;
         std::string message;
         SaveResult result = SaveResult::Failed;
         if (!project->saveSceneNow(stage->sceneProject.id, {}, &message, policy, &result)) {
             error = "Could not save the prefab open in Prefab Mode: " + message;
             if (result == SaveResult::RefusedDegraded && refused) {
-                const Prefab* prefab = project->getPrefab(stage->assetPath);
+                const Prefab* prefab = project->prefabs().getPrefab(stage->assetPath);
                 if (prefab) *refused = degradedDocumentError(stage->assetPath.generic_string(), prefab->loadReport);
             }
             return false;
@@ -265,30 +278,76 @@ bool saveEverything(McpContext& ctx, const fs::path& untitledDir, bool saveUntit
     }
 
     std::vector<uint32_t> ids;
+    std::vector<uint32_t> untouched;
     for (const SceneProject& scene : project->getScenes()) {
-        if (scene.isModified || project->hasSceneUnsavedChanges(scene.id) || (saveUntitled && scene.filepath.empty())) {
+        if (scene.isModified || project->hasSceneUnsavedChanges(scene.id)) {
             ids.push_back(scene.id);
+        } else if (saveUntitled && scene.filepath.empty() && scene.scene) {
+            untouched.push_back(scene.id);
         }
     }
-    for (uint32_t id : ids) {
-        SceneProject* scene = project->getScene(id);
-        if (!scene || !scene->scene) continue;   // closed scenes have nothing in memory to save
-        fs::path target;
-        if (scene->filepath.empty()) target = untitledScenePath(project, *scene, untitledDir);
-        std::string message;
-        SaveResult result = SaveResult::Failed;
-        if (!project->saveSceneNow(id, target, &message, policy, &result)) {
-            error = "Could not save scene " + std::to_string(id) + " \"" + scene->name + "\": " + message;
-            if (result == SaveResult::RefusedDegraded && refused) {
-                SceneProject* after = project->getScene(id);
-                if (after) *refused = degradedDocumentError(after->filepath.generic_string(), after->loadReport);
+    auto saveScenes = [&](const std::vector<uint32_t>& list) {
+        for (uint32_t id : list) {
+            SceneProject* scene = project->getScene(id);
+            if (!scene || !scene->scene) continue;   // closed scenes have nothing in memory to save
+            fs::path target;
+            const bool untitled = scene->filepath.empty();
+            if (untitled) target = untitledScenePath(project, *scene, untitledDir);
+            std::string message;
+            SaveResult result = SaveResult::Failed;
+            if (!project->saveSceneNow(id, target, &message, policy, &result)) {
+                error = "Could not save scene " + std::to_string(id) + " \"" + scene->name + "\": " + message;
+                if (result == SaveResult::RefusedDegraded && refused) {
+                    SceneProject* after = project->getScene(id);
+                    if (after) *refused = degradedDocumentError(after->filepath.generic_string(), after->loadReport);
+                }
+                return false;
             }
-            return false;
+            SceneProject* after = project->getScene(id);
+            Json item = {{"id", id}, {"path", after ? relText(project, after->filepath) : std::string()}};
+            if (untitled) {
+                item["name"] = after ? after->name : std::string();
+                item["untitled"] = true;
+                item["in_build"] = after && after->inBuild;
+            }
+            saved["scenes"].push_back(item);
         }
-        SceneProject* after = project->getScene(id);
-        saved["scenes"].push_back({{"id", id}, {"path", after ? relText(project, after->filepath) : std::string()}});
+        return true;
+    };
+    if (!saveScenes(ids)) return false;
+    if (untouched.empty()) return true;
+
+    const auto& scenes = project->getScenes();
+    const bool buildHasSavedScene = std::any_of(scenes.begin(), scenes.end(), [](const SceneProject& scene) {
+        return !scene.filepath.empty() && scene.inBuild;
+    });
+    if (!buildHasSavedScene) return saveScenes(untouched);
+    for (uint32_t id : untouched) {
+        SceneProject* scene = project->getScene(id);
+        if (!scene) continue;
+        // out of the build in every sense: Build Settings, the exporter and its unsaved-scene warning
+        // read inBuild; an untitled scene's is in no file, so nothing stored changes
+        scene->inBuild = false;
+        saved["skipped"].push_back({{"id", id}, {"name", scene->name}, {"reason", "untitled, no changes: not in the build"}});
     }
     return true;
+}
+
+// What the save did with untitled scenes, in the words save_scene all uses: the files it made
+// and whether they joined the build, and the ones it left unsaved
+std::string untitledSaveText(const Json& saved) {
+    std::string text;
+    for (const Json& scene : saved["scenes"]) {
+        if (!scene.value("untitled", false)) continue;
+        text += " Untitled scene \"" + scene["name"].get<std::string>() + "\" written to " + scene["path"].get<std::string>() +
+                (scene["in_build"].get<bool>() ? " and added to the build." : " (not in the build).");
+    }
+    if (!saved.contains("skipped") || saved["skipped"].empty()) return text;
+    std::string names;
+    for (const Json& scene : saved["skipped"]) {
+        names += (names.empty() ? "\"" : ", \"") + scene["name"].get<std::string>() + "\" (id " + std::to_string(scene["id"].get<uint32_t>()) + ")";
+    }
+    return text + " Skipped " + std::to_string(saved["skipped"].size()) + " untitled with no changes (not in the build): " + names + ".";
 }
 
 // What would be lost by switching projects
@@ -301,9 +360,9 @@ Json unsavedState(McpContext& ctx) {
         }
     }
     Json stages = Json::array();
-    for (size_t i = 0; i < project->getPrefabStageCount(); i++) {
-        PrefabStage* stage = project->getPrefabStageAt(i);
-        if (stage && project->hasUnsavedPrefabStage(stage->sceneProject.id)) stages.push_back(stage->sceneProject.id);
+    for (size_t i = 0; i < project->prefabs().getPrefabStageCount(); i++) {
+        PrefabStage* stage = project->prefabs().getPrefabStageAt(i);
+        if (stage && project->prefabs().hasUnsavedPrefabStage(stage->sceneProject.id)) stages.push_back(stage->sceneProject.id);
     }
     return {
         {"scenes", scenes},
@@ -511,9 +570,13 @@ void switchProjectTool(const CallPtr& call, bool create) {
         }
         std::error_code eq;
         if (fs::equivalent(path, project->getProjectPath(), eq)) {
-            Json data = projectSummary(ctx);
-            call->ok("That project is already open. " + summaryText(data), data);
-            return;
+            if (!project->isProjectFileReplaced()) {
+                Json data = projectSummary(ctx);
+                call->ok("That project is already open. " + summaryText(data), data);
+                return;
+            }
+            // another program's project.yaml: read again, as the Scene view's Reload does
+            path = project->getProjectPath();
         }
         if (const std::string refusal = outsideRootsRefusal(path); !refusal.empty()) {
             call->fail("Not opened: " + refusal + ".");
@@ -574,8 +637,9 @@ void switchProjectTool(const CallPtr& call, bool create) {
     App* appPtr = &app;
     call->waitUntil([switchState, appPtr]() {
         if (switchState->ran) return !appPtr->isProjectLoading();
-        // The App drops a request made while another one is pending
-        return !appPtr->isProjectLoading() &&
+        // The switch runs before the next frame. A slow draw can outlast the
+        // grace period for a dropped request while this one is still queued.
+        return !appPtr->isProjectLoading() && !appPtr->hasPendingProjectChange() &&
                std::chrono::steady_clock::now() - switchState->requested > std::chrono::seconds(10);
     }, static_cast<int>(timeoutSeconds * 1000.0), [call, switchState, create, path, saved](bool timedOut) {
         McpContext& ctx = call->ctx();
@@ -667,10 +731,14 @@ void saveProjectTool(const CallPtr& call) {
     // documents that did not load completely are written only when the agent accepts the loss
     const bool allowDataLoss = args.value("allow_data_loss", false);
     const DegradedSavePolicy policy = allowDataLoss ? DegradedSavePolicy::SaveAnyway : DegradedSavePolicy::Refuse;
+    // another program's project.yaml (Project::saveProjectFile) is written over then too
+    if (allowDataLoss) project->keepProjectFile();
     Json saved;
     Json refused;
     std::string error;
     if (!saveEverything(ctx, sceneDir, true, saved, error, policy, &refused)) {
+        // the next call may accept the loss in all of them at once: it hears of each now
+        if (!allowDataLoss) project->refuseFilesSaveAllWritesOver();
         Json data = refused.is_object() ? refused : Json::object();
         data["unsaved"] = unsavedState(ctx);
         call->fail(refused.is_object() ? error + " Pass allow_data_loss=true to write anyway." : error, data);
@@ -679,6 +747,7 @@ void saveProjectTool(const CallPtr& call) {
     const LoadReport& projectReport = project->getProjectLoadReport();
     if (projectReport.dropped() > 0) {
         if (!allowDataLoss) {
+            project->refuseFilesSaveAllWritesOver();
             Json data = degradedDocumentError("project.yaml", projectReport);
             data["saved"] = saved;
             call->fail("project.yaml did not load completely (" + std::to_string(projectReport.dropped()) +
@@ -712,8 +781,13 @@ void saveProjectTool(const CallPtr& call) {
 
     Json data = projectSummary(ctx);
     data["saved"] = saved;
+    if (!saved["skipped"].empty()) {
+        data["next"] = "An untitled scene with no changes stays unsaved and out of the build (save_scene all skips it too): "
+                       "save_scene {scene, path}, then edit_build_scenes add, keeps one; close_scene {unsaved: \"discard\"} drops it.";
+    }
     call->ok("Saved " + std::to_string(saved["scenes"].size()) + " scene(s)" +
-             (saved["scripts"].get<bool>() ? ", the open scripts" : "") + " and project.yaml. " + summaryText(data), data);
+             (saved["scripts"].get<bool>() ? ", the open scripts" : "") + " and project.yaml." + untitledSaveText(saved) + " " +
+             summaryText(data), data);
 }
 
 // ------------------------------------------------------------------ settings
@@ -777,8 +851,8 @@ constexpr const char* kShaderGlobalsKey = "graphics.shader_globals";
 bool applyShaderGlobals(SettingsContext& ctx, const std::vector<ShaderGlobalDecl>& decls, const std::map<std::string, std::string>& renames,
                         std::string& error) {
     Project* p = ctx.project();
-    if (decls == p->getShaderGlobals()) return true;
-    auto* command = new ShaderGlobalsCmd(p, p->getShaderGlobals(), decls, renames);
+    if (decls == p->shaders().getShaderGlobals()) return true;
+    auto* command = new ShaderGlobalsCmd(p, p->shaders().getShaderGlobals(), decls, renames);
     command->setNoMerge();
     if (!p->getProjectCommandHistory()->addCommand(command)) {
         error = "the shader globals could not be applied";
@@ -796,7 +870,7 @@ Setting shaderGlobalSetting(const std::string& name) {
     s.type = "object";
     s.description = "One shader global of graphics.shader_globals: {type, default, array_size}; name renames it; null removes it.";
     s.get = [name](SettingsContext& ctx) {
-        for (const ShaderGlobalDecl& decl : ctx.project()->getShaderGlobals()) {
+        for (const ShaderGlobalDecl& decl : ctx.project()->shaders().getShaderGlobals()) {
             if (decl.name == name) {
                 Json json = ShaderGlobalsJson::declToJson(decl);
                 json.erase("name");
@@ -806,7 +880,7 @@ Setting shaderGlobalSetting(const std::string& name) {
         return Json();
     };
     s.set = [name](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
-        std::vector<ShaderGlobalDecl> decls = ctx.project()->getShaderGlobals();
+        std::vector<ShaderGlobalDecl> decls = ctx.project()->shaders().getShaderGlobals();
         auto it = std::find_if(decls.begin(), decls.end(), [&name](const ShaderGlobalDecl& d) { return d.name == name; });
         std::map<std::string, std::string> renames;
         if (value.is_null()) {
@@ -843,7 +917,7 @@ Setting nativePluginValueSetting(const std::string& plugin, const std::string& v
     s.description = "The value " + value + " of the native plugin folder " + plugin + " (plugin.yaml values), used as ${" + value +
                     "} in its entries; null removes it. Project data, committed: not for secrets.";
     s.get = [plugin, value](SettingsContext& ctx) {
-        const auto& values = ctx.project()->getNativePluginValues();
+        const auto& values = ctx.project()->settings().getNativePluginValues();
         auto p = values.find(plugin);
         if (p == values.end() || !p->second.count(value)) return Json();
         return Json(p->second.at(value));
@@ -862,7 +936,7 @@ Setting nativePluginValueSetting(const std::string& plugin, const std::string& v
             }
             text = json.get<std::string>();
         }
-        NativePluginValuesCmd::Values values = ctx.project()->getNativePluginValues();
+        NativePluginValuesCmd::Values values = ctx.project()->settings().getNativePluginValues();
         if (text.empty()) {
             auto p = values.find(plugin);
             if (p != values.end()) {
@@ -872,7 +946,7 @@ Setting nativePluginValueSetting(const std::string& plugin, const std::string& v
         } else {
             values[plugin][value] = text;
         }
-        if (!apply || values == ctx.project()->getNativePluginValues()) return true;
+        if (!apply || values == ctx.project()->settings().getNativePluginValues()) return true;
         auto* command = new NativePluginValuesCmd(ctx.project(), values);
         if (UndoOriginScope::current().kind != UndoOriginKind::Agent) command->setNoMerge();
         if (!ctx.project()->getProjectCommandHistory()->addCommand(command)) {
@@ -1043,9 +1117,9 @@ void getProjectSettingsTool(const CallPtr& call) {
     const bool globalsAsked = std::any_of(selected.begin(), selected.end(), [](const Setting* s) {
         return s->key.compare(0, std::strlen(kShaderGlobalsKey), kShaderGlobalsKey) == 0;
     });
-    if (globalsAsked && !ctx.project()->getShaderGlobals().empty()) {
-        data["glsl_vs"] = ShaderGlobals::getGlslBlock(ctx.project()->getShaderGlobals(), ShaderStageType::VERTEX);
-        data["glsl_fs"] = ShaderGlobals::getGlslBlock(ctx.project()->getShaderGlobals(), ShaderStageType::FRAGMENT);
+    if (globalsAsked && !ctx.project()->shaders().getShaderGlobals().empty()) {
+        data["glsl_vs"] = ShaderGlobals::getGlslBlock(ctx.project()->shaders().getShaderGlobals(), ShaderStageType::VERTEX);
+        data["glsl_fs"] = ShaderGlobals::getGlslBlock(ctx.project()->shaders().getShaderGlobals(), ShaderStageType::FRAGMENT);
     }
     if (!args.contains("keys") && args.value("category", "").empty()) {
         data["note"] = "Platform overrides (web, linux, windows, macos, ios, android) and input (input.actions, "
@@ -1143,7 +1217,7 @@ void setProjectSettingsTool(const CallPtr& call) {
     }
     if (projectChanged) {
         // the standalone build's main.cpp bakes these settings in
-        project->markGeneratedSourcesDirty();
+        project->cook().markGeneratedSourcesDirty();
         if (!project->isTempProject() || !project->getProjectPath().empty()) {
             if (!project->saveProjectFile()) {
                 call->fail("The settings changed in memory but project.yaml could not be written (see the console).",
@@ -1256,8 +1330,8 @@ void editBuildScenesTool(const CallPtr& call) {
             }
         }
         if (scene->filepath.empty()) {
-            call->fail("Scene " + std::to_string(scene->id) + " \"" + scene->name + "\" is untitled: save it to a .scene path "
-                       "first (save_project saves untitled scenes to the project root), then it is in the build.");
+            call->fail("Scene " + std::to_string(scene->id) + " \"" + scene->name + "\" is untitled: save it first "
+                       "(save_scene {scene, path}), then add it.");
             return;
         }
     } else {
@@ -1266,7 +1340,7 @@ void editBuildScenesTool(const CallPtr& call) {
             call->fail(error);
             return;
         }
-        if (project->isPrefabStage(scene->id)) {
+        if (project->prefabs().isPrefabStage(scene->id)) {
             call->fail("That is a Prefab Mode stage, not a scene.");
             return;
         }
@@ -1449,9 +1523,9 @@ void nativePluginsTool(const CallPtr& call) {
         }
         for (const NativePluginMerge::Plugin& plugin : merged.plugins) {
             Json values = Json::array();
-            const auto stored = project->getNativePluginValues().find(plugin.name);
+            const auto stored = project->settings().getNativePluginValues().find(plugin.name);
             for (const NativePluginMerge::ValueSpec& spec : plugin.manifest.values) {
-                const bool set = stored != project->getNativePluginValues().end() && stored->second.count(spec.name) &&
+                const bool set = stored != project->settings().getNativePluginValues().end() && stored->second.count(spec.name) &&
                                  !stored->second.at(spec.name).empty();
                 values.push_back({{"name", spec.name}, {"required", spec.required}, {"set", set}});
             }
@@ -1515,9 +1589,9 @@ void nativePluginsTool(const CallPtr& call) {
             return;
         }
         std::vector<std::string> plistKeys;
-        for (const auto& [key, value] : project->getIOSProjectSettings().plistEntries) plistKeys.push_back(key);
-        const bool trackingUsage = ApplePrivacy::declaresTrackingUsage(plistKeys, project->getIOSProjectSettings().plistXml);
-        const ApplePrivacy::Composed composed = ApplePrivacy::compose(projectPath, project->getApplePrivacy(), platform, trackingUsage);
+        for (const auto& [key, value] : project->settings().getIOSProjectSettings().plistEntries) plistKeys.push_back(key);
+        const bool trackingUsage = ApplePrivacy::declaresTrackingUsage(plistKeys, project->settings().getIOSProjectSettings().plistXml);
+        const ApplePrivacy::Composed composed = ApplePrivacy::compose(projectPath, project->settings().getApplePrivacy(), platform, trackingUsage);
         const ApplePrivacy::Manifest& m = composed.manifest;
         Json data;
         data["platform"] = platform;

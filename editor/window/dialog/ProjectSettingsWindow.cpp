@@ -3,10 +3,13 @@
 
 #include "window/TerrainQualityPanel.h"
 #include "util/TextFit.h"
+#include "util/Responsive.h"
+#include "DialogFrame.h"
 #include "export/SizeBudget.h"
 #include "component/TerrainComponent.h"
 #include "ProjectSettingsWindow.h"
 #include "buildprofile/BuildProfile.h"
+#include "bundle/ContentProtection.h"
 #include "localization/StringTableDocument.h"
 #include "window/ProjectWindow.h"
 #include "io/watch/LinkedFolders.h"
@@ -35,11 +38,13 @@
 #include "window/CanvasScalerFields.h"
 #include "audio/LoudnessMonitor.h"
 #include "command/type/AudioSettingsCmd.h"
+#include "audio/AudioCookSettings.h"
 #include "audio/AudioMixer.h"
 #include "subsystem/AudioSystem.h"
 #include "EditorHost.h"
 #include "command/type/DebugSettingsCmd.h"
 #include "command/type/PhysicsQuerySettingsCmd.h"
+#include "command/type/MaxDecalsSettingsCmd.h"
 #include "command/type/SortingLayersCmd.h"
 #include "component/SortingGroupComponent.h"
 #include "component/MeshComponent.h"
@@ -71,6 +76,7 @@
 #include "command/type/AssetStrippingSettingsCmd.h"
 #include "command/type/ProjectSettingsValuesCmd.h"
 #include "export/AssetStripping.h"
+#include "player/PlayerModules.h"
 #include "navigation/NavigationSettingsCmd.h"
 #include "titleart/TitleArtSettingsCmd.h"
 #include "titleart/localisation/TitleLanguageNames.h"
@@ -84,8 +90,15 @@
 #include "util/Color.h"
 #include "imgui_internal.h"
 #include "asset/ExcludedFolders.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
+#include "project/ProjectShaders.h"
+#include "particles/ParticleQaSettings.h"
+#include "organisation/AssetLabels.h"
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <fstream>
 #include <iterator>
@@ -166,7 +179,9 @@ struct AndroidPermissionInfo {
 static const AndroidPermissionInfo androidPermissionInfos[] = {
     { "internet", "INTERNET" },
     { "access_network_state", "ACCESS_NETWORK_STATE" },
+    { "access_local_network", "ACCESS_LOCAL_NETWORK" },
     { "access_wifi_state", "ACCESS_WIFI_STATE" },
+    { "change_wifi_multicast_state", "CHANGE_WIFI_MULTICAST_STATE" },
     { "change_network_state", "CHANGE_NETWORK_STATE" },
     { "change_wifi_state", "CHANGE_WIFI_STATE" },
     { "vibrate", "VIBRATE" },
@@ -218,9 +233,6 @@ static const AndroidPermissionInfo androidPermissionInfos[] = {
 
 static const int androidPermissionCount = sizeof(androidPermissionInfos) / sizeof(androidPermissionInfos[0]);
 
-static constexpr float projectDialogWidth = 960.0f;
-static constexpr float projectDialogHeight = 660.0f;
-static constexpr float projectCategoryListWidth = 200.0f;
 
 enum class ProjectCategory {
     Player,
@@ -246,6 +258,8 @@ enum class ProjectCategory {
     Localization,
     Dialogue,
     Time,
+    PresetManager,   // scene-check-presets-build-content R25 (ProjectSettingsPresets.cpp)
+    UI,              // #984: Default Font
     Count
 };
 
@@ -253,7 +267,6 @@ enum class ProjectCategory {
 // (settings/SettingsRows.cpp), which lists them and their rows for the search
 // (Audio, Debug and Native Plugins are pages there too, in this order)
 
-static constexpr float projectSettingsLabelWidth = 200.0f;
 static constexpr float projectSettingsPanelPadding = 12.0f;
 static constexpr float projectSettingsButtonWidth = 120.0f;
 static constexpr ImGuiWindowFlags projectNoScrollFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
@@ -452,7 +465,7 @@ static void applyOverride(std::string& value, const char (&buffer)[N], const std
 template <size_t N>
 static void applyAppleVersion(std::string& value, const char (&buffer)[N], const std::string& inherited, bool (*isValid)(const std::string&)) {
     applyOverride(value, buffer, inherited);
-    if (!value.empty() && !isValid(value)) value = Project::toAppleVersion(value);
+    if (!value.empty() && !isValid(value)) value = ProjectSettings::toAppleVersion(value);
 }
 
 static bool hasAndroidAbiSelection(bool armeabiV7a, bool arm64V8a, bool x86_64) {
@@ -467,24 +480,22 @@ static bool beginSettingsPanel(const char* panelId) {
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(style.CellPadding.x, Theme::dpi(6.0f)));
 
-    // Allow vertical scrolling only when content exceeds the fixed dialog;
+    // Allow vertical scrolling only when content exceeds the dialog;
     // ImGui hides the scrollbar while everything fits.
-    return ImGui::BeginChild(panelId, ImVec2(0, 0), ImGuiChildFlags_Borders);
+    const bool visible = ImGui::BeginChild(panelId, ImVec2(0, 0), ImGuiChildFlags_Borders);
+    // values, notes and errors wrap in their column instead of running out of it
+    ImGui::PushTextWrapPos(0.0f);
+    return visible;
 }
 
 static void endSettingsPanel() {
+    ImGui::PopTextWrapPos();
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
 }
 
 static bool beginSettingsTable(const char* tableId) {
-    float labelWidth = std::min(Theme::dpi(projectSettingsLabelWidth), ImGui::GetContentRegionAvail().x * 0.4f);
-    if (!ImGui::BeginTable(tableId, 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
-        return false;
-    }
-    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-    ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
-    return true;
+    return settingsui::beginRowTable(tableId);
 }
 
 template <typename DrawContents>
@@ -500,8 +511,17 @@ static void projectDrawSettingsPanel(const char* panelId, DrawContents drawConte
 // matches some (S25 R30)
 static bool settingsFoldout(const char* title, ImGuiTreeNodeFlags flags = 0) {
     if (!settingsui::sectionVisible(title)) return false;
-    if (settingsui::searching()) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    if (settingsui::searching() || settingsui::revealingSection(title)) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
     return Theme::foldoutHeader(title, flags);
+}
+
+// A foldout between two rows of a page's table: the rows after it are its own
+static bool settingsSection(const char* title, ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen) {
+    if (!settingsui::sectionVisible(title)) return false;
+    ImGui::EndTable();
+    const bool open = settingsFoldout(title, flags);
+    beginSettingsTable((std::string("##Section") + title).c_str());
+    return open;
 }
 
 // Section text that belongs outside the row table.
@@ -513,13 +533,7 @@ static void drawSectionNote(const char* text) {
 }
 
 static void helpMarker(const char* desc) {
-    ImGui::TextDisabled("(?)");
-    if (ImGui::BeginItemTooltip()) {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);
-        ImGui::TextUnformatted(desc);
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
-    }
+    settingsui::helpMark(desc);
 }
 
 // Size Budgets (build-size-tools R30): every edit is one step of the project history
@@ -533,7 +547,7 @@ static void drawSizeBudgetRows(Project* project) {
     // the limit being typed: applied once, when the field is left
     static int editingRow = -1;
     static double editingLimit = 0.0;
-    std::vector<SizeBudgetRow> rows = project->getSizeBudgets();
+    std::vector<SizeBudgetRow> rows = project->settings().getSizeBudgets();
     const std::vector<std::string>& platforms = sizebudget::platformNames();
     const std::vector<std::string>& categories = sizebudget::categoryNames();
     auto title = [](const std::string& name) {
@@ -558,14 +572,14 @@ static void drawSizeBudgetRows(Project* project) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (ImGui::BeginCombo("##platform", title(row.platform).c_str())) {
+            if (settingsui::beginCombo("##platform", title(row.platform).c_str())) {
                 for (const std::string& name : platforms)
                     if (ImGui::Selectable(title(name).c_str(), name == row.platform) && name != row.platform) { row.platform = name; changed = true; }
                 ImGui::EndCombo();
             }
             ImGui::TableNextColumn();
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (ImGui::BeginCombo("##category", title(row.category).c_str())) {
+            if (settingsui::beginCombo("##category", title(row.category).c_str())) {
                 for (const std::string& name : categories)
                     if (ImGui::Selectable(title(name).c_str(), name == row.category) && name != row.category) { row.category = name; changed = true; }
                 ImGui::EndCombo();
@@ -604,41 +618,79 @@ static void drawSizeBudgetRows(Project* project) {
                                       removed >= 0 ? "Remove Size Budget" : "Edit Size Budgets");
 }
 
+// Always Include Modules: one check per module the export can leave out, an unknown id kept as written
+// until it is unchecked; every toggle one step of the project history. Nothing to choose while Strip
+// Engine Code is off (every module ships then)
+static void drawAlwaysIncludeModules(Project* project, bool stripEngineCode) {
+    static const std::map<std::string, const char*> labels = {
+        {"htmlui", "HTML UI"}, {"video", "Video"}, {"runtimeshaders", "Runtime Shader Compiler"}, {"physics3d", "3D Physics"},
+        {"physics2d", "2D Physics"}, {"navigation", "Navigation"}, {"soundlayer", "Sound Layer"}, {"noise", "Noise Graphs"},
+        {"voxel", "Voxel Volumes"}, {"terrainworld", "Terrain Worlds"}, {"terrainedit", "Runtime Terrain Edits"},
+        {"titleart", "Title Art"}, {"dialogue", "Dialogue"}, {"inputscripts", "Input Scripts"}, {"vfx", "Visual Effects"},
+        {"bundles", "Content Bundles"}};
+    const std::vector<std::string> listed = project->settings().getAlwaysIncludeModules();
+    std::vector<std::string> rows = player::allModules();
+    for (const std::string& id : listed)
+        if (std::find(rows.begin(), rows.end(), id) == rows.end()) rows.push_back(id);
+    if (!stripEngineCode) ImGui::TextDisabled("Strip Engine Code is off: every module is kept.");
+    ImGui::BeginDisabled(!stripEngineCode);
+    std::vector<std::string> next = listed;
+    bool changed = false;
+    std::string step;
+    for (const std::string& id : rows) {
+        auto label = labels.find(id);
+        const std::string text = label != labels.end() ? std::string(label->second) : id + " (unknown module)";
+        bool on = std::find(listed.begin(), listed.end(), id) != listed.end();
+        if (ImGui::Checkbox((text + "##AlwaysInclude_" + id).c_str(), &on)) {
+            if (on) next.push_back(id);
+            else next.erase(std::remove(next.begin(), next.end(), id), next.end());
+            changed = true;
+            step = std::string(on ? "Always Include " : "Stop Always Including ") + text;
+        }
+        UIProbe::item("player.always_include_modules." + id);
+    }
+    ImGui::EndDisabled();
+    if (changed) applySizeBudgetValue(project, "player.always_include_modules", mcp::Json(next), step.c_str());
+}
+
 // Width the value widget gives up so the marker fits beside it.
 static float helpMarkerWidth() {
-    return ImGui::CalcTextSize("(?)").x + ImGui::GetStyle().ItemSpacing.x;
+    return settingsui::helpMarkWidth();
 }
 
 // Returns true when the reset arrow is clicked, like the property rows in Properties.
 static bool projectBeginSettingsRow(const char* label, bool defChanged = false, const char* resetTooltip = "Restore default") {
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
-    ImGui::AlignTextToFramePadding();
-    // the search's matches highlighted, a row the Search palette opened flashing
-    settingsui::rowLabel(label);
-
-    bool reset = false;
-    if (defChanged) {
-        const ImGuiStyle& style = ImGui::GetStyle();
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2, style.ItemSpacing.y));
-        ImGui::SameLine();
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2, style.FramePadding.y));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
-        reset = ImGui::Button((ICON_FA_ROTATE_LEFT "##" + std::string(label)).c_str());
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(3);
-        ImGui::SetItemTooltip("%s", resetTooltip);
-    }
-
-    ImGui::TableNextColumn();
-    return reset;
+    return settingsui::settingRow(label, defChanged, resetTooltip);
 }
+
+// The fields of one row with a value per platform, each under its platform's name: call before each
+// of them. They wrap where the column is narrower
+class PlatformFields {
+public:
+    explicit PlatformFields(const char* const* names, int count) {
+        width = ImGui::GetFontSize() * 5.5f;
+        for (int i = 0; i < count; i++) width = std::max(width, ImGui::CalcTextSize(names[i]).x);
+        width = std::min(width, ImGui::GetContentRegionAvail().x);
+    }
+    void begin(const char* name) {
+        if (!first) settingsui::sameLineFor(width);
+        first = false;
+        ImGui::BeginGroup();
+        // (the first of a line has no line to align with: all take the frame's offset)
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", name);
+        ImGui::SetNextItemWidth(width);
+    }
+    void end() { ImGui::EndGroup(); }
+
+private:
+    float width = 0.0f;
+    bool first = true;
+};
 
 static void endSettingsRow(const char* tooltip) {
     if (!tooltip) return;
-    ImGui::SameLine();
+    settingsui::sameLineFor(ImGui::CalcTextSize("(?)").x);
     helpMarker(tooltip);
 }
 
@@ -658,7 +710,7 @@ static void drawOverrideSetting(const char* label, const char* id, char (&buffer
 template <size_t N>
 static void drawWindowsVersionResult(const char (&buffer)[N]) {
     if (buffer[0] == '\0' || !isWindowsVersionValid(buffer)) return;
-    const std::string padded = Project::toFourPartVersion(buffer);
+    const std::string padded = ProjectSettings::toFourPartVersion(buffer);
     if (padded == buffer) return;
     ImGui::TextDisabled("Exports as %s", padded.c_str());
 }
@@ -667,7 +719,7 @@ static void drawWindowsVersionResult(const char (&buffer)[N]) {
 template <size_t N>
 static void drawOverrideWarning(const char (&buffer)[N], bool (*isValid)(const std::string&), const char* message) {
     if (buffer[0] == '\0' || isValid(buffer)) return;
-    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "%s", message);
+    textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), message);
 }
 
 static void drawComboSetting(const char* label, const char* id, const char* const* names, int count, int& selectedIndex, int defaultIndex, const char* tooltip = nullptr) {
@@ -677,7 +729,7 @@ static void drawComboSetting(const char* label, const char* id, const char* cons
     if (selectedIndex < 0 || selectedIndex >= count) selectedIndex = 0;
 
     ImGui::SetNextItemWidth(tooltip ? -helpMarkerWidth() : -1.0f);
-    if (ImGui::BeginCombo(id, names[selectedIndex])) {
+    if (settingsui::beginCombo(id, names[selectedIndex])) {
         for (int i = 0; i < count; i++) {
             bool selected = selectedIndex == i;
             if (ImGui::Selectable(names[i], selected)) selectedIndex = i;
@@ -705,7 +757,7 @@ static void drawCountSetting(const char* label, const char* id, int& value, int 
     }
     ImGui::SetNextItemWidth(tooltip ? -helpMarkerWidth() : -1.0f);
     const std::string current = value < 0 ? std::string("Auto") : std::to_string(value);
-    if (ImGui::BeginCombo(id, current.c_str())) {
+    if (settingsui::beginCombo(id, current.c_str())) {
         if (ImGui::Selectable("Auto", value < 0)) value = -1;
         for (int count = minValue; count <= maxValue; count++) {
             const bool selected = value == count;
@@ -839,6 +891,10 @@ static const char* const buildMethodLabels[] = {"Auto", "Prebuilt Player", "Comp
 // the default first (AndroidFormat: aab), the universal APK last (an explicit choice)
 static const char* const androidPackageFormats[] = {"aab", "apk-per-abi", "apk"};
 static const char* const androidPackageFormatLabels[] = {"App Bundle (AAB, Google Play)", "One APK per ABI", "Universal APK (every ABI)"};
+// Unity's Debug Symbols words (Android Build Settings), with what Google Play then shows
+static const char* const androidDebugSymbols[] = {"full", "symbol_table", "none"};
+static const char* const androidDebugSymbolsLabels[] = {"Debugging (full: function names, files and lines)",
+                                                        "Public (symbol table: function names)", "Disabled (none)"};
 static const char* const iosExportMethods[] = {"development", "ad-hoc", "app-store", "enterprise"};
 
 template<size_t N>
@@ -910,6 +966,16 @@ static void drawScalingPreview(Scaling mode, int canvasWidth, int canvasHeight) 
 
     float spacing = 16.0f;
     float totalW = vpW[0] + vpW[1] + vpW[2] + spacing * 2;
+    // the sizes above are for a 1x screen: at the editor's scale, or smaller where the column is
+    const float fit = std::min(Theme::dpi(1.0f), std::max(1.0f, ImGui::GetContentRegionAvail().x) / totalW);
+    for (int i = 0; i < 3; i++) {
+        vpW[i] *= fit;
+        vpH[i] *= fit;
+    }
+    baseW *= fit;
+    baseH *= fit;
+    spacing *= fit;
+    totalW *= fit;
     float maxH = 0;
     for (int i = 0; i < 3; i++) { if (vpH[i] > maxH) maxH = vpH[i]; }
 
@@ -1086,53 +1152,55 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_project = project;
     m_projectNameOriginal = project->getName();
     snprintf(m_projectNameBuffer, sizeof(m_projectNameBuffer), "%s", m_projectNameOriginal.c_str());
-    m_canvasWidth = project->getCanvasWidth();
-    m_canvasHeight = project->getCanvasHeight();
-    m_scalingModeIndex = findScalingIndex(project->getScalingMode());
-    m_pixelsPerUnit = project->getPixelsPerUnit();
-    m_bitmapTextCacheMiB = project->getBitmapTextCacheMiB();
-    m_uiScale = project->getUIScale();
-    m_textureStrategyIndex = findTextureStrategyIndex(project->getTextureStrategy());
-    m_vsyncEnabled = project->isVSyncEnabled();
+    m_canvasWidth = project->settings().getCanvasWidth();
+    m_canvasHeight = project->settings().getCanvasHeight();
+    m_scalingModeIndex = findScalingIndex(project->settings().getScalingMode());
+    m_pixelsPerUnit = project->settings().getPixelsPerUnit();
+    m_bitmapTextCacheMiB = project->settings().getBitmapTextCacheMiB();
+    m_uiDefaultFont = project->settings().getUIDefaultFont();
+    m_uiScale = project->settings().getUIScale();
+    m_textureStrategyIndex = findTextureStrategyIndex(project->settings().getTextureStrategy());
+    m_vsyncEnabled = project->settings().isVSyncEnabled();
     for (int i = 0; i < 3; i++) {
-        m_atmosphereQuality[i] = (int)project->getAtmosphereQuality()[i];
-        m_foliageQuality[i] = (int)project->getFoliageQuality()[i];
+        m_atmosphereQuality[i] = (int)project->settings().getAtmosphereQuality()[i];
+        m_foliageQuality[i] = (int)project->settings().getFoliageQuality()[i];
     }
     for (int i = 0; i < 3; i++)
-        m_foliageDistanceScale[i] = project->getFoliageDistanceScale()[i];
-    m_textureSettings = project->getTextureSettings();
-    m_modelSettings = project->getModelSettings();
-    m_playerLogging = project->getPlayerLogging();
-    m_playerCrash = project->getPlayerCrash();
-    m_htmlUiMsaaIndex = findHtmlUiMsaaIndex(project->getHtmlUiMsaaSamples());
+        m_foliageDistanceScale[i] = project->settings().getFoliageDistanceScale()[i];
+    m_textureSettings = project->settings().getTextureSettings();
+    m_modelSettings = project->models().getModelSettings();
+    m_playerLogging = project->settings().getPlayerLogging();
+    m_playerCrash = project->settings().getPlayerCrash();
+    m_htmlUiMsaaIndex = findHtmlUiMsaaIndex(project->settings().getHtmlUiMsaaSamples());
     for (int platform = 0; platform < ShadowTiers::PLATFORM_COUNT; platform++) {
-        m_shadowTiers[platform] = static_cast<int>(project->getShadowTier(platform));
+        m_shadowTiers[platform] = static_cast<int>(project->settings().getShadowTier(platform));
     }
     for (int platform = 0; platform < terraincore::TerrainQualitySettings::PLATFORM_COUNT; platform++) {
-        m_terrainTiers[platform] = static_cast<int>(project->getTerrainQualityTier(platform));
+        m_terrainTiers[platform] = static_cast<int>(project->settings().getTerrainQualityTier(platform));
     }
-    m_shipAllTerrainTiers = project->isShipAllTerrainTiers();
-    m_compressTerrainLayers = project->isCompressTerrainLayers();
-    m_windowModeIndex = findWindowModeIndex(project->getWindowMode());
-    m_windowWidth = (int)project->getWindowWidth();
-    m_windowHeight = (int)project->getWindowHeight();
-    m_windowResizable = project->isWindowResizable();
-    m_windowTitleOriginal = project->getWindowTitle();
+    m_shipAllTerrainTiers = project->settings().isShipAllTerrainTiers();
+    m_compressTerrainLayers = project->settings().isCompressTerrainLayers();
+    m_windowModeIndex = findWindowModeIndex(project->settings().getWindowMode());
+    m_windowWidth = (int)project->settings().getWindowWidth();
+    m_windowHeight = (int)project->settings().getWindowHeight();
+    m_windowResizable = project->settings().isWindowResizable();
+    m_windowTitleOriginal = project->settings().getWindowTitle();
     snprintf(m_windowTitleBuffer, sizeof(m_windowTitleBuffer), "%s", m_windowTitleOriginal.c_str());
-    m_windowIcon = project->getWindowIcon();
-    m_assetsDir = project->getAssetsDir();
-    m_luaDir = project->getLuaDir();
-    m_scriptDirs = project->getScriptDirs();
-    m_cxxStandardIndex = findCxxStandardIndex(project->getCxxStandard());
-    m_physics2DEnabled = project->isPhysics2DEnabled();
-    m_spriteAtlasMode = project->getSpriteAtlasMode();
-    m_physics3DEnabled = project->isPhysics3DEnabled();
-    m_inputActionsAsset = project->getInputActionsAsset();
-    m_inputDeadzone = project->getInputDeadzone();
-    m_simulateTouchFromMouse = project->isSimulateTouchFromMouse();
-    m_fixedTimestep = project->getFixedTimestep();
-    m_maximumDeltaTime = project->getMaximumDeltaTime();
-    m_gamepadCursor = project->getGamepadCursorSettings();
+    m_windowIcon = project->settings().getWindowIcon();
+    m_assetsDir = project->settings().getAssetsDir();
+    m_luaDir = project->settings().getLuaDir();
+    m_scriptDirs = project->settings().getScriptDirs();
+    m_cxxStandardIndex = findCxxStandardIndex(project->settings().getCxxStandard());
+    m_physics2DEnabled = project->settings().isPhysics2DEnabled();
+    m_spriteAtlasMode = project->settings().getSpriteAtlasMode();
+    m_physics3DEnabled = project->settings().isPhysics3DEnabled();
+    m_inputActionsAsset = project->settings().getInputActionsAsset();
+    m_inputDeadzone = project->settings().getInputDeadzone();
+    m_simulateTouchFromMouse = project->settings().isSimulateTouchFromMouse();
+    m_fixedTimestep = project->settings().getFixedTimestep();
+    m_maximumDeltaTime = project->settings().getMaximumDeltaTime();
+    m_smoothStartFrames = project->settings().getSmoothStartFrames();
+    m_gamepadCursor = project->settings().getGamepadCursorSettings();
     snprintf(m_gamepadCursorGraphic, sizeof(m_gamepadCursorGraphic), "%s", m_gamepadCursor.graphic.c_str());
     m_inputStatus.clear();
     m_inputActionsFiles.clear();
@@ -1147,39 +1215,42 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
         }
         std::sort(m_inputActionsFiles.begin(), m_inputActionsFiles.end());
     }
-    m_defaultPalette = FileUtils::pathToGenericUtf8(project->getDefaultPalette());
-    m_pixelArt = project->getPixelArtSettings();
-    m_defaultFilterIndex = project->getDefaultFilterMode() == TextureFilterMode::Point ? 1 : 0;
+    m_defaultPalette = FileUtils::pathToGenericUtf8(project->settings().getDefaultPalette());
+    m_pixelArt = project->settings().getPixelArtSettings();
+    m_defaultFilterIndex = project->settings().getDefaultFilterMode() == TextureFilterMode::Point ? 1 : 0;
     m_paletteFiles.clear();
     for (const pixelart::ProjectPalette& entry : pixelart::listProjectPalettes(*project))
         m_paletteFiles.push_back({entry.path, entry.palette.name});
-    m_physics3DWorld = project->getPhysics3DWorldSettings();
-    m_physicsQueries = project->getPhysicsQuerySettings();
-    m_particleWorldBudget = (int)project->getParticleWorldBudget();
-    m_particleQa = project->getParticleQaSettings();
-    m_procMatQa = project->getProcMatQaSettings();
-    m_vfxQa = project->getVfxQaSettings();
-    m_vfxReduceFlashing = project->getVfxReduceFlashing();
-    m_runtimeShadersEnabled = project->isRuntimeShadersEnabled();
-    m_dynamicBatching = project->isDynamicBatching();
-    m_mobilePbrTierIndex = findMobilePbrTierIndex(project->getMobilePbrTier());
-    m_lightModeIndex = static_cast<int>(project->getLightMode());
+    m_physics3DWorld = project->settings().getPhysics3DWorldSettings();
+    m_physicsQueries = project->settings().getPhysicsQuerySettings();
+    m_physics2DNewScenes = project->settings().getPhysics2DNewSceneSettings();
+    m_particleWorldBudget = (int)project->settings().getParticleWorldBudget();
+    m_maxDecals = (int)project->settings().getMaxDecals();
+    m_particleQa = project->settings().getParticleQaSettings();
+    m_procMatQa = project->settings().getProcMatQaSettings();
+    m_vfxQa = project->settings().getVfxQaSettings();
+    m_vfxReduceFlashing = project->settings().getVfxReduceFlashing();
+    m_runtimeShadersEnabled = project->shaders().isRuntimeShadersEnabled();
+    m_dynamicBatching = project->settings().isDynamicBatching();
+    m_mobilePbrTierIndex = findMobilePbrTierIndex(project->settings().getMobilePbrTier());
+    m_lightModeIndex = static_cast<int>(project->settings().getLightMode());
 
-    const PresentationSettings& presentation = project->getPresentationSettings();
+    const PresentationSettings& presentation = project->settings().getPresentationSettings();
     m_defaultOrientationIndex = findDefaultOrientationIndex(presentation.defaultOrientation);
     m_allowedOrientations = presentation.allowedOrientations;
     m_keepScreenOn = presentation.keepScreenOn;
     m_pauseOnFocusLoss = presentation.pauseOnFocusLoss;
     m_targetFrameRate = presentation.targetFrameRate;
 
-    const ApplicationSettings& application = project->getApplicationSettings();
+    const ApplicationSettings& application = project->settings().getApplicationSettings();
     snprintf(m_applicationNameBuffer, sizeof(m_applicationNameBuffer), "%s", application.name.c_str());
     snprintf(m_applicationIdentifierBuffer, sizeof(m_applicationIdentifierBuffer), "%s", application.identifier.c_str());
     snprintf(m_applicationVersionBuffer, sizeof(m_applicationVersionBuffer), "%s", application.version.c_str());
     m_applicationBuild = static_cast<int>(application.build);
     m_allowInsecureHttp = application.allowInsecureHttp;
+    snprintf(m_microphoneUsageBuffer, sizeof(m_microphoneUsageBuffer), "%s", application.microphoneUsageDescription.c_str());
 
-    const WebProjectSettings& web = project->getWebProjectSettings();
+    const WebProjectSettings& web = project->settings().getWebProjectSettings();
     snprintf(m_webApplicationNameBuffer, sizeof(m_webApplicationNameBuffer), "%s", web.applicationName.c_str());
     m_webFavicon = web.favicon;
     m_webCustomHtmlShell = web.customHtmlShell;
@@ -1188,18 +1259,18 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_webHideEmscriptenUI = web.hideEmscriptenUI;
     m_webViewportFitCover = web.viewportFitCover;
 
-    const LinuxProjectSettings& linuxSettings = project->getLinuxProjectSettings();
+    const LinuxProjectSettings& linuxSettings = project->settings().getLinuxProjectSettings();
     snprintf(m_linuxApplicationNameBuffer, sizeof(m_linuxApplicationNameBuffer), "%s", linuxSettings.applicationName.c_str());
     snprintf(m_linuxCommentBuffer, sizeof(m_linuxCommentBuffer), "%s", linuxSettings.comment.c_str());
     snprintf(m_linuxCategoriesBuffer, sizeof(m_linuxCategoriesBuffer), "%s", linuxSettings.categories.c_str());
 
-    const WindowsProjectSettings& windows = project->getWindowsProjectSettings();
+    const WindowsProjectSettings& windows = project->settings().getWindowsProjectSettings();
     snprintf(m_windowsProductNameBuffer, sizeof(m_windowsProductNameBuffer), "%s", windows.productName.c_str());
     snprintf(m_windowsCompanyNameBuffer, sizeof(m_windowsCompanyNameBuffer), "%s", windows.companyName.c_str());
     snprintf(m_windowsFileVersionBuffer, sizeof(m_windowsFileVersionBuffer), "%s", windows.fileVersion.c_str());
     snprintf(m_windowsProductVersionBuffer, sizeof(m_windowsProductVersionBuffer), "%s", windows.productVersion.c_str());
 
-    const MacOSProjectSettings& macOS = project->getMacOSProjectSettings();
+    const MacOSProjectSettings& macOS = project->settings().getMacOSProjectSettings();
     snprintf(m_macOSApplicationNameBuffer, sizeof(m_macOSApplicationNameBuffer), "%s", macOS.applicationName.c_str());
     snprintf(m_macOSBundleIdentifierBuffer, sizeof(m_macOSBundleIdentifierBuffer), "%s", macOS.bundleIdentifier.c_str());
     snprintf(m_macOSVersionNameBuffer, sizeof(m_macOSVersionNameBuffer), "%s", macOS.versionName.c_str());
@@ -1207,20 +1278,20 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_macOSIcon = macOS.icon;
     m_macOSHighDpi = macOS.highDpi;
 
-    const IOSProjectSettings& ios = project->getIOSProjectSettings();
+    const IOSProjectSettings& ios = project->settings().getIOSProjectSettings();
     snprintf(m_iosApplicationNameBuffer, sizeof(m_iosApplicationNameBuffer), "%s", ios.applicationName.c_str());
     snprintf(m_iosBundleIdentifierBuffer, sizeof(m_iosBundleIdentifierBuffer), "%s", ios.bundleIdentifier.c_str());
     snprintf(m_iosVersionNameBuffer, sizeof(m_iosVersionNameBuffer), "%s", ios.versionName.c_str());
     snprintf(m_iosBuildNumberBuffer, sizeof(m_iosBuildNumberBuffer), "%s", ios.buildNumber.c_str());
     m_iosIcon = ios.icon;
-    m_applePrivacy = m_project->getApplePrivacy();
+    m_applePrivacy = m_project->settings().getApplePrivacy();
     m_iosHideStatusBar = ios.hideStatusBar;
     m_iosHideHomeIndicator = ios.hideHomeIndicator;
     m_iosSupportsHighRefreshRate = ios.supportsHighRefreshRate;
     snprintf(m_iosTeamIdBuffer, sizeof(m_iosTeamIdBuffer), "%s", ios.teamId.c_str());
     m_iosExportMethodIndex = indexOfName(iosExportMethods, ios.exportMethod);
 
-    const AndroidProjectSettings& android = project->getAndroidProjectSettings();
+    const AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
     snprintf(m_androidApplicationNameBuffer, sizeof(m_androidApplicationNameBuffer), "%s", android.applicationName.c_str());
     snprintf(m_androidPackageNameBuffer, sizeof(m_androidPackageNameBuffer), "%s", android.packageName.c_str());
     snprintf(m_androidVersionNameBuffer, sizeof(m_androidVersionNameBuffer), "%s", android.versionName.c_str());
@@ -1241,7 +1312,9 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_androidInternetAccessIndex = android.internetAccess == AndroidInternetAccess::Require ? 1 : 0;
     m_androidAllowBackup = android.allowBackup;
     m_androidFullscreen = android.fullscreen;
+    m_androidEndProcessOnQuit = android.endProcessOnQuit;
     m_androidPackageFormatIndex = indexOfName(androidPackageFormats, android.packageFormat);
+    m_androidDebugSymbolsIndex = indexOfName(androidDebugSymbols, android.debugSymbols);
     m_androidKeystorePath = android.keystorePath;
     snprintf(m_androidKeystoreAliasBuffer, sizeof(m_androidKeystoreAliasBuffer), "%s", android.keystoreAlias.c_str());
     snprintf(m_androidDebugPackageSuffixBuffer, sizeof(m_androidDebugPackageSuffixBuffer), "%s", android.debugPackageSuffix.c_str());
@@ -1258,48 +1331,48 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
         }
     }
 
-    m_loadingSettings = project->getLoadingSettings();
-    m_threading = project->getThreadingSettings();
-    m_shaderCreation = project->getShaderCreationSettings();
-    m_saveGame = project->getSaveGameSettings();
-    m_htmlUiRender = project->getHtmlUiRenderSettings();
-    m_drawSubmission = project->getDrawSubmissionSettings();
-    m_transitions = project->getTransitionDefaults();
+    m_loadingSettings = project->settings().getLoadingSettings();
+    m_threading = project->settings().getThreadingSettings();
+    m_shaderCreation = project->shaders().getShaderCreationSettings();
+    m_saveGame = project->settings().getSaveGameSettings();
+    m_htmlUiRender = project->settings().getHtmlUiRenderSettings();
+    m_drawSubmission = project->settings().getDrawSubmissionSettings();
+    m_transitions = project->settings().getTransitionDefaults();
     snprintf(m_transitionRampBuffer, sizeof(m_transitionRampBuffer), "%s", m_transitions.ramp.c_str());
-    m_deviceSettings = project->getDeviceSettings();
-    m_navigation = project->getNavigationSettings();
-    m_titleArt = project->getTitleArtSettings();
-    m_localization = project->getLocalizationSettings();
-    m_dialogue = project->getDialogueSettings();
+    m_deviceSettings = project->settings().getDeviceSettings();
+    m_navigation = project->settings().getNavigationSettings();
+    m_titleArt = project->settings().getTitleArtSettings();
+    m_localization = project->settings().getLocalizationSettings();
+    m_dialogue = project->settings().getDialogueSettings();
     m_localizationInput[0] = '\0';
-    m_audioSettings = project->getAudioSettings();
+    m_audioSettings = project->settings().getAudioSettings();
     snprintf(m_audioMixerBuffer, sizeof(m_audioMixerBuffer), "%s", m_audioSettings.mixer.c_str());
     snprintf(m_audioDefaultGroupBuffer, sizeof(m_audioDefaultGroupBuffer), "%s", m_audioSettings.defaultOutputGroup.c_str());
     snprintf(m_audioMusicGroupBuffer, sizeof(m_audioMusicGroupBuffer), "%s", m_audioSettings.musicGroup.c_str());
-    m_debugSettings = project->getDebugSettings();
+    m_debugSettings = project->settings().getDebugSettings();
 
-    m_packNativeResources = project->shouldPackNativeResources();
-    m_versionControlMetadata = project->hasVersionControlMetadata();
-    m_buildMethodIndex = indexOfName(buildMethodNames, project->getBuildMethod());
-    m_packContent = project->isPackContent();
-    m_stripEngineCode = project->isStripEngineCode();
-    for (size_t f = 0; f < kModelFamilyCount; f++) m_downloadBudgetMB[f] = project->getDownloadBudgetMB((ModelFamily)f);
-    m_assetStripping = project->getAssetStripping();
+    m_packNativeResources = project->settings().shouldPackNativeResources();
+    m_versionControlMetadata = project->settings().hasVersionControlMetadata();
+    m_buildMethodIndex = indexOfName(buildMethodNames, project->settings().getBuildMethod());
+    m_packContent = project->settings().isPackContent();
+    m_stripEngineCode = project->settings().isStripEngineCode();
+    for (size_t f = 0; f < kModelFamilyCount; f++) m_downloadBudgetMB[f] = project->settings().getDownloadBudgetMB((ModelFamily)f);
+    m_assetStripping = project->settings().getAssetStripping();
     m_alwaysIncludeInput[0] = '\0';
     m_excludeInput[0] = '\0';
-    m_excludedFolders = project->getExcludedFolders();
+    m_excludedFolders = project->settings().getExcludedFolders();
     m_excludedFolderInput[0] = '\0';
-    m_vcs = project->getVcsProjectSettings();
+    m_vcs = project->settings().getVcsProjectSettings();
 
-    m_tags = project->getTags();
-    m_layerNames = project->getLayerNames();
+    m_tags = project->settings().getTags();
+    m_layerNames = project->settings().getLayerNames();
     m_layerNames.resize(MAX_LAYERS);
     m_newTagBuffer[0] = '\0';
 
-    m_layerCollision3D = project->getLayerCollisionMatrix3D();
-    m_layerCollision2D = project->getLayerCollisionMatrix2D();
+    m_layerCollision3D = project->settings().getLayerCollisionMatrix3D();
+    m_layerCollision2D = project->settings().getLayerCollisionMatrix2D();
 
-    const AndroidProjectSettings& nativeAndroid = project->getAndroidProjectSettings();
+    const AndroidProjectSettings& nativeAndroid = project->settings().getAndroidProjectSettings();
     m_gradleDependencies = nativeAndroid.gradleDependencies;
     m_gradleRepositories = nativeAndroid.gradleRepositories;
     m_gradleProperties = nativeAndroid.gradleProperties;
@@ -1307,7 +1380,7 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_extraPermissions = nativeAndroid.extraPermissions;
     m_manifestXml = nativeAndroid.manifestXml;
     m_manifestApplicationXml = nativeAndroid.manifestApplicationXml;
-    const IOSProjectSettings& nativeIOS = project->getIOSProjectSettings();
+    const IOSProjectSettings& nativeIOS = project->settings().getIOSProjectSettings();
     m_iosPlistEntries.assign(nativeIOS.plistEntries.begin(), nativeIOS.plistEntries.end());
     m_iosPlistXml = nativeIOS.plistXml;
     m_iosFrameworks = nativeIOS.frameworks;
@@ -1315,18 +1388,28 @@ void ProjectSettingsWindow::open(Project* project, const char* category, const c
     m_iosSwiftPackages = nativeIOS.swiftPackages;
     m_iosEntitlementsXml = nativeIOS.entitlementsXml;
     m_iosDeploymentTarget = nativeIOS.deploymentTarget;
-    const MacOSProjectSettings& nativeMacOS = project->getMacOSProjectSettings();
+    const MacOSProjectSettings& nativeMacOS = project->settings().getMacOSProjectSettings();
     m_macosPlistEntries.assign(nativeMacOS.plistEntries.begin(), nativeMacOS.plistEntries.end());
     m_macosFrameworks = nativeMacOS.frameworks;
-    m_webScriptUrls = project->getWebProjectSettings().scriptUrls;
+    m_webScriptUrls = project->settings().getWebProjectSettings().scriptUrls;
     m_nativeSummary.clear();
 
     loadInputManagerActions();
     m_inputSearch[0] = '\0';
 
+    m_rowEdits.clear();
+    m_shippedTerrainTiers.clear();
     m_globalsEdit.begin(project);
     m_shaderGlobalUsesScanned = false;
     m_shaderGlobalRemove = -1;
+}
+
+bool ProjectSettingsWindow::showPage(const std::string& name, const char* search) {
+    const int index = settingsui::pageIndex(SettingsScope::Project, name);
+    if (index < 0) return false;
+    m_category = index;
+    std::snprintf(m_categorySearch, sizeof(m_categorySearch), "%s", search);
+    return true;
 }
 
 void ProjectSettingsWindow::show() {
@@ -1334,19 +1417,9 @@ void ProjectSettingsWindow::show() {
 
     ImGui::OpenPopup("Project Settings##ProjectSettingsModal");
 
-    ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImVec2 center = viewport->GetWorkCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImVec2 size(
-        std::min(Theme::dpi(projectDialogWidth), viewport->WorkSize.x * 0.9f),
-        std::min(Theme::dpi(projectDialogHeight), viewport->WorkSize.y * 0.9f)
-    );
-    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings |
-                             ImGuiWindowFlags_Modal |
-                             ImGuiWindowFlags_NoResize |
-                             projectNoScrollFlags;
+    // resizable; its size is kept with the project's working layout
+    responsive::dialogSize(ImVec2(64.0f, 44.0f), ImVec2(26.0f, 14.0f));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_Modal | projectNoScrollFlags;
 
     // OK applies only what the page changed, over the project's settings as they are then, so an
     // agent's concurrent set_project_settings survives it (phase 2 M4): no refusal of edits meanwhile
@@ -1370,25 +1443,74 @@ void ProjectSettingsWindow::drawSettings() {
     // the Input page's Listen takes Escape: it must not close the dialog in the frame it ends
     const bool listening = m_inputListen.action >= 0;
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float footerY = ImGui::GetWindowHeight() - style.WindowPadding.y - ImGui::GetFrameHeight();
-    float regionHeight = std::max(1.0f, footerY - style.ItemSpacing.y * 2.0f - ImGui::GetCursorPosY());
+    settingsui::drawPages("##ProjectSettingsCategories", SettingsScope::Project, m_category, m_categorySearch, sizeof(m_categorySearch),
+                          responsive::dialogFooterHeight(), [this]() { drawPage(); });
 
-    ImGui::BeginChild("##ProjectSettingsRegion", ImVec2(0, regionHeight), ImGuiChildFlags_None, projectNoScrollFlags);
+    ImGui::Separator();
+    // Unity-style footer: buttons on the right, primary first.
+    const float buttonWidth = std::min(Theme::dpi(projectSettingsButtonWidth), (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f);
+    const float buttonsWidth = buttonWidth * 2.0f + style.ItemSpacing.x;
+    const float footerY = ImGui::GetCursorPosY();
+    const bool hasAbi = hasAndroidAbiSelection(m_androidAbiArmeabiV7a, m_androidAbiArm64V8a, m_androidAbiX86_64);
+    const std::string tagsAndLayersProblem = tagsAndLayersError();
+    const std::string inputProblem = inputError();
+    const std::string shaderGlobalsProblem = m_globalsEdit.error();
+    const std::string privacyProblem = applePrivacyError();
+    // the first of them: what OK waits for, and the page to fix it on
+    std::string problem;
+    if (!hasAbi) problem = "Select at least one Android architecture (Player > Android).";
+    else if (!tagsAndLayersProblem.empty()) problem = tagsAndLayersProblem + " (Tags and Layers).";
+    else if (!inputProblem.empty()) problem = inputProblem + " (Input).";
+    else if (!shaderGlobalsProblem.empty()) problem = shaderGlobalsProblem + " (Graphics > Shader Globals).";
+    else if (!privacyProblem.empty()) problem = "Privacy manifest: " + privacyProblem + " (Player > iOS or macOS > Privacy Manifest).";
+    else problem = rowEditsError();
+    const bool canSave = problem.empty();
 
-    const float listWidth = std::min(Theme::dpi(projectCategoryListWidth), ImGui::GetContentRegionAvail().x * 0.3f);
-    // the Search palette opened a row: its page
-    if (const std::string revealPage = settingsui::pendingRevealPage(); !revealPage.empty()) {
-        const int index = settingsui::pageIndex(SettingsScope::Project, revealPage);
-        if (index >= 0) m_category = index;
+    // other asset roots move the referenced files: a confirmation says what moves first
+    const std::string said = !problem.empty() ? problem : !m_rootsError.empty() ? "Asset directories not changed: " + m_rootsError : std::string();
+    if (!said.empty()) {
+        const float room = ImGui::GetContentRegionAvail().x - buttonsWidth - style.ItemSpacing.x * 2.0f;
+        if (room > ImGui::GetFontSize() * 6.0f) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, Theme::Colors::ErrorText);
+            textfit::text(said.c_str(), room);
+            ImGui::PopStyleColor();
+        }
     }
-    settingsui::pageList("##ProjectSettingsCategories", SettingsScope::Project, m_category,
-                         m_categorySearch, sizeof(m_categorySearch), ImVec2(listWidth, ImGui::GetContentRegionAvail().y));
+    ImGui::SetCursorPos(ImVec2(std::max(style.WindowPadding.x, ImGui::GetWindowContentRegionMax().x - buttonsWidth), footerY));
+    ImGui::BeginDisabled(!canSave);
+    if (EditorModal::button("OK", "ok", ImVec2(buttonWidth, 0))) {
+        if (m_assetsDir != m_project->settings().getAssetsDir() || m_luaDir != m_project->settings().getLuaDir()) {
+            m_rootsPlan = m_project->planAssetRootChange(m_assetsDir, m_luaDir, false);
+            m_rootsConfirmRequested = true;
+        } else if (applySettings()) {
+            m_isOpen = false;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndDisabled();
+    if (!canSave && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", problem.c_str());
+    drawRootsConfirmation();
+    if (m_rootsCloseWindow) {
+        m_rootsCloseWindow = false;
+        m_isOpen = false;
+        ImGui::CloseCurrentPopup();
+    }
     ImGui::SameLine();
+    // Escape cancels a Listen of the Input page first
+    if (EditorModal::button("Cancel", "cancel", ImVec2(buttonWidth, 0)) ||
+        (!listening && !ImGui::GetIO().WantTextInput && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+         ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        m_isOpen = false;
+        ImGui::CloseCurrentPopup();
+    }
 
-    ImGui::BeginGroup();
-    const SettingsPage* page = settingsui::pageAt(SettingsScope::Project, m_category);
-    settingsui::categoryTitle(page ? page->displayName().c_str() : "");
-    settingsui::beginPage(page ? page->name : std::string(), m_categorySearch);
+    // Per-frame lifecycle, matching Properties: the pool keeps the underlying
+    // thumbnail textures cached, so re-creating the wrappers next frame is cheap.
+    m_thumbnailTextures.clear();
+}
+
+void ProjectSettingsWindow::drawPage() {
     // Build Profiles R20: the rows the active profile changes in builds are marked
     if (const auto& profiles = buildprofiles::view(m_project->getProjectPath()); profiles.active)
         settingsui::setBuildProfileOverrides(profiles.active->name, buildprofiles::overriddenKeys(*profiles.active));
@@ -1411,82 +1533,15 @@ void ProjectSettingsWindow::drawSettings() {
         case ProjectCategory::TwoD: draw2DSettings(); break;
         case ProjectCategory::Animation: drawAnimationSettings(); break;
         case ProjectCategory::PixelArt: drawPixelArtSettings(); break;
+        case ProjectCategory::Voxels: drawVoxelSettings(); break;
         case ProjectCategory::TitleArt: drawTitleArtSettings(); break;
         case ProjectCategory::Localization: drawLocalizationSettings(); break;
         case ProjectCategory::Time: drawTimeSettings(); break;
         case ProjectCategory::Dialogue: drawDialogueSettings(); break;
+        case ProjectCategory::PresetManager: drawPresetManagerSettings(); break;
+        case ProjectCategory::UI: drawUISettings(); break;
         default: break;
     }
-    settingsui::endPage();
-    ImGui::EndGroup();
-
-    ImGui::EndChild();
-
-    ImGui::SetCursorPos(ImVec2(style.WindowPadding.x, footerY - style.ItemSpacing.y));
-    ImGui::Separator();
-
-    // Unity-style footer: buttons on the right, primary first.
-    const float buttonWidth = Theme::dpi(projectSettingsButtonWidth);
-    const float buttonsWidth = buttonWidth * 2.0f + style.ItemSpacing.x;
-    ImGui::SetCursorPos(ImVec2(std::max(style.WindowPadding.x, ImGui::GetWindowContentRegionMax().x - buttonsWidth), footerY));
-
-    const bool hasAbi = hasAndroidAbiSelection(m_androidAbiArmeabiV7a, m_androidAbiArm64V8a, m_androidAbiX86_64);
-    const std::string tagsAndLayersProblem = tagsAndLayersError();
-    const std::string inputProblem = inputError();
-    const std::string shaderGlobalsProblem = m_globalsEdit.error();
-    const std::string privacyProblem = applePrivacyError();
-    const bool canSave = hasAbi && tagsAndLayersProblem.empty() && inputProblem.empty() && shaderGlobalsProblem.empty() && privacyProblem.empty();
-
-    // other asset roots move the referenced files: a confirmation says what moves first
-    if (!m_rootsError.empty()) {
-        ImGui::SetCursorPos(ImVec2(style.WindowPadding.x, footerY));
-        ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - buttonsWidth - style.ItemSpacing.x);
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.4f, 1.0f), "Asset directories not changed: %s", m_rootsError.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::SetCursorPos(ImVec2(std::max(style.WindowPadding.x, ImGui::GetWindowContentRegionMax().x - buttonsWidth), footerY));
-    }
-    ImGui::BeginDisabled(!canSave);
-    if (EditorModal::button("OK", "ok", ImVec2(buttonWidth, 0))) {
-        if (m_assetsDir != m_project->getAssetsDir() || m_luaDir != m_project->getLuaDir()) {
-            m_rootsPlan = m_project->planAssetRootChange(m_assetsDir, m_luaDir, false);
-            m_rootsConfirmRequested = true;
-        } else if (applySettings()) {
-            m_isOpen = false;
-            ImGui::CloseCurrentPopup();
-        }
-    }
-    ImGui::EndDisabled();
-    drawRootsConfirmation();
-    if (m_rootsCloseWindow) {
-        m_rootsCloseWindow = false;
-        m_isOpen = false;
-        ImGui::CloseCurrentPopup();
-    }
-    if (!canSave && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        if (!hasAbi) {
-            ImGui::SetTooltip("Select at least one Android architecture (Player > Android).");
-        } else if (!tagsAndLayersProblem.empty()) {
-            ImGui::SetTooltip("%s (Tags and Layers).", tagsAndLayersProblem.c_str());
-        } else if (!inputProblem.empty()) {
-            ImGui::SetTooltip("%s (Input).", inputProblem.c_str());
-        } else if (!shaderGlobalsProblem.empty()) {
-            ImGui::SetTooltip("%s (Graphics > Shader Globals).", shaderGlobalsProblem.c_str());
-        } else {
-            ImGui::SetTooltip("Privacy manifest: %s (Player > iOS or macOS > Privacy Manifest).", privacyProblem.c_str());
-        }
-    }
-
-    ImGui::SameLine();
-    // Escape cancels a Listen of the Input page first
-    if (EditorModal::button("Cancel", "cancel", ImVec2(buttonWidth, 0)) ||
-        (!listening && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
-        m_isOpen = false;
-        ImGui::CloseCurrentPopup();
-    }
-
-    // Per-frame lifecycle, matching Properties: the pool keeps the underlying
-    // thumbnail textures cached, so re-creating the wrappers next frame is cheap.
-    m_thumbnailTextures.clear();
 }
 
 void ProjectSettingsWindow::drawRootsConfirmation() {
@@ -1500,8 +1555,7 @@ void ProjectSettingsWindow::drawRootsConfirmation() {
     }
     auto rel = [this](const fs::path& path) { return FileUtils::pathToGenericUtf8(m_project->normalizeToProjectRelative(path)); };
     const AssetRootChange& plan = m_rootsPlan;
-    const float width = Theme::dpi(460.0f);
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    dialogui::beginBody(32.0f);
     if (!plan.blocker.empty()) {
         ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.4f, 1.0f), "Can't change the asset directories: %s.", plan.blocker.c_str());
         ImGui::TextUnformatted("Nothing was changed.");
@@ -1512,7 +1566,7 @@ void ProjectSettingsWindow::drawRootsConfirmation() {
             if (!AssetTypes::isMetaFile(move.from)) files++;
         }
         ImGui::Text("%zu referenced file(s) or folder(s) move into the new directories:", files);
-        if (!plan.moves.empty() && ImGui::BeginChild("##RootMoves", ImVec2(width, Theme::dpi(120.0f)), ImGuiChildFlags_Borders)) {
+        if (!plan.moves.empty() && ImGui::BeginChild("##RootMoves", ImVec2(0.0f, Theme::dpi(120.0f)), ImGuiChildFlags_Borders)) {
             for (const AssetRootChange::Move& move : plan.moves) {
                 if (AssetTypes::isMetaFile(move.from)) continue;
                 ImGui::BulletText("%s  ->  %s", rel(move.from).c_str(), rel(move.to).c_str());
@@ -1540,11 +1594,11 @@ void ProjectSettingsWindow::drawRootsConfirmation() {
         EditorModal::message(std::to_string(files) + " referenced file(s) or folder(s) move into the new directories; " +
                              std::to_string(plan.rewritten.size()) + " file(s) are rewritten. This cannot be undone.");
     }
-    ImGui::PopTextWrapPos();
-    ImGui::Separator();
-    const float buttonWidth = Theme::dpi(projectSettingsButtonWidth);
-    if (plan.blocker.empty()) {
-        if (EditorModal::button("Move and Apply", "yes", ImVec2(buttonWidth * 1.4f, 0))) {
+    dialogui::endBody();
+    const bool blocked = !plan.blocker.empty();
+    const int pressed = blocked ? dialogui::footer({{"Cancel", "cancel"}}) : dialogui::footer({{"Move and Apply", "yes"}, {"Cancel", "cancel"}});
+    if (!blocked) {
+        if (pressed == 0) {
             const AssetRootChange done = m_project->changeAssetRoots(m_assetsDir, m_luaDir, false);
             ImGui::CloseCurrentPopup();
             if (!done.ok()) {
@@ -1563,9 +1617,8 @@ void ProjectSettingsWindow::drawRootsConfirmation() {
                 m_rootsCloseWindow = applySettings();
             }
         }
-        ImGui::SameLine();
     }
-    if (EditorModal::button("Cancel", "cancel", ImVec2(buttonWidth, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    if (pressed == (blocked ? 0 : 1)) {
         if (!plan.blocker.empty()) m_rootsError = plan.blocker;
         ImGui::CloseCurrentPopup();
     }
@@ -1618,7 +1671,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 ImGui::InputText("##ApplicationIdentifier", m_applicationIdentifierBuffer, sizeof(m_applicationIdentifierBuffer));
                 endSettingsRow("Reverse-DNS id behind the Apple bundle identifiers and the Android package name.");
                 if (!isSharedIdentifierValid(m_applicationIdentifierBuffer)) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use letters and digits only, for example com.company.game.");
+                    textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use letters and digits only, for example com.company.game.");
                 }
             }
 
@@ -1630,7 +1683,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 ImGui::InputText("##ApplicationVersion", m_applicationVersionBuffer, sizeof(m_applicationVersionBuffer));
                 endSettingsRow("Version shown to the player. Apple takes at most three parts, Windows pads to four.");
                 if (!isAppleVersionValid(m_applicationVersionBuffer)) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use up to three numbers from 0 to 65535, for example 1.0.");
+                    textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use up to three numbers from 0 to 65535, for example 1.0.");
                 }
             }
 
@@ -1705,28 +1758,28 @@ void ProjectSettingsWindow::drawPlayerSettings() {
         if (settingsFoldout("Resolution and Presentation", ImGuiTreeNodeFlags_DefaultOpen) && beginSettingsTable("##PlayerResolutionTable")) {
             if (settingsui::beginRow("player.window_mode")) {
                 drawComboSetting("Fullscreen Mode", "##WindowMode", windowModeNames, windowModeCount, m_windowModeIndex,
-                    findWindowModeIndex(Project::defaultWindowMode),
+                    findWindowModeIndex(ProjectSettings::defaultWindowMode),
                     "Initial window state of desktop builds. Web and mobile ignore window settings.");
             }
 
             if (settingsui::beginRow("player.window_width")) {
-                drawIntSetting("Default Screen Width", "##WindowWidth", m_windowWidth, (int)Project::defaultWindowWidth);
+                drawIntSetting("Default Screen Width", "##WindowWidth", m_windowWidth, (int)ProjectSettings::defaultWindowWidth);
             }
             if (settingsui::beginRow("player.window_height")) {
-                drawIntSetting("Default Screen Height", "##WindowHeight", m_windowHeight, (int)Project::defaultWindowHeight);
+                drawIntSetting("Default Screen Height", "##WindowHeight", m_windowHeight, (int)ProjectSettings::defaultWindowHeight);
             }
 
             if (settingsui::beginRow("player.window_resizable")) {
-                if (projectBeginSettingsRow("Resizable Window", m_windowResizable != Project::defaultWindowResizable)) {
-                    m_windowResizable = Project::defaultWindowResizable;
+                if (projectBeginSettingsRow("Resizable Window", m_windowResizable != ProjectSettings::defaultWindowResizable)) {
+                    m_windowResizable = ProjectSettings::defaultWindowResizable;
                 }
                 ImGui::Checkbox("##WindowResizable", &m_windowResizable);
                 endSettingsRow("Applies to desktop builds. Exported Windows and macOS builds are always resizable.");
             }
 
             if (settingsui::beginRow("player.window_title")) {
-                if (projectBeginSettingsRow("Window Title", strcmp(m_windowTitleBuffer, Project::defaultWindowTitle) != 0)) {
-                    snprintf(m_windowTitleBuffer, sizeof(m_windowTitleBuffer), "%s", Project::defaultWindowTitle);
+                if (projectBeginSettingsRow("Window Title", strcmp(m_windowTitleBuffer, ProjectSettings::defaultWindowTitle) != 0)) {
+                    snprintf(m_windowTitleBuffer, sizeof(m_windowTitleBuffer), "%s", ProjectSettings::defaultWindowTitle);
                 }
                 std::string titleHint = m_project->getName().empty() ? "JasperEngine" : m_project->getName();
                 ImGui::SetNextItemWidth(-1);
@@ -1760,7 +1813,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                     ImGui::TextDisabled("No saved scenes");
                 } else {
                     ImGui::SetNextItemWidth(-1);
-                    if (ImGui::BeginCombo("##StartScene", selectedScene->name.c_str())) {
+                    if (settingsui::beginCombo("##StartScene", selectedScene->name.c_str())) {
                         for (const auto& scene : scenes) {
                             if (scene.filepath.empty()) continue;
 
@@ -1783,7 +1836,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 }
                 const SceneProject* loadingScene = m_project->getScene(loading.sceneId);
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::BeginCombo("##LoadingScene", loadingScene ? loadingScene->name.c_str() : "None")) {
+                if (settingsui::beginCombo("##LoadingScene", loadingScene ? loadingScene->name.c_str() : "None")) {
                     if (ImGui::Selectable("None", !loadingScene)) loading.sceneId = NULL_PROJECT_SCENE;
                     for (const auto& scene : m_project->getScenes()) {
                         if (scene.filepath.empty()) continue;
@@ -1830,7 +1883,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                     if (m_playerLogging.level == levelNames[i]) levelIndex = i;
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::Combo("##PlayerLogLevel", &levelIndex, levelLabels, IM_ARRAYSIZE(levelLabels))) {
+                if (textfit::combo("##PlayerLogLevel", &levelIndex, levelLabels, IM_ARRAYSIZE(levelLabels))) {
                     m_playerLogging.level = levelNames[levelIndex];
                 }
                 endSettingsRow("The lowest level the built game logs (the console, logcat, the browser console). "
@@ -1883,7 +1936,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 static const char* const dumpLabels[] = {"Small", "With Heap"};
                 int dumpIndex = m_playerCrash.dumpWithHeap ? 1 : 0;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::Combo("##PlayerCrashDump", &dumpIndex, dumpLabels, IM_ARRAYSIZE(dumpLabels))) {
+                if (textfit::combo("##PlayerCrashDump", &dumpIndex, dumpLabels, IM_ARRAYSIZE(dumpLabels))) {
                     m_playerCrash.dumpWithHeap = dumpIndex == 1;
                 }
                 endSettingsRow("What a Windows minidump holds: threads, stacks and modules (Small), or also the memory the "
@@ -2015,6 +2068,16 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 endSettingsRow("Plain http:// URLs other than localhost. Off: they fail with insecure_http on every platform; "
                     "exports set Android cleartext and iOS ATS to match.");
             }
+            if (settingsui::beginRow("player.microphone_usage_description")) {
+                if (projectBeginSettingsRow("Microphone Usage Description", m_microphoneUsageBuffer[0] != 0)) {
+                    m_microphoneUsageBuffer[0] = 0;
+                }
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
+                ImGui::InputTextWithHint("##MicrophoneUsageDescription", "Empty: no microphone", m_microphoneUsageBuffer, sizeof(m_microphoneUsageBuffer));
+                endSettingsRow("Why the game records the player (iOS and macOS show it in their prompt). Set, it also turns the "
+                    "microphone on for Android, Windows, Linux and the Web, which show no text: exports add RECORD_AUDIO and "
+                    "the Apple usage string. Empty: no microphone anywhere, editor Play included (Microphone answers not_declared).");
+            }
 
             ImGui::EndTable();
         }
@@ -2023,9 +2086,9 @@ void ProjectSettingsWindow::drawPlayerSettings() {
             // Target Platforms: applied at once, each change one undo step of the project (Build Settings'
             // Target column edits the same set)
             if (settingsui::beginRow("player.target_platforms")) {
-                const uint8_t targets = m_project->getTargetPlatforms();
-                if (projectBeginSettingsRow("Target Platforms", targets != Project::allTargetPlatforms, "Target every platform")) {
-                    setTargetPlatformsUndoable(m_project, Project::allTargetPlatforms);
+                const uint8_t targets = m_project->settings().getTargetPlatforms();
+                if (projectBeginSettingsRow("Target Platforms", targets != ProjectSettings::allTargetPlatforms, "Target every platform")) {
+                    setTargetPlatformsUndoable(m_project, ProjectSettings::allTargetPlatforms);
                 }
                 const ImGuiStyle& style = ImGui::GetStyle();
                 const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - helpMarkerWidth();
@@ -2038,7 +2101,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                     // one line while it fits, wrapped in a narrow window
                     if (!first && ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) ImGui::SameLine();
                     first = false;
-                    const uint8_t bit = Project::targetPlatformBit(platform);
+                    const uint8_t bit = ProjectSettings::targetPlatformBit(platform);
                     bool on = (targets & bit) != 0;
                     const bool last = targets == bit;
                     ImGui::BeginDisabled(last);
@@ -2054,9 +2117,15 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 endSettingsRow("The platforms this game ships on. Build Settings and the MCP tools default to them; you can still "
                                "build any platform.");
             }
+            {
+                SettingsContext ctx = rowContext();
+                // Build Settings > Development Build and Include Tests: the same values
+                settingsui::registryRow("player.development_build", ctx, m_rowEdits, false);
+                settingsui::registryRow("player.include_tests", ctx, m_rowEdits, false);
+            }
             if (settingsui::beginRow("player.pack_native_resources")) {
-                if (projectBeginSettingsRow("Native Resource Pack", m_packNativeResources != Project::defaultPackNativeResources)) {
-                    m_packNativeResources = Project::defaultPackNativeResources;
+                if (projectBeginSettingsRow("Native Resource Pack", m_packNativeResources != ProjectSettings::defaultPackNativeResources)) {
+                    m_packNativeResources = ProjectSettings::defaultPackNativeResources;
                 }
                 ImGui::Checkbox("##PackNativeResources", &m_packNativeResources);
                 endSettingsRow("Experimental. Packs exported assets and Lua files into resources.pak for Desktop and Android source exports. "
@@ -2065,7 +2134,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
             if (settingsui::beginRow("player.build_method")) {
                 if (projectBeginSettingsRow("Build Method", m_buildMethodIndex != 0)) m_buildMethodIndex = 0;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::Combo("##BuildMethod", &m_buildMethodIndex, buildMethodLabels, IM_ARRAYSIZE(buildMethodLabels));
+                textfit::combo("##BuildMethod", &m_buildMethodIndex, buildMethodLabels, IM_ARRAYSIZE(buildMethodLabels));
                 endSettingsRow("How Build makes the game. Auto: a prebuilt player (no compiler needed) unless the project needs native code "
                                "(C++ scripts, ProjectBuild.cmake, capacities above the player's, native plugins it cannot carry), then compiled from source.");
             }
@@ -2075,11 +2144,11 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                 static const char* const engineLibraryNames[] = {"auto", "prebuilt", "local"};
                 int engineLibraryIndex = 0;
                 for (int i = 0; i < 3; i++)
-                    if (m_project->getEngineLibrary() == engineLibraryNames[i]) engineLibraryIndex = i;
+                    if (m_project->settings().getEngineLibrary() == engineLibraryNames[i]) engineLibraryIndex = i;
                 if (projectBeginSettingsRow("Engine Library", engineLibraryIndex != 0)) engineLibraryIndex = -1;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 int picked = std::max(engineLibraryIndex, 0);
-                const bool changed = ImGui::Combo("##EngineLibrary", &picked, engineLibraryLabels, IM_ARRAYSIZE(engineLibraryLabels));
+                const bool changed = textfit::combo("##EngineLibrary", &picked, engineLibraryLabels, IM_ARRAYSIZE(engineLibraryLabels));
                 if (engineLibraryIndex < 0 || changed)
                     applySizeBudgetValue(m_project, "player.engine_library", engineLibraryNames[engineLibraryIndex < 0 ? 0 : picked], "Set Engine Library");
                 endSettingsRow("What a compiled build links. Auto: the prebuilt engine library of this editor's release when it fits (it is "
@@ -2099,6 +2168,13 @@ void ProjectSettingsWindow::drawPlayerSettings() {
                                "compiler, 3D or 2D physics): a smaller player that behaves the same. Build Settings shows what is kept and "
                                "why. Turn it off for a script that builds engine names at runtime from pieces.");
             }
+            if (settingsui::beginRow("player.always_include_modules")) {
+                projectBeginSettingsRow("Always Include Modules");
+                drawAlwaysIncludeModules(m_project, m_stripEngineCode);
+                endSettingsRow("Modules every build keeps though nothing the build ships reaches them: a script that names an "
+                               "engine feature in a way the build cannot see. A module its own setting turns off (3D Physics, "
+                               "Runtime Shader Compilation ...) stays off, and the build says so.");
+            }
             if (settingsui::beginRow("player.size_budgets")) {
                 projectBeginSettingsRow("Size Budgets");
                 drawSizeBudgetRows(m_project);
@@ -2107,7 +2183,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
             }
             if (settingsui::beginRow("player.size_budget_action")) {
                 projectBeginSettingsRow("When Over Budget");
-                int action = m_project->isSizeBudgetFail() ? 1 : 0;
+                int action = m_project->settings().isSizeBudgetFail() ? 1 : 0;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 if (ImGui::Combo("##SizeBudgetAction", &action, "Warn\0Fail Build\0"))
                     applySizeBudgetValue(m_project, "player.size_budget_action", action == 1 ? "fail" : "warn", "Set When Over Budget");
@@ -2134,6 +2210,7 @@ void ProjectSettingsWindow::drawPlayerSettings() {
         }
 
         drawAssetStrippingSettings();
+        drawBundleSettings();
 
         ImGui::Spacing();
         drawPlatformsSettings();
@@ -2148,7 +2225,7 @@ void ProjectSettingsWindow::drawAssetStrippingSettings() {
         int mode = m_assetStripping.mode == AssetStrippingMode::ReferencedOnly ? 1 : 0;
         if (projectBeginSettingsRow("Asset Stripping", mode != 0)) mode = 0;
         ImGui::SetNextItemWidth(-helpMarkerWidth());
-        ImGui::Combo("##AssetStripping", &mode, modeLabels, IM_ARRAYSIZE(modeLabels));
+        textfit::combo("##AssetStripping", &mode, modeLabels, IM_ARRAYSIZE(modeLabels));
         m_assetStripping.mode = mode == 1 ? AssetStrippingMode::ReferencedOnly : AssetStrippingMode::ShipAll;
         endSettingsRow("What builds ship. Ship All Assets: everything in the assets folder. Referenced Only: what the build's scenes and "
                        "project settings use, what Lua and C++ string literals name, and Always Include; the Build Report lists what was "
@@ -2163,12 +2240,12 @@ void ProjectSettingsWindow::drawAssetStrippingSettings() {
         for (size_t i = 0; i < globs.size(); i++) {
             ImGui::PushID((std::string(id) + std::to_string(i)).c_str());
             ImGui::TextUnformatted(globs[i].c_str());
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Remove");
             if (ImGui::SmallButton("Remove")) remove = (int)i;
             ImGui::PopID();
         }
         if (remove >= 0) globs.erase(globs.begin() + remove);
-        ImGui::SetNextItemWidth(Theme::dpi(220.0f));
+        ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(220.0f), helpMarkerWidth()));
         ImGui::InputTextWithHint((std::string("##") + id).c_str(), "assets/levels/**", input, inputSize);
         ImGui::SameLine();
         std::string error;
@@ -2188,99 +2265,152 @@ void ProjectSettingsWindow::drawAssetStrippingSettings() {
     globList("player.exclude_from_build", "Exclude From Build", m_assetStripping.exclude, m_excludeInput, sizeof(m_excludeInput),
              "ExcludeFromBuild", "Project-relative globs no build ships, under either mode. Wins over Always Include. Also in the Project "
              "window's context menu.");
+    // content-bundles R50, R55, R58, R64: each change is one step of the project history
+    if (settingsui::beginRow("player.protect_content")) {
+        bool protect = m_project->settings().isProtectContent();
+        if (projectBeginSettingsRow("Protect Content", protect)) protect = false;
+        ImGui::Checkbox("##ProtectContent", &protect);
+        if (protect != m_project->settings().isProtectContent())
+            applySizeBudgetValue(m_project, "player.protect_content", protect, protect ? "Turn On Protect Content" : "Turn Off Protect Content");
+        // R58's text, the one Build Settings shows beside the level (bundle/ContentProtection.h)
+        static const std::string protectHelp = std::string(PROTECT_CONTENT_TEXT) + " Development Builds are never protected. A Build Profile can override it.";
+        endSettingsRow(protectHelp.c_str());
+    }
+    if (settingsui::beginRow("player.strip_lua_line_numbers")) {
+        bool strip = m_project->settings().isStripLuaLineNumbers();
+        if (projectBeginSettingsRow("Strip Lua Line Numbers", strip)) strip = false;
+        ImGui::BeginDisabled(!m_project->settings().isProtectContent());
+        ImGui::Checkbox("##StripLuaLineNumbers", &strip);
+        ImGui::EndDisabled();
+        if (strip != m_project->settings().isStripLuaLineNumbers())
+            applySizeBudgetValue(m_project, "player.strip_lua_line_numbers", strip,
+                                 strip ? "Turn On Strip Lua Line Numbers" : "Turn Off Strip Lua Line Numbers");
+        endSettingsRow("With Protect Content, the Lua bytecode keeps no line numbers either: errors and crash reports no longer "
+                       "name the script's line.");
+    }
+    ImGui::EndTable();
+
+}
+
+void ProjectSettingsWindow::drawBundleSettings() {
+    if (!settingsFoldout("Bundles") || !beginSettingsTable("##PlayerBundlesTable")) return;
+    if (settingsui::beginRow("player.bundles.apply_updates")) {
+        static const char* applyNames[] = {"next_start", "when_mounted"};
+        static const char* applyLabels[] = {"At Next Start", "When Mounted"};
+        const int current = m_project->settings().getBundleApplyUpdates() == "when_mounted" ? 1 : 0;
+        int picked = current;
+        if (projectBeginSettingsRow("Apply Updates", current != 0)) picked = 0;
+        ImGui::SetNextItemWidth(-helpMarkerWidth());
+        textfit::combo("##BundleApplyUpdates", &picked, applyLabels, IM_ARRAYSIZE(applyLabels));
+        if (picked != current) applySizeBudgetValue(m_project, "player.bundles.apply_updates", applyNames[picked], "Set Apply Updates");
+        endSettingsRow("What a bundle mounted while the game runs does to content the game already has. At Next Start: the newer "
+                       "copies, a newer build of a mounted bundle and its settings wait for the next start. When Mounted: the game "
+                       "is brought to them at once, scripts hot reloaded, assets in use replaced when next loaded. A mount can "
+                       "choose for itself (Bundles.mount options.apply).");
+    }
     ImGui::EndTable();
 }
 
 void ProjectSettingsWindow::drawPresentationSettings() {
     const PresentationSettings defaults;
 
-    drawComboSetting("Default Orientation", "##DefaultOrientation", defaultOrientationNames, defaultOrientationCount,
-        m_defaultOrientationIndex, findDefaultOrientationIndex(defaults.defaultOrientation),
-        "Orientation the game starts in on phones and tablets (Android and iOS). Auto Rotation follows the device "
-        "within the allowed orientations below. Scripts change it with Screen.orientation.");
+    if (settingsui::beginRow("player.default_orientation")) {
+        drawComboSetting("Default Orientation", "##DefaultOrientation", defaultOrientationNames, defaultOrientationCount,
+            m_defaultOrientationIndex, findDefaultOrientationIndex(defaults.defaultOrientation),
+            "Orientation the game starts in on phones and tablets (Android and iOS). Auto Rotation follows the device "
+            "within the allowed orientations below. Scripts change it with Screen.orientation.");
+    }
 
     const bool autoRotation = defaultOrientationValues[std::clamp(m_defaultOrientationIndex, 0, defaultOrientationCount - 1)] ==
         ScreenOrientation::AutoRotation;
-    if (projectBeginSettingsRow("Allowed Orientations", m_allowedOrientations != defaults.allowedOrientations)) {
-        m_allowedOrientations = defaults.allowedOrientations;
-    }
-    ImGui::BeginDisabled(!autoRotation);
-    const struct { const char* label; ScreenOrientation orientation; } choices[] = {
-        {"Portrait##Allowed", ScreenOrientation::Portrait},
-        {"Portrait Upside Down##Allowed", ScreenOrientation::PortraitUpsideDown},
-        {"Landscape Left##Allowed", ScreenOrientation::LandscapeLeft},
-        {"Landscape Right##Allowed", ScreenOrientation::LandscapeRight},
-    };
-    for (const auto& choice : choices) {
-        const uint8_t bit = PlatformRules::orientationBit(choice.orientation);
-        bool on = (m_allowedOrientations & bit) != 0;
-        if (ImGui::Checkbox(choice.label, &on)) {
-            const uint8_t mask = on ? (uint8_t)(m_allowedOrientations | bit) : (uint8_t)(m_allowedOrientations & ~bit);
-            // at least one stays (Unity refuses the last one too)
-            if (mask & PlatformRules::ALL_ORIENTATIONS) m_allowedOrientations = mask;
+    if (settingsui::beginRow("player.allowed_orientations")) {
+        if (projectBeginSettingsRow("Allowed Orientations", m_allowedOrientations != defaults.allowedOrientations)) {
+            m_allowedOrientations = defaults.allowedOrientations;
+        }
+        ImGui::BeginDisabled(!autoRotation);
+        const struct { const char* label; ScreenOrientation orientation; } choices[] = {
+            {"Portrait##Allowed", ScreenOrientation::Portrait},
+            {"Portrait Upside Down##Allowed", ScreenOrientation::PortraitUpsideDown},
+            {"Landscape Left##Allowed", ScreenOrientation::LandscapeLeft},
+            {"Landscape Right##Allowed", ScreenOrientation::LandscapeRight},
+        };
+        for (const auto& choice : choices) {
+            const uint8_t bit = PlatformRules::orientationBit(choice.orientation);
+            bool on = (m_allowedOrientations & bit) != 0;
+            if (ImGui::Checkbox(choice.label, &on)) {
+                const uint8_t mask = on ? (uint8_t)(m_allowedOrientations | bit) : (uint8_t)(m_allowedOrientations & ~bit);
+                // at least one stays (Unity refuses the last one too)
+                if (mask & PlatformRules::ALL_ORIENTATIONS) m_allowedOrientations = mask;
+            }
+        }
+        ImGui::EndDisabled();
+        endSettingsRow("Allowed Orientations for Auto Rotation (Screen.autorotateTo*): where the device may turn the game. "
+            "Landscape Left is the device turned counter-clockwise from portrait.");
+        if (autoRotation) {
+            bool androidUnsupported = false;
+            PlatformRules::androidRequestedOrientation(ScreenOrientation::AutoRotation, m_allowedOrientations, &androidUnsupported);
+            if (androidUnsupported) {
+                textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Android cannot limit rotation to this set; it allows all four.");
+            }
         }
     }
-    ImGui::EndDisabled();
-    endSettingsRow("Allowed Orientations for Auto Rotation (Screen.autorotateTo*): where the device may turn the game. "
-        "Landscape Left is the device turned counter-clockwise from portrait.");
-    if (autoRotation) {
-        bool androidUnsupported = false;
-        PlatformRules::androidRequestedOrientation(ScreenOrientation::AutoRotation, m_allowedOrientations, &androidUnsupported);
-        if (androidUnsupported) {
-            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Android cannot limit rotation to this set; it allows all four.");
+
+    if (settingsui::beginRow("player.keep_screen_on")) {
+        if (projectBeginSettingsRow("Keep Screen On", m_keepScreenOn != defaults.keepScreenOn)) {
+            m_keepScreenOn = defaults.keepScreenOn;
         }
+        ImGui::Checkbox("##KeepScreenOn", &m_keepScreenOn);
+        endSettingsRow("Android and iOS: the screen never dims or locks while the game runs (Screen.sleepTimeout = "
+            "SleepTimeout.NeverSleep). Off: the device's own setting. Desktops and the web follow the system unless a "
+            "script sets NeverSleep (as Unity).");
     }
 
-    if (projectBeginSettingsRow("Keep Screen On", m_keepScreenOn != defaults.keepScreenOn)) {
-        m_keepScreenOn = defaults.keepScreenOn;
+    if (settingsui::beginRow("player.pause_on_focus_loss")) {
+        if (projectBeginSettingsRow("Pause On Focus Loss", m_pauseOnFocusLoss != defaults.pauseOnFocusLoss)) {
+            m_pauseOnFocusLoss = defaults.pauseOnFocusLoss;
+        }
+        ImGui::Checkbox("##PauseOnFocusLoss", &m_pauseOnFocusLoss);
+        endSettingsRow("Engine.onPauseRequested(reason) fires when the app loses focus, is paused, or the gamepad in use "
+            "disconnects, unless an Is Menu document is showing. The game opens its pause menu there; the engine "
+            "changes no time scale.");
     }
-    ImGui::Checkbox("##KeepScreenOn", &m_keepScreenOn);
-    endSettingsRow("Android and iOS: the screen never dims or locks while the game runs (Screen.sleepTimeout = "
-        "SleepTimeout.NeverSleep). Off: the device's own setting. Desktops and the web follow the system unless a "
-        "script sets NeverSleep (as Unity).");
 
-    if (projectBeginSettingsRow("Pause On Focus Loss", m_pauseOnFocusLoss != defaults.pauseOnFocusLoss)) {
-        m_pauseOnFocusLoss = defaults.pauseOnFocusLoss;
+    if (settingsui::beginRow("player.target_frame_rate")) {
+        if (projectBeginSettingsRow("Target Frame Rate", m_targetFrameRate != defaults.targetFrameRate)) {
+            m_targetFrameRate = defaults.targetFrameRate;
+        }
+        ImGui::SetNextItemWidth(-helpMarkerWidth());
+        const int before = m_targetFrameRate;
+        ImGui::InputInt("##TargetFrameRate", &m_targetFrameRate);
+        // 0 is no rate: the step buttons go from -1 to 1 and back
+        if (m_targetFrameRate == 0) m_targetFrameRate = before < 0 ? 1 : -1;
+        if (m_targetFrameRate < 0) m_targetFrameRate = -1;
+        m_targetFrameRate = std::min(m_targetFrameRate, 1000);
+        endSettingsRow("Initial Engine.targetFrameRate. -1 = the platform's rate: 60 on mobile, every browser frame on the web, "
+            "as fast as vsync allows on desktops (which ignore it while VSync is on, as Unity).");
     }
-    ImGui::Checkbox("##PauseOnFocusLoss", &m_pauseOnFocusLoss);
-    endSettingsRow("Engine.onPauseRequested(reason) fires when the app loses focus, is paused, or the gamepad in use "
-        "disconnects, unless an Is Menu document is showing. The game opens its pause menu there; the engine "
-        "changes no time scale.");
-
-    if (projectBeginSettingsRow("Target Frame Rate", m_targetFrameRate != defaults.targetFrameRate)) {
-        m_targetFrameRate = defaults.targetFrameRate;
-    }
-    ImGui::SetNextItemWidth(-helpMarkerWidth());
-    const int before = m_targetFrameRate;
-    ImGui::InputInt("##TargetFrameRate", &m_targetFrameRate);
-    // 0 is no rate: the step buttons go from -1 to 1 and back
-    if (m_targetFrameRate == 0) m_targetFrameRate = before < 0 ? 1 : -1;
-    if (m_targetFrameRate < 0) m_targetFrameRate = -1;
-    m_targetFrameRate = std::min(m_targetFrameRate, 1000);
-    endSettingsRow("Initial Engine.targetFrameRate. -1 = the platform's rate: 60 on mobile, every browser frame on the web, "
-        "as fast as vsync allows on desktops (which ignore it while VSync is on, as Unity).");
 }
 
 void ProjectSettingsWindow::drawGraphicsSettings() {
     projectDrawSettingsPanel("##GraphicsSettingsPanel", [this]() {
         if (settingsui::beginRow("graphics.canvas_width")) {
-            drawIntSetting("Canvas Width", "##CanvasWidth", m_canvasWidth, (int)Project::defaultCanvasWidth);
+            drawIntSetting("Canvas Width", "##CanvasWidth", m_canvasWidth, (int)ProjectSettings::defaultCanvasWidth);
         }
         if (settingsui::beginRow("graphics.canvas_height")) {
-            drawIntSetting("Canvas Height", "##CanvasHeight", m_canvasHeight, (int)Project::defaultCanvasHeight);
+            drawIntSetting("Canvas Height", "##CanvasHeight", m_canvasHeight, (int)ProjectSettings::defaultCanvasHeight);
         }
 
         if (settingsui::beginRow("graphics.scaling_mode")) {
-            drawComboSetting("Scaling Mode", "##ScalingMode", scalingModeNames, scalingModeCount, m_scalingModeIndex, findScalingIndex(Project::defaultScalingMode));
+            drawComboSetting("Scaling Mode", "##ScalingMode", scalingModeNames, scalingModeCount, m_scalingModeIndex, findScalingIndex(ProjectSettings::defaultScalingMode));
             ImGui::Spacing();
             drawScalingPreview(scalingModeValues[m_scalingModeIndex], m_canvasWidth, m_canvasHeight);
         }
 
         if (settingsui::beginRow("graphics.pixels_per_unit")) {
-            drawIntSetting("Pixels Per Unit", "##PixelsPerUnit", m_pixelsPerUnit, Project::defaultPixelsPerUnit, Project::minPixelsPerUnit,
+            drawIntSetting("Pixels Per Unit", "##PixelsPerUnit", m_pixelsPerUnit, ProjectSettings::defaultPixelsPerUnit, ProjectSettings::minPixelsPerUnit,
                            "Texels per world unit of sprites and tilemaps whose own Pixels Per Unit is 0 (1: a world unit is a pixel). "
                            "1 to 256.");
-            m_pixelsPerUnit = std::min(m_pixelsPerUnit, Project::maxPixelsPerUnit);
+            m_pixelsPerUnit = std::min(m_pixelsPerUnit, ProjectSettings::maxPixelsPerUnit);
         }
 
         // S42 R3: what runtime-made textures and new references start with
@@ -2291,119 +2421,192 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
                              "without its own Filter Mode starts with. Point keeps pixel art crisp. Saved references keep their own filters.");
         }
 
-        if (settingsui::beginRow("graphics.bitmap_text_cache_mib")) {
-            drawIntSetting("Bitmap Text Cache (MiB)", "##BitmapTextCacheMiB", m_bitmapTextCacheMiB, 0, 0,
-                           "Memory for pixel-font outlines and shadows. 0: 2 MiB on Android, iOS and HTML5, 8 MiB on desktop.");
-            m_bitmapTextCacheMiB = std::min(m_bitmapTextCacheMiB, Project::maxBitmapTextCacheMiB);
-        }
-
-        // the Canvas Scaler's project default: the UI's own space, apart from the game canvas
-        if (settingsui::beginRow("graphics.ui_scale")) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::Spacing();
-            settingsui::rowLabel("UI Scale");
-            ImGui::SameLine();
-            if (m_uiScale != CanvasScalerSettings()) {
-                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-                if (ImGui::SmallButton(ICON_FA_ROTATE_LEFT "##resetUIScale"))
-                    m_uiScale = CanvasScalerSettings();
-                ImGui::SetItemTooltip("Restore default (Follow Game Canvas)");
-                ImGui::PopStyleColor(2);
-                ImGui::PopStyleVar();
-            }
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Spacing();
-            textfit::wrappedDisabled("Canvas Scaler of the UI scenes and HTML UI documents (a scene can override it)");
-            drawCanvasScalerFields("##UIScale", m_uiScale);
-            if (m_uiScale.mode != UIScaleMode::FollowGameCanvas && m_canvasWidth > 0 && m_canvasHeight > 0) {
-                float viewWidth = 0.0f, viewHeight = 0.0f, dpi = 0.0f;
-                m_project->getEditViewSize(viewWidth, viewHeight, dpi);
-                int gameCanvasWidth = m_canvasWidth, gameCanvasHeight = m_canvasHeight;
-                Rect viewRect;
-                Engine::computeViewLayout((int)viewWidth, (int)viewHeight, m_canvasWidth, m_canvasHeight, scalingModeValues[m_scalingModeIndex],
-                                          gameCanvasWidth, gameCanvasHeight, viewRect);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextDisabled("%s", canvasScalerPreview(m_uiScale, viewRect.getWidth(), viewRect.getHeight(),
-                                                              (float)gameCanvasWidth, (float)gameCanvasHeight, dpi).c_str());
-                ImGui::SetItemTooltip("For the Game view's current resolution; pick another in its resolution menu.");
-            }
-        }
-
         if (settingsui::beginRow("graphics.texture_strategy")) {
-            drawComboSetting("Texture Strategy", "##TextureStrategy", textureStrategyNames, textureStrategyCount, m_textureStrategyIndex, findTextureStrategyIndex(Project::defaultTextureStrategy),
+            drawComboSetting("Texture Strategy", "##TextureStrategy", textureStrategyNames, textureStrategyCount, m_textureStrategyIndex, findTextureStrategyIndex(ProjectSettings::defaultTextureStrategy),
                 "Only very old GPUs need power-of-two textures. Resize blurs the edges of atlas tiles. The editor applies a change when the project is reopened.");
         }
 
-        if (settingsui::beginRow("graphics.html_ui_msaa_samples")) {
-            drawComboSetting("HTML UI MSAA", "##HtmlUiMsaa", htmlUiMsaaNames, htmlUiMsaaCount, m_htmlUiMsaaIndex, findHtmlUiMsaaIndex(Project::defaultHtmlUiMsaaSamples),
-                "Multisampling of the HTML/CSS UI documents: smoother rounded corners, thin borders and rotated edges. "
-                "Auto: 1 sample on phones and the web, 4 on desktop. A scene's Anti-aliasing (MSAA) replaces it for its documents. "
-                "Devices without MSAA draw them without it.");
-        }
-        {
-            // the renderer's cost and text options (S16)
-            const HtmlUiRenderSettings defaults;
-            if (settingsui::beginRow("graphics.html_ui_glyph_atlas_mib")) {
-                if (projectBeginSettingsRow("HTML UI Glyph Atlas (MiB)", m_htmlUiRender.glyphAtlasMiB != defaults.glyphAtlasMiB)) {
-                    m_htmlUiRender.glyphAtlasMiB = defaults.glyphAtlasMiB;
+        if (settingsSection("UI")) {
+            // the Canvas Scaler's project default: the UI's own space, apart from the game canvas
+            if (settingsui::beginRow("graphics.ui_scale")) {
+                if (projectBeginSettingsRow("UI Scale", m_uiScale != CanvasScalerSettings(), "Restore default (Follow Game Canvas)"))
+                    m_uiScale = CanvasScalerSettings();
+                textfit::wrappedDisabled("Canvas Scaler of the UI scenes and HTML UI documents (a scene can override it)");
+                drawCanvasScalerFields("##UIScale", m_uiScale);
+                if (m_uiScale.mode != UIScaleMode::FollowGameCanvas && m_canvasWidth > 0 && m_canvasHeight > 0) {
+                    float viewWidth = 0.0f, viewHeight = 0.0f, dpi = 0.0f;
+                    m_project->getEditViewSize(viewWidth, viewHeight, dpi);
+                    int gameCanvasWidth = m_canvasWidth, gameCanvasHeight = m_canvasHeight;
+                    Rect viewRect;
+                    Engine::computeViewLayout((int)viewWidth, (int)viewHeight, m_canvasWidth, m_canvasHeight, scalingModeValues[m_scalingModeIndex],
+                                              gameCanvasWidth, gameCanvasHeight, viewRect);
+                    textfit::wrappedDisabled(canvasScalerPreview(m_uiScale, viewRect.getWidth(), viewRect.getHeight(),
+                                                                  (float)gameCanvasWidth, (float)gameCanvasHeight, dpi).c_str());
+                    ImGui::SetItemTooltip("For the Game view's current resolution; pick another in its resolution menu.");
                 }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::InputInt("##HtmlUiGlyphAtlas", &m_htmlUiRender.glyphAtlasMiB);
-                if (m_htmlUiRender.glyphAtlasMiB != 0)
-                    m_htmlUiRender.glyphAtlasMiB = std::clamp(m_htmlUiRender.glyphAtlasMiB, Project::minHtmlUiGlyphAtlasMiB, Project::maxHtmlUiGlyphAtlasMiB);
-                endSettingsRow("GPU memory of the HTML UI's glyph atlas: two thirds bitmap glyphs, one third distance-field glyphs. "
-                               "0 is the platform's default (24 MiB on desktop, 12 on Android, iOS and the web). When text needs "
-                               "more, pages not drawn lately are cleared and their glyphs made again.");
             }
-            if (settingsui::beginRow("graphics.html_ui_image_cache_mib")) {
-                if (projectBeginSettingsRow("HTML UI Image Cache (MiB)", m_htmlUiRender.imageCacheMiB != defaults.imageCacheMiB)) {
-                    m_htmlUiRender.imageCacheMiB = defaults.imageCacheMiB;
-                }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::InputInt("##HtmlUiImageCache", &m_htmlUiRender.imageCacheMiB);
-                m_htmlUiRender.imageCacheMiB = std::clamp(m_htmlUiRender.imageCacheMiB, -1, Project::maxHtmlUiImageCacheMiB);
-                endSettingsRow("GPU memory of HTML UI images kept after no document draws them, so the next scene that shows "
-                               "them neither decodes nor uploads them. -1 is the platform's default (64 MiB on desktop, 32 on "
-                               "Android, iOS and the web); 0 keeps none.");
+
+            if (settingsui::beginRow("graphics.bitmap_text_cache_mib")) {
+                drawIntSetting("Bitmap Text Cache (MiB)", "##BitmapTextCacheMiB", m_bitmapTextCacheMiB, 0, 0,
+                               "Memory for pixel-font outlines and shadows. 0: 2 MiB on Android, iOS and HTML5, 8 MiB on desktop.");
+                m_bitmapTextCacheMiB = std::min(m_bitmapTextCacheMiB, ProjectSettings::maxBitmapTextCacheMiB);
             }
-            if (settingsui::beginRow("graphics.html_ui_sdf_primitives")) {
-                if (projectBeginSettingsRow("HTML UI SDF Primitives", m_htmlUiRender.sdfPrimitives != defaults.sdfPrimitives)) {
-                    m_htmlUiRender.sdfPrimitives = defaults.sdfPrimitives;
-                }
-                ImGui::Checkbox("##HtmlUiSdfPrimitives", &m_htmlUiRender.sdfPrimitives);
-                endSettingsRow("Draws solid backgrounds, borders, outlines and box shadows as antialiased shapes in batched draws, "
-                               "without shadow textures or layers. Off draws them as meshes, as before.");
+
+            if (settingsui::beginRow("graphics.html_ui_msaa_samples")) {
+                drawComboSetting("HTML UI MSAA", "##HtmlUiMsaa", htmlUiMsaaNames, htmlUiMsaaCount, m_htmlUiMsaaIndex, findHtmlUiMsaaIndex(ProjectSettings::defaultHtmlUiMsaaSamples),
+                    "Multisampling of the HTML/CSS UI documents: smoother rounded corners, thin borders and rotated edges. "
+                    "Auto: 1 sample on phones and the web, 4 on desktop. A scene's Anti-aliasing (MSAA) replaces it for its documents. "
+                    "Devices without MSAA draw them without it.");
             }
-            if (settingsui::beginRow("graphics.html_ui_transform_aware_text")) {
-                if (projectBeginSettingsRow("HTML UI Transform-Aware Text", m_htmlUiRender.transformAwareText != defaults.transformAwareText)) {
-                    m_htmlUiRender.transformAwareText = defaults.transformAwareText;
+            {
+                // the renderer's cost and text options (S16)
+                const HtmlUiRenderSettings defaults;
+                if (settingsui::beginRow("graphics.html_ui_glyph_atlas_mib")) {
+                    if (projectBeginSettingsRow("HTML UI Glyph Atlas (MiB)", m_htmlUiRender.glyphAtlasMiB != defaults.glyphAtlasMiB)) {
+                        m_htmlUiRender.glyphAtlasMiB = defaults.glyphAtlasMiB;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    ImGui::InputInt("##HtmlUiGlyphAtlas", &m_htmlUiRender.glyphAtlasMiB);
+                    if (m_htmlUiRender.glyphAtlasMiB != 0)
+                        m_htmlUiRender.glyphAtlasMiB = std::clamp(m_htmlUiRender.glyphAtlasMiB, ProjectSettings::minHtmlUiGlyphAtlasMiB, ProjectSettings::maxHtmlUiGlyphAtlasMiB);
+                    endSettingsRow("GPU memory of the HTML UI's glyph atlas: two thirds bitmap glyphs, one third distance-field glyphs. "
+                                   "0 is the platform's default (24 MiB on desktop, 12 on Android, iOS and the web). When text needs "
+                                   "more, pages not drawn lately are cleared and their glyphs made again.");
                 }
-                ImGui::Checkbox("##HtmlUiTransformAwareText", &m_htmlUiRender.transformAwareText);
-                endSettingsRow("Rasterizes text at its on-screen size under scale transforms and odd pixel ratios, and draws it "
-                               "from distance fields while that size animates. Off keeps text a bitmap at the document's scale.");
+                if (settingsui::beginRow("graphics.html_ui_image_cache_mib")) {
+                    if (projectBeginSettingsRow("HTML UI Image Cache (MiB)", m_htmlUiRender.imageCacheMiB != defaults.imageCacheMiB)) {
+                        m_htmlUiRender.imageCacheMiB = defaults.imageCacheMiB;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    ImGui::InputInt("##HtmlUiImageCache", &m_htmlUiRender.imageCacheMiB);
+                    m_htmlUiRender.imageCacheMiB = std::clamp(m_htmlUiRender.imageCacheMiB, -1, ProjectSettings::maxHtmlUiImageCacheMiB);
+                    endSettingsRow("GPU memory of HTML UI images kept after no document draws them, so the next scene that shows "
+                                   "them neither decodes nor uploads them. -1 is the platform's default (64 MiB on desktop, 32 on "
+                                   "Android, iOS and the web); 0 keeps none.");
+                }
+                if (settingsui::beginRow("graphics.html_ui_sdf_primitives")) {
+                    if (projectBeginSettingsRow("HTML UI SDF Primitives", m_htmlUiRender.sdfPrimitives != defaults.sdfPrimitives)) {
+                        m_htmlUiRender.sdfPrimitives = defaults.sdfPrimitives;
+                    }
+                    ImGui::Checkbox("##HtmlUiSdfPrimitives", &m_htmlUiRender.sdfPrimitives);
+                    endSettingsRow("Draws solid backgrounds, borders, outlines and box shadows as antialiased shapes in batched draws, "
+                                   "without shadow textures or layers. Off draws them as meshes, as before.");
+                }
+                if (settingsui::beginRow("graphics.html_ui_transform_aware_text")) {
+                    if (projectBeginSettingsRow("HTML UI Transform-Aware Text", m_htmlUiRender.transformAwareText != defaults.transformAwareText)) {
+                        m_htmlUiRender.transformAwareText = defaults.transformAwareText;
+                    }
+                    ImGui::Checkbox("##HtmlUiTransformAwareText", &m_htmlUiRender.transformAwareText);
+                    endSettingsRow("Rasterizes text at its on-screen size under scale transforms and odd pixel ratios, and draws it "
+                                   "from distance fields while that size animates. Off keeps text a bitmap at the document's scale.");
+                }
             }
         }
 
-        // automatic GPU instancing (S55)
-        if (settingsui::beginRow("graphics.gpu_instancing")) {
-            const DrawSubmissionSettings defaults;
-            if (projectBeginSettingsRow("GPU Instancing", m_drawSubmission.gpuInstancing != defaults.gpuInstancing)) {
-                m_drawSubmission.gpuInstancing = defaults.gpuInstancing;
+        if (settingsSection("Rendering")) {
+            if (settingsui::beginRow("graphics.mobile_pbr_tier")) {
+                drawComboSetting("Mobile PBR Tier", "##MobilePbrTier", mobilePbrTierNames, 2, m_mobilePbrTierIndex, findMobilePbrTierIndex(ProjectSettings::defaultMobilePbrTier),
+                    "Android, iOS and HTML5 exports with Reduced leave out iridescence, anisotropy direction maps and clear coat normal maps "
+                    "of the built-in Lit's extended lobes (fewer and lighter shader variants). Desktop exports and the editor draw everything.");
             }
-            ImGui::Checkbox("##GpuInstancing", &m_drawSubmission.gpuInstancing);
-            endSettingsRow("Draws opaque Meshes of the same mesh, material and shader as one instanced draw (the image stays "
-                           "the same), applies constant uniforms once and sorts each pass's draws by state: fewer draw calls, "
-                           "the largest CPU cost on WebGL2 and mobile. A Mesh opts out with Allow GPU Instancing. Off draws "
-                           "every Mesh alone.");
+
+            if (settingsui::beginRow("graphics.light_mode")) {
+                drawComboSetting("Light Mode", "##LightMode", lightModeNames, lightModeCount, m_lightModeIndex, static_cast<int>(ProjectSettings::defaultLightMode),
+                    "How lit meshes find their point and spot lights:\n"
+                    "- Tiled lights every point and spot light per pixel from screen tiles (Forward+, up to 32 a tile; a per-frame CPU job "
+                    "and one data texture)\n"
+                    "- Per Object caps each object's lights at Max Lights Per Object (the rest fold into its ambient)\n"
+                    "- Automatic is Tiled on Medium tiers and above, Per Object on Low");
+            }
+
+            if (settingsui::beginRow("particles.world_budget")) {
+                drawIntSetting("World Particle Budget", "##ParticleWorldBudget", m_particleWorldBudget, 0, 0,
+                    "The most particles alive at once in a scene, sub-emitter children included: past it, effects of lower priority "
+                    "and smaller on screen emit less. 0 keeps the platform's default (262,144 on desktop, 131,072 on the web, 65,536 on mobile).");
+            }
+
+            // automatic GPU instancing (S55)
+            if (settingsui::beginRow("graphics.gpu_instancing")) {
+                const DrawSubmissionSettings defaults;
+                if (projectBeginSettingsRow("GPU Instancing", m_drawSubmission.gpuInstancing != defaults.gpuInstancing)) {
+                    m_drawSubmission.gpuInstancing = defaults.gpuInstancing;
+                }
+                ImGui::Checkbox("##GpuInstancing", &m_drawSubmission.gpuInstancing);
+                endSettingsRow("Draws opaque Meshes of the same mesh, material and shader as one instanced draw (the image stays "
+                               "the same), applies constant uniforms once and sorts each pass's draws by state: fewer draw calls, "
+                               "the largest CPU cost on WebGL2 and mobile. A Mesh opts out with Allow GPU Instancing. Off draws "
+                               "every Mesh alone.");
+            }
+
+            if (settingsui::beginRow("graphics.dynamic_batching")) {
+                if (projectBeginSettingsRow("Dynamic Batching", m_dynamicBatching != ProjectSettings::defaultDynamicBatching)) {
+                    m_dynamicBatching = ProjectSettings::defaultDynamicBatching;
+                }
+                ImGui::Checkbox("##DynamicBatching", &m_dynamicBatching);
+                endSettingsRow("Consecutive Sprites, small meshes (64 vertices at most) and UI elements that share a material, textures "
+                    "and render state draw as one draw call: their vertices are placed on the CPU and drawn together. The image is the same; "
+                    "turn it off to compare. The Game view's Stats show Batches and Saved by batching, the Frame Debugger why a draw "
+                    "was not batched with the previous one.");
+            }
+
+            // 2D sorting (S52 R4): applied at once, each change one undo step of the project
+            {
+                const SortingSettings current = SortingSettings::current();
+                auto applySorting = [this](const SortingSettings& changed) {
+                    if (changed == SortingSettings::current()) return;
+                    auto* command = new SortingLayersCmd(m_project, changed, "Change Transparency Sort");
+                    command->setNoMerge();
+                    m_project->getProjectCommandHistory()->addCommand(command);
+                };
+                if (settingsui::beginRow("graphics.transparency_sort_mode")) {
+                    SortingSettings changed = current;
+                    if (projectBeginSettingsRow("Transparency Sort Mode", current.mode != TransparencySortMode::DEFAULT))
+                        changed.mode = TransparencySortMode::DEFAULT;
+                    // Unity's order of the modes
+                    static const TransparencySortMode order[] = {TransparencySortMode::DEFAULT, TransparencySortMode::PERSPECTIVE,
+                                                                 TransparencySortMode::ORTHOGRAPHIC, TransparencySortMode::CUSTOM_AXIS};
+                    const char* modes[] = {"Default", "Perspective", "Orthographic", "Custom Axis"};
+                    int mode = 0;
+                    for (int m = 0; m < 4; m++) {
+                        if (order[m] == current.mode) mode = m;
+                    }
+                    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(160.0f), helpMarkerWidth()));
+                    if (textfit::combo("##TransparencySortMode", &mode, modes, 4))
+                        changed.mode = order[mode];
+                    UIProbe::item("graphics.transparency_sort_mode");
+                    endSettingsRow("How transparent objects sort, far first. Perspective: by the distance to the camera. Orthographic: by "
+                                   "depth along the camera's view. Default: Orthographic for orthographic cameras, else Perspective. "
+                                   "Custom Axis: in 2D cameras, renderers of one Sorting Layer and Order in Layer draw along the "
+                                   "Transparency Sort Axis, a larger dot(axis, position) first.");
+                    applySorting(changed);
+                }
+                if (settingsui::beginRow("graphics.transparency_sort_axis")) {
+                    SortingSettings changed = current;
+                    if (projectBeginSettingsRow("Transparency Sort Axis", current.axis != Vector3(0.0f, 1.0f, 0.0f)))
+                        changed.axis = Vector3(0.0f, 1.0f, 0.0f);
+                    float axis[3] = {current.axis.x, current.axis.y, current.axis.z};
+                    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(220.0f), helpMarkerWidth()));
+                    ImGui::InputFloat3("##TransparencySortAxis", axis);
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        changed.axis = Vector3(axis[0], axis[1], axis[2]);
+                    endSettingsRow("The Custom Axis. (0, 1, 0): a higher y draws first, so lower sprites cover higher ones (top-down).");
+                    applySorting(changed);
+                }
+            }
+
+            if (settingsui::beginRow("graphics.runtime_shaders")) {
+                if (projectBeginSettingsRow("Runtime Shader Compilation", m_runtimeShadersEnabled != ProjectShaders::defaultRuntimeShadersEnabled)) {
+                    m_runtimeShadersEnabled = ProjectShaders::defaultRuntimeShadersEnabled;
+                }
+                ImGui::Checkbox("##RuntimeShaders", &m_runtimeShadersEnabled);
+                endSettingsRow("Exported builds compile the shader variants they do not ship precompiled, such as those of meshes and materials "
+                    "that scripts build or change, in the background and cache them on disk. When off, the build carries only the "
+                    "variants in Build Settings > Shaders and leaves out what draws with any other. Play always compiles.");
+            }
         }
 
         // Screen Transitions (S48 R41): what Lua's Transition and the Game view's Transition button take
-        if (settingsui::sectionVisible("Screen Transitions")) {
-            ImGui::SeparatorText("Screen Transitions");
+        if (settingsSection("Screen Transitions")) {
             const jasperengine::pixelart::TransitionDefaults defaults;
             if (settingsui::beginRow("graphics.screen_transitions.kind")) {
                 static const char* const kindNames[] = {"Iris", "Blinds", "Slash", "Pixel Dissolve", "CRT Off", "Burn Away", "Fade"};
@@ -2415,7 +2618,7 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
             if (settingsui::beginRow("graphics.screen_transitions.duration")) {
                 if (projectBeginSettingsRow("Duration", m_transitions.duration != defaults.duration))
                     m_transitions.duration = defaults.duration;
-                ImGui::SetNextItemWidth(-1);
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::DragFloat("##TransitionDuration", &m_transitions.duration, 0.01f, 0.0f, 30.0f, "%.2f s");
                 endSettingsRow("Seconds of a whole transition: cover (45 %), hold (10 %) and reveal (45 %).");
             }
@@ -2427,6 +2630,7 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
                 colorOptions.alpha = false;
                 colorOptions.linearStorage = false;   // the ink is sRGB as picked
                 colorOptions.label = "Transition Colour";
+                colorOptions.width = ImGui::GetContentRegionAvail().x - helpMarkerWidth();
                 Vector4 ink = m_transitions.color;
                 const ui::EditPhase phase = ui::colorField("##TransitionColor", ink, colorOptions);
                 if (phase == ui::EditPhase::Changing || phase == ui::EditPhase::Cancelled || phase == ui::EditPhase::Applied)
@@ -2438,7 +2642,7 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
                     m_transitions.ramp = defaults.ramp;
                     m_transitionRampBuffer[0] = 0;
                 }
-                ImGui::SetNextItemWidth(-1);
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
                 if (ImGui::InputTextWithHint("##TransitionRamp", "built-in ember ramp", m_transitionRampBuffer, sizeof(m_transitionRampBuffer)))
                     m_transitions.ramp = m_transitionRampBuffer;
                 endSettingsRow("The rims' colours: a palette ramp, \"<palette>.palette#ramp:<name>\" (empty: the built-in ember ramp).");
@@ -2446,14 +2650,14 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
             if (settingsui::beginRow("graphics.screen_transitions.rim")) {
                 if (projectBeginSettingsRow("Rim", m_transitions.rim != defaults.rim))
                     m_transitions.rim = defaults.rim;
-                ImGui::SetNextItemWidth(-1);
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::SliderInt("##TransitionRim", &m_transitions.rim, 0, 8, "%d art px");
                 endSettingsRow("The rim band's width in art pixels, the same along the whole edge.");
             }
             if (settingsui::beginRow("graphics.screen_transitions.pixel_size")) {
                 if (projectBeginSettingsRow("Pixel Size", m_transitions.pixelSize != defaults.pixelSize))
                     m_transitions.pixelSize = defaults.pixelSize;
-                ImGui::SetNextItemWidth(-1);
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::DragInt("##TransitionPixelSize", &m_transitions.pixelSize, 0.1f, 0, 64, m_transitions.pixelSize == 0 ? "Pixel Perfect Camera grid" : "%d px");
                 endSettingsRow("Screen pixels per art pixel; 0 follows the Pixel Perfect Camera's grid (1 without one).");
             }
@@ -2466,30 +2670,21 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
             }
         }
 
-        if (settingsui::beginRow("graphics.mobile_pbr_tier")) {
-            drawComboSetting("Mobile PBR Tier", "##MobilePbrTier", mobilePbrTierNames, 2, m_mobilePbrTierIndex, findMobilePbrTierIndex(Project::defaultMobilePbrTier),
-                "Android, iOS and HTML5 exports with Reduced leave out iridescence, anisotropy direction maps and clear coat normal maps "
-                "of the built-in Lit's extended lobes (fewer and lighter shader variants). Desktop exports and the editor draw everything.");
-        }
-
-        if (settingsui::beginRow("graphics.light_mode")) {
-            drawComboSetting("Light Mode", "##LightMode", lightModeNames, lightModeCount, m_lightModeIndex, static_cast<int>(Project::defaultLightMode),
-                "How lit meshes find their point and spot lights:\n"
-                "- Tiled lights every point and spot light per pixel from screen tiles (Forward+, up to 32 a tile; a per-frame CPU job "
-                "and one data texture)\n"
-                "- Per Object caps each object's lights at Max Lights Per Object (the rest fold into its ambient)\n"
-                "- Automatic is Tiled on Medium tiers and above, Per Object on Low");
-        }
-
-        if (settingsui::beginRow("particles.world_budget")) {
-            drawIntSetting("World Particle Budget", "##ParticleWorldBudget", m_particleWorldBudget, 0, 0,
-                "The most particles alive at once in a scene, sub-emitter children included: past it, effects of lower priority "
-                "and smaller on screen emit less. 0 keeps the platform's default (262,144 on desktop, 131,072 on the web, 65,536 on mobile).");
+        // the runtime decals' pool (Decals.spawn, docs/specs/scene-rendering-controls.md R36, R46)
+        if (settingsSection("Decals")) {
+            if (settingsui::beginRow("decals.max_decals")) {
+                if (projectBeginSettingsRow("Max Decals", m_maxDecals != (int)ProjectSettings::defaultMaxDecals))
+                    m_maxDecals = (int)ProjectSettings::defaultMaxDecals;
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
+                ImGui::DragInt("##MaxDecals", &m_maxDecals, 1.0f, (int)ProjectSettings::minMaxDecals, (int)ProjectSettings::maxMaxDecals);
+                m_maxDecals = std::clamp(m_maxDecals, (int)ProjectSettings::minMaxDecals, (int)ProjectSettings::maxMaxDecals);
+                endSettingsRow("The most runtime decals (Decals.spawn) alive at once in a scene, 1 to 4096: a spawn into a full pool "
+                               "recycles the oldest one that is not permanent. A Device Tier's Max Decals caps it (64 on Low by default).");
+            }
         }
 
         // the thresholds of the particle checks (Particle Effect window, preview_particle_effect)
-        if (settingsui::sectionVisible("Particle Checks")) {
-            ImGui::SeparatorText("Particle Checks");
+        if (settingsSection("Particle Checks", 0)) {
             const ParticleQaSettings defaults;
             for (const ParticleQaField& field : particleQaFields()) {
                 if (!settingsui::beginRow(field.key)) continue;
@@ -2513,8 +2708,7 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
         }
 
         // the thresholds of the material checks (preview_procedural_material, check --materials)
-        if (settingsui::sectionVisible("Material Checks")) {
-            ImGui::SeparatorText("Material Checks");
+        if (settingsSection("Material Checks", 0)) {
             const procmat::ProcMatQaSettings defaults;
             for (const procmat::ProcMatQaField& field : procmat::procMatQaFields()) {
                 if (!settingsui::beginRow(field.key)) continue;
@@ -2526,7 +2720,8 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::PushID(field.key);
                 if (field.real) {
-                    ImGui::DragFloat("##value", &(m_procMatQa.*field.real), 0.01f, (float)field.minimum, (float)field.maximum);
+                    // (the Validate Albedo range is in sRGB steps of 0 to 255)
+                    ImGui::DragFloat("##value", &(m_procMatQa.*field.real), field.maximum >= 255 ? 1.0f : 0.01f, (float)field.minimum, (float)field.maximum);
                     m_procMatQa.*field.real = std::clamp(m_procMatQa.*field.real, (float)field.minimum, (float)field.maximum);
                 } else {
                     ImGui::DragInt("##value", &(m_procMatQa.*field.whole), 1.0f, (int)field.minimum, (int)field.maximum);
@@ -2538,11 +2733,10 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
         }
 
         // what a game's Visual Effects start with (VFX R35): an accessibility setting players see the effect of
-        if (settingsui::sectionVisible("Visual Effects")) {
-            ImGui::SeparatorText("Visual Effects");
+        if (settingsSection("Visual Effects")) {
             if (settingsui::beginRow("vfx.reduce_flashing")) {
-                if (projectBeginSettingsRow("Reduce Flashing", m_vfxReduceFlashing != Project::defaultVfxReduceFlashing)) {
-                    m_vfxReduceFlashing = Project::defaultVfxReduceFlashing;
+                if (projectBeginSettingsRow("Reduce Flashing", m_vfxReduceFlashing != ProjectSettings::defaultVfxReduceFlashing)) {
+                    m_vfxReduceFlashing = ProjectSettings::defaultVfxReduceFlashing;
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::SliderFloat("##VfxReduceFlashing", &m_vfxReduceFlashing, 0.0f, 1.0f, "%.2f");
@@ -2553,8 +2747,7 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
         }
 
         // the thresholds of the Visual Effect checks (preview_vfx, the Designer's and the Inspector's Checks, check --vfx)
-        if (settingsui::sectionVisible("Visual Effect Checks")) {
-            ImGui::SeparatorText("Visual Effect Checks");
+        if (settingsSection("Visual Effect Checks", 0)) {
             const vfxedit::VfxQaSettings defaults;
             for (const vfxedit::VfxQaField& field : vfxedit::vfxQaFields()) {
                 if (!settingsui::beginRow(field.key)) continue;
@@ -2578,13 +2771,12 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
         }
 
         // Shadows: the quality tier a scene of Quality Auto renders with, per platform
-        if (settingsui::sectionVisible("Shadows")) {
-            ImGui::SeparatorText("Shadows");
+        if (settingsSection("Shadows")) {
             static const char* const tierNames[] = {"Low", "Medium", "High", "Ultra"};
             static const char* const platformLabels[] = {"macOS", "iOS", "Web", "Android", "Linux", "Windows"};
             static const int platformOrder[] = {5, 4, 0, 2, 3, 1};   // Windows, Linux, macOS, Web, Android, iOS
             for (int platform : platformOrder) {
-                const std::string key = std::string("graphics.shadow_tier.") + Project::getShadowTierPlatformName(platform);
+                const std::string key = std::string("graphics.shadow_tier.") + ProjectSettings::getShadowTierPlatformName(platform);
                 if (!settingsui::beginRow(key.c_str())) continue;
                 const std::string label = std::string(platformLabels[platform]) + " Shadow Tier";
                 const std::string id = std::string("##ShadowTier") + platformLabels[platform];
@@ -2600,74 +2792,13 @@ void ProjectSettingsWindow::drawGraphicsSettings() {
         drawShaderCreationSettings();
         drawTerrainQualitySettings();
 
-        if (settingsui::beginRow("graphics.dynamic_batching")) {
-            if (projectBeginSettingsRow("Dynamic Batching", m_dynamicBatching != Project::defaultDynamicBatching)) {
-                m_dynamicBatching = Project::defaultDynamicBatching;
-            }
-            ImGui::Checkbox("##DynamicBatching", &m_dynamicBatching);
-            endSettingsRow("Consecutive Sprites, small meshes (64 vertices at most) and UI elements that share a material, textures "
-                "and render state draw as one draw call: their vertices are placed on the CPU and drawn together. The image is the same; "
-                "turn it off to compare. The Game view's Stats show Batches and Saved by batching, the Frame Debugger why a draw "
-                "was not batched with the previous one.");
-        }
         drawUploadBudgetSettings();
 
-        // 2D sorting (S52 R4): applied at once, each change one undo step of the project
-        {
-            const SortingSettings current = SortingSettings::current();
-            auto applySorting = [this](const SortingSettings& changed) {
-                if (changed == SortingSettings::current()) return;
-                auto* command = new SortingLayersCmd(m_project, changed, "Change Transparency Sort");
-                command->setNoMerge();
-                m_project->getProjectCommandHistory()->addCommand(command);
-            };
-            if (settingsui::beginRow("graphics.transparency_sort_mode")) {
-                SortingSettings changed = current;
-                if (projectBeginSettingsRow("Transparency Sort Mode", current.mode != TransparencySortMode::DEFAULT))
-                    changed.mode = TransparencySortMode::DEFAULT;
-                // Unity's order of the modes
-                static const TransparencySortMode order[] = {TransparencySortMode::DEFAULT, TransparencySortMode::PERSPECTIVE,
-                                                             TransparencySortMode::ORTHOGRAPHIC, TransparencySortMode::CUSTOM_AXIS};
-                const char* modes[] = {"Default", "Perspective", "Orthographic", "Custom Axis"};
-                int mode = 0;
-                for (int m = 0; m < 4; m++) {
-                    if (order[m] == current.mode) mode = m;
-                }
-                ImGui::SetNextItemWidth(Theme::dpi(160.0f));
-                if (ImGui::Combo("##TransparencySortMode", &mode, modes, 4))
-                    changed.mode = order[mode];
-                UIProbe::item("graphics.transparency_sort_mode");
-                endSettingsRow("How transparent objects sort, far first. Perspective: by the distance to the camera. Orthographic: by "
-                               "depth along the camera's view. Default: Orthographic for orthographic cameras, else Perspective. "
-                               "Custom Axis: in 2D cameras, renderers of one Sorting Layer and Order in Layer draw along the "
-                               "Transparency Sort Axis, a larger dot(axis, position) first.");
-                applySorting(changed);
-            }
-            if (settingsui::beginRow("graphics.transparency_sort_axis")) {
-                SortingSettings changed = current;
-                if (projectBeginSettingsRow("Transparency Sort Axis", current.axis != Vector3(0.0f, 1.0f, 0.0f)))
-                    changed.axis = Vector3(0.0f, 1.0f, 0.0f);
-                float axis[3] = {current.axis.x, current.axis.y, current.axis.z};
-                ImGui::SetNextItemWidth(Theme::dpi(220.0f));
-                ImGui::InputFloat3("##TransparencySortAxis", axis);
-                if (ImGui::IsItemDeactivatedAfterEdit())
-                    changed.axis = Vector3(axis[0], axis[1], axis[2]);
-                endSettingsRow("The Custom Axis. (0, 1, 0): a higher y draws first, so lower sprites cover higher ones (top-down).");
-                applySorting(changed);
-            }
-        }
-
-        if (settingsui::beginRow("graphics.runtime_shaders")) {
-            if (projectBeginSettingsRow("Runtime Shader Compilation", m_runtimeShadersEnabled != Project::defaultRuntimeShadersEnabled)) {
-                m_runtimeShadersEnabled = Project::defaultRuntimeShadersEnabled;
-            }
-            ImGui::Checkbox("##RuntimeShaders", &m_runtimeShadersEnabled);
-            endSettingsRow("Exported builds compile the shader variants they do not ship precompiled, such as those of meshes and materials "
-                "that scripts build or change, in the background and cache them on disk. When off, the build carries only the "
-                "variants in Build Settings > Shaders and leaves out what draws with any other. Play always compiles.");
-        }
-        if (settingsFoldout("Shader Globals", ImGuiTreeNodeFlags_DefaultOpen)) {
-            drawShaderGlobals();
+        if (settingsui::sectionVisible("Shader Globals")) {
+            // a table of its own, as wide as the page
+            ImGui::EndTable();
+            if (settingsFoldout("Shader Globals", ImGuiTreeNodeFlags_DefaultOpen)) drawShaderGlobals();
+            beginSettingsTable("##AfterShaderGlobals");
         }
     });
 }
@@ -2691,8 +2822,7 @@ static std::string shaderCreationKey(const char* name) {
 void ProjectSettingsWindow::drawShaderCreationSettings() {
     const ShaderCreationProjectSettings defaults;
     for (const char* section : {"Shader Creation", "Shader Warm-up"}) {
-        if (!settingsui::sectionVisible(section)) continue;
-        ImGui::SeparatorText(section);
+        if (!settingsSection(section)) continue;
         for (const reflect::FieldDesc& field : reflect::shaderCreationStruct().fields) {
             const std::string key = std::string("shader_creation.") + shaderCreationKey(field.name);
             const SettingRow* row = SettingsRegistry::get().find(key);
@@ -2704,6 +2834,14 @@ void ProjectSettingsWindow::drawShaderCreationSettings() {
                 bool& b = *static_cast<bool*>(value);
                 if (projectBeginSettingsRow(field.label, b != *static_cast<const bool*>(base))) b = *static_cast<const bool*>(base);
                 ImGui::Checkbox(id.c_str(), &b);
+                // the editor's own cache directory (a game's: ShaderPool.clearShaderCache)
+                if (std::string(field.name) == "cacheCompiledShaders") {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear##CompiledShaderCache")) {
+                        const CommandDef* clear = CommandCatalog::editor().find("assets.clearCompiledShaderCache");
+                        if (clear && clear->run) clear->run(CommandArgs{});
+                    }
+                }
             } else {
                 float& f = *static_cast<float*>(value);
                 if (projectBeginSettingsRow(field.label, f != *static_cast<const float*>(base))) f = *static_cast<const float*>(base);
@@ -2732,8 +2870,8 @@ void ProjectSettingsWindow::drawShaderCreationSettings() {
 void ProjectSettingsWindow::drawQualitySettings() {
     projectDrawSettingsPanel("##QualitySettingsPanel", [this]() {
         if (settingsui::beginRow("quality.vsync")) {
-            if (projectBeginSettingsRow("VSync", m_vsyncEnabled != Project::defaultVSyncEnabled)) {
-                m_vsyncEnabled = Project::defaultVSyncEnabled;
+            if (projectBeginSettingsRow("VSync", m_vsyncEnabled != ProjectSettings::defaultVSyncEnabled)) {
+                m_vsyncEnabled = ProjectSettings::defaultVSyncEnabled;
             }
             ImGui::Checkbox("##VSync", &m_vsyncEnabled);
             endSettingsRow("Synchronize Play mode and supported desktop builds to the display refresh rate. "
@@ -2741,6 +2879,7 @@ void ProjectSettingsWindow::drawQualitySettings() {
                 "macOS Metal exports remain synchronized.");
         }
 
+        settingsui::platformTabs(m_deviceTierGroup);
         // the tiers of volumetric fog and clouds (docs/mcp/guide/atmosphere.md)
         static const char* const qualityNames[] = {"Off", "Low", "Medium", "High"};
         static const char* const rows[3] = {"Atmosphere Quality (Desktop)", "Atmosphere Quality (Mobile)", "Atmosphere Quality (Web)"};
@@ -2753,7 +2892,7 @@ void ProjectSettingsWindow::drawQualitySettings() {
         static const char* const keys[3] = {"quality.atmosphere_quality_desktop", "quality.atmosphere_quality_mobile", "quality.atmosphere_quality_web"};
         for (int i = 0; i < 3; i++) {
             if (!settingsui::beginRow(keys[i])) continue;
-            drawComboSetting(rows[i], ids[i], qualityNames, 4, m_atmosphereQuality[i], (int)Project::defaultAtmosphereQuality[i], tooltips[i]);
+            drawComboSetting(rows[i], ids[i], qualityNames, 4, m_atmosphereQuality[i], (int)ProjectSettings::defaultAtmosphereQuality[i], tooltips[i]);
         }
 
         // what foliage scales and caps (docs/mcp/guide/terrain.md); never written to a Terrain
@@ -2764,7 +2903,7 @@ void ProjectSettingsWindow::drawQualitySettings() {
         const char* const qualityTooltip = "Detail density and fade scales, caps on visible details, trees and draws, detail shadows and impostor blending, per platform group.";
         for (int i = 0; i < 3; i++) {
             if (!settingsui::beginRow(qualityKeys[i])) continue;
-            drawComboSetting(qualityRows[i], qualityIds[i], foliageNames, 3, m_foliageQuality[i], (int)Project::defaultFoliageQuality[i], qualityTooltip);
+            drawComboSetting(qualityRows[i], qualityIds[i], foliageNames, 3, m_foliageQuality[i], (int)ProjectSettings::defaultFoliageQuality[i], qualityTooltip);
         }
         // the scale of every terrain foliage layer's draw distances (Unity's
         // QualitySettings.terrainDetailDistanceFactor; docs/rendering/instancing.md)
@@ -2776,8 +2915,8 @@ void ProjectSettingsWindow::drawQualitySettings() {
             "0 draws no foliage. Lower it for phones and the web. A script can change it at runtime: Engine.foliageDistanceScale.";
         for (int i = 0; i < 3; i++) {
             if (!settingsui::beginRow(foliageKeys[i])) continue;
-            if (projectBeginSettingsRow(foliageRows[i], m_foliageDistanceScale[i] != Project::defaultFoliageDistanceScale[i]))
-                m_foliageDistanceScale[i] = Project::defaultFoliageDistanceScale[i];
+            if (projectBeginSettingsRow(foliageRows[i], m_foliageDistanceScale[i] != ProjectSettings::defaultFoliageDistanceScale[i]))
+                m_foliageDistanceScale[i] = ProjectSettings::defaultFoliageDistanceScale[i];
             ImGui::SetNextItemWidth(-helpMarkerWidth());
             ImGui::DragFloat(foliageIds[i], &m_foliageDistanceScale[i], 0.01f, 0.0f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             endSettingsRow(foliageTooltip);
@@ -2824,6 +2963,7 @@ void ProjectSettingsWindow::drawMeshSettings() {
     projectDrawSettingsPanel("##MeshSettingsPanel", [this]() {
         ModelProjectSettings& m = m_modelSettings;
         // each platform's defaults for every model that does not set a value of its own
+        settingsui::platformTabs(m_deviceTierGroup);
         for (size_t f = 0; f < kModelFamilyCount; f++) {
             ModelSettingValues& d = m.defaults[f];
             const ModelFamily family = (ModelFamily)f;
@@ -2897,6 +3037,14 @@ void ProjectSettingsWindow::drawMeshSettings() {
                                               "Calculate makes normals that crease at the Smoothing Angle; None writes none (faces shade flat).");
                 d.normals = value < 0 ? std::optional<ModelNormals>() : std::optional<ModelNormals>((ModelNormals)value);
             }
+            if (settingsui::beginRow((key + "smoothing_angle").c_str())) {
+                if (projectBeginSettingsRow(("Smoothing Angle (" + label + ")").c_str(), d.smoothingAngle.has_value(), "Use the built-in value")) d.smoothingAngle.reset();
+                float angle = d.smoothingAngle.value_or(60.0f);
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
+                if (ImGui::SliderFloat(("##Mesh" + label + "smoothing_angle").c_str(), &angle, 0.0f, 180.0f, d.smoothingAngle ? "%.0f\xC2\xB0" : "Built-in (%.0f\xC2\xB0)"))
+                    d.smoothingAngle = angle;
+                endSettingsRow("Calculated normals crease where two faces meet at more than this.");
+            }
             {
                 std::vector<std::string> names = {"Built-in (Area And Angle)"};
                 for (NormalsWeighting w : {NormalsWeighting::AreaAndAngle, NormalsWeighting::Area}) names.push_back(normalsWeightingLabel(w));
@@ -2926,6 +3074,15 @@ void ProjectSettingsWindow::drawMeshSettings() {
             endSettingsRow("A Model made in the editor starts with Preserve Hierarchy on: every node of its file gets a GameObject, "
                            "and a lone mesh is never merged into the Model's own. New projects start with it on; models already "
                            "placed keep theirs.");
+        }
+        if (settingsui::beginRow("mesh.collapse_single_root")) {
+            const ModelProjectSettings defaults;
+            if (projectBeginSettingsRow("Collapse Single Root", m.collapseSingleRoot != defaults.collapseSingleRoot))
+                m.collapseSingleRoot = defaults.collapseSingleRoot;
+            ImGui::Checkbox("##MeshCollapseSingleRoot", &m.collapseSingleRoot);
+            endSettingsRow("FBX models that do not set their own (Model Importer > Scene). Unity's Preserve Hierarchy off: a file "
+                           "with one top node imports it as the model's own GameObject, so the model's Transform replaces the "
+                           "node's. New projects start with it on. A change reimports those FBX.");
         }
         if (settingsui::beginRow("mesh.generate_lightmap_uvs")) {
             const ModelProjectSettings defaults;
@@ -2984,7 +3141,7 @@ void ProjectSettingsWindow::drawMeshSettings() {
             ImGui::SameLine();
             ImGui::TextDisabled("%s", TextureCookReport::formatBytes(cooks.getCache().totalBytes()).c_str());
         }
-        ImGui::SameLine();
+        settingsui::sameLineForButton("Open Mesh Optimization Audit");
         if (ImGui::Button("Open Mesh Optimization Audit")) editor::getEditorHost().openMeshAudit();
     });
 }
@@ -3001,26 +3158,28 @@ namespace {
             case DeviceOverride::LodBias: return 0.75f;
             case DeviceOverride::ShadowLodBias: return 0.75f;
             case DeviceOverride::LitQuality: return 0.0f;
+            case DeviceOverride::SSAOQuality: return 1.0f;
             case DeviceOverride::TextureQuality: return 1.0f;
             case DeviceOverride::TargetFrameRate: return 30.0f;
             case DeviceOverride::MaxPixelLights: return 4.0f;
             case DeviceOverride::ParticleBudget: return 16384.0f;
             case DeviceOverride::Cavity: return 8.0f;
             case DeviceOverride::SimulationDistance: return 0.8f;
+            case DeviceOverride::MaxDecals: return 64.0f;
             default: return 0.0f;
         }
     }
 
     // One cell of the Device Tiers table: "-" inherits (click to override), else its widget;
     // right-click inherits again
-    void drawDeviceTierCell(DeviceOverride field, std::optional<float>& cell) {
+    void drawDeviceTierCell(DeviceOverride field, const char* tier, std::optional<float>& cell) {
         const DeviceOverrideInfo& info = DeviceOverrides::info(field);
         ImGui::SetNextItemWidth(-FLT_MIN);
         if (!cell) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
             if (ImGui::Selectable("-##Inherit")) cell = suggestedDeviceOverride(field);
             ImGui::PopStyleColor();
-            ImGui::SetItemTooltip("Inherits the project's (or the scene's) value. Click to override it on this tier.");
+            ImGui::SetItemTooltip("%s tier: inherits the project's (or the scene's) value. Click to override it.", tier);
             return;
         }
         float value = *cell;
@@ -3038,25 +3197,26 @@ namespace {
             case DeviceOverride::MsaaSamples: {
                 static const char* const samples[] = {"Off", "2x", "4x"};
                 int index = value >= 4.0f ? 2 : (value >= 2.0f ? 1 : 0);
-                if (ImGui::Combo("##Cell", &index, samples, 3)) value = index == 2 ? 4.0f : (index == 1 ? 2.0f : 1.0f);
+                if (textfit::combo("##Cell", &index, samples, 3)) value = index == 2 ? 4.0f : (index == 1 ? 2.0f : 1.0f);
                 break;
             }
             case DeviceOverride::Cavity: {
                 static const char* const samples[] = {"4", "8", "16"};
                 int index = value >= 16.0f ? 2 : (value >= 8.0f ? 1 : 0);
-                if (ImGui::Combo("##Cell", &index, samples, 3)) value = index == 2 ? 16.0f : (index == 1 ? 8.0f : 4.0f);
+                if (textfit::combo("##Cell", &index, samples, 3)) value = index == 2 ? 16.0f : (index == 1 ? 8.0f : 4.0f);
                 break;
             }
             case DeviceOverride::TextureQuality: {
                 static const char* const mips[] = {"Full (0)", "Half (1)", "Quarter (2)", "Eighth (3)"};
                 int index = std::clamp((int)value, 0, 3);
-                if (ImGui::Combo("##Cell", &index, mips, 4)) value = (float)index;
+                if (textfit::combo("##Cell", &index, mips, 4)) value = (float)index;
                 break;
             }
             case DeviceOverride::ShadowQuality:
+            case DeviceOverride::SSAOQuality:
             case DeviceOverride::LitQuality: {
                 int index = std::clamp((int)value, 0, info.nameCount - 1);
-                if (ImGui::Combo("##Cell", &index, info.names, info.nameCount)) value = (float)index;
+                if (textfit::combo("##Cell", &index, info.names, info.nameCount)) value = (float)index;
                 break;
             }
             case DeviceOverride::Bloom:
@@ -3076,7 +3236,7 @@ namespace {
         }
         if (cell) {
             cell = value;
-            ImGui::SetItemTooltip("%s Right-click: Inherit.", info.tooltip);
+            ImGui::SetItemTooltip("%s tier: %s Right-click: Inherit.", tier, info.tooltip);
         }
     }
 
@@ -3102,8 +3262,7 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
         endSettingsRow("Multiplies the LOD bias of what shadow maps draw.");
     }
 
-    if (settingsui::sectionVisible("Thermal Response")) {
-        ImGui::SeparatorText("Thermal Response");
+    if (settingsSection("Thermal Response")) {
         for (int g = 0; g < DEVICE_PLATFORM_GROUP_COUNT; g++) {
             const DevicePlatformGroup group = (DevicePlatformGroup)g;
             const std::string key = std::string("quality.thermal_response.") + DeviceNames::group(group);
@@ -3121,8 +3280,16 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
         }
     }
 
-    if (!settingsui::sectionVisible("Device Tiers")) return;
-    ImGui::SeparatorText("Device Tiers");
+    if (!settingsSection("Device Tiers")) return;
+    // one platform's table at a time: a search that only another's rows match turns to it
+    for (int turn = 0; settingsui::searching() && turn < DEVICE_PLATFORM_GROUP_COUNT; turn++) {
+        const std::string name = DeviceNames::group((DevicePlatformGroup)m_deviceTierGroup);
+        bool matches = settingsui::rowShown(("quality.forced_tier." + name).c_str());
+        for (int t = 0; t < DEVICE_TIER_COUNT; t++)
+            matches = matches || settingsui::rowShown(("quality.device_tiers." + name + "." + DeviceNames::tier((DeviceTier)t)).c_str());
+        if (matches) break;
+        m_deviceTierGroup = (m_deviceTierGroup + 1) % DEVICE_PLATFORM_GROUP_COUNT;
+    }
     const int g = std::clamp(m_deviceTierGroup, 0, DEVICE_PLATFORM_GROUP_COUNT - 1);
     const DevicePlatformGroup group = (DevicePlatformGroup)g;
     std::string keys[DEVICE_TIER_COUNT];
@@ -3138,11 +3305,11 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
         if (projectBeginSettingsRow("Platform", groupChanged, "Restore this platform's default tiers"))
             d.tiers[g] = defaults.tiers[g];
         static const char* const groupLabels[] = {"Desktop", "Mobile", "Web"};
-        ImGui::SetNextItemWidth(Theme::dpi(120.0f));
-        ImGui::Combo("##DeviceTierGroup", &m_deviceTierGroup, groupLabels, DEVICE_PLATFORM_GROUP_COUNT);
+        ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(120.0f), helpMarkerWidth()));
+        textfit::combo("##DeviceTierGroup", &m_deviceTierGroup, groupLabels, DEVICE_PLATFORM_GROUP_COUNT);
         const DeviceDetection& detection = Device::getDetection();
         if (detection.detected) {
-            ImGui::SameLine();
+            settingsui::sameLineFor(ImGui::GetFontSize() * 9.0f);
             ImGui::TextDisabled("This machine: %s", DeviceNames::tierLabel(detection.tier));
             ImGui::SetItemTooltip("%s", detection.reason.c_str());
         }
@@ -3155,7 +3322,7 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
             const GpuQuirkState& state = GpuQuirks::state(quirk);
             if (!state.active)
                 continue;
-            ImGui::SameLine();
+            settingsui::sameLineFor(ImGui::CalcTextSize(GpuQuirks::name(quirk)).x);
             ImGui::TextDisabled("%s", GpuQuirks::name(quirk));
             ImGui::SetItemTooltip("%s%s", state.source == "forced_on" ? "Forced on. " : "",
                                   state.reason.empty() ? GpuQuirks::description(quirk) : state.reason.c_str());
@@ -3170,8 +3337,8 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
         if (projectBeginSettingsRow("Forced Tier", d.forcedTier[g] != defaults.forcedTier[g])) d.forcedTier[g] = defaults.forcedTier[g];
         static const char* const forcedLabels[] = {"Detect", "Low", "Medium", "High", "Ultra"};
         int forcedIndex = d.forcedTier[g] ? (int)*d.forcedTier[g] + 1 : 0;
-        ImGui::SetNextItemWidth(Theme::dpi(120.0f));
-        if (ImGui::Combo("##ForcedTier", &forcedIndex, forcedLabels, DEVICE_TIER_COUNT + 1)) {
+        ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(120.0f), helpMarkerWidth()));
+        if (textfit::combo("##ForcedTier", &forcedIndex, forcedLabels, DEVICE_TIER_COUNT + 1)) {
             if (forcedIndex == 0) d.forcedTier[g].reset();
             else d.forcedTier[g] = (DeviceTier)(forcedIndex - 1);
         }
@@ -3183,7 +3350,8 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
     auto tierTable = [](const char* id) {
         return ImGui::BeginTable(id, DEVICE_TIER_COUNT, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
     };
-    if (beginTierRow()) {
+    auto tierHeader = [&]() {
+        if (!beginTierRow()) return;
         projectBeginSettingsRow("");
         if (tierTable("##DeviceTierHeader")) {
             for (int t = 0; t < DEVICE_TIER_COUNT; t++) {
@@ -3192,10 +3360,12 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
             }
             ImGui::EndTable();
         }
-    }
-    for (int f = 0; f < DEVICE_OVERRIDE_COUNT; f++) {
-        const DeviceOverride field = (DeviceOverride)f;
-        if (!beginTierRow()) continue;
+    };
+    int tierRows = 0;
+    auto drawTierRow = [&](DeviceOverride field) {
+        // the tiers' names again every few rows: the list is longer than a window
+        if (tierRows++ % 8 == 0) tierHeader();
+        if (!beginTierRow()) return;
         bool changed = false;
         for (int t = 0; t < DEVICE_TIER_COUNT; t++)
             changed = changed || d.tiers[g][t].get(field) != defaults.tiers[g][t].get(field);
@@ -3204,25 +3374,31 @@ void ProjectSettingsWindow::drawDeviceTierSettings() {
             for (int t = 0; t < DEVICE_TIER_COUNT; t++)
                 d.tiers[g][t].set(field, defaults.tiers[g][t].get(field));
         }
-        ImGui::PushID(f);
+        ImGui::PushID((int)field);
         if (tierTable("##DeviceTierRow")) {
             for (int t = 0; t < DEVICE_TIER_COUNT; t++) {
                 ImGui::TableNextColumn();
                 ImGui::PushID(t);
                 std::optional<float> cell = d.tiers[g][t].get(field);
-                drawDeviceTierCell(field, cell);
+                drawDeviceTierCell(field, DeviceNames::tierLabel((DeviceTier)t), cell);
                 d.tiers[g][t].set(field, cell);
                 ImGui::PopID();
             }
             ImGui::EndTable();
         }
         ImGui::PopID();
+    };
+    // Keep the cap next to its switch without changing the saved field numbers.
+    for (int f = 0; f < DEVICE_OVERRIDE_COUNT; f++) {
+        const DeviceOverride field = (DeviceOverride)f;
+        if (field == DeviceOverride::SSAOQuality) continue;
+        drawTierRow(field);
+        if (field == DeviceOverride::SSAO) drawTierRow(DeviceOverride::SSAOQuality);
     }
 }
 
 void ProjectSettingsWindow::drawUploadBudgetSettings() {
-    if (!settingsui::sectionVisible("Upload Budget")) return;
-    ImGui::SeparatorText("Upload Budget");
+    if (!settingsSection("Upload Budget")) return;
     const DeviceSettings defaults;
     for (int g = 0; g < DEVICE_PLATFORM_GROUP_COUNT; g++) {
         const DevicePlatformGroup group = (DevicePlatformGroup)g;
@@ -3243,6 +3419,7 @@ void ProjectSettingsWindow::drawTextureSettings() {
     projectDrawSettingsPanel("##TextureSettingsPanel", [this]() {
         const TextureProjectSettings defaults;
         TextureProjectSettings& t = m_textureSettings;
+        settingsui::platformTabs(m_deviceTierGroup);
         // the cook defaults of each family (a texture's own settings win)
         static const char* const qualityLabels[] = {"None (uncompressed)", "Low", "Normal", "High"};
         static const char* const sizeLabels[] = {"32", "64", "128", "256", "512", "1024", "2048", "4096", "8192", "16384"};
@@ -3359,8 +3536,8 @@ void ProjectSettingsWindow::drawPhysicsSettings() {
     if (beginSettingsPanel("##PhysicsSettingsPanel")) {
         if (beginSettingsTable("##SettingsTable")) {
             if (settingsui::beginRow("physics.enabled")) {
-                if (projectBeginSettingsRow("3D Physics", m_physics3DEnabled != Project::defaultPhysics3DEnabled)) {
-                    m_physics3DEnabled = Project::defaultPhysics3DEnabled;
+                if (projectBeginSettingsRow("3D Physics", m_physics3DEnabled != ProjectSettings::defaultPhysics3DEnabled)) {
+                    m_physics3DEnabled = ProjectSettings::defaultPhysics3DEnabled;
                 }
                 ImGui::Checkbox("##Physics3D", &m_physics3DEnabled);
                 endSettingsRow("Jolt-based 3D physics. When off, Jolt is left out of exported builds, along with any Rigidbodies and joints the scenes still use. Play always runs with both backends available.");
@@ -3452,7 +3629,7 @@ void ProjectSettingsWindow::drawAudioSettings() {
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 const std::vector<std::string> groups = AudioMixer::getGroupNames();
-                if (ImGui::BeginCombo("##AudioDefaultGroup", m_audioDefaultGroupBuffer[0] ? m_audioDefaultGroupBuffer : (groups.empty() ? "Master" : groups[0].c_str()))) {
+                if (settingsui::beginCombo("##AudioDefaultGroup", m_audioDefaultGroupBuffer[0] ? m_audioDefaultGroupBuffer : (groups.empty() ? "Master" : groups[0].c_str()))) {
                     for (size_t i = 0; i < groups.size(); i++) {
                         const char* value = i == 0 ? "" : groups[i].c_str();
                         if (ImGui::Selectable(groups[i].c_str(), strcmp(value, m_audioDefaultGroupBuffer) == 0)) {
@@ -3470,7 +3647,7 @@ void ProjectSettingsWindow::drawAudioSettings() {
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 const std::vector<std::string> groups = AudioMixer::getGroupNames();
-                if (ImGui::BeginCombo("##AudioMusicGroup", m_audioMusicGroupBuffer[0] ? m_audioMusicGroupBuffer : (groups.empty() ? "Master" : groups[0].c_str()))) {
+                if (settingsui::beginCombo("##AudioMusicGroup", m_audioMusicGroupBuffer[0] ? m_audioMusicGroupBuffer : (groups.empty() ? "Master" : groups[0].c_str()))) {
                     for (size_t i = 0; i < groups.size(); i++) {
                         const char* value = i == 0 ? "" : groups[i].c_str();
                         if (ImGui::Selectable(groups[i].c_str(), strcmp(value, m_audioMusicGroupBuffer) == 0)) {
@@ -3537,65 +3714,6 @@ void ProjectSettingsWindow::drawAudioSettings() {
                                "A run with a device draws its own at each start.");
             }
 
-            for (const AudioQaField& field : audioQaFields()) {
-                if (!settingsui::beginRow(field.key)) continue;
-                const bool changed = field.real ? audio.qa.*field.real != defaults.qa.*field.real : audio.qa.*field.whole != defaults.qa.*field.whole;
-                if (projectBeginSettingsRow(field.label, changed)) {
-                    if (field.real) audio.qa.*field.real = defaults.qa.*field.real;
-                    else audio.qa.*field.whole = defaults.qa.*field.whole;
-                }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::PushID(field.key);
-                if (field.real) {
-                    ImGui::DragFloat("##value", &(audio.qa.*field.real), 0.1f, (float)field.minimum, (float)field.maximum);
-                    audio.qa.*field.real = std::clamp(audio.qa.*field.real, (float)field.minimum, (float)field.maximum);
-                } else {
-                    ImGui::DragInt("##value", &(audio.qa.*field.whole), 1.0f, (int)field.minimum, (int)field.maximum);
-                    audio.qa.*field.whole = std::clamp(audio.qa.*field.whole, (int)field.minimum, (int)field.maximum);
-                }
-                ImGui::PopID();
-                endSettingsRow((std::string(field.help) + " Changing these does not fix audio; checks report changed thresholds.").c_str());
-            }
-
-            if (settingsui::beginRow("audio.qa.music_group")) {
-                if (projectBeginSettingsRow("Music Group", audio.qa.musicGroup != defaults.qa.musicGroup)) {
-                    audio.qa.musicGroup = defaults.qa.musicGroup;
-                }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                char musicGroup[128];
-                std::snprintf(musicGroup, sizeof(musicGroup), "%s", audio.qa.musicGroup.c_str());
-                if (ImGui::InputText("##AudioMusicGroup", musicGroup, sizeof(musicGroup))) audio.qa.musicGroup = musicGroup;
-                endSettingsRow("The mixer group of the game's music, for the silence check. Changing these does not fix audio; checks report changed thresholds.");
-            }
-
-            if (settingsui::beginRow("audio.capture_max_seconds")) {
-                if (projectBeginSettingsRow("Capture Max Seconds", audio.captureMaxSeconds != defaults.captureMaxSeconds)) {
-                    audio.captureMaxSeconds = defaults.captureMaxSeconds;
-                }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::DragInt("##AudioCaptureMax", &audio.captureMaxSeconds, 1.0f, 1, 3600);
-                audio.captureMaxSeconds = std::clamp(audio.captureMaxSeconds, 1, 3600);
-                endSettingsRow("Seconds of audio a Play's capture keeps; its events go on being logged after them.");
-            }
-
-            if (settingsui::beginRow("audio.capture_keep")) {
-                if (projectBeginSettingsRow("Capture Keep", audio.captureKeep != defaults.captureKeep)) {
-                    audio.captureKeep = defaults.captureKeep;
-                }
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                ImGui::DragInt("##AudioCaptureKeep", &audio.captureKeep, 1.0f, 1, 20);
-                audio.captureKeep = std::clamp(audio.captureKeep, 1, 20);
-                endSettingsRow("Capture sessions kept in the project; the oldest goes first.");
-            }
-
-            if (settingsui::beginRow("audio.capture_stems")) {
-                if (projectBeginSettingsRow("Capture Stems", audio.captureStems != defaults.captureStems)) {
-                    audio.captureStems = defaults.captureStems;
-                }
-                ImGui::Checkbox("##AudioCaptureStems", &audio.captureStems);
-                endSettingsRow("A capture also writes each mixer group's audio to its own WAV file.");
-            }
-
             if (settingsui::beginRow("audio.sample_rate")) {
                 if (projectBeginSettingsRow("Sample Rate", audio.sampleRate != defaults.sampleRate)) {
                     audio.sampleRate = defaults.sampleRate;
@@ -3605,50 +3723,167 @@ void ProjectSettingsWindow::drawAudioSettings() {
                 int rateIndex = 0;
                 for (int i = 0; i < 4; i++) if (rates[i] == audio.sampleRate) rateIndex = i;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::Combo("##AudioSampleRate", &rateIndex, rateNames, 4)) audio.sampleRate = rates[rateIndex];
+                if (textfit::combo("##AudioSampleRate", &rateIndex, rateNames, 4)) audio.sampleRate = rates[rateIndex];
                 endSettingsRow("The output's sample rate. It applies the next time the audio opens (exports: at start).");
             }
 
-            const float loudnessHelpWidth = -helpMarkerWidth();
-            auto measurement = [&](const char* key, const char* label, const char* id, float& value, float reset, float minimum, float maximum,
-                                   const char* format, const char* help) {
-                if (!settingsui::beginRow(key)) return;
-                if (projectBeginSettingsRow(label, value != reset)) value = reset;
-                ImGui::SetNextItemWidth(loudnessHelpWidth);
-                ImGui::DragFloat(id, &value, 0.1f, minimum, maximum, format);
-                value = std::clamp(value, minimum, maximum);
-                endSettingsRow(help);
-            };
-            measurement("audio.loudness_target_lufs", "Loudness Target", "##AudioLoudnessTarget", audio.loudnessTargetLufs, defaults.loudnessTargetLufs,
-                        -40.0f, -6.0f, "%.1f LUFS", "Measurement only: changing the target changes no sound. The Audio Mixer and the agents read against it.");
-            measurement("audio.loudness_tolerance_lu", "Loudness Tolerance", "##AudioLoudnessTolerance", audio.loudnessToleranceLu, defaults.loudnessToleranceLu,
-                        0.5f, 10.0f, "%.1f LU", "Measurement only: how far from the target still passes.");
-            measurement("audio.true_peak_ceiling_dbtp", "True Peak Ceiling", "##AudioTruePeakCeiling", audio.truePeakCeilingDbtp, defaults.truePeakCeilingDbtp,
-                        -12.0f, 0.0f, "%.1f dBTP", "Measurement only: a limiter's Threshold on the Master is what holds it.");
+            if (settingsSection("Loudness and Output")) {
+                const float loudnessHelpWidth = -helpMarkerWidth();
+                auto measurement = [&](const char* key, const char* label, const char* id, float& value, float reset, float minimum, float maximum,
+                                       const char* format, const char* help) {
+                    if (!settingsui::beginRow(key)) return;
+                    if (projectBeginSettingsRow(label, value != reset)) value = reset;
+                    ImGui::SetNextItemWidth(loudnessHelpWidth);
+                    ImGui::DragFloat(id, &value, 0.1f, minimum, maximum, format);
+                    value = std::clamp(value, minimum, maximum);
+                    endSettingsRow(help);
+                };
+                measurement("audio.loudness_target_lufs", "Loudness Target", "##AudioLoudnessTarget", audio.loudnessTargetLufs, defaults.loudnessTargetLufs,
+                            -40.0f, -6.0f, "%.1f LUFS", "Measurement only: changing the target changes no sound. The Audio Mixer and the agents read against it.");
+                measurement("audio.loudness_tolerance_lu", "Loudness Tolerance", "##AudioLoudnessTolerance", audio.loudnessToleranceLu, defaults.loudnessToleranceLu,
+                            0.5f, 10.0f, "%.1f LU", "Measurement only: how far from the target still passes.");
+                measurement("audio.true_peak_ceiling_dbtp", "True Peak Ceiling", "##AudioTruePeakCeiling", audio.truePeakCeilingDbtp, defaults.truePeakCeilingDbtp,
+                            -12.0f, 0.0f, "%.1f dBTP", "Measurement only: a limiter's Threshold on the Master is what holds it.");
 
-            if (settingsui::beginRow("audio.output_stage")) {
-                if (projectBeginSettingsRow("Output Stage", audio.outputStage != defaults.outputStage)) audio.outputStage = defaults.outputStage;
-                int stage = audio.outputStage == "linear" ? 1 : 0;
-                static const char* stageNames[] = {"Round-off (soft clip, -1.66 dB)", "Linear (hard clip at 0 dBFS)"};
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::Combo("##AudioOutputStage", &stage, stageNames, 2)) audio.outputStage = stage == 1 ? "linear" : "roundoff";
-                endSettingsRow("What the output does to the mix. Linear lets a Master limiter's ceiling hold at the device; "
-                               "without a limiter it clips when Master goes over 0 dBFS.");
+                if (settingsui::beginRow("audio.output_stage")) {
+                    if (projectBeginSettingsRow("Output Stage", audio.outputStage != defaults.outputStage)) audio.outputStage = defaults.outputStage;
+                    int stage = audio.outputStage == "linear" ? 1 : 0;
+                    static const char* stageNames[] = {"Round-off (soft clip, -1.66 dB)", "Linear (hard clip at 0 dBFS)"};
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    if (textfit::combo("##AudioOutputStage", &stage, stageNames, 2)) audio.outputStage = stage == 1 ? "linear" : "roundoff";
+                    endSettingsRow("What the output does to the mix. Linear lets a Master limiter's ceiling hold at the device; "
+                                   "without a limiter it clips when Master goes over 0 dBFS.");
+                }
+
+                if (settingsui::beginRow("audio.ios_session_category")) {
+                    if (projectBeginSettingsRow("iOS Audio Session", audio.iosSessionCategory != defaults.iosSessionCategory)) audio.iosSessionCategory = defaults.iosSessionCategory;
+                    static const char* sessionValues[] = {"default", "ambient", "solo_ambient", "playback"};
+                    static const char* sessionNames[] = {"Default (miniaudio's)", "Ambient", "Solo Ambient", "Playback"};
+                    int session = 0;
+                    for (int i = 0; i < 4; i++) if (audio.iosSessionCategory == sessionValues[i]) session = i;
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    if (textfit::combo("##AudioIosSession", &session, sessionNames, 4)) audio.iosSessionCategory = sessionValues[session];
+                    endSettingsRow("iOS only. Ambient respects the silent switch and mixes with the player's music. "
+                                   "Default ignores the switch and interrupts the music.");
+                }
             }
 
-            if (settingsui::beginRow("audio.ios_session_category")) {
-                if (projectBeginSettingsRow("iOS Audio Session", audio.iosSessionCategory != defaults.iosSessionCategory)) audio.iosSessionCategory = defaults.iosSessionCategory;
-                static const char* sessionValues[] = {"default", "ambient", "solo_ambient", "playback"};
-                static const char* sessionNames[] = {"Default (miniaudio's)", "Ambient", "Solo Ambient", "Playback"};
-                int session = 0;
-                for (int i = 0; i < 4; i++) if (audio.iosSessionCategory == sessionValues[i]) session = i;
-                ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::Combo("##AudioIosSession", &session, sessionNames, 4)) audio.iosSessionCategory = sessionValues[session];
-                endSettingsRow("iOS only. Ambient respects the silent switch and mixes with the player's music. "
-                               "Default ignores the switch and interrupts the music.");
-            }
+            if (settingsSection("Capture and QA", 0)) {
+                for (const AudioQaField& field : audioQaFields()) {
+                    if (!settingsui::beginRow(field.key)) continue;
+                    const bool changed = field.real ? audio.qa.*field.real != defaults.qa.*field.real : audio.qa.*field.whole != defaults.qa.*field.whole;
+                    if (projectBeginSettingsRow(field.label, changed)) {
+                        if (field.real) audio.qa.*field.real = defaults.qa.*field.real;
+                        else audio.qa.*field.whole = defaults.qa.*field.whole;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    ImGui::PushID(field.key);
+                    if (field.real) {
+                        ImGui::DragFloat("##value", &(audio.qa.*field.real), 0.1f, (float)field.minimum, (float)field.maximum);
+                        audio.qa.*field.real = std::clamp(audio.qa.*field.real, (float)field.minimum, (float)field.maximum);
+                    } else {
+                        ImGui::DragInt("##value", &(audio.qa.*field.whole), 1.0f, (int)field.minimum, (int)field.maximum);
+                        audio.qa.*field.whole = std::clamp(audio.qa.*field.whole, (int)field.minimum, (int)field.maximum);
+                    }
+                    ImGui::PopID();
+                    endSettingsRow((std::string(field.help) + " Changing these does not fix audio; checks report changed thresholds.").c_str());
+                }
 
+                if (settingsui::beginRow("audio.qa.music_group")) {
+                    if (projectBeginSettingsRow("Music Group", audio.qa.musicGroup != defaults.qa.musicGroup)) {
+                        audio.qa.musicGroup = defaults.qa.musicGroup;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    char musicGroup[128];
+                    std::snprintf(musicGroup, sizeof(musicGroup), "%s", audio.qa.musicGroup.c_str());
+                    if (ImGui::InputText("##AudioMusicGroup", musicGroup, sizeof(musicGroup))) audio.qa.musicGroup = musicGroup;
+                    endSettingsRow("The mixer group of the game's music, for the silence check. Changing these does not fix audio; checks report changed thresholds.");
+                }
+
+                if (settingsui::beginRow("audio.capture_max_seconds")) {
+                    if (projectBeginSettingsRow("Capture Max Seconds", audio.captureMaxSeconds != defaults.captureMaxSeconds)) {
+                        audio.captureMaxSeconds = defaults.captureMaxSeconds;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    ImGui::DragInt("##AudioCaptureMax", &audio.captureMaxSeconds, 1.0f, 1, 3600);
+                    audio.captureMaxSeconds = std::clamp(audio.captureMaxSeconds, 1, 3600);
+                    endSettingsRow("Seconds of audio a Play's capture keeps; its events go on being logged after them.");
+                }
+
+                if (settingsui::beginRow("audio.capture_keep")) {
+                    if (projectBeginSettingsRow("Capture Keep", audio.captureKeep != defaults.captureKeep)) {
+                        audio.captureKeep = defaults.captureKeep;
+                    }
+                    ImGui::SetNextItemWidth(-helpMarkerWidth());
+                    ImGui::DragInt("##AudioCaptureKeep", &audio.captureKeep, 1.0f, 1, 20);
+                    audio.captureKeep = std::clamp(audio.captureKeep, 1, 20);
+                    endSettingsRow("Capture sessions kept in the project; the oldest goes first.");
+                }
+
+                if (settingsui::beginRow("audio.capture_stems")) {
+                    if (projectBeginSettingsRow("Capture Stems", audio.captureStems != defaults.captureStems)) {
+                        audio.captureStems = defaults.captureStems;
+                    }
+                    ImGui::Checkbox("##AudioCaptureStems", &audio.captureStems);
+                    endSettingsRow("A capture also writes each mixer group's audio to its own WAV file.");
+                }
+            }
             ImGui::EndTable();
+        }
+
+        // how each platform's exports cook the clips that do not say (a clip's Inspector overrides it)
+        if (settingsFoldout("Import Defaults", ImGuiTreeNodeFlags_DefaultOpen)) {
+            drawSectionNote("How exports for each platform ship the clips whose import settings do not say. Original ships the file "
+                            "as it is; Vorbis re-encodes it as Ogg Vorbis at the same path, and ships the original when that is not "
+                            "smaller. Play always plays the source.");
+            if (beginSettingsTable("##AudioImportDefaultsTable")) {
+                settingsui::platformTabs(m_deviceTierGroup);
+                for (size_t p = 0; p < kAudioPlatformCount; p++) {
+                    AudioCookValues& values = m_audioSettings.importDefaults[p];
+                    const std::string platform = audioPlatformName((AudioPlatform)p);
+                    const std::string label = audioPlatformLabel((AudioPlatform)p);
+                    const std::string key = "audio.defaults." + platform + ".";
+                    if (settingsui::beginRow((key + "compression_format").c_str())) {
+                        const char* names[] = {"Built-in (Original)", "Original", "Vorbis"};
+                        int index = values.compression ? (int)*values.compression + 1 : 0;
+                        drawComboSetting(("Compression Format (" + label + ")").c_str(), ("##AudioCompression" + platform).c_str(), names, 3, index, 0,
+                                         "Original ships the file as it is; Vorbis re-encodes it (never bigger).");
+                        values.compression = index == 0 ? std::optional<AudioCompression>() : std::optional<AudioCompression>((AudioCompression)(index - 1));
+                    }
+                    if (settingsui::beginRow((key + "quality").c_str())) {
+                        if (projectBeginSettingsRow(("Quality (" + label + ")").c_str(), values.quality.has_value())) values.quality.reset();
+                        int quality = values.quality.value_or(AUDIO_QUALITY_DEFAULT);
+                        ImGui::SetNextItemWidth(-helpMarkerWidth());
+                        if (ImGui::SliderInt(("##AudioQuality" + platform).c_str(), &quality, 0, 100)) values.quality = quality;
+                        endSettingsRow("Vorbis quality: libvorbis's quality x 100 (not Unity's scale). Built-in 40; a typical source Ogg is about 50.");
+                    }
+                    if (settingsui::beginRow((key + "sample_rate_setting").c_str())) {
+                        const char* names[] = {"Built-in (Preserve Sample Rate)", "Preserve Sample Rate", "Optimize Sample Rate", "Override Sample Rate"};
+                        int index = values.sampleRateSetting ? (int)*values.sampleRateSetting + 1 : 0;
+                        drawComboSetting(("Sample Rate Setting (" + label + ")").c_str(), ("##AudioRateSetting" + platform).c_str(), names, 4, index, 0,
+                                         "Optimize takes the lowest rate whose lost content stays 60 dB under the clip's strongest band "
+                                         "(music: 22050 Hz at least); Override takes Sample Rate. Never raises a rate.");
+                        values.sampleRateSetting =
+                            index == 0 ? std::optional<SampleRateSetting>() : std::optional<SampleRateSetting>((SampleRateSetting)(index - 1));
+                    }
+                    if (settingsui::beginRow((key + "sample_rate").c_str())) {
+                        const std::vector<unsigned int>& rates = audioSampleRates();
+                        std::vector<std::string> texts = {"Built-in (" + std::to_string(AUDIO_SAMPLE_RATE_DEFAULT) + " Hz)"};
+                        for (unsigned int rate : rates) texts.push_back(std::to_string(rate) + " Hz");
+                        std::vector<const char*> names;
+                        for (const std::string& text : texts) names.push_back(text.c_str());
+                        int index = 0;
+                        if (values.sampleRate) index = (int)(std::find(rates.begin(), rates.end(), *values.sampleRate) - rates.begin()) + 1;
+                        // only Override Sample Rate takes it (Unity shows it only then)
+                        ImGui::BeginDisabled(values.sampleRateSetting != SampleRateSetting::Override);
+                        drawComboSetting(("Sample Rate (" + label + ")").c_str(), ("##AudioSampleRate" + platform).c_str(), names.data(), (int)names.size(),
+                                         index, 0, "The rate Override Sample Rate takes; unused by Preserve and Optimize.");
+                        ImGui::EndDisabled();
+                        values.sampleRate = index == 0 ? std::optional<unsigned int>() : std::optional<unsigned int>(rates[(size_t)index - 1]);
+                    }
+                }
+                ImGui::EndTable();
+            }
         }
 
         ImGui::Spacing();
@@ -3672,8 +3907,8 @@ void ProjectSettingsWindow::drawPhysics2DSettings() {
     if (beginSettingsPanel("##Physics2DSettingsPanel")) {
         if (beginSettingsTable("##SettingsTable")) {
             if (settingsui::beginRow("physics2d.enabled")) {
-                if (projectBeginSettingsRow("2D Physics", m_physics2DEnabled != Project::defaultPhysics2DEnabled)) {
-                    m_physics2DEnabled = Project::defaultPhysics2DEnabled;
+                if (projectBeginSettingsRow("2D Physics", m_physics2DEnabled != ProjectSettings::defaultPhysics2DEnabled)) {
+                    m_physics2DEnabled = ProjectSettings::defaultPhysics2DEnabled;
                 }
                 ImGui::Checkbox("##Physics2D", &m_physics2DEnabled);
                 endSettingsRow("Box2D-based 2D physics. When off, Box2D is left out of exported builds, along with any Rigidbody 2D and joints the scenes still use. Play always runs with both backends available.");
@@ -3694,6 +3929,31 @@ void ProjectSettingsWindow::drawPhysics2DSettings() {
                 "Scripts change it with Physics2D.ignoreLayerCollision; collider category, mask and group still apply to the checked pairs.");
             if (settingsui::beginRow("physics2d.layer_collision_matrix")) drawLayerCollisionMatrix("##LayerCollisionMatrix2D", m_layerCollision2D);
         }
+
+        if (settingsFoldout("New Scenes", ImGuiTreeNodeFlags_DefaultOpen)) {
+            drawSectionNote("The 2D world settings a scene created in this project starts with, in the editor or by a script at runtime. Existing scenes keep their own "
+                "(Inspector > Scene > Physics 2D > World).");
+            if (beginSettingsTable("##NewScenesTable")) {
+                if (settingsui::beginRow("physics2d.new_scene_continuous_chains")) {
+                    if (projectBeginSettingsRow("Continuous Chains", m_physics2DNewScenes.continuousChains)) {
+                        m_physics2DNewScenes.continuousChains = false;
+                    }
+                    ImGui::Checkbox("##NewSceneContinuousChains", &m_physics2DNewScenes.continuousChains);
+                    endSettingsRow("New scenes start with Continuous Chains on: fast bodies landing on an Edge, Chain or Tilemap Collider 2D "
+                                   "outline stop at its surface instead of sinking in for a step. On in new projects; off in projects "
+                                   "made before the setting, so their new scenes play as their existing ones.");
+                }
+                if (settingsui::beginRow("physics2d.new_scene_continuous_pairs")) {
+                    if (projectBeginSettingsRow("Continuous Pairs", m_physics2DNewScenes.continuousPairs)) {
+                        m_physics2DNewScenes.continuousPairs = false;
+                    }
+                    ImGui::Checkbox("##NewSceneContinuousPairs", &m_physics2DNewScenes.continuousPairs);
+                    endSettingsRow("New scenes start with Continuous Pairs on: two Continuous bodies are swept against each other. On in new "
+                                   "projects; off in projects made before the setting, so their new scenes play as their existing ones.");
+                }
+                ImGui::EndTable();
+            }
+        }
     }
     endSettingsPanel();
 }
@@ -3712,7 +3972,7 @@ void ProjectSettingsWindow::draw2DSettings() {
                     }
                     if (projectBeginSettingsRow("Mode", index != 0)) m_spriteAtlasMode = "enabled";
                     ImGui::SetNextItemWidth(-helpMarkerWidth());
-                    if (ImGui::Combo("##SpriteAtlasMode", &index, modes, 3)) m_spriteAtlasMode = tokens[index];
+                    if (textfit::combo("##SpriteAtlasMode", &index, modes, 3)) m_spriteAtlasMode = tokens[index];
                     endSettingsRow("Enabled: the editor, Play and builds draw packed sprites from their atlases. Enabled for Builds: the editor "
                                    "and Play draw the sources, builds the atlases. Disabled: no atlas is built or used.");
                 }
@@ -3747,7 +4007,7 @@ void ProjectSettingsWindow::drawInputSettings() {
                 }
                 const std::string current = m_inputActionsAsset.empty() ? std::string("None") : m_inputActionsAsset.generic_string();
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::BeginCombo("##InputActionsAsset", current.c_str())) {
+                if (settingsui::beginCombo("##InputActionsAsset", current.c_str())) {
                     if (ImGui::Selectable("None", m_inputActionsAsset.empty())) m_inputActionsAsset.clear();
                     for (const fs::path& file : m_inputActionsFiles) {
                         if (ImGui::Selectable(file.generic_string().c_str(), file == m_inputActionsAsset)) m_inputActionsAsset = file;
@@ -3759,8 +4019,8 @@ void ProjectSettingsWindow::drawInputSettings() {
             }
 
             if (settingsui::beginRow("input.deadzone")) {
-                if (projectBeginSettingsRow("Default Deadzone", m_inputDeadzone != Project::defaultInputDeadzone)) {
-                    m_inputDeadzone = Project::defaultInputDeadzone;
+                if (projectBeginSettingsRow("Default Deadzone", m_inputDeadzone != ProjectSettings::defaultInputDeadzone)) {
+                    m_inputDeadzone = ProjectSettings::defaultInputDeadzone;
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::SliderFloat("##InputDeadzone", &m_inputDeadzone, 0.0f, 0.95f, "%.2f");
@@ -3775,9 +4035,28 @@ void ProjectSettingsWindow::drawInputSettings() {
                     "is a per-user preference for testing.");
             }
 
+            if (settingsui::beginRow("input.rebinding_overrides")) {
+                projectBeginSettingsRow("Rebinding Overrides");
+                ImGui::BeginDisabled(m_inputActionsAsset.empty());
+                if (ImGui::Button("Reset rebinding overrides")) {
+                    // the key the game keeps them under (InputActions::getOverridesKey), in the editor's settings
+                    std::error_code ec;
+                    const fs::path relative = fs::relative(m_project->getProjectPath() / m_inputActionsAsset, m_project->getAssetsPath(), ec);
+                    const std::string path = relative.generic_string();
+                    const Guid guid = AssetMap::findGuid(path);
+                    const std::string key = "jasperengine.input." + (guid.isNull() ? path : guid.str());
+                    UserSettings::removeKey(key.c_str());
+                    if (InputActions::isLoaded() && InputActions::getAssetPath() == path)
+                        InputActions::resetOverrides();
+                    m_inputStatus = "The rebinding saved for " + m_inputActionsAsset.generic_string() + " in this editor is cleared.";
+                }
+                ImGui::EndDisabled();
+                endSettingsRow("Players' rebinding (InputActions.saveOverrides) is kept per asset in the user settings; "
+                    "this clears the editor's copy, which Play uses.");
+            }
+
             // Gamepad Cursor: what a UI Document with Gamepad Cursor on gives a pad player (GamepadCursor)
-            if (settingsui::sectionVisible("Gamepad Cursor")) {
-                ImGui::SeparatorText("Gamepad Cursor");
+            if (settingsSection("Gamepad Cursor")) {
                 const GamepadCursorSettings defaults;
                 auto number = [&](const char* key, const char* label, const char* id, float& value, float defaultValue, float minimum,
                                   float maximum, const char* format, const char* help) {
@@ -3813,26 +4092,6 @@ void ProjectSettingsWindow::drawInputSettings() {
                         m_gamepadCursor.hotSpot = Vector2(hot[0], hot[1]);
                     endSettingsRow("The point of the graphic that clicks, in CSS pixels from its top-left.");
                 }
-            }
-
-            if (settingsui::beginRow("input.rebinding_overrides")) {
-                projectBeginSettingsRow("Rebinding Overrides");
-                ImGui::BeginDisabled(m_inputActionsAsset.empty());
-                if (ImGui::Button("Reset rebinding overrides")) {
-                    // the key the game keeps them under (InputActions::getOverridesKey), in the editor's settings
-                    std::error_code ec;
-                    const fs::path relative = fs::relative(m_project->getProjectPath() / m_inputActionsAsset, m_project->getAssetsPath(), ec);
-                    const std::string path = relative.generic_string();
-                    const Guid guid = AssetMap::findGuid(path);
-                    const std::string key = "jasperengine.input." + (guid.isNull() ? path : guid.str());
-                    UserSettings::removeKey(key.c_str());
-                    if (InputActions::isLoaded() && InputActions::getAssetPath() == path)
-                        InputActions::resetOverrides();
-                    m_inputStatus = "The rebinding saved for " + m_inputActionsAsset.generic_string() + " in this editor is cleared.";
-                }
-                ImGui::EndDisabled();
-                endSettingsRow("Players' rebinding (InputActions.saveOverrides) is kept per asset in the user settings; "
-                    "this clears the editor's copy, which Play uses.");
             }
             ImGui::EndTable();
         }
@@ -3923,6 +4182,38 @@ void ProjectSettingsWindow::drawNavigationSettings() {
     endSettingsPanel();
 }
 
+void ProjectSettingsWindow::drawVoxelSettings() {
+    if (beginSettingsPanel("##VoxelSettingsPanel")) {
+        drawSectionNote("Limits of every Voxel Volume. They lower the limits of the platform a build is for, never raise them; 0 keeps the platform's.");
+        if (beginSettingsTable("##SettingsTable")) {
+            SettingsContext ctx = rowContext();
+            settingsui::registryRow("voxel.max_dimension", ctx, m_rowEdits, 0);
+            settingsui::registryRow("voxel.cpu_budget_mb", ctx, m_rowEdits, 0);
+            settingsui::registryRow("voxel.mesh_budget_mb", ctx, m_rowEdits, 0);
+            settingsui::registryRow("voxel.ignore_dimension_limits", ctx, m_rowEdits, false);
+            ImGui::EndTable();
+        }
+    }
+    endSettingsPanel();
+}
+
+std::string ProjectSettingsWindow::rowEditsError() const {
+    SettingsContext ctx = rowContext();
+    for (const auto& [key, value] : m_rowEdits) {
+        const SettingRow* row = SettingsRegistry::get().find(key);
+        std::string error;
+        if (row && row->set && !row->set(ctx, value, false, error)) return row->label + " " + error + " (" + row->page + ").";
+    }
+    return {};
+}
+
+SettingsContext ProjectSettingsWindow::rowContext() const {
+    SettingsContext ctx;
+    ctx.projectPtr = m_project;
+    ctx.playing = m_project && m_project->isAnyScenePlaying();
+    return ctx;
+}
+
 void ProjectSettingsWindow::drawTitleArtSettings() {
     const TitleArtProjectSettings defaults;
     if (beginSettingsPanel("##TitleArtSettingsPanel")) {
@@ -3938,7 +4229,7 @@ void ProjectSettingsWindow::drawTitleArtSettings() {
                     m_titleArt.staleBakesOnExport = defaults.staleBakesOnExport;
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::BeginCombo("##TitleArtStaleBakes", titleStaleBakesPolicyLabel(m_titleArt.staleBakesOnExport))) {
+                if (settingsui::beginCombo("##TitleArtStaleBakes", titleStaleBakesPolicyLabel(m_titleArt.staleBakesOnExport))) {
                     for (TitleStaleBakesPolicy policy : {TitleStaleBakesPolicy::Rebake, TitleStaleBakesPolicy::Warn, TitleStaleBakesPolicy::Fail}) {
                         if (ImGui::Selectable(titleStaleBakesPolicyLabel(policy), policy == m_titleArt.staleBakesOnExport)) m_titleArt.staleBakesOnExport = policy;
                     }
@@ -3957,15 +4248,14 @@ void ProjectSettingsWindow::drawTitleArtSettings() {
                     if (editor) *editor = editorDefault;
                 }
                 const int count = editor ? 4 : 3;
-                const float width = (ImGui::GetContentRegionAvail().x - helpMarkerWidth()) / count - ImGui::GetStyle().ItemSpacing.x;
                 const char* names[4] = {"Desktop", "Mobile", "Web", "Edit Mode"};
+                PlatformFields row(names, count);
                 double* fields[4] = {&values.desktop, &values.mobile, &values.web, editor};
                 for (int i = 0; i < count; i++) {
-                    if (i) ImGui::SameLine();
+                    row.begin(names[i]);
                     float v = (float)*fields[i];
-                    ImGui::SetNextItemWidth(width);
                     if (ImGui::DragFloat((std::string("##") + key + names[i]).c_str(), &v, 0.05f, lo, hi, format)) *fields[i] = std::clamp((double)v, (double)lo, (double)hi);
-                    ImGui::SetItemTooltip("%s", names[i]);
+                    row.end();
                 }
                 endSettingsRow(help);
             };
@@ -3986,13 +4276,12 @@ void ProjectSettingsWindow::drawTitleArtSettings() {
                 const char* const names[] = {"Desktop", "Mobile", "Android ETC2", "Web"};
                 double* values[] = {&m_titleArt.flipbookBudgetMiB.desktop, &m_titleArt.flipbookBudgetMiB.mobile, &m_titleArt.flipbookBudgetAndroidEtc2MiB,
                                     &m_titleArt.flipbookBudgetMiB.web};
-                const float width = (ImGui::GetContentRegionAvail().x - helpMarkerWidth()) / 4 - ImGui::GetStyle().ItemSpacing.x;
+                PlatformFields row(names, 4);
                 for (int i = 0; i < 4; i++) {
-                    if (i) ImGui::SameLine();
+                    row.begin(names[i]);
                     float v = (float)*values[i];
-                    ImGui::SetNextItemWidth(width);
                     if (ImGui::DragFloat((std::string("##flipbudget") + names[i]).c_str(), &v, 0.5f, 1.0f, 4096.0f, "%.0f MiB")) *values[i] = v;
-                    ImGui::SetItemTooltip("%s", names[i]);
+                    row.end();
                 }
                 endSettingsRow("Baked flipbook pages against these budgets per family: a flipbook over one fails its check.");
             }
@@ -4027,20 +4316,19 @@ void ProjectSettingsWindow::drawTitleArtSettings() {
                 static const char* const labels[6] = {"Windows", "Linux", "macOS", "iOS", "Android", "HTML5"};
                 static const char* const tiers[3] = {"high", "medium", "low"};
                 static const char* const tierLabels[3] = {"High", "Medium", "Low"};
-                const float width = (ImGui::GetContentRegionAvail().x - helpMarkerWidth()) / 6 - ImGui::GetStyle().ItemSpacing.x;
+                PlatformFields row(labels, 6);
                 for (int i = 0; i < 6; i++) {
-                    if (i) ImGui::SameLine();
                     std::string* tier = m_titleArt.realtime3DQuality.find(platforms[i]);
                     int current = 0;
                     for (int t = 0; t < 3; t++) if (*tier == tiers[t]) current = t;
-                    ImGui::SetNextItemWidth(width);
-                    if (ImGui::BeginCombo((std::string("##TitleArt3DQuality") + platforms[i]).c_str(), tierLabels[current])) {
+                    row.begin(labels[i]);
+                    if (settingsui::beginCombo((std::string("##TitleArt3DQuality") + platforms[i]).c_str(), tierLabels[current])) {
                         for (int t = 0; t < 3; t++) {
                             if (ImGui::Selectable(tierLabels[t], t == current)) *tier = tiers[t];
                         }
                         ImGui::EndCombo();
                     }
-                    ImGui::SetItemTooltip("%s", labels[i]);
+                    row.end();
                 }
                 endSettingsRow("The quality tier of Realtime 3D titles whose Quality Tier is Auto, per platform (Windows, Linux, macOS, iOS, "
                                "Android, HTML5). A device tier wins where one applies; GLES3 and WebGL2 draw High as Medium.");
@@ -4057,22 +4345,67 @@ void ProjectSettingsWindow::drawTimeSettings() {
     if (beginSettingsPanel("##TimeSettingsPanel")) {
         if (beginSettingsTable("##SettingsTable")) {
             if (settingsui::beginRow("time.fixed_timestep")) {
-                if (projectBeginSettingsRow("Fixed Timestep", m_fixedTimestep != Project::defaultFixedTimestep))
-                    m_fixedTimestep = Project::defaultFixedTimestep;
+                if (projectBeginSettingsRow("Fixed Timestep", m_fixedTimestep != ProjectSettings::defaultFixedTimestep))
+                    m_fixedTimestep = ProjectSettings::defaultFixedTimestep;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::InputDouble("##FixedTimestep", &m_fixedTimestep, 0.001, 0.01, "%.6f s");
-                m_fixedTimestep = std::clamp(m_fixedTimestep, Project::minFixedTimestep, Project::maxFixedTimestep);
+                m_fixedTimestep = std::clamp(m_fixedTimestep, ProjectSettings::minFixedTimestep, ProjectSettings::maxFixedTimestep);
                 endSettingsRow("Seconds per fixed step: onFixedUpdate and physics run at 1 / this rate (Time.fixedDeltaTime; "
                     "default 1/60). A scene's Fixed Timestep (Inspector > Scene > Time) overrides it while it is the main scene.");
             }
             if (settingsui::beginRow("time.maximum_delta_time")) {
-                if (projectBeginSettingsRow("Maximum Allowed Timestep", m_maximumDeltaTime != Project::defaultMaximumDeltaTime))
-                    m_maximumDeltaTime = Project::defaultMaximumDeltaTime;
+                if (projectBeginSettingsRow("Maximum Allowed Timestep", m_maximumDeltaTime != ProjectSettings::defaultMaximumDeltaTime))
+                    m_maximumDeltaTime = ProjectSettings::defaultMaximumDeltaTime;
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 ImGui::InputDouble("##MaximumDeltaTime", &m_maximumDeltaTime, 0.01, 0.1, "%.4f s");
-                m_maximumDeltaTime = std::clamp(m_maximumDeltaTime, Project::minFixedTimestep, Project::maxFixedTimestep);
+                m_maximumDeltaTime = std::clamp(m_maximumDeltaTime, ProjectSettings::minFixedTimestep, ProjectSettings::maxFixedTimestep);
                 endSettingsRow("The longest frame the game is given (Time.maximumDeltaTime; default 0.25 s): a hitch is "
                     "clamped, so physics and scripts never take a huge step.");
+            }
+            if (settingsui::beginRow("time.smooth_start_frames")) {
+                if (projectBeginSettingsRow("Smooth Start Frames", m_smoothStartFrames != 0))
+                    m_smoothStartFrames = 0;
+                ImGui::SetNextItemWidth(-helpMarkerWidth());
+                ImGui::InputInt("##SmoothStartFrames", &m_smoothStartFrames);
+                m_smoothStartFrames = std::clamp(m_smoothStartFrames, 0, ProjectSettings::maxSmoothStartFrames);
+                endSettingsRow("Frames after each scene load whose delta is capped at the Fixed Timestep "
+                    "(Time.smoothStartFrames; default 0, off): a slow frame then (shaders being made, first draws) is "
+                    "slow motion instead of a jump. A load's own time is never game time either way.");
+            }
+            ImGui::EndTable();
+        }
+    }
+    endSettingsPanel();
+}
+
+void ProjectSettingsWindow::drawUISettings() {
+    if (beginSettingsPanel("##UISettingsPanel")) {
+        if (beginSettingsTable("##SettingsTable")) {
+            if (settingsui::beginRow("ui.default_font")) {
+                if (projectBeginSettingsRow("Default Font", !m_uiDefaultFont.empty()))
+                    m_uiDefaultFont.clear();
+                const ImGuiStyle& style = ImGui::GetStyle();
+                const float browseWidth = ImGui::CalcTextSize("Browse").x + style.FramePadding.x * 2.0f;
+                const float clearWidth = ImGui::CalcTextSize("Clear").x + style.FramePadding.x * 2.0f;
+                const float pathWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - clearWidth - style.ItemSpacing.x * 2.0f - helpMarkerWidth());
+                Widgets::pathDisplay("##UIDefaultFontPath", m_uiDefaultFont.empty() ? fs::path("<Engine font>") : fs::path(m_uiDefaultFont),
+                                     Vector2(pathWidth, ImGui::GetFrameHeight()));
+                ImGui::SameLine();
+                if (ImGui::Button("Browse##uidefaultfont")) {
+                    const std::string selected = FileDialogs::openFileDialog(m_project->getAssetsPath().string(), FILE_DIALOG_FONT, false);
+                    if (!selected.empty()) {
+                        std::string path, error;
+                        if (m_project->settings().normalizeUIDefaultFont(selected, path, error)) m_uiDefaultFont = path;
+                        else Out::error("Default Font: %s", error.c_str());
+                    }
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled(m_uiDefaultFont.empty());
+                if (ImGui::Button("Clear##uidefaultfont")) m_uiDefaultFont.clear();
+                ImGui::EndDisabled();
+                endSettingsRow("The font of every Text that names none (TextMesh Pro's Default Font Asset): a Text's own font comes first, "
+                    "then the game language's font (Localization), then this, then the engine font. Every open scene follows a change; "
+                    "builds ship it. TrueType or OpenType only.");
             }
             ImGui::EndTable();
         }
@@ -4089,17 +4422,19 @@ void ProjectSettingsWindow::drawLocalizationSettings() {
                 for (size_t i = 0; i < m_localization.languages.size(); i++) {
                     ImGui::PushID((int)i);
                     ImGui::TextUnformatted(titleLanguageLabel(m_localization.languages[i]).c_str());
-                    ImGui::SameLine();
-                    if (i > 0 && ImGui::SmallButton("Up")) up = (int)i;
-                    ImGui::SameLine();
+                    if (i > 0) {
+                        settingsui::sameLineForButton("Up");
+                        if (ImGui::SmallButton("Up")) up = (int)i;
+                    }
+                    settingsui::sameLineForButton("Remove");
                     if (ImGui::SmallButton("Remove")) remove = (int)i;
                     ImGui::PopID();
                 }
                 if (remove >= 0) m_localization.languages.erase(m_localization.languages.begin() + remove);
                 if (up > 0) std::swap(m_localization.languages[(size_t)up], m_localization.languages[(size_t)up - 1]);
-                ImGui::SetNextItemWidth(Theme::dpi(160.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(160.0f), helpMarkerWidth()));
                 ImGui::InputTextWithHint("##LocalizationAdd", "de, pt-BR, zh-Hant", m_localizationInput, sizeof(m_localizationInput));
-                ImGui::SameLine();
+                settingsui::sameLineForButton("Add");
                 std::string error;
                 const bool valid = TitleArtLanguage::isValid(m_localizationInput, &error);
                 ImGui::BeginDisabled(!valid);
@@ -4120,7 +4455,7 @@ void ProjectSettingsWindow::drawLocalizationSettings() {
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
                 const std::string shown = m_localization.defaultLanguage.empty() ? "Auto (" + m_localization.effectiveDefault() + ")"
                                                                                  : titleLanguageLabel(m_localization.defaultLanguage);
-                if (ImGui::BeginCombo("##LocalizationDefault", shown.c_str())) {
+                if (settingsui::beginCombo("##LocalizationDefault", shown.c_str())) {
                     if (ImGui::Selectable("Auto (the first language, else en)", m_localization.defaultLanguage.empty())) m_localization.defaultLanguage.clear();
                     for (const std::string& code : m_localization.languages) {
                         if (ImGui::Selectable(titleLanguageLabel(code).c_str(), code == m_localization.defaultLanguage)) m_localization.defaultLanguage = code;
@@ -4140,7 +4475,7 @@ void ProjectSettingsWindow::drawLocalizationSettings() {
                 // D-15: the String Table a key without a namespace reads
                 if (projectBeginSettingsRow("Default Table", !m_localization.defaultTable.empty())) m_localization.defaultTable.clear();
                 const std::string shown = m_localization.defaultTable.empty() ? std::string("Auto (the only String Table)") : m_localization.defaultTable;
-                if (ImGui::BeginCombo("##LocalizationDefaultTable", shown.c_str())) {
+                if (settingsui::beginCombo("##LocalizationDefaultTable", shown.c_str())) {
                     if (ImGui::IsWindowAppearing()) {
                         // the tables are read when the list opens, not every frame
                         m_localizationTables.clear();
@@ -4166,17 +4501,17 @@ void ProjectSettingsWindow::drawLocalizationSettings() {
                     std::string paths;
                     for (const std::string& path : list) paths += (paths.empty() ? "" : ", ") + path;
                     ImGui::Text("%s: %s", titleLanguageLabel(code).c_str(), paths.c_str());
-                    ImGui::SameLine();
+                    settingsui::sameLineForButton("Remove");
                     if (ImGui::SmallButton("Remove")) removeLanguage = code;
                     ImGui::PopID();
                 }
                 if (!removeLanguage.empty()) m_localization.fonts.erase(removeLanguage);
                 ImGui::SetNextItemWidth(Theme::dpi(80.0f));
                 ImGui::InputTextWithHint("##LocalizationFontLanguage", "ja", m_localizationFontLanguage, sizeof(m_localizationFontLanguage));
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(Theme::dpi(200.0f));
+                settingsui::sameLineFor(Theme::dpi(200.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(200.0f)));
                 ImGui::InputTextWithHint("##LocalizationFontPath", "fonts/NotoSansJP.ttf", m_localizationFontPath, sizeof(m_localizationFontPath));
-                ImGui::SameLine();
+                settingsui::sameLineForButton("Add Font");
                 const bool fontValid = TitleArtLanguage::isValid(m_localizationFontLanguage) && m_localizationFontPath[0];
                 ImGui::BeginDisabled(!fontValid);
                 if (ImGui::Button("Add Font")) {
@@ -4198,10 +4533,13 @@ void ProjectSettingsWindow::drawLocalizationSettings() {
 namespace {
 
     // a text field over a std::string (no imgui_stdlib here)
-    bool dialogueTextField(const char* id, std::string& value, float width, const char* hint = "") {
+    // `sameLine`: beside the last field while it fits
+    bool dialogueTextField(const char* id, std::string& value, float width, const char* hint = "", bool sameLine = false) {
+        width = Theme::dpi(width);
+        if (sameLine) settingsui::sameLineFor(width);
         char buffer[256];
         std::snprintf(buffer, sizeof(buffer), "%s", value.c_str());
-        ImGui::SetNextItemWidth(width);
+        ImGui::SetNextItemWidth(settingsui::valueWidth(width));
         if (!ImGui::InputTextWithHint(id, hint, buffer, sizeof(buffer))) return false;
         value = buffer;
         return true;
@@ -4214,11 +4552,9 @@ namespace {
         for (size_t i = 0; i < list.size(); i++) {
             ImGui::PushID(static_cast<int>(i));
             dialogueTextField("##name", list[i].name, 90.0f, "quest");
-            ImGui::SameLine();
-            dialogueTextField("##description", list[i].description, 170.0f, "description");
-            ImGui::SameLine();
-            dialogueTextField("##hint", list[i].hint, 110.0f, "arguments");
-            ImGui::SameLine();
+            dialogueTextField("##description", list[i].description, 170.0f, "description", true);
+            dialogueTextField("##hint", list[i].hint, 110.0f, "arguments", true);
+            settingsui::sameLineForButton("Remove");
             if (ImGui::SmallButton("Remove")) remove = static_cast<int>(i);
             ImGui::PopID();
         }
@@ -4251,19 +4587,17 @@ void ProjectSettingsWindow::drawDialogueSettings() {
                     DialogueSettings::Variable& variable = m_dialogue.variables[i];
                     ImGui::PushID(static_cast<int>(i));
                     dialogueTextField("##name", variable.name, 90.0f, "gold");
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(Theme::dpi(80.0f));
-                    if (ImGui::BeginCombo("##type", variable.type.c_str())) {
+                    settingsui::sameLineFor(Theme::dpi(80.0f));
+                    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(80.0f)));
+                    if (settingsui::beginCombo("##type", variable.type.c_str())) {
                         for (const char* type : types) {
                             if (ImGui::Selectable(type, variable.type == type)) variable.type = type;
                         }
                         ImGui::EndCombo();
                     }
-                    ImGui::SameLine();
-                    dialogueTextField("##default", variable.defaultValue, 80.0f, "default");
-                    ImGui::SameLine();
-                    dialogueTextField("##description", variable.description, 130.0f, "description");
-                    ImGui::SameLine();
+                    dialogueTextField("##default", variable.defaultValue, 80.0f, "default", true);
+                    dialogueTextField("##description", variable.description, 130.0f, "description", true);
+                    settingsui::sameLineForButton("Remove");
                     if (ImGui::SmallButton("Remove")) remove = static_cast<int>(i);
                     ImGui::PopID();
                 }
@@ -4278,9 +4612,8 @@ void ProjectSettingsWindow::drawDialogueSettings() {
                 for (size_t i = 0; i < m_dialogue.speakers.size(); i++) {
                     ImGui::PushID(static_cast<int>(i));
                     dialogueTextField("##id", m_dialogue.speakers[i].id, 110.0f, "guard");
-                    ImGui::SameLine();
-                    dialogueTextField("##key", m_dialogue.speakers[i].displayKey, 170.0f, ("speakers." + m_dialogue.speakers[i].id).c_str());
-                    ImGui::SameLine();
+                    dialogueTextField("##key", m_dialogue.speakers[i].displayKey, 170.0f, ("speakers." + m_dialogue.speakers[i].id).c_str(), true);
+                    settingsui::sameLineForButton("Remove");
                     if (ImGui::SmallButton("Remove")) remove = static_cast<int>(i);
                     ImGui::PopID();
                 }
@@ -4311,8 +4644,8 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                 const std::vector<pixelart::PixelArtScreen>& sizes = pixelart::presetBaseResolutions();
                 if (projectBeginSettingsRow("Base Resolution", false)) {}
                 std::string current = std::to_string(m_canvasWidth) + "x" + std::to_string(m_canvasHeight);
-                ImGui::SetNextItemWidth(Theme::dpi(110.0f));
-                if (ImGui::BeginCombo("##PixelArtBase", current.c_str())) {
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(110.0f)));
+                if (settingsui::beginCombo("##PixelArtBase", current.c_str())) {
                     for (const pixelart::PixelArtScreen& size : sizes) {
                         const std::string label = std::to_string(size.width) + "x" + std::to_string(size.height);
                         if (ImGui::Selectable(label.c_str(), (int)size.width == m_canvasWidth && (int)size.height == m_canvasHeight)) {
@@ -4322,11 +4655,11 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                     }
                     ImGui::EndCombo();
                 }
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(Theme::dpi(70.0f));
+                settingsui::sameLineFor(Theme::dpi(70.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(70.0f)));
                 ImGui::InputInt("##PixelArtBaseW", &m_canvasWidth, 0);
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(Theme::dpi(70.0f));
+                settingsui::sameLineFor(Theme::dpi(70.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(70.0f)));
                 ImGui::InputInt("##PixelArtBaseH", &m_canvasHeight, 0);
                 m_canvasWidth = std::max(m_canvasWidth, 1);
                 m_canvasHeight = std::max(m_canvasHeight, 1);
@@ -4341,10 +4674,10 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                 m_pixelArt.upscaleMode = (PixelUpscaleMode)index;
             }
             if (settingsui::beginRow("graphics.pixels_per_unit")) {
-                drawIntSetting("Pixels Per Unit", "##PixelArtPPU", m_pixelsPerUnit, Project::defaultPixelsPerUnit, Project::minPixelsPerUnit,
+                drawIntSetting("Pixels Per Unit", "##PixelArtPPU", m_pixelsPerUnit, ProjectSettings::defaultPixelsPerUnit, ProjectSettings::minPixelsPerUnit,
                                "Graphics > Pixels Per Unit: texels per world unit of the sprites and tilemaps that take the project's. "
                                "Keep 1 unless the game uses tile units.");
-                m_pixelsPerUnit = std::min(m_pixelsPerUnit, Project::maxPixelsPerUnit);
+                m_pixelsPerUnit = std::min(m_pixelsPerUnit, ProjectSettings::maxPixelsPerUnit);
             }
             if (settingsui::beginRow("graphics.default_filter_mode")) {
                 static const char* const filterNames[] = {"Bilinear", "Point (no filter)"};
@@ -4357,8 +4690,8 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                 for (size_t i = 0; i < m_pixelArt.backdrops.size() && i < 2; i++) {
                     char buffer[16];
                     snprintf(buffer, sizeof(buffer), "%s", m_pixelArt.backdrops[i].c_str());
-                    if (i > 0) ImGui::SameLine();
-                    ImGui::SetNextItemWidth(Theme::dpi(90.0f));
+                    if (i > 0) settingsui::sameLineFor(Theme::dpi(90.0f));
+                    ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(90.0f)));
                     if (ImGui::InputText(i == 0 ? "##BackdropDark" : "##BackdropLight", buffer, sizeof(buffer)) && pixelart::isPixelArtBackdrop(buffer))
                         m_pixelArt.backdrops[i] = buffer;
                 }
@@ -4377,7 +4710,7 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                     if (m_defaultPalette.rfind(pixelart::kBuiltinPrefix, 0) == 0) current = builtin->palette.name + "  (built-in)";
                 }
                 ImGui::SetNextItemWidth(-helpMarkerWidth());
-                if (ImGui::BeginCombo("##DefaultPalette", current.c_str(), ImGuiComboFlags_HeightLarge)) {
+                if (settingsui::beginCombo("##DefaultPalette", current.c_str(), ImGuiComboFlags_HeightLarge)) {
                     if (ImGui::Selectable("None", m_defaultPalette.empty())) m_defaultPalette.clear();
                     ImGui::SeparatorText("Project");
                     if (m_paletteFiles.empty()) ImGui::TextDisabled("No .palette in the project yet");
@@ -4418,9 +4751,9 @@ void ProjectSettingsWindow::drawPixelArtSettings() {
                     if (ImGui::SmallButton(("x##screen" + std::to_string(i)).c_str())) removed = (int)i;
                 }
                 if (removed >= 0) m_pixelArt.checkScreens.erase(m_pixelArt.checkScreens.begin() + removed);
-                ImGui::SetNextItemWidth(Theme::dpi(100.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(100.0f), helpMarkerWidth()));
                 ImGui::InputTextWithHint("##NewCheckScreen", "1920x1080", m_newCheckScreen, sizeof(m_newCheckScreen));
-                ImGui::SameLine();
+                settingsui::sameLineForButton("Add##CheckScreen");
                 pixelart::PixelArtScreen parsed;
                 const bool valid = pixelart::parsePixelArtScreen(m_newCheckScreen, parsed);
                 ImGui::BeginDisabled(!valid);
@@ -4568,7 +4901,7 @@ void ProjectSettingsWindow::drawScriptingSettings() {
         if (settingsui::beginRow("scripting.lua_dir")) {
             drawDirectorySetting(
                 m_project, "Lua Directory", nullptr, "##LuaPath", "Browse##lua",
-                m_luaDir, fs::path(Project::defaultLuaDir), true
+                m_luaDir, fs::path(ProjectSettings::defaultLuaDir), true
             );
         }
         if (settingsui::beginRow("scripting.script_dirs")) {
@@ -4577,7 +4910,7 @@ void ProjectSettingsWindow::drawScriptingSettings() {
 
         if (settingsui::beginRow("scripting.cxx_standard")) {
             drawComboSetting("C++ Standard", "##CxxStandard", cxxStandardNames(), cxxStandardCount, m_cxxStandardIndex,
-                findCxxStandardIndex(Project::defaultCxxStandard),
+                findCxxStandardIndex(ProjectSettings::defaultCxxStandard),
                 "Language standard for C++ scripts in Play and exported games. Saved with the project. "
                 "Exports also compile the engine with this standard. "
                 "Choose a compatible compiler in Preferences > External Tools: GCC " JASPERENGINE_CXX_FLOOR_GNU
@@ -4589,16 +4922,32 @@ void ProjectSettingsWindow::drawScriptingSettings() {
         // applied at once, one undo step of the project (it decides what the next refresh writes)
         if (settingsui::beginRow("scripting.changed_property_defaults")) {
             static const char* const modes[] = {"Keep Stored Values", "Follow New Default"};
-            const int current = m_project->followsPropertyDefaults() ? 1 : 0;
+            const int current = m_project->settings().followsPropertyDefaults() ? 1 : 0;
             int selected = current;
             drawComboSetting("Changed Property Defaults", "##ChangedPropertyDefaults", modes, 2, selected,
-                Project::newProjectChangedPropertyDefaults == ChangedPropertyDefaults::Keep ? 0 : 1,
+                ProjectSettings::newProjectChangedPropertyDefaults == ChangedPropertyDefaults::Keep ? 0 : 1,
                 "When a script's code changes a property's default: Keep Stored Values leaves every value the scenes "
                 "and prefabs store (as Unity does); Follow New Default moves the values equal to the old default to the "
                 "new one (written with the next save) and lists them in the Console. Projects made before this setting follow.");
             if (selected != current) {
                 auto* command = new ProjectSettingsValuesCmd(m_project, {{"scripting.changed_property_defaults", selected == 0 ? "keep" : "follow"}},
                                                              "Change Changed Property Defaults");
+                command->setNoMerge();
+                m_project->getProjectCommandHistory()->addCommand(command);
+            }
+        }
+
+        // one undo step of the project; a Play started after it runs with it
+        if (settingsui::beginRow("scripting.shared_script_modules")) {
+            bool shared = m_project->settings().isSharedScriptModules();
+            if (projectBeginSettingsRow("Shared Script Modules", shared)) {
+                shared = false;
+            }
+            ImGui::Checkbox("##SharedScriptModules", &shared);
+            endSettingsRow(ProjectSettings::sharedScriptModulesText);
+            if (shared != m_project->settings().isSharedScriptModules()) {
+                auto* command = new ProjectSettingsValuesCmd(m_project, {{"scripting.shared_script_modules", shared}},
+                                                             "Change Shared Script Modules");
                 command->setNoMerge();
                 m_project->getProjectCommandHistory()->addCommand(command);
             }
@@ -4614,7 +4963,7 @@ static void drawDebugKeySetting(const char* label, const char* id, std::string& 
     const int code = key.empty() ? D_KEY_UNKNOWN : InputControlNames::parseKey(key);
     const std::string shown = key.empty() ? std::string("None") : (code != D_KEY_UNKNOWN ? InputControlNames::keyName(code) : key);
     ImGui::SetNextItemWidth(-helpMarkerWidth());
-    if (ImGui::BeginCombo(id, shown.c_str(), ImGuiComboFlags_HeightLarge)) {
+    if (settingsui::beginCombo(id, shown.c_str(), ImGuiComboFlags_HeightLarge)) {
         if (ImGui::Selectable("None", key.empty())) key.clear();
         for (const std::string& name : InputControlNames::keyNames()) {
             const bool selected = code != D_KEY_UNKNOWN && InputControlNames::parseKey(name) == code;
@@ -4637,7 +4986,8 @@ void ProjectSettingsWindow::drawDebugSettings() {
         DebugSettings defaults;
         DebugSettings& debug = m_debugSettings;
 
-        for (const char* group : {"Overlay", "Log"}) {
+        // Scripts: Debug Draw (docs/specs/script-debugging.md R35)
+        for (const char* group : {"Overlay", "Log", "Scripts"}) {
             const std::string tableId = std::string("##Debug") + group + "Table";
             if (!settingsFoldout(group, ImGuiTreeNodeFlags_DefaultOpen) || !beginSettingsTable(tableId.c_str())) continue;
             for (const DebugSettingsNames::SettingKey& entry : DebugSettingsNames::settingKeys()) {
@@ -4715,15 +5065,15 @@ void ProjectSettingsWindow::drawTagsAndLayersSettings() {
         const ImVec4 errorColor(1.0f, 0.45f, 0.35f, 1.0f);
         const float buttonWidth = ImGui::GetFrameHeight();
 
-        if (settingsFoldout("Tags", ImGuiTreeNodeFlags_DefaultOpen) && beginSettingsTable("##TagsTable")) {
-            for (const std::string& tag : TagManager::getBuiltinTags()) {
+        if (settingsFoldout("Tags", ImGuiTreeNodeFlags_DefaultOpen) && settingsui::beginRow("tags_and_layers.tags") && beginSettingsTable("##TagsTable")) {
+            {
+                std::string builtin;
+                for (const std::string& tag : TagManager::getBuiltinTags()) builtin += (builtin.empty() ? "" : ", ") + tag;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Built-in");
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(tag.c_str());
+                ImGui::TextUnformatted("Built-in Tags");
+                settingsui::valueColumn();
+                textfit::wrappedDisabled(builtin.c_str());
             }
 
             // Unity's list: user tags by index, - removes one, + adds the name typed below
@@ -4734,7 +5084,7 @@ void ProjectSettingsWindow::drawTagsAndLayersSettings() {
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::Text("Tag %zu", i);
-                ImGui::TableNextColumn();
+                settingsui::valueColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted(m_tags[i].c_str());
                 // right-aligned in the cell, like the + below
@@ -4754,7 +5104,7 @@ void ProjectSettingsWindow::drawTagsAndLayersSettings() {
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted("New Tag Name");
-            ImGui::TableNextColumn();
+            settingsui::valueColumn();
             const std::string addError = newTagError();
             ImGui::SetNextItemWidth(-(buttonWidth + ImGui::GetStyle().ItemSpacing.x));
             bool add = ImGui::InputTextWithHint("##NewTagName", "Tag name", m_newTagBuffer, sizeof(m_newTagBuffer),
@@ -4773,12 +5123,12 @@ void ProjectSettingsWindow::drawTagsAndLayersSettings() {
                 m_newTagBuffer[0] = '\0';
             }
             if (m_newTagBuffer[0] != '\0' && !addError.empty()) {
-                ImGui::TextColored(errorColor, "%s", addError.c_str());
+                textfit::wrappedColored(errorColor, addError.c_str());
             }
             ImGui::EndTable();
         }
 
-        if (settingsFoldout("Layers", ImGuiTreeNodeFlags_DefaultOpen) && beginSettingsTable("##LayersTable")) {
+        if (settingsFoldout("Layers", ImGuiTreeNodeFlags_DefaultOpen) && settingsui::beginRow("tags_and_layers.layers") && beginSettingsTable("##LayersTable")) {
             for (int layer = 0; layer < MAX_LAYERS; layer++) {
                 ImGui::PushID(layer);
                 ImGui::TableNextRow();
@@ -4786,7 +5136,7 @@ void ProjectSettingsWindow::drawTagsAndLayersSettings() {
                 ImGui::AlignTextToFramePadding();
                 const bool builtin = TagManager::isBuiltinLayer(layer);
                 ImGui::Text(builtin ? "Builtin Layer %d" : "User Layer %d", layer);
-                ImGui::TableNextColumn();
+                settingsui::valueColumn();
                 if (builtin) {
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextDisabled("%s", TagManager::getBuiltinLayerName(layer));
@@ -4836,7 +5186,8 @@ size_t ProjectSettingsWindow::countSortingLayerUses(int32_t id) const {
 // it cannot be removed), + adds, - removes (a layer in use asks first), rename inline, drag (or the
 // arrows) to reorder. Every edit is one undo step of the project (SortingLayersCmd).
 void ProjectSettingsWindow::drawSortingLayersSettings() {
-    if (!settingsFoldout("Sorting Layers", ImGuiTreeNodeFlags_DefaultOpen) || !beginSettingsTable("##SortingLayersTable"))
+    if (!settingsFoldout("Sorting Layers", ImGuiTreeNodeFlags_DefaultOpen) || !settingsui::beginRow("tags_and_layers.sorting_layers") ||
+        !beginSettingsTable("##SortingLayersTable"))
         return;
     const float buttonWidth = ImGui::GetFrameHeight();
     const ImVec4 errorColor(1.0f, 0.45f, 0.35f, 1.0f);
@@ -4880,7 +5231,7 @@ void ProjectSettingsWindow::drawSortingLayersSettings() {
             }
             ImGui::EndDragDropTarget();
         }
-        ImGui::TableNextColumn();
+        settingsui::valueColumn();
         const float buttons = 3.0f * buttonWidth + 2.0f * ImGui::GetStyle().ItemSpacing.x;
         if (isDefault) {
             ImGui::AlignTextToFramePadding();
@@ -4937,7 +5288,7 @@ void ProjectSettingsWindow::drawSortingLayersSettings() {
                 m_sortingLayerRemoving = -1;
             }
             UIProbe::item("sorting_layers.confirm_remove");
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Cancel");
             if (ImGui::Button("Cancel")) m_sortingLayerRemoving = -1;
         }
         ImGui::PopID();
@@ -4967,7 +5318,7 @@ void ProjectSettingsWindow::drawSortingLayersSettings() {
     ImGui::TableNextColumn();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("New Sorting Layer");
-    ImGui::TableNextColumn();
+    settingsui::valueColumn();
     const std::string name = TagManager::trimName(m_newSortingLayerBuffer);
     const std::string addError = name.empty() ? "Type a name" : (SortingLayers::nameToId(name) >= 0 ? "A Sorting Layer has this name" : "");
     ImGui::SetNextItemWidth(-(buttonWidth + ImGui::GetStyle().ItemSpacing.x));
@@ -4993,8 +5344,8 @@ void ProjectSettingsWindow::drawSortingLayersSettings() {
 void ProjectSettingsWindow::drawEditorSettings() {
     projectDrawSettingsPanel("##EditorSettingsPanel", [this]() {
         if (settingsui::beginRow("editor.version_control_files")) {
-            if (projectBeginSettingsRow("Version Control Files", m_versionControlMetadata != Project::defaultVersionControlMetadata)) {
-                m_versionControlMetadata = Project::defaultVersionControlMetadata;
+            if (projectBeginSettingsRow("Version Control Files", m_versionControlMetadata != ProjectSettings::defaultVersionControlMetadata)) {
+                m_versionControlMetadata = ProjectSettings::defaultVersionControlMetadata;
             }
             ImGui::Checkbox("##VersionControlMetadata", &m_versionControlMetadata);
             endSettingsRow("Keep .gitignore and .gitattributes in the project up to date, so the editor's "
@@ -5008,8 +5359,8 @@ void ProjectSettingsWindow::drawEditorSettings() {
             if (projectBeginSettingsRow("Version Control", m_vcs.provider != vcsDefaults.provider)) m_vcs.provider = vcsDefaults.provider;
             int provider = static_cast<int>(m_vcs.provider);
             const char* providers[] = {"Auto", "Git", "Subversion", "None"};
-            ImGui::SetNextItemWidth(Theme::dpi(160.0f));
-            if (ImGui::Combo("##VcsProvider", &provider, providers, 4)) m_vcs.provider = static_cast<vcs::ProviderChoice>(provider);
+            ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(160.0f), helpMarkerWidth()));
+            if (textfit::combo("##VcsProvider", &provider, providers, 4)) m_vcs.provider = static_cast<vcs::ProviderChoice>(provider);
             endSettingsRow("Auto finds the nearest .git or .svn above the project. None turns the editor's version control off.");
         }
         if (settingsui::beginRow("editor.vcs.lfs")) {
@@ -5029,7 +5380,7 @@ void ProjectSettingsWindow::drawEditorSettings() {
         if (settingsui::beginRow("editor.assets_dir")) {
             drawDirectorySetting(
                 m_project, "Assets Directory", nullptr, "##AssetsPath", "Browse##assets",
-                m_assetsDir, fs::path(Project::defaultAssetsDir)
+                m_assetsDir, fs::path(ProjectSettings::defaultAssetsDir)
             );
         }
         // docs/specs/excluded-folders.md: the entries with Remove, and a field that adds one
@@ -5039,14 +5390,14 @@ void ProjectSettingsWindow::drawEditorSettings() {
             for (size_t i = 0; i < m_excludedFolders.size(); i++) {
                 ImGui::PushID(("ExcludedFolder" + std::to_string(i)).c_str());
                 ImGui::TextUnformatted(m_excludedFolders[i].c_str());
-                ImGui::SameLine();
+                settingsui::sameLineForButton("Remove");
                 if (ImGui::SmallButton("Remove")) remove = (int)i;
                 ImGui::PopID();
             }
             if (remove >= 0) m_excludedFolders.erase(m_excludedFolders.begin() + remove);
-            ImGui::SetNextItemWidth(Theme::dpi(220.0f));
+            ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(220.0f), helpMarkerWidth()));
             ImGui::InputTextWithHint("##ExcludedFolderInput", "docs", m_excludedFolderInput, sizeof(m_excludedFolderInput));
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Add##ExcludedFolder");
             std::string error;
             const bool valid = buildglob::isValid(m_excludedFolderInput, error);
             ImGui::BeginDisabled(!valid);
@@ -5110,7 +5461,7 @@ void ProjectSettingsWindow::drawAssetLabelsSettings() {
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%s  (%zu)", label.name.c_str(), label.assets);
         ImGui::SetItemTooltip("%zu asset(s) have this label", label.assets);
-        ImGui::TableNextColumn();
+        settingsui::valueColumn();
         const bool editing = m_renamingLabel == label.name;
         if (editing) {
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
@@ -5121,7 +5472,7 @@ void ProjectSettingsWindow::drawAssetLabelsSettings() {
                 if (!result.ok) Out::warning("Asset Labels: %s", result.error.c_str());
                 m_renamingLabel.clear();
             }
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Cancel");
             if (ImGui::Button("Cancel")) m_renamingLabel.clear();
         } else {
             if (ImGui::Button("Rename...")) {
@@ -5129,7 +5480,7 @@ void ProjectSettingsWindow::drawAssetLabelsSettings() {
                 std::snprintf(m_labelNameBuffer, sizeof(m_labelNameBuffer), "%s", label.name.c_str());
             }
             ImGui::SetItemTooltip("Rename it on every asset");
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Delete");
             if (ImGui::Button("Delete")) {
                 const LabelOperations::Result result = LabelOperations::remove(m_project, label.name);
                 if (!result.ok) Out::warning("Asset Labels: %s", result.error.c_str());
@@ -5149,9 +5500,20 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
     if (std::none_of(std::begin(platforms), std::end(platforms), [](const char* name) { return settingsui::sectionVisible(name); })) return;
     settingsui::boldText("Settings for Platform");
     ImGui::Spacing();
+    // icons alone where the six names do not fit
+    float named = 0.0f;
+    for (const char* name : platforms)
+        named += ImGui::CalcTextSize(name).x + ImGui::GetFontSize() * 1.6f + ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetStyle().ItemInnerSpacing.x;
+    const bool names = named <= ImGui::GetContentRegionAvail().x;
     if (!ImGui::BeginTabBar("##PlayerPlatformTabs", ImGuiTabBarFlags_FittingPolicyShrink)) return;
+    auto platformTab = [names](const char* icon, const char* name) {
+        const ImGuiTabItemFlags flags = settingsui::revealingSection(name) ? ImGuiTabItemFlags_SetSelected : 0;
+        const bool open = ImGui::BeginTabItem((std::string(icon) + (names ? std::string(" ") + name : std::string()) + "###PlayerTab" + name).c_str(), nullptr, flags);
+        if (!names) ImGui::SetItemTooltip("%s", name);
+        return open;
+    };
 
-    if (settingsui::sectionVisible("Windows") && ImGui::BeginTabItem(ICON_FA_WINDOW_MAXIMIZE " Windows")) {
+    if (settingsui::sectionVisible("Windows") && platformTab(ICON_FA_WINDOW_MAXIMIZE, "Windows")) {
         drawSectionNote("The Default Icon above is embedded into Windows players.");
         if (beginSettingsTable("##WindowsSettingsTable")) {
             drawWindowsSettings();
@@ -5160,7 +5522,7 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
         ImGui::EndTabItem();
     }
 
-    if (settingsui::sectionVisible("macOS") && ImGui::BeginTabItem(ICON_FA_LAPTOP " macOS")) {
+    if (settingsui::sectionVisible("macOS") && platformTab(ICON_FA_LAPTOP, "macOS")) {
         drawSectionNote("Bundle settings apply to Apple projects exported as source code. "
             "An Executable Player is a standalone executable, not an .app bundle.");
         if (beginSettingsTable("##MacOSSettingsTable")) {
@@ -5170,7 +5532,7 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
         ImGui::EndTabItem();
     }
 
-    if (settingsui::sectionVisible("Linux") && ImGui::BeginTabItem(ICON_FA_TERMINAL " Linux")) {
+    if (settingsui::sectionVisible("Linux") && platformTab(ICON_FA_TERMINAL, "Linux")) {
         if (beginSettingsTable("##LinuxSettingsTable")) {
             drawLinuxSettings();
             ImGui::EndTable();
@@ -5178,7 +5540,7 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
         ImGui::EndTabItem();
     }
 
-    if (settingsui::sectionVisible("iOS") && ImGui::BeginTabItem(ICON_FA_MOBILE_BUTTON " iOS")) {
+    if (settingsui::sectionVisible("iOS") && platformTab(ICON_FA_MOBILE_BUTTON, "iOS")) {
         if (beginSettingsTable("##IOSSettingsTable")) {
             drawIOSSettings();
             ImGui::EndTable();
@@ -5186,7 +5548,7 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
         ImGui::EndTabItem();
     }
 
-    if (settingsui::sectionVisible("Android") && ImGui::BeginTabItem(ICON_FA_MOBILE_SCREEN_BUTTON " Android")) {
+    if (settingsui::sectionVisible("Android") && platformTab(ICON_FA_MOBILE_SCREEN_BUTTON, "Android")) {
         if (beginSettingsTable("##AndroidSettingsTable")) {
             drawAndroidSettings();
             ImGui::EndTable();
@@ -5194,7 +5556,7 @@ void ProjectSettingsWindow::drawPlatformsSettings() {
         ImGui::EndTabItem();
     }
 
-    if (settingsui::sectionVisible("Web") && ImGui::BeginTabItem(ICON_FA_GLOBE " Web")) {
+    if (settingsui::sectionVisible("Web") && platformTab(ICON_FA_GLOBE, "Web")) {
         if (beginSettingsTable("##WebSettingsTable")) {
             drawWebSettings();
             ImGui::EndTable();
@@ -5222,7 +5584,7 @@ void ProjectSettingsWindow::drawWebSettings() {
 
     if (settingsui::beginRow("web.head_include")) {
         projectBeginSettingsRow("Head Include");
-        ImGui::SetNextItemWidth(-1);
+        ImGui::SetNextItemWidth(-helpMarkerWidth());
         ImGui::InputTextMultiline("##WebHeadInclude", m_webHeadIncludeBuffer, sizeof(m_webHeadIncludeBuffer), ImVec2(-1, Theme::dpi(80.0f)));
         endSettingsRow("HTML inserted into the <head> section by web export when supported.");
     }
@@ -5289,7 +5651,7 @@ void ProjectSettingsWindow::drawWindowsSettings() {
         endSettingsRow("Windows executable metadata company name.");
     }
 
-    const std::string inheritedWindowsVersion = Project::toFourPartVersion(inheritedApplicationVersion());
+    const std::string inheritedWindowsVersion = ProjectSettings::toFourPartVersion(inheritedApplicationVersion());
 
     if (settingsui::beginRow("windows.file_version")) {
         drawOverrideSetting("File Version", "##WindowsFileVersion", m_windowsFileVersionBuffer, inheritedWindowsVersion,
@@ -5307,6 +5669,18 @@ void ProjectSettingsWindow::drawWindowsSettings() {
         drawWindowsVersionResult(m_windowsProductVersionBuffer);
     }
 
+    // Code Signing (Build Settings > Windows > Code Signing edits the same values, with its checks)
+    SettingsContext ctx = rowContext();
+    settingsui::registryRow("windows.signing.enabled", ctx, m_rowEdits, false);
+    settingsui::registryRow("windows.signing.method", ctx, m_rowEdits, "pfx", {"Certificate file (.pfx)", "Azure Artifact Signing"});
+    settingsui::registryRow("windows.signing.certificate", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.password_env", ctx, m_rowEdits, WindowsCodeSigning::kDefaultPasswordEnv);
+    settingsui::registryRow("windows.signing.endpoint", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.account_name", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.certificate_profile", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.timestamp_url", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.description", ctx, m_rowEdits, "");
+    settingsui::registryRow("windows.signing.description_url", ctx, m_rowEdits, "");
 }
 
 void ProjectSettingsWindow::drawMacOSSettings() {
@@ -5352,7 +5726,7 @@ void ProjectSettingsWindow::drawMacOSSettings() {
 }
 
 void ProjectSettingsWindow::drawIOSSettings() {
-    projectBeginSettingsRow("Orientation");
+    settingsui::subRow("Orientation");
     ImGui::TextDisabled("From Player > Resolution and Presentation");
     endSettingsRow("Default Orientation and Allowed Orientations for Auto Rotation are shared by Android and iOS.");
 
@@ -5404,7 +5778,7 @@ void ProjectSettingsWindow::drawIOSSettings() {
     if (settingsui::beginRow("ios.export_method")) {
         if (projectBeginSettingsRow("Export Method", m_iosExportMethodIndex != 0)) m_iosExportMethodIndex = 0;
         ImGui::SetNextItemWidth(-helpMarkerWidth());
-        ImGui::Combo("##IOSExportMethod", &m_iosExportMethodIndex, iosExportMethods, IM_ARRAYSIZE(iosExportMethods));
+        textfit::combo("##IOSExportMethod", &m_iosExportMethodIndex, iosExportMethods, IM_ARRAYSIZE(iosExportMethods));
         endSettingsRow("How xcodebuild -exportArchive makes the .ipa on a Mac (development, ad-hoc, app-store, enterprise).");
     }
 
@@ -5474,8 +5848,8 @@ void ProjectSettingsWindow::drawAndroidSettings() {
     }
 
     if (settingsui::beginRow("android.min_sdk")) {
-        drawIntSetting("Min SDK", "##AndroidMinSdk", m_androidMinSdk, static_cast<int>(defaults.minSdk), 1,
-            "Lowest Android API level the exported project supports.");
+        drawIntSetting("Min SDK", "##AndroidMinSdk", m_androidMinSdk, static_cast<int>(defaults.minSdk), static_cast<int>(AndroidProjectSettings::MIN_SDK_FLOOR),
+            "Lowest Android API level the exported project supports (24 or higher).");
     }
     if (settingsui::beginRow("android.target_sdk")) {
         drawIntSetting("Target SDK", "##AndroidTargetSdk", m_androidTargetSdk, static_cast<int>(defaults.targetSdk), 1,
@@ -5483,14 +5857,14 @@ void ProjectSettingsWindow::drawAndroidSettings() {
         m_androidTargetSdk = std::max(m_androidTargetSdk, m_androidMinSdk);
     }
 
-    projectBeginSettingsRow("Orientation");
+    settingsui::subRow("Orientation");
     ImGui::TextDisabled("From Player > Resolution and Presentation");
     endSettingsRow("Default Orientation and Allowed Orientations for Auto Rotation are shared by Android and iOS.");
 
     if (settingsui::beginRow("android.internet_access")) {
         drawComboSetting("Internet Access", "##AndroidInternetAccess", androidInternetAccessNames, androidInternetAccessCount,
             m_androidInternetAccessIndex, defaults.internetAccess == AndroidInternetAccess::Require ? 1 : 0,
-            "Auto adds INTERNET when Lua or C++ code uses Http (checked at export). Require always adds it.");
+            "Auto adds INTERNET for HTTP or sockets in Lua or C++ at export. Require always adds it.");
     }
 
     if (settingsui::beginRow("android.abis")) {
@@ -5500,7 +5874,7 @@ void ProjectSettingsWindow::drawAndroidSettings() {
         ImGui::Checkbox("x86_64", &m_androidAbiX86_64);
         endSettingsRow("Native CPU architectures included in the APK.");
         if (!hasAndroidAbiSelection(m_androidAbiArmeabiV7a, m_androidAbiArm64V8a, m_androidAbiX86_64)) {
-            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Select at least one architecture.");
+            textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Select at least one architecture.");
         }
     }
 
@@ -5531,7 +5905,9 @@ void ProjectSettingsWindow::drawAndroidSettings() {
             }
         }
         ImGui::EndChild();
-        endSettingsRow("Android permissions written to AndroidManifest.xml. Some permissions still require runtime approval in your Android code.");
+        endSettingsRow("Android permissions written to AndroidManifest.xml. For LAN games targeting API 37 or later, select "
+            "ACCESS_LOCAL_NETWORK and call Network.requestLocalNetworkPermission() in Lua. Select CHANGE_WIFI_MULTICAST_STATE "
+            "to receive UDP multicast over Wi-Fi. Other permissions may also require runtime approval.");
     }
 
     if (settingsui::beginRow("android.allow_backup")) {
@@ -5554,13 +5930,35 @@ void ProjectSettingsWindow::drawAndroidSettings() {
         endSettingsRow("Android screen/window behavior.");
     }
 
+    if (settingsui::beginRow("android.end_process_on_quit")) {
+        if (projectBeginSettingsRow("End Process On Quit", m_androidEndProcessOnQuit != defaults.endProcessOnQuit)) {
+            m_androidEndProcessOnQuit = defaults.endProcessOnQuit;
+        }
+
+        ImGui::Checkbox("##EndProcessOnQuit", &m_androidEndProcessOnQuit);
+        ImGui::SetItemTooltip("On: once the game quits (Application.Quit), its process ends, so every launch starts fresh (init runs once a "
+                              "process). Background work of SDKs and any Service of the app end with it: turn it off if an SDK needs the "
+                              "process to stay. Home, the task switcher and a system kill never end it.");
+        endSettingsRow("What happens to the Android process after the game quits.");
+    }
+
     if (settingsui::beginRow("android.package_format")) {
         if (projectBeginSettingsRow("Package Format", m_androidPackageFormatIndex != 0)) m_androidPackageFormatIndex = 0;
         ImGui::SetNextItemWidth(-helpMarkerWidth());
-        ImGui::Combo("##AndroidPackageFormat", &m_androidPackageFormatIndex, androidPackageFormatLabels, IM_ARRAYSIZE(androidPackageFormatLabels));
+        textfit::combo("##AndroidPackageFormat", &m_androidPackageFormatIndex, androidPackageFormatLabels, IM_ARRAYSIZE(androidPackageFormatLabels));
         endSettingsRow("What Build makes. App Bundle: for Google Play, which serves each device only its ABI's libraries "
                        "(bundletool is downloaded once). One APK per ABI: installable files, each with one ABI's libraries. "
                        "Universal APK: one installable file with every selected ABI's libraries (several times the download).");
+    }
+
+    if (settingsui::beginRow("android.debug_symbols")) {
+        if (projectBeginSettingsRow("Debug Symbols", m_androidDebugSymbolsIndex != 0)) m_androidDebugSymbolsIndex = 0;
+        ImGui::SetNextItemWidth(-helpMarkerWidth());
+        textfit::combo("##AndroidDebugSymbols", &m_androidDebugSymbolsIndex, androidDebugSymbolsLabels, IM_ARRAYSIZE(androidDebugSymbolsLabels));
+        endSettingsRow("What a release App Bundle carries for Google Play's crash reports. Debugging: function names, files and lines "
+                       "(the largest upload). Public: function names. Disabled: addresses only. Every build keeps the full symbols "
+                       "in .jasperengine/symbols, which Publish copies. No effect on a prebuilt player's build: its bundle carries no "
+                       "symbols (the player's are a download of their own), nor on APKs and Development Builds.");
     }
 
     if (settingsui::beginRow("android.keystore_path")) {
@@ -5576,6 +5974,42 @@ void ProjectSettingsWindow::drawAndroidSettings() {
         ImGui::InputTextWithHint("##AndroidKeystoreAlias", "upload", m_androidKeystoreAliasBuffer, sizeof(m_androidKeystoreAliasBuffer));
         endSettingsRow("The key of the keystore that signs the build.");
         ImGui::EndDisabled();
+    }
+
+    if (settingsui::beginRow("android.allowed_signing_certificates")) {
+        // the digest being typed; added once it is one
+        static char certificateInput[96] = "";
+        std::vector<std::string> certificates = m_project->settings().getAndroidProjectSettings().allowedSigningCertificates;
+        if (projectBeginSettingsRow("Allowed Signing Certificates", !certificates.empty())) certificates.clear();
+        int remove = -1;
+        for (size_t i = 0; i < certificates.size(); i++) {
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TextUnformatted(certificates[i].c_str());
+            settingsui::sameLineForButton("Remove");
+            if (ImGui::SmallButton("Remove")) remove = static_cast<int>(i);
+            ImGui::PopID();
+        }
+        if (remove >= 0) certificates.erase(certificates.begin() + remove);
+        ImGui::SetNextItemWidth(-helpMarkerWidth() - ImGui::CalcTextSize("Add").x - ImGui::GetStyle().FramePadding.x * 2.0f -
+                                ImGui::GetStyle().ItemSpacing.x);
+        ImGui::InputTextWithHint("##AllowedCertificate", "SHA-256 digest (64 hex characters)", certificateInput, sizeof(certificateInput));
+        ImGui::SameLine();
+        std::string digest;
+        for (char c : std::string(certificateInput))
+            if (c != ':' && c != ' ') digest.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        const bool valid = digest.size() == 64 && std::all_of(digest.begin(), digest.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+        ImGui::BeginDisabled(!valid);
+        if (ImGui::Button("Add##AllowedCertificate")) {
+            if (std::find(certificates.begin(), certificates.end(), digest) == certificates.end()) certificates.push_back(digest);
+            certificateInput[0] = '\0';
+        }
+        ImGui::EndDisabled();
+        if (certificates != m_project->settings().getAndroidProjectSettings().allowedSigningCertificates)
+            applySizeBudgetValue(m_project, "android.allowed_signing_certificates", mcp::Json(certificates), "Change Allowed Signing Certificates");
+        endSettingsRow("With Protect Content, an Android build runs only when installed with one of these certificates, so a "
+                       "repackaged APK cannot read its content. The keystore the build signs with is added for you. With Play App "
+                       "Signing, add Google's app signing certificate too (Play Console > Test and release > App integrity), or no "
+                       "player can start the game. Paste the SHA-256 digest; keytool's colons are removed.");
     }
 
     if (settingsui::beginRow("android.debug_package_suffix")) {
@@ -5608,7 +6042,7 @@ namespace {
     }
 
     bool inputMultiline(const char* id, std::string& text, float height) {
-        return ImGui::InputTextMultiline(id, text.data(), text.capacity() + 1, ImVec2(-1.0f, Theme::dpi(height)),
+        return ImGui::InputTextMultiline(id, text.data(), text.capacity() + 1, ImVec2(-helpMarkerWidth(), Theme::dpi(height)),
                                          ImGuiInputTextFlags_CallbackResize, growString, &text);
     }
 
@@ -5678,8 +6112,8 @@ namespace {
             if (!trimmed(key).empty() && !keys.insert(trimmed(key)).second) duplicate = true;
             ImGui::SameLine();
             int kind = static_cast<int>(value.kind);
-            ImGui::SetNextItemWidth(Theme::dpi(100.0f));
-            if (ImGui::Combo("##kind", &kind, plistKinds, 5)) value.kind = static_cast<NativePlistValue::Kind>(kind);
+            ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(100.0f), helpMarkerWidth()));
+            if (textfit::combo("##kind", &kind, plistKinds, 5)) value.kind = static_cast<NativePlistValue::Kind>(kind);
             ImGui::SameLine();
             ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
             switch (value.kind) {
@@ -5703,7 +6137,7 @@ namespace {
         }
         if (remove >= 0) entries.erase(entries.begin() + remove);
         if (ImGui::SmallButton(ICON_FA_PLUS)) entries.emplace_back();
-        if (duplicate) ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "A key is listed twice: the last one wins.");
+        if (duplicate) textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "A key is listed twice: the last one wins.");
         ImGui::PopID();
         endSettingsRow(tooltip);
     }
@@ -5786,7 +6220,7 @@ namespace {
     // a non-negative number field with Unity's label
     bool inputNumberRow(const char* label, const char* id, float& value, float defaultValue, float speed, float maximum,
                         const char* tooltip) {
-        if (projectBeginSettingsRow(label, value != defaultValue)) value = defaultValue;
+        if (settingsui::subRow(label, value != defaultValue)) value = defaultValue;
         ImGui::SetNextItemWidth(-helpMarkerWidth());
         const bool changed = ImGui::DragFloat(id, &value, speed, 0.0f, maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         endSettingsRow(tooltip);
@@ -5848,7 +6282,7 @@ namespace {
         for (const std::string& item : selected) preview += (preview.empty() ? "" : ", ") + item;
         if (preview.empty()) preview = "(none)";
         bool changed = false;
-        if (ImGui::BeginCombo(id, preview.c_str())) {
+        if (settingsui::beginCombo(id, preview.c_str())) {
             for (const std::string& choice : choices) {
                 bool on = std::find(selected.begin(), selected.end(), choice) != selected.end();
                 if (ImGui::Checkbox(label(choice).c_str(), &on)) {
@@ -5865,7 +6299,7 @@ namespace {
 
     // A combo of names; the current one kept when it is not in the list
     void nameCombo(const char* id, std::string& value, const std::vector<std::string>& names) {
-        if (ImGui::BeginCombo(id, value.empty() ? "(choose)" : spacedName(value).c_str())) {
+        if (settingsui::beginCombo(id, value.empty() ? "(choose)" : spacedName(value).c_str())) {
             for (const std::string& name : names) {
                 if (ImGui::Selectable(spacedName(name).c_str(), name == value)) value = name;
             }
@@ -5896,13 +6330,13 @@ void ProjectSettingsWindow::drawApplePrivacySection(const char* platform) {
     // the search rows: apple.privacy_* on iOS, their macos.privacy_* copies on macOS
     auto rowKey = [ios](const char* name) { return std::string(ios ? "apple." : "macos.") + name; };
 
-    projectBeginSettingsRow("Privacy Manifest");
+    settingsui::subRow("Privacy Manifest");
     ImGui::TextDisabled("iOS and macOS");
     endSettingsRow("PrivacyInfo.xcprivacy of every iOS and macOS build: the engine's entries (always), what you add here, and the "
                    "PrivacyInfo.xcprivacy files of static plugins in plugins/native. App Store Connect refuses apps that use "
                    "required-reason APIs without declaring them.");
 
-    projectBeginSettingsRow("Engine");
+    settingsui::subRow("Engine");
     for (const ApplePrivacy::AccessedApi& api : ApplePrivacy::engineManifest().accessedApis) {
         for (const std::string& reason : api.reasons) {
             ImGui::TextDisabled("%s: %s (%s)", spacedName(api.type).c_str(), reason.c_str(), ApplePrivacy::reasonText(reason).c_str());
@@ -5981,12 +6415,12 @@ void ProjectSettingsWindow::drawApplePrivacySection(const char* platform) {
     for (const auto& [key, value] : m_iosPlistEntries) plistKeys.push_back(trimmed(key));
     const bool trackingUsage = ApplePrivacy::declaresTrackingUsage(plistKeys, m_iosPlistXml);
 
-    projectBeginSettingsRow("Composed");
+    settingsui::subRow("Composed");
     if (!problem.empty()) {
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s (fix it to save)", problem.c_str());
     }
     if (ImGui::Button(ios ? ICON_FA_EYE " Preview iOS##PrivacyPreview" : ICON_FA_EYE " Preview macOS##PrivacyPreview")) {
-        const ApplePrivacy::Composed composed = ApplePrivacy::compose(m_project->getProjectPath(), problem.empty() ? edited : m_project->getApplePrivacy(),
+        const ApplePrivacy::Composed composed = ApplePrivacy::compose(m_project->getProjectPath(), problem.empty() ? edited : m_project->settings().getApplePrivacy(),
                                                                       platform, trackingUsage);
         m_privacyPreview = ApplePrivacy::toXml(composed.manifest);
         std::string notes;
@@ -5997,10 +6431,10 @@ void ProjectSettingsWindow::drawApplePrivacySection(const char* platform) {
         m_openPrivacyPreview = true;
     }
     if (m_applePrivacy.tracking && edited.trackingDomains.empty()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Tracking is on with no tracking domain.");
+        textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Tracking is on with no tracking domain.");
     }
     if (ios && m_applePrivacy.tracking && !trackingUsage) {
-        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Tracking needs NSUserTrackingUsageDescription (Native Plugins > iOS).");
+        textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Tracking needs NSUserTrackingUsageDescription (Native Plugins > iOS).");
     }
     endSettingsRow("The manifest the next build ships: the engine's entries, these additions and the plugin manifests.");
 
@@ -6023,7 +6457,7 @@ void ProjectSettingsWindow::drawApplePrivacySection(const char* platform) {
 }
 
 void ProjectSettingsWindow::setNativePluginValue(const std::string& plugin, const std::string& value, const std::string& text) {
-    NativePluginValuesCmd::Values values = m_project->getNativePluginValues();
+    NativePluginValuesCmd::Values values = m_project->settings().getNativePluginValues();
     if (text.empty()) {
         auto it = values.find(plugin);
         if (it != values.end()) {
@@ -6033,7 +6467,7 @@ void ProjectSettingsWindow::setNativePluginValue(const std::string& plugin, cons
     } else {
         values[plugin][value] = text;
     }
-    if (values == m_project->getNativePluginValues()) return;
+    if (values == m_project->settings().getNativePluginValues()) return;
     auto* command = new NativePluginValuesCmd(m_project, values);
     command->setNoMerge();
     m_project->getProjectCommandHistory()->addCommand(command);
@@ -6060,11 +6494,14 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
         static const char* const about = "Creates plugins/native/<Name>/ with a commented plugin.yaml and the platform folders. Share the "
                                          "folder to share the plugin; delete it to remove everything it adds.";
         EditorModal::message(about);
+        dialogui::beginBody(30.0f);
         ImGui::TextWrapped("%s", about);
-        ImGui::SetNextItemWidth(Theme::dpi(260.0f));
+        ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(260.0f)));
         EditorModal::field("name", m_newPluginFolderName);
         inputString("Name", m_newPluginFolderName, "AdsKit");
+        responsive::Flow platformRow;
         for (const std::string& platform : NativePlugins::platformNames()) {
+            platformRow.nextCheckbox(platform.c_str());
             bool on = std::find(m_newPluginFolderPlatforms.begin(), m_newPluginFolderPlatforms.end(), platform) != m_newPluginFolderPlatforms.end();
             const bool was = on;
             EditorModal::field(platform.c_str(), on);
@@ -6073,12 +6510,12 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
                 else m_newPluginFolderPlatforms.erase(std::remove(m_newPluginFolderPlatforms.begin(), m_newPluginFolderPlatforms.end(), platform),
                                                       m_newPluginFolderPlatforms.end());
             }
-            ImGui::SameLine();
         }
-        ImGui::NewLine();
         EditorModal::error(m_newPluginFolderError);
         if (!m_newPluginFolderError.empty()) ImGui::TextColored(red, "%s", m_newPluginFolderError.c_str());
-        if (EditorModal::button("Create", "ok")) {
+        dialogui::endBody();
+        const int pressed = dialogui::footer({{"Create", "ok"}, {"Cancel", "cancel"}});
+        if (pressed == 0) {
             std::vector<NativePlugins::CreatedFile> written;
             std::vector<std::string> platforms;
             for (const std::string& platform : NativePlugins::platformNames()) {
@@ -6091,8 +6528,7 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
                 ImGui::CloseCurrentPopup();
             }
         }
-        ImGui::SameLine();
-        if (EditorModal::button("Cancel", "cancel")) {
+        if (pressed == 1) {
             m_newPluginFolderOpen = false;
             ImGui::CloseCurrentPopup();
         }
@@ -6123,7 +6559,7 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
         drawContributions(NativePluginMerge::PROJECT);
         ImGui::TreePop();
     }
-    const auto& stored = m_project->getNativePluginValues();
+    const auto& stored = m_project->settings().getNativePluginValues();
     for (const NativePluginMerge::Plugin& plugin : merged.plugins) {
         ImGui::PushID(plugin.name.c_str());
         std::string platforms;
@@ -6154,7 +6590,7 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
                     ImGui::TextUnformatted(spec.description.c_str());
                     ImGui::EndTooltip();
                 }
-                ImGui::SameLine(Theme::dpi(220.0f));
+                if (ImGui::GetContentRegionAvail().x > ImGui::GetFontSize() * 26.0f) ImGui::SameLine(Theme::dpi(220.0f));
                 ImGui::SetNextItemWidth(-1.0f);
                 inputString("##value", edits->second, spec.hasDefault ? spec.defaultValue.c_str() : (spec.required ? "required" : ""));
                 // one undoable step per field edit, when the field is left
@@ -6171,7 +6607,7 @@ void ProjectSettingsWindow::drawNativePluginFolders() {
         for (const auto& [name, value] : values) {
             ImGui::PushID((plugin + "." + name).c_str());
             ImGui::TextDisabled("%s.%s = %s (no plugins/native/%s: not applied)", plugin.c_str(), name.c_str(), value.c_str(), plugin.c_str());
-            ImGui::SameLine();
+            settingsui::sameLineForButton("Remove");
             if (ImGui::SmallButton("Remove")) setNativePluginValue(plugin, name, std::string());
             ImGui::PopID();
         }
@@ -6215,9 +6651,9 @@ void ProjectSettingsWindow::drawNativePluginsSettings() {
                 Backend::getApp().registerAlert("Open in File Manager", "Could not open " + rootUtf8);
             }
         }
-        ImGui::SameLine();
+        settingsui::sameLineForButton(ICON_FA_PLUS " Create Plugin...");
         if (ImGui::Button(ICON_FA_PLUS " Create Plugin...")) m_nativePluginDialog.open(m_project);
-        ImGui::SameLine();
+        settingsui::sameLineForButton(ICON_FA_ROTATE " Refresh");
         if (ImGui::Button(ICON_FA_ROTATE " Refresh")) refreshNativeSummary();
         const bool wasOpen = m_nativePluginDialog.isOpen();
         m_nativePluginDialog.show();
@@ -6336,7 +6772,7 @@ void ProjectSettingsWindow::drawNativePluginsSettings() {
                 if (projectBeginSettingsRow("Deployment Target", m_iosDeploymentTarget != iosDefaults.deploymentTarget)) {
                     m_iosDeploymentTarget = iosDefaults.deploymentTarget;
                 }
-                ImGui::SetNextItemWidth(Theme::dpi(100.0f));
+                ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(100.0f), helpMarkerWidth()));
                 inputString("##IOSDeploymentTarget", m_iosDeploymentTarget);
                 endSettingsRow("IPHONEOS_DEPLOYMENT_TARGET of every target: 15.0 or later.");
                 const bool validTarget = m_iosDeploymentTarget.find_first_not_of("0123456789.") == std::string::npos &&
@@ -6347,7 +6783,7 @@ void ProjectSettingsWindow::drawNativePluginsSettings() {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
                     ImGui::TableNextColumn();
-                    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use a version like 15.0 or 16.4 (at least 15.0); the export uses 15.0.");
+                    textfit::wrappedColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Use a version like 15.0 or 16.4 (at least 15.0); the export uses 15.0.");
                 }
             }
             ImGui::EndTable();
@@ -6543,7 +6979,11 @@ void ProjectSettingsWindow::drawInputManagerSection() {
 
     if (!settingsui::beginRow("input.manager_actions")) return;
     ImGui::Spacing();
-    ImGui::SeparatorText("Input Manager");
+    if (settingsui::searching()) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    if (!Theme::foldoutHeader("Input Manager", ImGuiTreeNodeFlags_DefaultOpen)) {
+        m_inputListen = InputListen();
+        return;
+    }
     if (m_inputActionsAsset.empty()) {
         drawSectionNote("Unity's virtual axes and buttons: scripts read Input.getAxis(\"Horizontal\") and "
             "Input.getButtonDown(\"Jump\"), and the keyboard, gamepad and on-screen controls bound to an action add up. "
@@ -6565,12 +7005,12 @@ void ProjectSettingsWindow::drawInputManagerSection() {
     if (ImGui::Button(ICON_FA_ROTATE_LEFT " Undo")) undoInputEdit();
     ImGui::EndDisabled();
     ImGui::SetItemTooltip("Undo the last Input Manager change (Ctrl+Z)");
-    ImGui::SameLine();
+    settingsui::sameLineForButton(ICON_FA_ROTATE_RIGHT " Redo");
     ImGui::BeginDisabled(m_inputRedo.empty());
     if (ImGui::Button(ICON_FA_ROTATE_RIGHT " Redo")) redoInputEdit();
     ImGui::EndDisabled();
     ImGui::SetItemTooltip("Redo (Ctrl+Y)");
-    ImGui::SameLine();
+    settingsui::sameLineForButton("Reset to Unity Defaults");
     if (ImGui::Button("Reset to Unity Defaults")) {
         m_inputActions = InputManagerFormat::defaults();
         m_inputSelected = 0;
@@ -6581,16 +7021,21 @@ void ProjectSettingsWindow::drawInputManagerSection() {
 
     const std::string problem = inputError();
     if (!problem.empty()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", problem.c_str());
+        textfit::wrappedColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), problem.c_str());
     }
 
-    const float height = std::max(Theme::dpi(320.0f), ImGui::GetContentRegionAvail().y);
-    const float listWidth = std::min(Theme::dpi(220.0f), ImGui::GetContentRegionAvail().x * 0.35f);
-    ImGui::BeginChild("##InputActionList", ImVec2(listWidth, height), ImGuiChildFlags_Borders);
+    // beside each other where both have room; the details grow with their content, so the page scrolls
+    // rather than a second area inside it
+    const float em = ImGui::GetFontSize();
+    const float room = ImGui::GetContentRegionAvail().x;
+    const bool beside = responsive::paneMode(ImVec2(room, FLT_MAX), ImVec2(em * 11.0f, 0.0f), ImVec2(em * 24.0f, 0.0f), ImGui::GetStyle().ItemSpacing.x) ==
+                        responsive::Panes::SideBySide;
+    const float listWidth = beside ? std::max(em * 11.0f, std::min(em * 15.0f, room * 0.35f)) : 0.0f;
+    ImGui::BeginChild("##InputActionList", ImVec2(listWidth, em * (beside ? 21.0f : 10.0f)), ImGuiChildFlags_Borders);
     drawInputActionList();
     ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("##InputActionDetails", ImVec2(0, height), ImGuiChildFlags_None);
+    if (beside) ImGui::SameLine();
+    ImGui::BeginChild("##InputActionDetails", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AutoResizeY);
     if (m_inputSelected >= 0 && m_inputSelected < static_cast<int>(m_inputActions.size())) {
         drawInputActionDetails(m_inputActions[m_inputSelected], m_inputSelected);
     } else {
@@ -6688,6 +7133,7 @@ void ProjectSettingsWindow::drawInputActionList() {
 void ProjectSettingsWindow::drawInputActionDetails(InputManagerAction& action, int actionIndex) {
     ImGui::PushID(actionIndex);
     if (beginSettingsTable("##InputActionTable")) {
+        // the first line is the row's own (a jump to it flashes there); the others are fields of its value
         projectBeginSettingsRow("Name");
         char name[128];
         snprintf(name, sizeof(name), "%s", action.name.c_str());
@@ -6696,28 +7142,28 @@ void ProjectSettingsWindow::drawInputActionDetails(InputManagerAction& action, i
         if (ImGui::IsItemDeactivatedAfterEdit()) action.name = TagManager::trimName(action.name);
         endSettingsRow("What scripts pass to Input.getAxis / getButton. Unique, case-sensitive.");
 
-        if (projectBeginSettingsRow("Type", action.type != InputManagerActionType::Axis)) action.type = InputManagerActionType::Axis;
+        if (settingsui::subRow("Type", action.type != InputManagerActionType::Axis)) action.type = InputManagerActionType::Axis;
         int type = static_cast<int>(action.type);
         const char* typeLabels[] = { "Axis", "Button", "Vector2" };
         ImGui::SetNextItemWidth(-helpMarkerWidth());
-        if (ImGui::Combo("##InputActionType", &type, typeLabels, 3)) action.type = static_cast<InputManagerActionType>(type);
+        if (textfit::combo("##InputActionType", &type, typeLabels, 3)) action.type = static_cast<InputManagerActionType>(type);
         endSettingsRow("Axis: -1..1 from a positive and a negative side. Button: 0..1, negative buttons are not read. "
             "Vector2: an Input Actions VECTOR2 (a stick, a 2D composite; Window > Input Actions edits its bindings).");
 
-        projectBeginSettingsRow("Description");
+        settingsui::subRow("Description");
         char description[256];
         snprintf(description, sizeof(description), "%s", action.description.c_str());
         ImGui::SetNextItemWidth(-helpMarkerWidth());
         if (ImGui::InputText("##InputActionDescription", description, sizeof(description))) action.description = description;
         endSettingsRow("For you and settings screens; the game does not read it.");
 
-        if (projectBeginSettingsRow("Press Point", action.pressPoint != 0.5f)) action.pressPoint = 0.5f;
+        if (settingsui::subRow("Press Point", action.pressPoint != 0.5f)) action.pressPoint = 0.5f;
         ImGui::SetNextItemWidth(-helpMarkerWidth());
         ImGui::DragFloat("##InputActionPressPoint", &action.pressPoint, 0.01f, 0.01f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         endSettingsRow("How far a gamepad axis or an on-screen stick goes before getButton is true.");
 
         if (inputPlaying(m_project)) {
-            projectBeginSettingsRow("Live");
+            settingsui::subRow("Live");
             InputActions::State state;
             if (InputActions::getState(action.name, state)) {
                 const float low = action.type == InputManagerActionType::Axis ? -1.0f : 0.0f;
@@ -6791,11 +7237,12 @@ void ProjectSettingsWindow::drawInputControls(const char* id, std::vector<InputC
     for (size_t c = 0; c < controls.size(); c++) {
         ImGui::PushID(static_cast<int>(c));
         const std::string label = InputControlNames::name(controls[c]) + " " ICON_FA_XMARK;
+        if (c) settingsui::sameLineForButton(label.c_str());
         if (ImGui::SmallButton(label.c_str())) remove = static_cast<int>(c);
         ImGui::SetItemTooltip("Remove");
-        ImGui::SameLine();
         ImGui::PopID();
     }
+    if (!controls.empty()) settingsui::sameLineForButton(ICON_FA_PLUS);
     if (remove >= 0) controls.erase(controls.begin() + remove);
 
     if (ImGui::SmallButton(ICON_FA_PLUS)) {
@@ -6832,8 +7279,8 @@ void ProjectSettingsWindow::drawInputControls(const char* id, std::vector<InputC
         ImGui::EndChild();
         ImGui::EndPopup();
     }
-    ImGui::SameLine();
     const bool listening = m_inputListen.action == actionIndex && m_inputListen.binding == bindingIndex && m_inputListen.list == list;
+    settingsui::sameLineForButton(listening ? "Press a key or button... (Esc)" : ICON_FA_EAR_LISTEN " Listen");
     if (listening) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
     if (ImGui::SmallButton(listening ? "Press a key or button... (Esc)" : ICON_FA_EAR_LISTEN " Listen")) {
         if (listening) {
@@ -6857,17 +7304,17 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
 
     // another Input Actions binding (a path, a 2D composite, modifiers...): Window > Input Actions edits it
     if (binding.kind == InputManagerBindingKind::Binding) {
-        projectBeginSettingsRow("Binding");
+        settingsui::subRow("Binding");
         ImGui::TextWrapped("%s", binding.binding.c_str());
         endSettingsRow("An Input Actions binding the Input Manager's kinds cannot show: Window > Input Actions edits it.");
         ImGui::EndTable();
         return;
     }
 
-    projectBeginSettingsRow("Kind");
+    settingsui::subRow("Kind");
     int kind = static_cast<int>(binding.kind);
     ImGui::SetNextItemWidth(-helpMarkerWidth());
-    if (ImGui::Combo("##BindingKind", &kind, inputKindLabels, 3) && kind != static_cast<int>(binding.kind)) {
+    if (textfit::combo("##BindingKind", &kind, inputKindLabels, 3) && kind != static_cast<int>(binding.kind)) {
         binding = InputManagerFormat::makeBinding(static_cast<InputManagerBindingKind>(kind));
         m_inputListen = InputListen();
     }
@@ -6875,10 +7322,10 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
 
     const InputManagerBinding defaults = InputManagerFormat::makeBinding(binding.kind);
     auto gamepadRow = [&binding]() {
-        if (projectBeginSettingsRow("Gamepad", binding.gamepad != -1)) binding.gamepad = -1;
+        if (settingsui::subRow("Gamepad", binding.gamepad != -1)) binding.gamepad = -1;
         std::string preview = binding.gamepad < 0 ? std::string("Any") : "Gamepad " + std::to_string(binding.gamepad);
         ImGui::SetNextItemWidth(-helpMarkerWidth());
-        if (ImGui::BeginCombo("##BindingGamepad", preview.c_str())) {
+        if (settingsui::beginCombo("##BindingGamepad", preview.c_str())) {
             if (ImGui::Selectable("Any", binding.gamepad < 0)) binding.gamepad = -1;
             for (int pad = 0; pad < 16; pad++) {
                 if (ImGui::Selectable(("Gamepad " + std::to_string(pad)).c_str(), binding.gamepad == pad)) binding.gamepad = pad;
@@ -6890,10 +7337,10 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
 
     switch (binding.kind) {
         case InputManagerBindingKind::Buttons: {
-            projectBeginSettingsRow(action.type != InputManagerActionType::Button ? "Positive Buttons" : "Buttons");
+            settingsui::subRow(action.type != InputManagerActionType::Button ? "Positive Buttons" : "Buttons");
             drawInputControls("##Positive", binding.positive, actionIndex, bindingIndex, 0);
             if (action.type != InputManagerActionType::Button) {
-                projectBeginSettingsRow("Negative Buttons");
+                settingsui::subRow("Negative Buttons");
                 drawInputControls("##Negative", binding.negative, actionIndex, bindingIndex, 1);
             }
             gamepadRow();
@@ -6903,24 +7350,24 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
                 "Values smaller than this read 0.");
             inputNumberRow("Sensitivity", "##Sensitivity", binding.sensitivity, defaults.sensitivity, 0.1f, 1000.0f,
                 "Speed in units per second that the value moves to the target (0: at once).");
-            if (projectBeginSettingsRow("Snap", binding.snap)) binding.snap = false;
+            if (settingsui::subRow("Snap", binding.snap)) binding.snap = false;
             ImGui::Checkbox("##Snap", &binding.snap);
             endSettingsRow("Pressing the opposite side jumps to 0 first instead of sliding through it.");
             break;
         }
         case InputManagerBindingKind::GamepadAxis: {
-            projectBeginSettingsRow("Axis");
+            settingsui::subRow("Axis");
             int axis = binding.axis;
             const std::vector<std::string>& axes = InputControlNames::gamepadAxisNames();
-            ImGui::SetNextItemWidth(Theme::dpi(160.0f));
-            if (ImGui::BeginCombo("##BindingAxis", InputControlNames::gamepadAxisName(axis).c_str())) {
+            ImGui::SetNextItemWidth(settingsui::valueWidth(Theme::dpi(160.0f), helpMarkerWidth()));
+            if (settingsui::beginCombo("##BindingAxis", InputControlNames::gamepadAxisName(axis).c_str())) {
                 for (int a = 0; a < static_cast<int>(axes.size()); a++) {
                     if (ImGui::Selectable(axes[a].c_str(), a == axis)) binding.axis = a;
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SameLine();
             const bool listening = m_inputListen.action == actionIndex && m_inputListen.binding == bindingIndex && m_inputListen.list == 2;
+            settingsui::sameLineForButton(listening ? "Move a stick or trigger... (Esc)" : ICON_FA_EAR_LISTEN " Listen##Axis");
             if (ImGui::SmallButton(listening ? "Move a stick or trigger... (Esc)" : ICON_FA_EAR_LISTEN " Listen##Axis")) {
                 m_inputListen = InputListen();
                 if (!listening) {
@@ -6938,10 +7385,10 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
             break;
         }
         case InputManagerBindingKind::MouseDelta: {
-            projectBeginSettingsRow("Axis");
+            settingsui::subRow("Axis");
             int axis = static_cast<int>(binding.mouseAxis);
             ImGui::SetNextItemWidth(-helpMarkerWidth());
-            if (ImGui::Combo("##BindingMouseAxis", &axis, mouseAxisLabels, 3)) binding.mouseAxis = static_cast<MouseDeltaAxis>(axis);
+            if (textfit::combo("##BindingMouseAxis", &axis, mouseAxisLabels, 3)) binding.mouseAxis = static_cast<MouseDeltaAxis>(axis);
             endSettingsRow("Mouse movement this frame in canvas px (wheel: steps); not clamped to -1..1.");
             inputNumberRow("Sensitivity", "##Sensitivity", binding.sensitivity, defaults.sensitivity, 0.01f, 100.0f,
                 "Multiplies the movement (Unity's default 0.1).");
@@ -6951,7 +7398,7 @@ void ProjectSettingsWindow::drawInputBinding(InputManagerAction& action, int act
             // shown read-only above
             break;
     }
-    if (projectBeginSettingsRow("Invert", binding.invert)) binding.invert = false;
+    if (settingsui::subRow("Invert", binding.invert)) binding.invert = false;
     ImGui::Checkbox("##Invert", &binding.invert);
     endSettingsRow("Flips the sign.");
     ImGui::EndTable();
@@ -6977,59 +7424,61 @@ bool ProjectSettingsWindow::applySettings() {
         m_project->setName(projectName);
     }
 
-    m_project->setCanvasSize(m_canvasWidth, m_canvasHeight);
-    m_project->setScalingMode(scalingModeValues[m_scalingModeIndex]);
-    m_project->setPixelsPerUnit(m_pixelsPerUnit);
-    m_project->setBitmapTextCacheMiB(m_bitmapTextCacheMiB);
-    if (m_project->getUIScale() != m_uiScale)
-        m_project->setUIScale(m_uiScale);
-    m_project->setTextureStrategy(textureStrategyValues[m_textureStrategyIndex]);
-    m_project->setVSyncEnabled(m_vsyncEnabled);
-    m_project->setAtmosphereQuality({(AtmosphereQuality)m_atmosphereQuality[0], (AtmosphereQuality)m_atmosphereQuality[1],
+    m_project->settings().setCanvasSize(m_canvasWidth, m_canvasHeight);
+    m_project->settings().setScalingMode(scalingModeValues[m_scalingModeIndex]);
+    m_project->settings().setPixelsPerUnit(m_pixelsPerUnit);
+    m_project->settings().setBitmapTextCacheMiB(m_bitmapTextCacheMiB);
+    if (m_project->settings().getUIDefaultFont() != m_uiDefaultFont)
+        m_project->settings().setUIDefaultFont(m_uiDefaultFont);
+    if (m_project->settings().getUIScale() != m_uiScale)
+        m_project->settings().setUIScale(m_uiScale);
+    m_project->settings().setTextureStrategy(textureStrategyValues[m_textureStrategyIndex]);
+    m_project->settings().setVSyncEnabled(m_vsyncEnabled);
+    m_project->settings().setAtmosphereQuality({(AtmosphereQuality)m_atmosphereQuality[0], (AtmosphereQuality)m_atmosphereQuality[1],
                                      (AtmosphereQuality)m_atmosphereQuality[2]});
     // Apply says what the project wants: an old project stops being uncapped only if a row changed
     const std::array<FoliageQuality, 3> foliageChosen = {(FoliageQuality)m_foliageQuality[0], (FoliageQuality)m_foliageQuality[1], (FoliageQuality)m_foliageQuality[2]};
-    m_project->setFoliageQuality(foliageChosen, m_project->isFoliageQualityDeclared() || foliageChosen != m_project->getFoliageQuality());
-    m_project->setFoliageDistanceScale({m_foliageDistanceScale[0], m_foliageDistanceScale[1], m_foliageDistanceScale[2]});
-    m_project->setTextureSettings(m_textureSettings);
-    m_project->setPlayerLogging(m_playerLogging);
-    m_project->setPlayerCrash(m_playerCrash);
-    m_project->setHtmlUiMsaaSamples(htmlUiMsaaValues[m_htmlUiMsaaIndex]);
+    m_project->settings().setFoliageQuality(foliageChosen, m_project->settings().isFoliageQualityDeclared() || foliageChosen != m_project->settings().getFoliageQuality());
+    m_project->settings().setFoliageDistanceScale({m_foliageDistanceScale[0], m_foliageDistanceScale[1], m_foliageDistanceScale[2]});
+    m_project->settings().setTextureSettings(m_textureSettings);
+    m_project->settings().setPlayerLogging(m_playerLogging);
+    m_project->settings().setPlayerCrash(m_playerCrash);
+    m_project->settings().setHtmlUiMsaaSamples(htmlUiMsaaValues[m_htmlUiMsaaIndex]);
     for (int platform = 0; platform < ShadowTiers::PLATFORM_COUNT; platform++) {
-        m_project->setShadowTier(platform, static_cast<ShadowTier>(m_shadowTiers[platform]));
+        m_project->settings().setShadowTier(platform, static_cast<ShadowTier>(m_shadowTiers[platform]));
     }
     // an old project writes no key until a tier moves from High (T3 R51)
     for (int platform = 0; platform < terraincore::TerrainQualitySettings::PLATFORM_COUNT; platform++) {
         const terraincore::TerrainQuality tier = static_cast<terraincore::TerrainQuality>(m_terrainTiers[platform]);
-        if (tier != m_project->getTerrainQualityTier(platform)) {
-            m_project->setTerrainQualityTier(platform, tier);
-            m_project->setTerrainQualityWritten(true);
+        if (tier != m_project->settings().getTerrainQualityTier(platform)) {
+            m_project->settings().setTerrainQualityTier(platform, tier);
+            m_project->settings().setTerrainQualityWritten(true);
         }
     }
-    m_project->setShipAllTerrainTiers(m_shipAllTerrainTiers);
-    m_project->setCompressTerrainLayers(m_compressTerrainLayers);
-    m_project->setWindowMode(windowModeValues[m_windowModeIndex]);
-    m_project->setWindowSize(m_windowWidth, m_windowHeight);
-    m_project->setWindowResizable(m_windowResizable);
+    m_project->settings().setShipAllTerrainTiers(m_shipAllTerrainTiers);
+    m_project->settings().setCompressTerrainLayers(m_compressTerrainLayers);
+    m_project->settings().setWindowMode(windowModeValues[m_windowModeIndex]);
+    m_project->settings().setWindowSize(m_windowWidth, m_windowHeight);
+    m_project->settings().setWindowResizable(m_windowResizable);
 
     // The edit buffer truncates long titles. Preserve an untouched title that
     // is longer than the buffer instead of writing back the truncated value.
     if (m_windowTitleBuffer != m_windowTitleOriginal.substr(0, sizeof(m_windowTitleBuffer) - 1)) {
-        m_project->setWindowTitle(m_windowTitleBuffer);
+        m_project->settings().setWindowTitle(m_windowTitleBuffer);
     }
-    m_project->setWindowIcon(m_windowIcon);
+    m_project->settings().setWindowIcon(m_windowIcon);
 
-    m_project->getLocalizationSettings() = m_localization;
-    m_project->getDialogueSettings() = m_dialogue;
+    m_project->settings().getLocalizationSettings() = m_localization;
+    m_project->settings().getDialogueSettings() = m_dialogue;
 
-    PresentationSettings& presentation = m_project->getPresentationSettings();
+    PresentationSettings& presentation = m_project->settings().getPresentationSettings();
     presentation.defaultOrientation = defaultOrientationValues[std::clamp(m_defaultOrientationIndex, 0, defaultOrientationCount - 1)];
     presentation.allowedOrientations = m_allowedOrientations ? m_allowedOrientations : PresentationSettings{}.allowedOrientations;
     presentation.keepScreenOn = m_keepScreenOn;
     presentation.pauseOnFocusLoss = m_pauseOnFocusLoss;
     presentation.targetFrameRate = m_targetFrameRate <= 0 ? -1 : std::min(m_targetFrameRate, 1000);
 
-    ApplicationSettings& application = m_project->getApplicationSettings();
+    ApplicationSettings& application = m_project->settings().getApplicationSettings();
     applyTextBuffer(application.name, m_applicationNameBuffer);
     applyTextBuffer(application.identifier, m_applicationIdentifierBuffer);
     if (!isSharedIdentifierValid(application.identifier)) {
@@ -7037,28 +7486,40 @@ bool ProjectSettingsWindow::applySettings() {
     }
     applyTextBuffer(application.version, m_applicationVersionBuffer);
     if (!isAppleVersionValid(application.version)) {
-        application.version = Project::toAppleVersion(application.version);  // trim, do not discard
+        application.version = ProjectSettings::toAppleVersion(application.version);  // trim, do not discard
     }
     application.build = static_cast<unsigned int>(std::max(1, m_applicationBuild));
     application.allowInsecureHttp = m_allowInsecureHttp;
+    // Microphone Usage Description: one undoable step of the project history (it decides what exports declare)
+    {
+        std::string usage = application.microphoneUsageDescription;
+        applyTextBuffer(usage, m_microphoneUsageBuffer);
+        if (usage != application.microphoneUsageDescription) {
+            auto* command = new ProjectSettingsValuesCmd(m_project, {{"player.microphone_usage_description", mcp::Json(usage)}},
+                                                         "Change Microphone Usage Description");
+            command->setNoMerge();
+            m_project->getProjectCommandHistory()->addCommand(command);
+        }
+    }
 
-    m_project->setScriptDirs(m_scriptDirs);
+    m_project->settings().setScriptDirs(m_scriptDirs);
     if (m_cxxStandardIndex < 0 || m_cxxStandardIndex >= cxxStandardCount) {
         m_cxxStandardIndex = 0;
     }
-    m_project->setCxxStandard(cxxStandards[m_cxxStandardIndex]);
-    m_project->setPhysics2DEnabled(m_physics2DEnabled);
-    m_project->setSpriteAtlasMode(m_spriteAtlasMode);
-    m_project->setPhysics3DEnabled(m_physics3DEnabled);
-    m_project->setInputActionsAsset(m_inputActionsAsset);
-    m_project->setInputDeadzone(m_inputDeadzone);
-    m_project->setSimulateTouchFromMouse(m_simulateTouchFromMouse);
-    m_project->setFixedTimestep(m_fixedTimestep);
-    m_project->setMaximumDeltaTime(m_maximumDeltaTime);
+    m_project->settings().setCxxStandard(cxxStandards[m_cxxStandardIndex]);
+    m_project->settings().setPhysics2DEnabled(m_physics2DEnabled);
+    m_project->settings().setSpriteAtlasMode(m_spriteAtlasMode);
+    m_project->settings().setPhysics3DEnabled(m_physics3DEnabled);
+    m_project->settings().setInputActionsAsset(m_inputActionsAsset);
+    m_project->settings().setInputDeadzone(m_inputDeadzone);
+    m_project->settings().setSimulateTouchFromMouse(m_simulateTouchFromMouse);
+    m_project->settings().setFixedTimestep(m_fixedTimestep);
+    m_project->settings().setMaximumDeltaTime(m_maximumDeltaTime);
+    m_project->settings().setSmoothStartFrames(m_smoothStartFrames);
     m_gamepadCursor.graphic = m_gamepadCursorGraphic;
-    m_project->setGamepadCursorSettings(m_gamepadCursor);
-    m_project->setPixelArtSettings(m_pixelArt);
-    m_project->setDefaultFilterMode(m_defaultFilterIndex == 1 ? TextureFilterMode::Point : TextureFilterMode::Bilinear);
+    m_project->settings().setGamepadCursorSettings(m_gamepadCursor);
+    m_project->settings().setPixelArtSettings(m_pixelArt);
+    m_project->settings().setDefaultFilterMode(m_defaultFilterIndex == 1 ? TextureFilterMode::Point : TextureFilterMode::Bilinear);
     // a built-in Default Palette is the project's copy of it (S43 R7), made now
     if (m_defaultPalette.rfind(pixelart::kBuiltinPrefix, 0) == 0) {
         pixelart::ResolvedPalette resolved;
@@ -7070,25 +7531,35 @@ bool ProjectSettingsWindow::applySettings() {
             Out::warning("Default Palette: %s", error.c_str());
     }
     if (m_defaultPalette.rfind(pixelart::kBuiltinPrefix, 0) != 0)
-        m_project->setDefaultPalette(FileUtils::pathFromUtf8(m_defaultPalette));
-    m_project->setPhysics3DWorldSettings(m_physics3DWorld);
-    m_project->setParticleWorldBudget((uint32_t)std::clamp(m_particleWorldBudget, 0, (int)Project::maxParticleWorldBudget));
-    m_project->setParticleQaSettings(m_particleQa);
-    m_project->setProcMatQaSettings(m_procMatQa);
-    m_project->setVfxQaSettings(m_vfxQa);
-    m_project->setVfxReduceFlashing(m_vfxReduceFlashing);
-    m_project->setRuntimeShadersEnabled(m_runtimeShadersEnabled);
-    m_project->setDynamicBatching(m_dynamicBatching);
-    m_project->setMobilePbrTier(mobilePbrTierValues[m_mobilePbrTierIndex]);
-    m_project->setLightMode(static_cast<LightMode>(std::clamp(m_lightModeIndex, 0, lightModeCount - 1)));
+        m_project->settings().setDefaultPalette(FileUtils::pathFromUtf8(m_defaultPalette));
+    m_project->settings().setPhysics3DWorldSettings(m_physics3DWorld);
+    m_project->settings().setParticleWorldBudget((uint32_t)std::clamp(m_particleWorldBudget, 0, (int)ProjectSettings::maxParticleWorldBudget));
+    // undoable: the pool size applies to the running game at once
+    if (const uint32_t maxDecals = (uint32_t)std::clamp(m_maxDecals, (int)ProjectSettings::minMaxDecals, (int)ProjectSettings::maxMaxDecals);
+            maxDecals != m_project->settings().getMaxDecals()) {
+        auto* command = new MaxDecalsSettingsCmd(m_project, m_project->settings().getMaxDecals(), maxDecals);
+        command->setNoMerge();
+        m_project->getProjectCommandHistory()->addCommand(command);
+    }
+    m_project->settings().setParticleQaSettings(m_particleQa);
+    // (the Validate Albedo range keeps its minimum under its maximum: dragged past, they swap)
+    if (m_procMatQa.validateAlbedoMin > m_procMatQa.validateAlbedoMax)
+        std::swap(m_procMatQa.validateAlbedoMin, m_procMatQa.validateAlbedoMax);
+    m_project->settings().setProcMatQaSettings(m_procMatQa);
+    m_project->settings().setVfxQaSettings(m_vfxQa);
+    m_project->settings().setVfxReduceFlashing(m_vfxReduceFlashing);
+    m_project->shaders().setRuntimeShadersEnabled(m_runtimeShadersEnabled);
+    m_project->settings().setDynamicBatching(m_dynamicBatching);
+    m_project->settings().setMobilePbrTier(mobilePbrTierValues[m_mobilePbrTierIndex]);
+    m_project->settings().setLightMode(static_cast<LightMode>(std::clamp(m_lightModeIndex, 0, lightModeCount - 1)));
 
     // The project already carries the values applied above
-    const std::string inheritedName = m_project->getApplicationName();
-    const std::string inheritedIdentifier = m_project->getApplicationIdentifier();
-    const std::string inheritedVersion = m_project->getApplicationVersion();
-    const std::string inheritedBuild = m_project->getApplicationBuild();
+    const std::string inheritedName = m_project->settings().getApplicationName();
+    const std::string inheritedIdentifier = m_project->settings().getApplicationIdentifier();
+    const std::string inheritedVersion = m_project->settings().getApplicationVersion();
+    const std::string inheritedBuild = m_project->settings().getApplicationBuild();
 
-    WebProjectSettings& web = m_project->getWebProjectSettings();
+    WebProjectSettings& web = m_project->settings().getWebProjectSettings();
     applyOverride(web.applicationName, m_webApplicationNameBuffer, inheritedName);
     web.favicon = m_webFavicon;
     web.customHtmlShell = m_webCustomHtmlShell;
@@ -7098,7 +7569,7 @@ bool ProjectSettingsWindow::applySettings() {
     web.scriptUrls = nonEmpty(m_webScriptUrls);
     web.viewportFitCover = m_webViewportFitCover;
 
-    LinuxProjectSettings& linuxSettings = m_project->getLinuxProjectSettings();
+    LinuxProjectSettings& linuxSettings = m_project->settings().getLinuxProjectSettings();
     applyOverride(linuxSettings.applicationName, m_linuxApplicationNameBuffer, inheritedName);
     applyTextBuffer(linuxSettings.comment, m_linuxCommentBuffer);
     applyTextBuffer(linuxSettings.categories, m_linuxCategoriesBuffer);
@@ -7106,17 +7577,17 @@ bool ProjectSettingsWindow::applySettings() {
         linuxSettings.categories = LinuxProjectSettings{}.categories;
     }
 
-    WindowsProjectSettings& windows = m_project->getWindowsProjectSettings();
+    WindowsProjectSettings& windows = m_project->settings().getWindowsProjectSettings();
     applyOverride(windows.productName, m_windowsProductNameBuffer, inheritedName);
     applyTextBuffer(windows.companyName, m_windowsCompanyNameBuffer);
     // Compared through the padding export applies, so "2.5" and "2.5.0.0" both read as shared
-    const std::string inheritedWindowsVersion = m_project->getApplicationFileVersion();
+    const std::string inheritedWindowsVersion = m_project->settings().getApplicationFileVersion();
     auto applyWindowsVersion = [&inheritedWindowsVersion](std::string& value, const auto& buffer) {
         const bool wasInheriting = value.empty();
         applyTextBuffer(value, buffer);
         if (value.empty()) return;
         if (!isWindowsVersionValid(value)
-                || (wasInheriting && Project::toFourPartVersion(value) == inheritedWindowsVersion)) {
+                || (wasInheriting && ProjectSettings::toFourPartVersion(value) == inheritedWindowsVersion)) {
             value.clear();
         }
     };
@@ -7124,7 +7595,7 @@ bool ProjectSettingsWindow::applySettings() {
     applyWindowsVersion(windows.fileVersion, m_windowsFileVersionBuffer);
     applyWindowsVersion(windows.productVersion, m_windowsProductVersionBuffer);
 
-    MacOSProjectSettings& macOS = m_project->getMacOSProjectSettings();
+    MacOSProjectSettings& macOS = m_project->settings().getMacOSProjectSettings();
     applyOverride(macOS.applicationName, m_macOSApplicationNameBuffer, inheritedName);
     applyOverride(macOS.bundleIdentifier, m_macOSBundleIdentifierBuffer, inheritedIdentifier, isAppleBundleIdentifierValid);
     applyAppleVersion(macOS.versionName, m_macOSVersionNameBuffer, inheritedVersion, isAppleVersionValid);
@@ -7134,7 +7605,7 @@ bool ProjectSettingsWindow::applySettings() {
     macOS.plistEntries = plistMap(m_macosPlistEntries);
     macOS.frameworks = nonEmpty(m_macosFrameworks);
 
-    IOSProjectSettings& ios = m_project->getIOSProjectSettings();
+    IOSProjectSettings& ios = m_project->settings().getIOSProjectSettings();
     applyOverride(ios.applicationName, m_iosApplicationNameBuffer, inheritedName);
     applyOverride(ios.bundleIdentifier, m_iosBundleIdentifierBuffer, inheritedIdentifier, isAppleBundleIdentifierValid);
     applyAppleVersion(ios.versionName, m_iosVersionNameBuffer, inheritedVersion, isAppleVersionValid);
@@ -7165,20 +7636,20 @@ bool ProjectSettingsWindow::applySettings() {
     ios.exportMethod = iosExportMethods[std::clamp(m_iosExportMethodIndex, 0, static_cast<int>(IM_ARRAYSIZE(iosExportMethods)) - 1)];
 
     // one undoable step: the edits go into a copy that the command applies
-    AndroidProjectSettings android = m_project->getAndroidProjectSettings();
+    AndroidProjectSettings android = m_project->settings().getAndroidProjectSettings();
     applyOverride(android.applicationName, m_androidApplicationNameBuffer, inheritedName);
     applyOverride(android.packageName, m_androidPackageNameBuffer, inheritedIdentifier, isJavaPackageNameValid);
     // Anything but a positive integer goes back to inheriting the shared build.
     const bool versionCodeWasInheriting = android.versionCode == 0;
     android.versionCode = parseAndroidVersionCode(m_androidVersionCodeBuffer);
-    if (versionCodeWasInheriting && android.versionCode == m_project->getApplicationVersionCode()) {
+    if (versionCodeWasInheriting && android.versionCode == m_project->settings().getApplicationVersionCode()) {
         android.versionCode = 0;
     }
     applyOverride(android.versionName, m_androidVersionNameBuffer, inheritedVersion);
     android.launcherIcon = m_androidLauncherIcon;
     android.adaptiveIconForeground = m_androidAdaptiveIconForeground;
     android.adaptiveIconBackground = m_androidAdaptiveIconBackground;
-    android.minSdk = static_cast<unsigned int>(std::max(1, m_androidMinSdk));
+    android.minSdk = static_cast<unsigned int>(std::max(static_cast<int>(AndroidProjectSettings::MIN_SDK_FLOOR), m_androidMinSdk));
     android.targetSdk = static_cast<unsigned int>(std::max(m_androidMinSdk, m_androidTargetSdk));
     android.abiArmeabiV7a = m_androidAbiArmeabiV7a;
     android.abiArm64V8a = m_androidAbiArm64V8a;
@@ -7194,12 +7665,14 @@ bool ProjectSettingsWindow::applySettings() {
     android.manifestApplicationXml = m_manifestApplicationXml;
     android.allowBackup = m_androidAllowBackup;
     android.fullscreen = m_androidFullscreen;
+    android.endProcessOnQuit = m_androidEndProcessOnQuit;
     android.packageFormat = androidPackageFormats[std::clamp(m_androidPackageFormatIndex, 0, static_cast<int>(IM_ARRAYSIZE(androidPackageFormats)) - 1)];
+    android.debugSymbols = androidDebugSymbols[std::clamp(m_androidDebugSymbolsIndex, 0, static_cast<int>(IM_ARRAYSIZE(androidDebugSymbols)) - 1)];
     android.keystorePath = m_androidKeystorePath;
     applyTextBuffer(android.keystoreAlias, m_androidKeystoreAliasBuffer);
     if (isAndroidPackageSuffixValid(m_androidDebugPackageSuffixBuffer) || m_androidDebugPackageSuffixBuffer[0] == '\0')
         applyTextBuffer(android.debugPackageSuffix, m_androidDebugPackageSuffixBuffer);
-    if (!(android == m_project->getAndroidProjectSettings())) {
+    if (!(android == m_project->settings().getAndroidProjectSettings())) {
         auto* command = new AndroidSettingsCmd(m_project, android);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
@@ -7212,91 +7685,107 @@ bool ProjectSettingsWindow::applySettings() {
         m_project->setStartSceneId(NULL_PROJECT_SCENE);
     }
 
-    m_project->getLoadingSettings() = m_loadingSettings;
+    m_project->settings().getLoadingSettings() = m_loadingSettings;
     // undoable: the next Apple export composes its privacy manifest from them
     {
         // OK stays disabled while the manifest is invalid (applePrivacyError)
         const ApplePrivacy::Manifest privacy = editedApplePrivacy();
-        if (privacy != m_project->getApplePrivacy() && ApplePrivacy::validate(privacy).empty()) {
+        if (privacy != m_project->settings().getApplePrivacy() && ApplePrivacy::validate(privacy).empty()) {
             ApplePrivacySettingsCmd* command = new ApplePrivacySettingsCmd(m_project, privacy);
             command->setNoMerge();
             m_project->getProjectCommandHistory()->addCommand(command);
         }
     }
     // undoable: the reserve applies to the editor's job system at once
-    if (m_threading != m_project->getThreadingSettings()) {
+    if (m_threading != m_project->settings().getThreadingSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new ThreadingSettingsCmd(m_project, m_threading));
     }
     // undoable: the budget and warm draws apply to the editor at once
-    if (m_saveGame != m_project->getSaveGameSettings()) {
+    if (m_saveGame != m_project->settings().getSaveGameSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new SaveGameSettingsCmd(m_project, m_saveGame));
     }
-    if (m_shaderCreation != m_project->getShaderCreationSettings()) {
+    if (m_shaderCreation != m_project->shaders().getShaderCreationSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new ShaderCreationSettingsCmd(m_project, m_shaderCreation));
     }
     // undoable: the editor's documents follow at once
-    if (m_htmlUiRender != m_project->getHtmlUiRenderSettings()) {
+    if (m_htmlUiRender != m_project->settings().getHtmlUiRenderSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new HtmlUiRenderSettingsCmd(m_project, m_htmlUiRender));
     }
     // undoable: the editor's scenes draw with them at once
-    if (m_drawSubmission != m_project->getDrawSubmissionSettings()) {
+    if (m_drawSubmission != m_project->settings().getDrawSubmissionSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new DrawSubmissionSettingsCmd(m_project, m_drawSubmission));
     }
     // undoable: Lua's defaults and the Game view's preview take them at once
-    if (m_transitions != m_project->getTransitionDefaults()) {
+    if (m_transitions != m_project->settings().getTransitionDefaults()) {
         auto* command = new TransitionSettingsCmd(m_project, m_transitions);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
     // undoable: the Device Tier table and the rest (the Game view simulates a tier with it)
-    if (m_deviceSettings != m_project->getDeviceSettings()) {
+    if (m_deviceSettings != m_project->settings().getDeviceSettings()) {
         auto* command = new DeviceSettingsCmd(m_project, m_deviceSettings);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
     // undoable: every scene's crowds and grids read them at their next fixed tick
-    if (m_modelSettings != m_project->getModelSettings()) {
+    if (m_modelSettings != m_project->models().getModelSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new ModelSettingsCmd(m_project, m_modelSettings));
     }
-    if (m_navigation != m_project->getNavigationSettings()) {
+    if (m_navigation != m_project->settings().getNavigationSettings()) {
         m_project->getProjectCommandHistory()->addCommand(new NavigationSettingsCmd(m_project, m_navigation));
     }
 
     // Title Art: one undoable step of the project history
-    if (m_titleArt != m_project->getTitleArtSettings()) {
-        auto* command = new TitleArtSettingsCmd(m_project, m_project->getTitleArtSettings(), m_titleArt);
+    if (m_titleArt != m_project->settings().getTitleArtSettings()) {
+        auto* command = new TitleArtSettingsCmd(m_project, m_project->settings().getTitleArtSettings(), m_titleArt);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
 
     // Queries Hit Triggers: one undoable step per row changed
     for (const bool is2D : {false, true}) {
-        PhysicsQuerySettings changed = m_project->getPhysicsQuerySettings();
+        PhysicsQuerySettings changed = m_project->settings().getPhysicsQuerySettings();
         (is2D ? changed.hitTriggers2D : changed.hitTriggers3D) = is2D ? m_physicsQueries.hitTriggers2D : m_physicsQueries.hitTriggers3D;
-        if (changed != m_project->getPhysicsQuerySettings()) {
-            auto* command = new PhysicsQuerySettingsCmd(m_project, m_project->getPhysicsQuerySettings(), changed);
+        if (changed != m_project->settings().getPhysicsQuerySettings()) {
+            auto* command = new PhysicsQuerySettingsCmd(m_project, m_project->settings().getPhysicsQuerySettings(), changed);
+            command->setNoMerge();
+            m_project->getProjectCommandHistory()->addCommand(command);
+        }
+    }
+
+    // Physics 2D > New Scenes: one undoable step per row changed
+    {
+        const Physics2DNewSceneSettings& current = m_project->settings().getPhysics2DNewSceneSettings();
+        const std::pair<const char*, bool> rows[] = {
+            {"physics2d.new_scene_continuous_chains", m_physics2DNewScenes.continuousChains != current.continuousChains},
+            {"physics2d.new_scene_continuous_pairs", m_physics2DNewScenes.continuousPairs != current.continuousPairs}};
+        const bool values[] = {m_physics2DNewScenes.continuousChains, m_physics2DNewScenes.continuousPairs};
+        for (size_t i = 0; i < 2; i++) {
+            if (!rows[i].second) continue;
+            auto* command = new ProjectSettingsValuesCmd(m_project, {{rows[i].first, mcp::Json(values[i])}},
+                                                         i == 0 ? "Change New Scene Continuous Chains" : "Change New Scene Continuous Pairs");
             command->setNoMerge();
             m_project->getProjectCommandHistory()->addCommand(command);
         }
     }
 
     // Debug: one undoable step of the project history
-    if (m_debugSettings != m_project->getDebugSettings()) {
-        auto* command = new DebugSettingsCmd(m_project, m_project->getDebugSettings(), m_debugSettings);
+    if (m_debugSettings != m_project->settings().getDebugSettings()) {
+        auto* command = new DebugSettingsCmd(m_project, m_project->settings().getDebugSettings(), m_debugSettings);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
 
-    m_project->setPackNativeResources(m_packNativeResources);
-    m_project->setVersionControlMetadata(m_versionControlMetadata);
-    m_project->setBuildMethod(buildMethodNames[std::clamp(m_buildMethodIndex, 0, 2)]);
-    m_project->setPackContent(m_packContent);
-    m_project->setStripEngineCode(m_stripEngineCode);
+    m_project->settings().setPackNativeResources(m_packNativeResources);
+    m_project->settings().setVersionControlMetadata(m_versionControlMetadata);
+    m_project->settings().setBuildMethod(buildMethodNames[std::clamp(m_buildMethodIndex, 0, 2)]);
+    m_project->settings().setPackContent(m_packContent);
+    m_project->settings().setStripEngineCode(m_stripEngineCode);
     // Download Budget: one undoable step of the project history
     {
         std::vector<std::pair<std::string, mcp::Json>> budgets;
         for (size_t f = 0; f < kModelFamilyCount; f++) {
-            if (m_downloadBudgetMB[f] != m_project->getDownloadBudgetMB((ModelFamily)f))
+            if (m_downloadBudgetMB[f] != m_project->settings().getDownloadBudgetMB((ModelFamily)f))
                 budgets.push_back({std::string("player.download_budget_mb.") + modelFamilyName((ModelFamily)f), m_downloadBudgetMB[f]});
         }
         if (!budgets.empty()) {
@@ -7306,18 +7795,18 @@ bool ProjectSettingsWindow::applySettings() {
         }
     }
     // Excluded Folders: one undo step, applied through its settings row (and rescanned there)
-    if (m_excludedFolders != m_project->getExcludedFolders()) {
+    if (m_excludedFolders != m_project->settings().getExcludedFolders()) {
         auto* command = new ProjectSettingsValuesCmd(m_project, {{"editor.excluded_folders", mcp::Json(m_excludedFolders)}}, "Change Excluded Folders");
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
     // S98 REQ-44: one undo step
-    if (m_assetStripping != m_project->getAssetStripping()) {
+    if (m_assetStripping != m_project->settings().getAssetStripping()) {
         auto* command = new AssetStrippingSettingsCmd(m_project, m_assetStripping);
         command->setNoMerge();
         m_project->getProjectCommandHistory()->addCommand(command);
     }
-    m_project->setVcsProjectSettings(m_vcs);
+    m_project->settings().setVcsProjectSettings(m_vcs);
 
     // a name typed into New Tag Name but not added yet is kept rather than lost
     std::vector<std::string> tags = m_tags;
@@ -7325,8 +7814,8 @@ bool ProjectSettingsWindow::applySettings() {
         tags.push_back(TagManager::trimName(m_newTagBuffer));
     }
     // GameObjects keep a removed tag, as in Unity; scripts then see it as not defined
-    m_project->setTagsAndLayers(tags, m_layerNames);
-    m_project->setLayerCollisionMatrices(m_layerCollision3D, m_layerCollision2D);
+    m_project->settings().setTagsAndLayers(tags, m_layerNames);
+    m_project->settings().setLayerCollisionMatrices(m_layerCollision3D, m_layerCollision2D);
 
     // Audio: one undoable step too
     {
@@ -7339,8 +7828,8 @@ bool ProjectSettingsWindow::applySettings() {
         }
         audio.defaultOutputGroup = m_audioDefaultGroupBuffer;
         audio.musicGroup = m_audioMusicGroupBuffer;
-        if (audio != m_project->getAudioSettings()) {
-            auto* command = new AudioSettingsCmd(m_project, m_project->getAudioSettings(), audio);
+        if (audio != m_project->settings().getAudioSettings()) {
+            auto* command = new AudioSettingsCmd(m_project, m_project->settings().getAudioSettings(), audio);
             command->setNoMerge();
             m_project->getProjectCommandHistory()->addCommand(command);
         }
@@ -7355,11 +7844,20 @@ bool ProjectSettingsWindow::applySettings() {
         m_project->getProjectCommandHistory()->addCommand(command);
     }
 
+    // the rows drawn from their registry entry: one undoable step
+    if (!m_rowEdits.empty()) {
+        std::vector<std::pair<std::string, mcp::Json>> values(m_rowEdits.begin(), m_rowEdits.end());
+        auto* command = new ProjectSettingsValuesCmd(m_project, std::move(values), "Change Project Settings");
+        command->setNoMerge();
+        m_project->getProjectCommandHistory()->addCommand(command);
+        m_rowEdits.clear();
+    }
+
     // Shader Globals: one undoable step too; a renamed global's bindings follow it
     m_globalsEdit.commit();
 
     // the standalone build's main.cpp bakes these settings in
-    m_project->markGeneratedSourcesDirty();
+    m_project->cook().markGeneratedSourcesDirty();
 
     return m_project->saveProjectFile();
 }
@@ -7519,6 +8017,7 @@ bool ProjectSettingsWindow::drawShaderGlobalTexture(const char* id, ShaderGlobal
 }
 
 void ProjectSettingsWindow::drawShaderGlobals() {
+    if (!settingsui::beginRow("graphics.shader_globals")) return;
     if (!m_shaderGlobalUsesScanned) refreshShaderGlobalUses();
     const bool playing = m_project && m_project->isAnyScenePlaying();
     const ImGuiStyle& style = ImGui::GetStyle();
@@ -7533,7 +8032,7 @@ void ProjectSettingsWindow::drawShaderGlobals() {
         m_globalsEdit.add();
         edited = true;
     }
-    ImGui::SameLine();
+    settingsui::sameLineForButton(ICON_FA_COPY " Copy GLSL: Vertex");
     // the declarations to paste into a shader: the selected rows, else all
     std::vector<std::string> selected;
     for (const ShaderGlobalsEdit::Row& row : shaderGlobalRows) {
@@ -7543,15 +8042,15 @@ void ProjectSettingsWindow::drawShaderGlobals() {
     ImGui::BeginDisabled(decls.empty());
     if (ImGui::Button(ICON_FA_COPY " Copy GLSL: Vertex")) ImGui::SetClipboardText(ShaderGlobals::getGlslBlock(decls, ShaderStageType::VERTEX, selected).c_str());
     ImGui::SetItemTooltip("The u_vs_globals block of %s, for a .vert", selected.empty() ? "every global" : "the checked globals");
-    ImGui::SameLine();
+    settingsui::sameLineForButton(ICON_FA_COPY " Fragment");
     if (ImGui::Button(ICON_FA_COPY " Fragment")) ImGui::SetClipboardText(ShaderGlobals::getGlslBlock(decls, ShaderStageType::FRAGMENT, selected).c_str());
     ImGui::SetItemTooltip("The u_fs_globals block and texture uniforms of %s, for a .frag", selected.empty() ? "every global" : "the checked globals");
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    settingsui::sameLineForButton(ICON_FA_ROTATE);
     if (ImGui::Button(ICON_FA_ROTATE "##refresh_uses")) refreshShaderGlobalUses();
     ImGui::SetItemTooltip("Scan the open scenes again for what uses the globals (Used by)");
     if (playing) {
-        ImGui::SameLine();
+        settingsui::sameLineForButton("Copy Live Values to Defaults");
         if (ImGui::Button("Copy Live Values to Defaults")) {
             for (ShaderGlobalsEdit::Row& row : shaderGlobalRows) {
                 ShaderGlobalValue live;
@@ -7616,7 +8115,7 @@ void ProjectSettingsWindow::drawShaderGlobals() {
                 if (shaderGlobalTypes[t] == row.decl.type) typeIndex = t;
             }
             ImGui::SetNextItemWidth(-1);
-            if (ImGui::Combo("##type", &typeIndex, shaderGlobalTypeLabels, (int)std::size(shaderGlobalTypeLabels)) &&
+            if (textfit::combo("##type", &typeIndex, shaderGlobalTypeLabels, (int)std::size(shaderGlobalTypeLabels)) &&
                     shaderGlobalTypes[typeIndex] != row.decl.type) {
                 // another type starts from its own default
                 row.decl = ShaderGlobals::makeDecl(row.decl.name, shaderGlobalTypes[typeIndex], 4);
@@ -7700,7 +8199,7 @@ void ProjectSettingsWindow::drawShaderGlobals() {
                     removeRow = m_shaderGlobalRemove;
                     ImGui::CloseCurrentPopup();
                 }
-                ImGui::SameLine();
+                settingsui::sameLineForButton("Cancel");
                 if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
                 ImGui::EndPopup();
             }
@@ -7734,21 +8233,21 @@ void ProjectSettingsWindow::drawShaderGlobals() {
 
 // T3 R40, R51: Graphics > Terrain: Quality per platform, what an export ships, and the cost of the open scene's terrains
 void ProjectSettingsWindow::drawTerrainQualitySettings() {
-    if (!settingsFoldout("Terrain", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!settingsSection("Terrain")) {
         return;
     }
     static const char* const tierNames[] = {"High", "Medium", "Low"};
     static const char* const platformLabels[] = {"macOS", "iOS", "Web", "Android", "Linux", "Windows"};
     static const int platformOrder[] = {5, 4, 0, 2, 3, 1};   // Windows, Linux, macOS, Web, Android, iOS
     for (int platform : platformOrder) {
-        const std::string key = std::string("graphics.terrainQuality.") + Project::getShadowTierPlatformName(platform);
+        const std::string key = std::string("graphics.terrainQuality.") + ProjectSettings::getShadowTierPlatformName(platform);
         if (!settingsui::beginRow(key.c_str())) continue;
         const std::string label = std::string(platformLabels[platform]) + " Terrain Quality";
         const std::string id = std::string("##TerrainQuality") + platformLabels[platform];
         drawComboSetting(label.c_str(), id.c_str(), tierNames, 3, m_terrainTiers[platform], 0,
             "The terrain material's tier on this platform for terrains whose Quality is Auto: how many layers a pixel keeps, and what each reads.");
     }
-    if (m_project && !m_project->isTerrainQualityWritten()) {
+    if (m_project && !m_project->settings().isTerrainQualityWritten()) {
         textfit::wrappedDisabled("Recommended for new projects: Desktop High, Web Medium, Android and iOS Low.");
     }
     if (settingsui::beginRow("graphics.ship_all_terrain_tiers")) {
@@ -7757,6 +8256,18 @@ void ProjectSettingsWindow::drawTerrainQualitySettings() {
         }
         ImGui::Checkbox("##ShipAllTerrainTiers", &m_shipAllTerrainTiers);
         endSettingsRow("Export the variants of all three tiers, for a game that changes them at runtime.");
+    }
+    if (settingsui::beginRow("graphics.shipped_terrain_tiers")) {
+        projectBeginSettingsRow("Shipped Terrain Tiers");
+        // follows from the rows above as they are saved; the scripts are read for it, so not every frame
+        if (m_shippedTerrainTiers.empty() && m_project) {
+            SettingsContext ctx = rowContext();
+            const SettingRow* row = SettingsRegistry::get().find("graphics.shipped_terrain_tiers");
+            const mcp::Json value = row ? row->get(ctx) : mcp::Json();
+            m_shippedTerrainTiers = value.is_string() && !value.get<std::string>().empty() ? value.get<std::string>() : "none";
+        }
+        ImGui::TextDisabled("%s", m_shippedTerrainTiers.c_str());
+        endSettingsRow("What an export ships: the platforms' tiers above, any terrain's own, and all three when a script names them or Ship All Terrain Tiers is on.");
     }
     if (settingsui::beginRow("graphics.compress_terrain_layers")) {
         if (projectBeginSettingsRow("Compress Terrain Layers", m_compressTerrainLayers)) {

@@ -553,6 +553,23 @@ sample, not this scene on E's Mesa 23.
   binaries. So the players keep ThinLTO with `--icf=safe`. R15's "every target's player smaller" than S30's (Linux
   glcore 41.75 MiB) already did not hold before this change: today's GCC full player is 54.62 MiB, after the modules
   added since S30. With Clang it is 59.66 MiB.
+- **(m) Content bundles are a module, `bundles`** (content-bundles.md, `JASPERENGINE_BUNDLES`), added
+  after the tables above, which stay as measured: the bundle runtime, the pack version 2 reader, the
+  content key vault and Monocypher. A project needs it with a bundle signing key or Protect Content;
+  `full`, `ui` and `core` carry it, `lite3d` and `lite2d` do not, and two variants were added for it:
+  `lite3d-bundles` and `lite2d-bundles` (the lite ones with the module, listed before them: one module
+  more). On the Linux glcore release player
+  (stripped, the merge base 4843c360f6 against the branch): the module costs 699,488 bytes in the full
+  player and 701,792 in lite2d (symbols: 601,300, of which Monocypher 33,740 and the pack reader,
+  signature, cipher and key vault 44,374); lite2d without it is 56,064 bytes over the base (the
+  readers' merged-index and content-layer hooks, the `Bundles` stubs). The variants, stripped: `core`
+  50,873,224 bytes, `lite3d-bundles` 38,722,456, `lite2d-bundles` 37,258,584, `lite3d` 38,020,584,
+  `lite2d` 36,556,792: a 2D game with bundles takes `lite2d-bundles` (701,792 bytes more than
+  `lite2d`), and `core` (14,316,432 more) only when that runtime is not installed. D5's review then
+  added the download flow (`Http`, `HttpRequest`, `HttpResponse` as mixed classes, all but
+  `getTexture` and `textureData`, whose image on a material can select a variant: the Nmp bit of a
+  filled normal map), so a game that downloads its bundles keeps a lite player; `Bundles` and
+  `SaveGame` are tables the scan never counts.
 
 ## Progress
 
@@ -583,3 +600,21 @@ sample, not this scene on E's Mesa 23.
   _export -k test_publish`, slow builds) on F: 44 passed; the 7 failures were tests that depend on
   an earlier test of their file which the filter left out, and those six files run whole pass
   (92 passed, 0 failed).
+- **(n) D4 reads what ships, and a word is no member.** A game port's iOS build kept `video` and
+  `runtimeshaders` for a native plugin's editor mock (`plugins/native/<X>/mocks/*.lua`, outside its
+  Lua root) that names `Native` and reads `s.paused`. The scan now reads the files the export ships
+  (`Exporter::shipsProjectFile`, which the Lua and asset walks ask too): not an editor script, an
+  Exclude From Build match or a file outside the Lua and asset roots. A string reaches a member only
+  when it is that member's name (`go["getRigidbody"]`), and markup in a string is read as a
+  document's. The media names also bound, always built, on other classes (`paused`, `load`,
+  `volume` ...) are no evidence of video; a `<video>` is found by its tag, a `"video"` string, a video
+  MIME type or a file `<video>` plays, or a Video Player's API names. `Native` and `NativeCall` are
+  reviewed shader-neutral (D5). `"_G"` in a string is no dynamic access (D4's list): `_G` and `_ENV`
+  count as identifiers, and as a string only as `require("_G")`. A player without the video module logs once per document that its
+  `<video>` draws nothing and names the remedy (Strip Engine Code off keeps every module).
+- **(o) Always Include Modules** (owner decision 2026-12-16). R7's only override, Strip Engine Code off,
+  keeps every module. Project Settings > Player > Always Include Modules (`export.alwaysIncludeModules`,
+  default none; MCP `player.always_include_modules`) lists modules every build keeps whatever the scan
+  finds (the reason: "always included by the project's settings"). There is no force-exclude: leaving
+  out a module a game uses breaks it. A listed module its own switch turns off stays off, and the
+  build warns `W-ALWAYS-INCLUDE-MODULE`, as for an id that names no module (kept in the file as written).

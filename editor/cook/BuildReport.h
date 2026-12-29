@@ -30,7 +30,9 @@ namespace jasperengine::editor {
         std::string path;           // in the build ("assets/je-cooked/models/3f...glb")
         std::string category;
         uint64_t bytes = 0;
-        std::string source;         // the asset it was cooked from (empty: shipped as it is)
+        // the asset it was cooked from (empty: shipped as it is); the version of a .hdr or .exr with the
+        // file's values keeps its index name, "<asset>?fileValues", beside the encoded one (sourceAsset)
+        std::string source;
         uint64_t sourceBytes = 0;
         // the project asset it ships, relative to the assets root ("" none: see origin)
         std::string asset;
@@ -81,6 +83,18 @@ namespace jasperengine::editor {
         std::string reason;
     };
 
+    // What a path a shipped Lua script builds at runtime kept under Referenced Only (its pattern:
+    // project-relative, '*' the runtime part), how many assets and their bytes on disk; broad: too
+    // short to tell, everything under its prefix kept
+    struct BuildReportRuntimeKept {
+        std::string script;
+        uint32_t line = 1;
+        std::string pattern;
+        bool broad = false;
+        uint64_t count = 0;
+        uint64_t bytes = 0;
+    };
+
     // A light a .lightbake ships without the data of, because it was not BAKED as the build ran
     // (docs/specs/S105-baked-dynamic-lighting.md R86): the game draws it as a Realtime light
     struct BuildReportUnbakedLight {
@@ -88,6 +102,31 @@ namespace jasperengine::editor {
         std::string scene;          // the shipped scene(s) referencing it
         uint64_t entity = 0;
         std::string name;           // its GameObject
+    };
+
+    // The audio cook's decision for one clip whose Compression Format is Vorbis (absent when no clip
+    // asked for it): what would have shipped, what shipped, and why the original did when it did
+    struct BuildReportAudioCook {
+        std::string path;           // in the build ("assets/sfx/hit.wav")
+        std::string platform;       // "desktop", "mobile", "web" (a source export: the one they all share)
+        uint64_t beforeBytes = 0;   // what ships without the cook (a Force To Mono WAV: the mono one)
+        uint64_t afterBytes = 0;    // what shipped
+        std::string kept;           // why the bytes before shipped ("not smaller..."); empty: cooked
+        std::string note;           // a rate the cook could not take
+        uint64_t sourceRate = 0, rate = 0, sourceChannels = 0, channels = 0;
+        bool cached = false;        // from the cook cache, nothing encoded
+        // how Load Type Auto holds it in a game before and after (it goes by the file's size)
+        std::string loadBefore, loadAfter;
+    };
+
+    // Windows Code Signing: what signed the build and which of its files (absent when it was off)
+    struct BuildReportSigning {
+        std::string method;                 // "pfx", "artifact_signing"
+        std::string tool;                   // "signtool", "osslsigncode"
+        std::string timestamp;              // the RFC 3161 server ("" none)
+        std::vector<std::string> files;     // signed and verified, build paths
+        std::vector<std::string> kept;      // signed already (a vendor's DLL), left as they were
+        bool empty() const { return files.empty() && kept.empty(); }
     };
 
     class BuildReport {
@@ -111,8 +150,12 @@ namespace jasperengine::editor {
         std::vector<BuildReportBudget> budgets;
         // S98 REQ-10: the assets Asset Stripping and Exclude From Build left out, in path order
         std::vector<BuildReportStripped> stripped;
+        // what runtime-built paths kept under Referenced Only (absent when empty), in script order
+        std::vector<BuildReportRuntimeKept> runtimeKept;
         // S105 R86 (absent when empty: a build without baked lighting writes the report it did)
         std::vector<BuildReportUnbakedLight> lightsWithoutBakedData;
+        std::vector<BuildReportAudioCook> audioCook;   // in path order
+        BuildReportSigning signing;
         // a web build's download estimate (S99 R10: webDownloadGzipBytes); 0 for other builds
         uint64_t downloadBytesGzip = 0;
 
@@ -143,6 +186,8 @@ namespace jasperengine::editor {
         std::vector<const BuildReportFile*> unreferenced() const;
         static const char* unreferencedNote();
 
+        // the asset of a file's `source`
+        static std::string sourceAsset(const std::string& source);
         // the cooked textures of a build's assets folder: build path -> (source, its bytes on disk)
         static std::map<std::string, std::pair<std::string, uint64_t>> cookedTextures(const std::filesystem::path& assetsDir,
                                                                                        const std::filesystem::path& sourceAssets);

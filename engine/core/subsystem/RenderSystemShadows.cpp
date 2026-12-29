@@ -227,8 +227,8 @@ void RenderSystem::planShadowSlots(int numLights){
 
     // importance is judged from the scene camera
     Vector3 cameraPosition(0.0f, 0.0f, 0.0f);
-    CameraComponent* sceneCamera = scene->findComponent<CameraComponent>(scene->getCamera());
-    if (Transform* cameraTransform = scene->findComponent<Transform>(scene->getCamera()))
+    CameraComponent* sceneCamera = scene->findComponent<CameraComponent>(scene->getFrameCamera());
+    if (Transform* cameraTransform = scene->findComponent<Transform>(scene->getFrameCamera()))
         cameraPosition = cameraTransform->worldPosition;
 
     shadowRequests.clear();
@@ -1041,7 +1041,10 @@ void RenderSystem::updateShadowBindings(){
 }
 
 void RenderSystem::loadShadowTextures(ShaderData& shaderData, ObjectRender& render, bool receiveLights, bool receiveShadows){
-    if (!(hasLights && receiveLights && hasShadows && receiveShadows))
+    // not the scene's hasLights or hasShadows: when the last shadowed light goes, the atlases are freed
+    // while the loaded variant draws on until the one without shadows is built, and it must sample the
+    // stand-ins then (a binding left on the freed atlas is a dead view, and the draw is dropped)
+    if (!(receiveLights && receiveShadows))
         return;
 
     // A fork declaring the legacy u_fs_point_shadows samples a packed colour atlas that is
@@ -2124,7 +2127,7 @@ void RenderSystem::fillShadowStats(){
     stats.lights.clear();
 
     const CameraShadows& frame = primaryView.shadows;
-    CameraComponent* sceneCamera = scene->findComponent<CameraComponent>(scene->getCamera());
+    CameraComponent* sceneCamera = scene->findComponent<CameraComponent>(scene->getFrameCamera());
     auto lights = scene->getComponentArray<LightComponent>();
     for (int l = 0; l < (int)lights->size(); l++){
         const LightComponent& light = lights->getComponentFromIndex(l);

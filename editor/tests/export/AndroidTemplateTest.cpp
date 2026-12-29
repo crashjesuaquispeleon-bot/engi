@@ -17,6 +17,7 @@
 #include "command/type/AndroidSettingsCmd.h"
 #include "platform/AndroidPackager.h"
 #include "settings/SettingsRegistry.h"
+#include "project/ProjectSettings.h"
 
 #include <gtest/gtest.h>
 
@@ -101,7 +102,7 @@ TEST(AndroidTemplate, IgnoreAssetsPatternKeepsUnderscoreDirs) {
 TEST(AndroidTemplate, DebugTypeBuildsOptimisedNative) {
     TestTempDir dir("android-template-debug");
     auto project = androidTemplateProjectIn(dir / "game");
-    project->getAndroidProjectSettings().debugPackageSuffix = ".debug";
+    project->settings().getAndroidProjectSettings().debugPackageSuffix = ".debug";
     std::string error;
     const std::string gradle = exportGradle(*project, dir / "export", error);
     ASSERT_FALSE(gradle.empty()) << error;
@@ -123,7 +124,7 @@ TEST(AndroidTemplate, ReleaseSigningFromKeystore) {
     TestTempDir dir("android-template-signing");
     auto project = androidTemplateProjectIn(dir / "game");
     TestTempDir::write(dir / "game" / "keys" / "upload.jks", "not a real keystore");
-    AndroidProjectSettings& android = project->getAndroidProjectSettings();
+    AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
     android.keystorePath = "keys/upload.jks";
     android.keystoreAlias = "upload";
     std::string error;
@@ -151,7 +152,7 @@ TEST(AndroidTemplate, ReleaseSigningFromKeystore) {
 TEST(AndroidTemplate, ExportWarnsWhatGooglePlayRefuses) {
     TestTempDir dir("android-template-play");
     auto project = androidTemplateProjectIn(dir / "game");
-    AndroidProjectSettings& android = project->getAndroidProjectSettings();
+    AndroidProjectSettings& android = project->settings().getAndroidProjectSettings();
     android.targetSdk = platform::kGooglePlayMinTargetSdk - 1;
     android.abiArm64V8a = false;
     const fs::path target = dir / "export";
@@ -255,7 +256,7 @@ TEST(AndroidTemplate, BundlesCarryTheInstallTimeAssetPack) {
 TEST(AndroidTemplate, DebugPackageSuffixSetting) {
     Project old;
     Stream::decodeProject(&old, YAML::Load("name: Old\n"), Workspace());
-    EXPECT_EQ(old.getAndroidProjectSettings().debugPackageSuffix, "");
+    EXPECT_EQ(old.settings().getAndroidProjectSettings().debugPackageSuffix, "");
     EXPECT_FALSE(Stream::encodeProject(&old)["android"]) << "the default writes nothing";
 
     TestTempDir dir("android-suffix-setting");
@@ -273,15 +274,128 @@ TEST(AndroidTemplate, DebugPackageSuffixSetting) {
     EXPECT_NE(yaml.find("debugPackageSuffix: .dbg"), std::string::npos) << yaml;
     Project loaded;
     Stream::decodeProject(&loaded, YAML::Load(yaml), Workspace());
-    EXPECT_EQ(loaded.getAndroidProjectSettings().debugPackageSuffix, ".dbg");
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().debugPackageSuffix, ".dbg");
 
-    AndroidProjectSettings changed = project->getAndroidProjectSettings();
+    AndroidProjectSettings changed = project->settings().getAndroidProjectSettings();
     changed.debugPackageSuffix = ".debug";
     AndroidSettingsCmd command(project.get(), changed);
     ASSERT_TRUE(command.execute());
-    EXPECT_EQ(project->getAndroidProjectSettings().debugPackageSuffix, ".debug");
+    EXPECT_EQ(project->settings().getAndroidProjectSettings().debugPackageSuffix, ".debug");
     command.undo();
-    EXPECT_EQ(project->getAndroidProjectSettings().debugPackageSuffix, ".dbg");
+    EXPECT_EQ(project->settings().getAndroidProjectSettings().debugPackageSuffix, ".dbg");
+}
+
+// Player > Android > End Process On Quit (android.endProcessOnQuit): on in old projects and by default
+// (nothing written), off through set_project_settings, kept by project.yaml, one undo step; the
+// jasperengine.endProcessOnQuit meta-data MainActivity reads, on every route: the prebuilt player's
+// manifest, the source export's and Compile's, the Gradle workspace's (tools/build.sh android)
+TEST(AndroidTemplate, EndProcessOnQuitSetting) {
+    Project old;
+    Stream::decodeProject(&old, YAML::Load("name: Old\n"), Workspace());
+    EXPECT_TRUE(old.settings().getAndroidProjectSettings().endProcessOnQuit);
+    EXPECT_FALSE(Stream::encodeProject(&old)["android"]) << "the default writes nothing";
+
+    TestTempDir dir("android-end-process-setting");
+    auto project = androidTemplateProjectIn(dir / "game");
+    SettingsContext ctx;
+    ctx.projectPtr = project.get();
+    const SettingRow* row = SettingsRegistry::get().find("android.end_process_on_quit");
+    ASSERT_NE(row, nullptr);
+    std::string error;
+    ASSERT_TRUE(row->set(ctx, mcp::Json(false), true, error)) << error;
+    const std::string yaml = YAML::Dump(Stream::encodeProject(project.get()));
+    EXPECT_NE(yaml.find("endProcessOnQuit: false"), std::string::npos) << yaml;
+    Project loaded;
+    Stream::decodeProject(&loaded, YAML::Load(yaml), Workspace());
+    EXPECT_FALSE(loaded.settings().getAndroidProjectSettings().endProcessOnQuit);
+
+    AndroidProjectSettings changed = project->settings().getAndroidProjectSettings();
+    changed.endProcessOnQuit = true;
+    AndroidSettingsCmd command(project.get(), changed);
+    ASSERT_TRUE(command.execute());
+    EXPECT_TRUE(project->settings().getAndroidProjectSettings().endProcessOnQuit);
+    command.undo();
+    EXPECT_FALSE(project->settings().getAndroidProjectSettings().endProcessOnQuit);
+
+    // the source export (and Compile): its manifest says it
+    const std::string meta = "<meta-data android:name=\"jasperengine.endProcessOnQuit\" android:value=\"";
+    ASSERT_FALSE(exportGradle(*project, dir / "export", error).empty()) << error;
+    const std::string exported = TestTempDir::read(dir / "export" / "workspaces" / "androidstudio" / "app" / "src" / "main" / "AndroidManifest.xml");
+    EXPECT_NE(exported.find(meta + "false\" />"), std::string::npos) << exported;
+
+    // the prebuilt player's manifest, and a runtime of an older editor (no marker: MainActivity's default)
+    const std::string templateText = TestTempDir::read(androidTemplateRepo / "engine" / "platform" / "android" / "player" / "AndroidManifest.template.xml");
+    platform::AndroidPackage package;
+    package.label = "Game";
+    package.applicationId = "com.example.game";
+    for (const bool on : {true, false}) {
+        package.settings.endProcessOnQuit = on;
+        std::string manifest;
+        ASSERT_TRUE(platform::writeAndroidManifest(package, templateText, manifest, error)) << error;
+        EXPECT_NE(manifest.find(meta + (on ? "true" : "false") + "\" />"), std::string::npos) << manifest;
+        EXPECT_EQ(manifest.find("{{END_PROCESS_ON_QUIT}}"), std::string::npos);
+    }
+    std::string older = templateText;
+    const size_t line = older.find("            <meta-data android:name=\"jasperengine.endProcessOnQuit\"");
+    ASSERT_NE(line, std::string::npos);
+    older.erase(line, older.find('\n', line) + 1 - line);
+    std::string manifest;
+    EXPECT_TRUE(platform::writeAndroidManifest(package, older, manifest, error)) << error;
+
+    // the Gradle workspace (tools/build.sh android's ANDROID_END_PROCESS_ON_QUIT): on unless the variable says false
+    const std::string base = TestTempDir::read(workspace / "app" / "src" / "main" / "AndroidManifest.xml");
+    EXPECT_NE(base.find(meta + "${endProcessOnQuit}\" />"), std::string::npos) << base;
+    const std::string gradle = TestTempDir::read(workspace / "app" / "build.gradle");
+    EXPECT_NE(gradle.find("manifestPlaceholders = [endProcessOnQuit: System.getenv(\"JASPERENGINE_ANDROID_END_PROCESS_ON_QUIT\") ?: \"true\"]"),
+              std::string::npos) << gradle;
+}
+
+// Project Settings > Android > Debug Symbols (android.debugSymbols): an old project without the key is full and writes
+// nothing; an unknown word loads as full with a warning naming it; the settings row takes the three levels; one undo step;
+// the Android Studio export builds its release bundle at the level (red before: no setting)
+TEST(AndroidTemplate, DebugSymbolsSetting) {
+    Project old;
+    Stream::decodeProject(&old, YAML::Load("name: Old\n"), Workspace());
+    EXPECT_EQ(old.settings().getAndroidProjectSettings().debugSymbols, "full");
+    EXPECT_FALSE(Stream::encodeProject(&old)["android"]) << "the default writes nothing";
+    {
+        jasperengine::test::LogCapture log;
+        Project unknown;
+        Stream::decodeProject(&unknown, YAML::Load("name: Odd\nandroid:\n  debugSymbols: public\n"), Workspace());
+        EXPECT_EQ(unknown.settings().getAndroidProjectSettings().debugSymbols, "full");
+        EXPECT_EQ(log.count(D_LOG_WARN, "android.debugSymbols 'public' is not full, symbol_table or none: full is used"), 1u);
+    }
+
+    TestTempDir dir("android-debug-symbols-setting");
+    auto project = androidTemplateProjectIn(dir / "game");
+    SettingsContext ctx;
+    ctx.projectPtr = project.get();
+    const SettingRow* row = SettingsRegistry::get().find("android.debug_symbols");
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->get(ctx), mcp::Json("full"));
+    std::string error;
+    EXPECT_FALSE(row->set(ctx, mcp::Json("public"), false, error));
+    for (const char* level : {"full", "symbol_table", "none"}) EXPECT_TRUE(row->set(ctx, mcp::Json(level), false, error)) << level << ": " << error;
+    ASSERT_TRUE(row->set(ctx, mcp::Json("symbol_table"), true, error)) << error;
+
+    const std::string yaml = YAML::Dump(Stream::encodeProject(project.get()));
+    EXPECT_NE(yaml.find("debugSymbols: symbol_table"), std::string::npos) << yaml;
+    Project loaded;
+    Stream::decodeProject(&loaded, YAML::Load(yaml), Workspace());
+    EXPECT_EQ(loaded.settings().getAndroidProjectSettings().debugSymbols, "symbol_table");
+
+    const std::string gradle = exportGradle(*project, dir / "export", error);
+    ASSERT_FALSE(gradle.empty()) << error;
+    EXPECT_NE(block(gradle, "        release {").find("debugSymbolLevel = 'SYMBOL_TABLE'"), std::string::npos) << gradle;
+    EXPECT_EQ(gradle.find("debugSymbolLevel = 'FULL'"), std::string::npos) << gradle;
+
+    AndroidProjectSettings changed = project->settings().getAndroidProjectSettings();
+    changed.debugSymbols = "none";
+    AndroidSettingsCmd command(project.get(), changed);
+    ASSERT_TRUE(command.execute());
+    EXPECT_EQ(project->settings().getAndroidProjectSettings().debugSymbols, "none");
+    command.undo();
+    EXPECT_EQ(project->settings().getAndroidProjectSettings().debugSymbols, "symbol_table");
 }
 
 }  // namespace android_template_test

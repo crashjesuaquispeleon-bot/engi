@@ -3,6 +3,7 @@
 
 #include "localization/StringTableDocument.h"
 #include "AssetOps.h"
+#include "command/MadeFiles.h"
 
 #include "Out.h"
 #include "Project.h"
@@ -21,6 +22,8 @@
 #include "util/ProjectChecks.h"
 #include "vfx/VfxCodec.h"
 #include "vfx/VfxLayerFields.h"
+#include "asset/AssetIndex.h"
+#include "project/ProjectShaders.h"
 
 #include <algorithm>
 #include <set>
@@ -276,14 +279,24 @@ namespace {
                                       ? (rest == "." ? newAbsolute : newAbsolute / rest).lexically_normal()
                                       : before;
             if (std::find(written.begin(), written.end(), file) != written.end()) continue;
-            std::string text;
-            if (!ProjectChecks::readFile(file, text)) continue;
-            vfx::VfxDocument document;
-            std::vector<vfx::Issue> issues;
-            if (!vfx::VfxCodec::read(text, document, issues) || !vfx::VfxCodec::canSave(document) || !relink.applyDocument(document)) continue;
-            const io::WriteResult write = io::writeFileAtomic(file, vfx::VfxCodec::write(document));
-            if (!write.ok()) {
-                Out::warning("%s still names %s: %s", relativeTo(project, file).c_str(), relink.forms[0].first.c_str(), write.message.c_str());
+            // (one another program changes meanwhile is read again)
+            bool relinked = false;
+            std::string why;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                why.clear();
+                const assetio::ReadStamp read = assetio::stampOf(file);
+                std::string text;
+                if (!assetio::readFile(file, text)) break;
+                vfx::VfxDocument document;
+                std::vector<vfx::Issue> issues;
+                if (!vfx::VfxCodec::read(text, document, issues) || !vfx::VfxCodec::canSave(document) || !relink.applyDocument(document)) break;
+                bool superseded = false;
+                relinked = assetio::rewriteFile(file, vfx::VfxCodec::write(document), assetio::Durability::Document, read, &superseded, &why, &text);
+                if (!superseded) break;
+                why = "another program kept changing it";
+            }
+            if (!relinked) {
+                if (!why.empty()) Out::warning("%s still names %s: %s", relativeTo(project, file).c_str(), relink.forms[0].first.c_str(), why.c_str());
                 continue;
             }
             written.push_back(file);
@@ -387,6 +400,8 @@ std::vector<AssetOps::TextReference> AssetOps::textReferencesInto(Project& proje
 
 Result AssetOps::move(Project& project, const fs::path& from, const fs::path& to) {
     Result result;
+    // a meta deleted alone (kept in memory) goes with its file, or the file would lose its GUID
+    project.getAssetDatabase().writeMissingMetas();
     std::error_code ec;
     if (!fs::exists(from, ec)) {
         result.error = from.string() + " does not exist";
@@ -440,6 +455,10 @@ Result AssetOps::move(Project& project, const fs::path& from, const fs::path& to
     if (project.moveSceneFileHints(from, to)) {
         addWritten(result, project, project.getProjectPath() / "project.yaml");
     }
+    // Project Settings > UI > Default Font names its file by path (#984)
+    if (project.moveUIDefaultFontHint(from, to)) {
+        addWritten(result, project, project.getProjectPath() / "project.yaml");
+    }
     finish(project, result);
     // the open clip documents (a clip's, a model's sub-clips) and the asset the Inspector shows
     // go with their files
@@ -450,7 +469,7 @@ Result AssetOps::move(Project& project, const fs::path& from, const fs::path& to
     vfxRelinkReferrers(project, vfxReferrers, from, to, result);
     vfxRenameBakeImage(project, from, to, result);
     if (shaders) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
     }
     return result;
 }
@@ -548,9 +567,48 @@ namespace {
 
 }
 
+namespace {
+
+    // Unity writes "fileFormatVersion: 2" at the top of its .meta files; its guid line is read as the
+    // asset's GUID (AssetMeta)
+    bool isUnityMeta(const fs::path& meta) {
+        std::string text;
+        if (!assetio::readFile(meta, text)) return false;
+        return text.rfind("fileFormatVersion:", 0) == 0 || text.find("\nfileFormatVersion:") != std::string::npos;
+    }
+
+    // A copy from outside the project (#1019): a .meta goes only with its asset, so the metas of the
+    // copy whose asset is not a file in it (a Unity folder's, an orphan) are left out
+    void sortImportedMetas(Project& project, const fs::path& target, AssetOps::Result& result) {
+        std::error_code ec;
+        std::vector<fs::path> metas;
+        if (fs::is_directory(target, ec)) {
+            for (fs::recursive_directory_iterator it(target, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->is_regular_file(ec) && AssetTypes::isMetaFile(it->path())) metas.push_back(it->path());
+            }
+        } else if (AssetTypes::isMetaFile(target)) {
+            metas.push_back(target);
+        }
+        for (const fs::path& meta : metas) {
+            fs::path asset = meta;
+            asset.replace_extension();
+            if (fs::is_regular_file(asset, ec) || (fs::is_directory(asset, ec) && AssetTypes::isFolderAsset(FileUtils::pathToUtf8(asset.filename())))) {
+                if (isUnityMeta(meta)) result.unityMetas++;
+                continue;
+            }
+            if (FileUtils::removePath(meta, ec)) {
+                result.metasSkipped.push_back(project.normalizeToProjectRelative(meta).generic_string());
+            }
+        }
+    }
+
+}
+
 Result AssetOps::copy(Project& project, const fs::path& from, const fs::path& to, std::map<std::string, std::string>* copyGuids,
                       std::map<std::string, SceneCopy>* copyScenes) {
     Result result;
+    // a meta deleted alone (kept in memory) is copied with its file
+    project.getAssetDatabase().writeMissingMetas();
     std::error_code ec;
     if (!fs::exists(from, ec)) {
         result.error = from.string() + " does not exist";
@@ -564,6 +622,8 @@ Result AssetOps::copy(Project& project, const fs::path& from, const fs::path& to
         result.error = to.string() + " already exists";
         return result;
     }
+    const fs::path fromRelative = project.normalizeToProjectRelative(from);
+    const bool imported = fromRelative.empty() || fromRelative.is_absolute() || *fromRelative.begin() == "..";
     // the metas go along (their import settings and labels); the copies get new GUIDs below
     for (const auto& [source, target] : withMeta(from, to, false)) {
         // in a write scope (util/SafeWrite.h) beneath its root, never through a planted link
@@ -576,6 +636,7 @@ Result AssetOps::copy(Project& project, const fs::path& from, const fs::path& to
             FileUtils::removePath(AssetTypes::metaPathFor(to), ignored);
             return result;
         }
+        if (imported) sortImportedMetas(project, target, result);
         // the editor's own copy: the file watcher does not report it back (S05 R10)
         FileUtils::reportWritten(target);
         addWrittenTree(result, project, target);
@@ -590,30 +651,51 @@ Result AssetOps::copy(Project& project, const fs::path& from, const fs::path& to
     }
     finish(project, result);
     if (isShaderOrDirectory(to)) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
     }
     return result;
 }
 
-Result AssetOps::removeCopy(Project& project, const fs::path& path) {
+MadeFiles AssetOps::copiedFiles(const fs::path& path) {
+    MadeFiles made;
+    for (const auto& [source, target] : withMeta(path, path, false)) made.add(source);
+    return made;
+}
+
+Result AssetOps::removeCopy(Project& project, const fs::path& path, const MadeFiles& made) {
     Result result;
     std::error_code ec;
     const bool shaders = isShaderOrDirectory(path);
-    for (const auto& [source, target] : withMeta(path, path)) {
-        FileUtils::removeAll(source, ec);
-        FileUtils::reportRemoved(source);
+    const auto copied = withMeta(path, path, false);
+    const auto all = withMeta(path, path);
+    const std::string stays = made.remove();
+    // the bakes the editor made of the copy
+    for (const auto& entry : all) {
+        if (std::find(copied.begin(), copied.end(), entry) != copied.end()) continue;
+        FileUtils::removeAll(entry.first, ec);
+        FileUtils::reportRemoved(entry.first);
     }
     result.changes = project.getAssetDatabase().removeAssets(path);
+    if (fs::exists(path, ec)) {
+        std::vector<AssetDatabase::Change> kept = project.getAssetDatabase().importAssets(path);
+        result.changes.insert(result.changes.end(), kept.begin(), kept.end());
+    }
     finish(project, result);
     project.cleanupInspectedAsset(path);
     if (shaders) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
+    }
+    if (!stays.empty()) {
+        result.ok = false;
+        result.error = stays;
     }
     return result;
 }
 
 Result AssetOps::remove(Project& project, const fs::path& path, fs::path& trashPath) {
     Result result;
+    // a meta deleted alone (kept in memory) goes with its file, or the file would lose its GUID
+    project.getAssetDatabase().writeMissingMetas();
     std::error_code ec;
     if (!fs::exists(path, ec)) {
         result.error = path.string() + " does not exist";
@@ -644,7 +726,7 @@ Result AssetOps::remove(Project& project, const fs::path& path, fs::path& trashP
     finish(project, result);
     project.cleanupInspectedAsset(path);
     if (shaders) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
     }
     return result;
 }
@@ -675,7 +757,7 @@ Result AssetOps::restore(Project& project, const fs::path& trashPath, const fs::
     result.changes = project.getAssetDatabase().importAssets(original);
     finish(project, result);
     if (isShaderOrDirectory(original)) {
-        project.invalidateCustomShaders();
+        project.shaders().invalidateCustomShaders();
     }
     return result;
 }

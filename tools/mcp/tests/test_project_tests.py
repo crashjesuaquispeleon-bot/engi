@@ -19,7 +19,7 @@ from pathlib import Path
 
 import build_cache
 import harness
-from harness import Editor, free_port, wait_for_port
+from harness import Editor, free_port
 
 CI = True
 TIMEOUT = 1500
@@ -152,6 +152,9 @@ async def setup(ed: Editor) -> dict:
     scenes = (await ed.call("list_scenes"))["scenes"]
     start = next(s for s in scenes if s.get("start_scene")) if any(s.get("start_scene") for s in scenes) else scenes[0]
     S["scene"] = start["id"]
+    # a camera of its own, at the Scene view's start pose (no-camera spec)
+    await ed.call("create_entity", scene=S["scene"], type="camera", name="Main Camera", position=[10, 4, 10], select=False,
+                  values={"camera": {"target": [0, 0, 0], "near": 0.3, "far": 4000}})
     await ed.call("create_entity", scene=S["scene"], type="cube", name="Player")
     await ed.call("create_script", kind="lua", name="Player", content=PLAYER, scene=S["scene"], entity="Player")
     await ed.call("create_entity", scene=S["scene"], type="empty", name="Coin")
@@ -166,6 +169,8 @@ async def setup(ed: Editor) -> dict:
     (tests / "tests.yaml").write_text(TESTS_YAML)
     (tests / "menu.test.lua").write_text(MENU)
     (tests / "Data" / "one_coin" / "progress.json").write_text('{"coins": 1}')
+    # Finish importing these files before taking the snapshot's byte-for-byte baseline.
+    await ed.call("sync_files")
     S["project"] = project
     return S
 
@@ -328,6 +333,50 @@ async def test_test_api_absent_outside_runs(ed: Editor):
         (ed.project / "Tests" / "global.test.lua").unlink()
 
 
+VARIABLE = """local SCENES = "scenes/"
+local OTHER = SCENES .. "Other.scene"
+local REASON = "skipped " .. "through a variable"
+Test.config{scene = OTHER, tags = {"variable"}}
+Test.case("A scene given through a variable plays", function(t)
+    Test.waitUntil(function() return GameState and GameState.scene end, {frames = 120, message = "no script of the case's scene started"})
+    Test.equal(GameState.scene, "other", "the computed scene plays, not the start scene")
+end)
+Test.case("An Edit Mode skip given through a variable", {mode = "edit", skip = REASON}, function(t)
+    Test.fail("the computed skip was dropped")
+end)
+"""
+
+FLAG = """local Flag = {}
+function Flag:init()
+    GameState = GameState or {}
+    GameState.scene = "other"
+end
+return Flag
+"""
+
+
+async def test_computed_options_are_used(ed: Editor):
+    """#979: options a test file computes (a scene in a variable, a skip) are the case's, not dropped for the
+    static listing's literals: the case plays in that scene."""
+    s = await setup(ed)
+    scene = "scenes/Other.scene"
+    await ed.call("create_scene", path=scene, name="Other", type="3D")
+    await ed.call("create_entity", scene=scene, type="empty", name="Flag")
+    await ed.call("create_script", kind="lua", name="Flag", content=FLAG, scene=scene, entity="Flag")
+    await ed.call("save_scene", scene=scene)
+    (s["project"] / "Tests" / "variable.test.lua").write_text(VARIABLE)
+    try:
+        result = await run_tests(ed, filter="tag:variable")
+        doc = json.loads((s["project"] / result["results_file"]).read_text())
+        by_id = {c["id"]: c for c in doc["cases"]}
+        played = by_id.get("variable.test.lua#A scene given through a variable plays", {})
+        ed.check_eq(played.get("status"), "passed", json.dumps(played)[:2000])
+        skipped = by_id.get("variable.test.lua#An Edit Mode skip given through a variable", {})
+        ed.check_eq(skipped.get("status"), "skipped", json.dumps(skipped)[:2000])
+    finally:
+        (s["project"] / "Tests" / "variable.test.lua").unlink(missing_ok=True)
+
+
 async def test_lua_state_is_fresh_per_case(ed: Editor):
     """R14, R24: each case starts from a new Lua state; nothing an earlier case left reaches it."""
     await setup(ed)
@@ -335,9 +384,56 @@ async def test_lua_state_is_fresh_per_case(ed: Editor):
     ed.check_eq((result["counts"]["passed"], result["counts"]["failed"]), (2, 0), f"{json.dumps(result)[:2000]}")
 
 
+GREETER = """local Greeter = {}
+function Greeter.word() return "real" end
+function Greeter:init() RegisterEngineEvent(self, "onUpdate") end
+function Greeter:onUpdate() GreeterSaid = Greeter.word() end
+return Greeter
+"""
+
+STUB_CASE = """Test.config{{ scene = "Stub", tags = {{"stub"}} }}
+local Greeter = require("{module}")
+Test.case("A stub of an attached script's function", function(t)
+    Greeter.word = function() return "stub" end
+    Test.waitFrames(3)
+    Test.equal(GreeterSaid, "{expected}", "what the running instance calls")
+end)
+"""
+
+
+async def test_stub_of_an_attached_script(ed: Editor):
+    """#1010: a case stubs a function of an attached script's file. Shared Script Modules off (the
+    default): require() gives a copy, the running instance keeps the real function and the Console
+    says so once; on: the stub reaches it, no warning."""
+    await setup(ed)
+    setting = "scripting.shared_script_modules"
+    scene = (await ed.call("create_scene", name="Stub", type="3D", path="scenes/Stub"))["scene"]["id"]
+    ent = await ed.call("create_entity", scene=scene, type="empty", name="Greeter")
+    made = await ed.call("create_script", kind="lua", name="Greeter", content=GREETER, scene=scene, entity=ent["entity_id"])
+    module = made["path"][:-len(".lua")].replace("/", ".")
+    await ed.call("save_scene", scene=scene, path="scenes/Stub.scene")
+    case = ed.project / "Tests" / "stub.test.lua"
+    warning = f"{made['path']} is attached to a GameObject and also loaded with require()"
+    try:
+        for shared, expected, warnings in ((False, "real", 1), (True, "stub", 0)):
+            await ed.call("set_project_settings", values={setting: shared})
+            case.write_text(STUB_CASE.format(module=module, expected=expected))
+            cursor = (await ed.call("read_console", limit=1))["next_cursor"]
+            result = await run_tests(ed, filter="tag:stub")
+            ed.check_eq((result["counts"]["passed"], result["counts"]["failed"]), (1, 0),
+                        f"shared={shared}: {json.dumps(result)[:2000]}")
+            console = await ed.call("read_console", since=cursor, limit=500)
+            seen = [e["message"] for e in console.get("entries", []) if warning in e.get("message", "")]
+            ed.check_eq(len(seen), warnings, f"shared={shared}: the fork warning: {seen}")
+            if seen:
+                ed.check_in("Shared Script Modules", seen[0], "the warning names the setting")
+    finally:
+        case.unlink(missing_ok=True)
+        await ed.call("set_project_settings", values={setting: False})
+
+
 async def test_cli_test_command(ed: Editor):
     s = await setup(ed)
-    await wait_for_port(PORT)
     work = Path(tempfile.mkdtemp(prefix="jasper-test-cli-"))
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env["HOME"] = str(work)
@@ -462,7 +558,6 @@ Test.case("Record the roll", {tags = {"rec"}, data = "rec"}, function(t)
                  {type = "key", key = "right", action = "up"} })
     Test.waitFrames(10)
     Test.check(InputRecording.stop("data://roll.input.json") ~= nil, "the recording stopped")
-    Test.waitFrames(30)
 end)
 
 Test.case("The roll replays", {tags = {"replay"}, replay = "Input/roll.input.json"}, function(t)
@@ -491,15 +586,10 @@ async def test_replay_case_divergence(ed: Editor):
     recorded = await run_tests(ed, filter="tag:rec", keep_data=True)
     ed.check_eq(recorded["counts"]["passed"], 1, f"the recording case: {json.dumps(recorded)[:2000]}")
     sessions = s["project"] / ".jasperengine" / "user"
-    roll = None
-    for _ in range(100):
-        found = sorted(sessions.rglob("roll.input.json"))
-        if found:
-            roll = found[-1]
-            break
-        await asyncio.sleep(0.1)
-    ed.check(roll is not None, f"the recording was written under {sessions}")
-    recording = json.loads(roll.read_text())
+    # InputRecording.stop writes the file before returning.
+    found = sorted(sessions.rglob("roll.input.json"))
+    ed.check(found, f"the recording was written under {sessions}")
+    recording = json.loads(found[-1].read_text())
     ed.check(recording.get("checkpoints"), f"checkpoints were sampled: {list(recording)}")
     # a Lua recording starts "now"; this one started with the session, as Record Input's do
     recording["start"] = "play"
@@ -527,3 +617,45 @@ async def test_replay_case_divergence(ed: Editor):
         ed.check(any("diverged at frame" in line for line in console), f"the warning stays in the console: {console[:5]}")
     finally:
         (tests / "tests.yaml").write_text(TESTS_YAML)
+
+
+PERF_TESTS = """-- replay-transport-and-benchmark.md AC10 (test_project_tests.py)
+Test.case("Tight budget", {tags = {"perf"}, replay = "Input/perf.input.json", perf = {p95Ms = 0.001}}, function(t) end)
+Test.case("Generous budget", {tags = {"perf"}, replay = "Input/perf.input.json", perf = {p95Ms = 100000, warmupFrames = 10}}, function(t) end)
+"""
+
+
+async def test_replay_perf_budgets(ed: Editor):
+    """replay-transport-and-benchmark.md AC10: a replay case's fixed budget it cannot meet fails as
+    perf_budget with a next that replays to the worst frame and profiles it; a generous one passes;
+    both report every replayed frame past the warm-up. Structure only: no time is asserted."""
+    s = await setup(ed)
+    tests = s["project"] / "Tests"
+    (tests / "Input").mkdir(exist_ok=True)
+    (tests / "Input" / "perf.input.json").write_text(json.dumps({
+        "format": "jasperengine-input", "version": 1, "kind": "recording", "start": "play", "fixed_fps": 60, "frames": 60,
+        "events": [{"frame": 0, "type": "key", "key": "right", "action": "down"},
+                   {"frame": 30, "type": "key", "key": "right", "action": "up"}]}))
+    (tests / "perf.test.lua").write_text(PERF_TESTS)
+    try:
+        result = await run_tests(ed, filter="tag:perf")
+        ed.check_eq((result["counts"]["passed"], result["counts"]["failed"]), (1, 1), f"counts: {json.dumps(result)[:3000]}")
+        failure = next((f for f in result["failures"] if f["id"] == "perf.test.lua#Tight budget"), None)
+        ed.check(failure is not None and failure["kind"] == "perf_budget", f"the tight budget's failure: {result['failures']}")
+        ed.check_in("over the budget 0.001 ms", failure["message"], "the measured number and the budget")
+        nxt = result.get("next", "")
+        ed.check_in("input: \"Tests/Input/perf.input.json\", pause_at:", nxt, "next replays to the worst frame")
+        ed.check_in("capture_profile", nxt, "and profiles it")
+        # the numbers in run_tests itself, for the passing case too (R18)
+        numbers = {p["id"]: p for p in result.get("perf", [])}
+        generous = numbers.get("perf.test.lua#Generous budget")
+        ed.check(generous is not None and generous["status"] == "passed" and generous["frames"] == 50, f"run_tests perf: {result.get('perf')}")
+        ed.check(set(generous["frame_ms"]) == {"mean", "p50", "p95", "p99", "max"} and generous["worst_frames"], f"its numbers: {generous}")
+        doc = json.loads((s["project"] / result["results_file"]).read_text())
+        perf = {case["name"]: case.get("perf") for case in doc["cases"]}
+        ed.check_eq(perf["Tight budget"]["frames"], 60, f"every replayed frame timed: {perf['Tight budget']}")
+        ed.check_eq(perf["Generous budget"]["frames"], 50, f"past the warm-up of 10: {perf['Generous budget']}")
+        ed.check_eq(perf["Generous budget"]["budget"], {"p95_ms": 100000}, "the budget as written")
+        ed.check(all(0 <= w["frame"] < 60 for w in perf["Tight budget"]["worst_frames"]), f"worst frames by number: {perf['Tight budget']}")
+    finally:
+        (tests / "perf.test.lua").unlink(missing_ok=True)

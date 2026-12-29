@@ -1,6 +1,6 @@
-formatVersion: 11
-guid: 40e7b970bfb7c2a9cc521441c6c17454
-id: 2892471572
+formatVersion: 13
+guid: eb3be7826b0fe81b27683a86dced0dd7
+id: 3560925726
 name: Main
 scene:
   backgroundColor: [0.231, 0.298, 0.475, 1]
@@ -28,6 +28,8 @@ scene:
   ssrBlur: 0
   gravity2D: [0, -9.81]
   gravity3D: [0, -9.81, 0]
+  physics2DContinuousChains: true
+  physics2DContinuousPairs: true
   fixedResolutionEnabled: false
   fixedResolutionWidth: 640
   fixedResolutionHeight: 360
@@ -52,10 +54,10 @@ entities:
     components:
       transform:
         position: [0, 0, 1]
-        rotation: [1, 0, 0, 0]
+        rotation: {x: 0, y: 0, z: 0, w: 1}
         scale: [1, 1, 1]
         visible: true
-        billboardRotation: [1, 0, 0, 0]
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
         billboard: false
         fakeBillboard: false
         cylindricalBillboard: false
@@ -84,10 +86,10 @@ entities:
     components:
       transform:
         position: [152, 82, 0]
-        rotation: [1, 0, 0, 0]
+        rotation: {x: 0, y: 0, z: 0, w: 1}
         scale: [1, 1, 1]
         visible: true
-        billboardRotation: [1, 0, 0, 0]
+        billboardRotation: {x: 0, y: 0, z: 0, w: 1}
         billboard: false
         fakeBillboard: false
         cylindricalBillboard: false
@@ -122,6 +124,7 @@ entities:
             primitiveType: triangles
             faceCulling: false
             textureShadow: true
+            overrideFields: 128
             hasTexCoord1: true
             hasTexCoord2: false
             hasNormalMap: false

@@ -5,6 +5,7 @@
 #include "audio/SourceEffectEdit.h"
 #include "component/ScriptComponent.h"
 #include "external/IconsFontAwesome6.h"
+#include "util/TextFit.h"
 #include "util/UIUtils.h"
 #include "Theme.h"
 #include "search/SearchScorer.h"
@@ -23,7 +24,8 @@ namespace {
     }
 
     // One list row: icon, label, optional right arrow; returns true when clicked
-    bool listRow(const char* id, const char* icon, const std::string& label, bool enabled, bool highlighted, bool arrow) {
+    // note: a dimmed word at the right end, while the label leaves it room
+    bool listRow(const char* id, const char* icon, const std::string& label, bool enabled, bool highlighted, bool arrow, const char* note = nullptr) {
         ImGuiStyle& style = ImGui::GetStyle();
         ImVec2 pos = ImGui::GetCursorScreenPos();
         float width = ImGui::GetContentRegionAvail().x;
@@ -42,7 +44,14 @@ namespace {
             ImVec2 iconSize = ImGui::CalcTextSize(icon);
             drawList->AddText(ImVec2(pos.x + style.FramePadding.x + (iconWidth - iconSize.x) * 0.5f, textY), textColor, icon);
         }
-        drawList->AddText(ImVec2(pos.x + style.FramePadding.x + iconWidth + style.ItemInnerSpacing.x, textY), textColor, label.c_str());
+        const float labelX = pos.x + style.FramePadding.x + iconWidth + style.ItemInnerSpacing.x;
+        const float right = pos.x + width - style.FramePadding.x - (arrow ? ImGui::CalcTextSize(ICON_FA_CHEVRON_RIGHT).x + style.ItemInnerSpacing.x : 0.0f);
+        drawList->AddText(ImVec2(labelX, textY), textColor, textfit::line(label, right - labelX).c_str());
+        if (note) {
+            const float noteX = right - ImGui::CalcTextSize(note).x;
+            if (noteX > labelX + ImGui::CalcTextSize(label.c_str()).x + style.ItemSpacing.x * 2.0f)
+                drawList->AddText(ImVec2(noteX, textY), ImGui::GetColorU32(ImGuiCol_TextDisabled), note);
+        }
         if (arrow) {
             ImVec2 arrowSize = ImGui::CalcTextSize(ICON_FA_CHEVRON_RIGHT);
             drawList->AddText(ImVec2(pos.x + width - arrowSize.x - style.FramePadding.x, textY), ImGui::GetColorU32(ImGuiCol_TextDisabled), ICON_FA_CHEVRON_RIGHT);
@@ -84,12 +93,14 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::SortingGroupComponent, "Sorts this GameObject and its children as one item by Sorting Layer and Order in Layer"},
             {ComponentType::OutlineComponent, "Outlines this GameObject's mesh and the meshes below it (skinned models too), through walls or not"},
             {ComponentType::TitleArtRendererComponent, "Shows a Title Art through this Image or Sprite: Baked, Realtime or Glyph Atlas, with live effects"},
+            {ComponentType::TextMeshComponent, "Draws this GameObject's Text in the world, in metres (a Text and its renderer come with it)"},
             {ComponentType::LineRendererComponent, "Draws lines: a polyline with width, colour gradient, joints and caps, or debug segments"},
             {ComponentType::PointsComponent, "Draws a point cloud"},
             {ComponentType::SkyboxComponent, "Skybox cube map and scene environment"},
             {ComponentType::FogComponent, "Distance or height fog, optionally volumetric"},
             {ComponentType::MirrorComponent, "Planar reflection surface"},
             {ComponentType::ReflectionProbeComponent, "Local environment reflection"},
+            {ComponentType::LightProbeGroupComponent, "A box where the scene's bake places more light probes for moving objects"},
             {ComponentType::Light2DComponent, "2D light with radius falloff"},
             {ComponentType::ShadowCaster2DComponent, "Casts shadows from 2D lights"},
         }},
@@ -100,6 +111,7 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::FluidSimulationComponent, "GPU fluid with dye, bloom and sunrays, drawn on the sprite or mesh"},
             {ComponentType::LocalVolumetricFogComponent, "A box or sphere of extra volumetric fog"},
             {ComponentType::FogZoneComponent, "A box or sphere with its own fog look, blended by the camera's position"},
+            {ComponentType::PostProcessingVolumeComponent, "Its own post-processing look, everywhere (Global) or in a box or sphere blended by the camera's position"},
             {ComponentType::DecalProjectorComponent, "Projects its Mesh's material onto the surfaces in its box: graffiti, dirt, signs (mobile too)"},
             {ComponentType::VolumetricCloudsComponent, "Raymarched clouds lit by the sun and the sky"},
             {ComponentType::TrailRendererComponent, "Draws a fading ribbon behind a moving object"},
@@ -115,11 +127,17 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::WaterWakeComponent, "Foam and waves behind it while it moves through water"},
             {ComponentType::BuoyancyComponent, "Floats its dynamic Rigidbody in Water Volumes"},
             {ComponentType::RagdollComponent, "Switches a character's bone bodies between animated and simulated"},
+            {ComponentType::LaunchPadComponent, "Throws the bodies and Character Controllers touching its colliders onto a target"},
+            {ComponentType::AreaEffectorComponent, "Pushes the bodies touching its colliders along a direction, with drag (wind, fans)"},
+            {ComponentType::SurfaceEffectorComponent, "Moves the bodies on its colliders along the surface (conveyors)"},
         }},
         {"Physics 2D", ICON_FA_CIRCLE, {
             {ComponentType::Rigidbody2DComponent, "2D Rigidbody with colliders, simulated by Box2D"},
             {ComponentType::Joint2DComponent, "Connects two 2D Rigidbodies"},
             {ComponentType::CharacterController2DComponent, "A capsule moved by script that climbs steps and slopes"},
+            {ComponentType::LaunchPad2DComponent, "Throws the 2D bodies and Character Controllers 2D touching its colliders onto a target"},
+            {ComponentType::AreaEffector2DComponent, "Pushes the 2D bodies touching its colliders at an angle, with drag (wind, fans)"},
+            {ComponentType::SurfaceEffector2DComponent, "Moves the 2D bodies on its colliders along the surface (conveyors)"},
         }},
         {"Navigation", ICON_FA_ROUTE, {
             {ComponentType::NavMeshSurfaceComponent, "Bakes a navmesh for one agent type from the scene's static geometry"},
@@ -139,6 +157,7 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::AudioSourceComponent, "Plays an audio clip"},
             {ComponentType::AudioListenerComponent, "Where 3D sounds are heard from, instead of the main camera"},
             {ComponentType::AudioReverbZoneComponent, "A sphere that sets a mixer group's Reverb while the listener is inside it"},
+            {ComponentType::AmbienceZoneComponent, "A sphere or box whose Sound Events and snapshot play, crossfaded, while the listener is inside it"},
             {ComponentType::AudioSnapshotComponent, "On an Animation's action: moves the mixer to a snapshot while the action plays"},
         }},
         {"Video", ICON_FA_FILM, {
@@ -155,12 +174,14 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::PanelComponent, "Movable, resizable window"},
             {ComponentType::ScrollbarComponent, "Scroll control"},
             {ComponentType::ProgressbarComponent, "Progress indicator"},
+            {ComponentType::SliderComponent, "A value dragged along a track (its Fill and Handle are child elements)"},
             {ComponentType::OnScreenStickComponent, "Touch joystick feeding Input actions (Horizontal / Vertical)"},
             {ComponentType::OnScreenButtonComponent, "Touch button feeding an Input action (Fire1)"},
             {ComponentType::TouchAreaComponent, "Drag area feeding Input actions (Mouse X / Mouse Y): touch look"},
             {ComponentType::LayoutGroupComponent, "Arranges child elements in a row, column or grid"},
             {ComponentType::CanvasGroupComponent, "Fades, disables or makes click-through a UI subtree"},
             {ComponentType::SafeAreaComponent, "Fits the RectTransform to the screen's safe area (notch, rounded corners, banner)"},
+            {ComponentType::WorldMarkerComponent, "Pins the element over a world target: clamps to the screen's edge with an arrow, or hides, when it is off screen"},
             {ComponentType::PolygonComponent, "Filled UI polygon"},
             {ComponentType::UIDocumentComponent, "HTML/CSS document rendered by the engine"},
         }},
@@ -170,6 +191,7 @@ ComponentAddDialog::ComponentAddDialog() {
             {ComponentType::PoseAnimatorComponent, "Plays a pose animation (.poseanim) on a humanoid model"},
             {ComponentType::AnimatorComponent, "Plays an Animator Controller: state machines, blend trees, layers, IK, root motion"},
             {ComponentType::VertexAnimatorComponent, "Plays baked vertex animation (.vat) on the GPU: crowds with a clip and time per instance"},
+            {ComponentType::SpringBonesComponent, "Swings hair, tails, ears and cloth bones after the animation, with colliders"},
             {ComponentType::SpriteAnimationComponent, "Flips through sprite frames"},
             {ComponentType::ActionComponent, "Start, pause and stop state of an animation step"},
             {ComponentType::TweenComponent, "Duration, easing and looping of a tween"},
@@ -300,17 +322,27 @@ void ComponentAddDialog::show() {
     }
 
     ImGuiStyle& style = ImGui::GetStyle();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float width = std::max(Theme::dpi(260.0f), std::min(m_anchorMax.x - m_anchorMin.x, Theme::dpi(320.0f)));
-    const float height = Theme::dpi(340.0f);
+    // the screen (or detached window) of the panel it opens from, never more than it has
+    const ImGuiViewport* viewport = ImGui::GetWindowViewport();
+    const float margin = style.ItemSpacing.y;
+    const float width = std::min(std::max(Theme::dpi(260.0f), std::min(m_anchorMax.x - m_anchorMin.x, Theme::dpi(320.0f))), viewport->WorkSize.x);
+    const bool anchored = m_anchorMax.x > m_anchorMin.x;
+    const float below = viewport->WorkPos.y + viewport->WorkSize.y - m_anchorMax.y - margin;
+    const float above = m_anchorMin.y - viewport->WorkPos.y - margin;
+    const float roomiest = anchored ? std::max(below, above) : viewport->WorkSize.y;
+    const float wanted = Theme::dpi(340.0f);
+    // over its button only where neither side has room for a usable list
+    const float height = roomiest >= Theme::dpi(180.0f) ? std::min(wanted, roomiest) : std::min(wanted, viewport->WorkSize.y);
 
     // below the button like Unity, above it when the screen ends first
     ImVec2 pos(0.5f * (m_anchorMin.x + m_anchorMax.x) - width * 0.5f, m_anchorMax.y + style.ItemSpacing.y);
-    if (m_anchorMax.x <= m_anchorMin.x) {
+    if (!anchored) {
         pos = ImVec2(viewport->GetCenter().x - width * 0.5f, viewport->GetCenter().y - height * 0.5f);
-    } else if (pos.y + height > viewport->WorkPos.y + viewport->WorkSize.y) {
-        pos.y = std::max(viewport->WorkPos.y, m_anchorMin.y - height - style.ItemSpacing.y);
+    } else if (height > below) {
+        pos.y = height <= above ? m_anchorMin.y - height - margin : viewport->WorkPos.y + viewport->WorkSize.y - height;
     }
+    // the button may be scrolled out of its panel (the shortcut opens this too): the list still shows
+    pos.y = std::clamp(pos.y, viewport->WorkPos.y, viewport->WorkPos.y + std::max(0.0f, viewport->WorkSize.y - height));
     pos.x = std::clamp(pos.x, viewport->WorkPos.x, viewport->WorkPos.x + std::max(0.0f, viewport->WorkSize.x - width));
     ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing);
     ImGui::SetNextWindowSize(ImVec2(width, height));
@@ -336,6 +368,7 @@ void ComponentAddDialog::show() {
     UIUtils::searchInput("##component_search", "Search", m_searchBuffer, sizeof(m_searchBuffer), focusSearch);
     if (strcmp(previousSearch, m_searchBuffer) != 0) {
         m_highlighted = 0;
+        m_scrollToHighlighted = true;
     }
     const std::string search = componentAddToLower(m_searchBuffer);
     const bool searching = !search.empty();
@@ -357,13 +390,14 @@ void ComponentAddDialog::show() {
     if (searching) {
         // one flat list, ranked by the editor's scorer (typos forgiven: "rigdbody")
         for (const Ranked& match : rank(m_searchBuffer)) {
-            if (!canAdd(match.type)) continue;
             const char* description = nullptr;
             for (const ComponentEntry& entry : m_categories[match.category].entries) {
                 if (entry.type == match.type) description = entry.description;
             }
-            rows.push_back({Row::Component, match.category, match.type, description, true});
+            rows.push_back({Row::Component, match.category, match.type, description, canAdd(match.type)});
         }
+        // what cannot be added stays listed, last, and says why
+        std::stable_partition(rows.begin(), rows.end(), [](const Row& row) { return row.enabled; });
         if (m_onAudioFilter) {
             const std::string query = search::normalize(m_searchBuffer);
             const auto& filters = SourceEffectEdit::filterAliases();
@@ -499,7 +533,8 @@ void ComponentAddDialog::show() {
             arrow = true;
         }
 
-        if (listRow("##row", icon, label, row.enabled, i == m_highlighted, arrow)) {
+        const char* note = searching && row.kind == Row::Component ? m_categories[row.index].name : nullptr;
+        if (listRow("##row", icon, label, row.enabled, i == m_highlighted, arrow, note)) {
             picked = i;
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -522,8 +557,7 @@ void ComponentAddDialog::show() {
     if (rows.empty()) {
         ImGui::Dummy(ImVec2(0, style.ItemSpacing.y * 4));
         const char* message = "No components match the search";
-        ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(message).x) * 0.5f);
-        ImGui::TextDisabled("%s", message);
+        textfit::wrappedDisabled(message);
     }
     ImGui::EndChild();
 

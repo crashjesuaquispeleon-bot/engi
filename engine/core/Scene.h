@@ -13,6 +13,8 @@
 #include "render/shadow/ShadowTiers.h"
 #include "render/Render.h"
 #include "math/Vector2.h"
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +25,7 @@ namespace jasperengine{
     class Camera;
     class SceneBvh;
     class BakedLightingRuntime;
+    class DebugDrawState;
 
     // LightState, ShadowQuality and SceneColorScale live in SceneSettings.h (they are scene-setting types).
 
@@ -46,6 +49,10 @@ namespace jasperengine{
         // the Scene view's shadow debug view: editor state, not a setting (never saved)
         ShadowDebugView shadowDebugView = ShadowDebugView::NONE;
 
+        // which bones Animators must write and which skins they own changed (an outfit put on or
+        // taken off, a Spring Bones chain bound): never saved (skeleton-sharing-spring-bones-variations D2)
+        uint64_t rigInputsRevision = 1;
+
         // the scene clock (getSceneTime), never saved
         double sceneTime = 0.0;
         bool sceneTimePaused = false;
@@ -66,6 +73,11 @@ namespace jasperengine{
         // Alive from construction to the start of the destructor (see getLifetime)
         std::shared_ptr<char> lifetime;
         bool tearingDown = false;
+        uint32_t unloadCount = 0;
+        // the render context its systems last loaded in (SystemRender::getContextId; 0 before any
+        // load), and whether a view loss released them since (read by the thread a view loss runs on)
+        std::atomic<uint64_t> gpuContext{0};
+        std::atomic<bool> gpuReleased{false};
 
         void init();
         Entity createDefaultCamera();
@@ -79,6 +91,8 @@ namespace jasperengine{
         std::unique_ptr<SceneBvh> pickBvh;
         // the scene's baked lighting (S105), made when data is first handed to it
         std::unique_ptr<BakedLightingRuntime> bakedLightingRuntime;
+        // Debug Draw's shapes (debug/DebugDraw.h), made by the first shape drawn into the scene
+        std::unique_ptr<DebugDrawState> debugDrawState;
         void notifyPickStructure(Signature components);
         void notifyPickDirty(Entity entity);
 
@@ -141,6 +155,10 @@ namespace jasperengine{
         void destroyHierarchyNow(Entity entity) override;
 
     public:
+        // the scene's rig inputs revision (AnimatorRig compares it to bind again)
+        uint64_t getRigInputsRevision() const { return rigInputsRevision; }
+        void bumpRigInputsRevision() { rigInputsRevision++; }
+
 
         Scene();
         Scene(EntityPool defaultPool);
@@ -159,6 +177,14 @@ namespace jasperengine{
         // lua_close at shutdown). The scene destroys all its entities, so nothing leaks.
         std::weak_ptr<char> getLifetime() const;
 
+        // How many times the scene was unloaded (ScriptRuntime::unloadScenes: a scene load
+        // replaced it, Play stopped). A Scene can outlive its unload (the editor keeps a replaced
+        // Play scene until Stop, and plays a scene it switched away from again in the same
+        // Scene): to a script, a handle made before the last unload is stale all the same
+        // (EntityHandle::hasLoadedScene), even where an entity of the same id lives now
+        uint32_t getUnloadCount() const { return unloadCount; }
+        void markUnloaded() { unloadCount++; }
+
         // Being deleted (set first thing in the destructor): what goes with it sends no
         // callbacks (physics contact Exits...). Not Scene::destroy, which also runs when a
         // view is recreated.
@@ -171,6 +197,11 @@ namespace jasperengine{
         // is the real teardown
         void releaseGpu();
         void restoreGpu();
+        // A view loss, after the engine's scenes: every other live scene not released yet (one a
+        // script, a transition or the editor's Play keeps off the engine) releases its GPU objects,
+        // so it loads them again in the next context when it is shown. A scene that never loaded
+        // (one a loading thread is still building) holds none and is left to its builder
+        static void releaseLiveScenesGpu();
         void draw();
         void update(double dt);
         void fixedUpdate(double dt);
@@ -213,10 +244,33 @@ namespace jasperengine{
 
         void setCamera(Camera* camera);
         void setCamera(Entity camera);
+        // as setCamera, keeping the default camera: a view that alternates between its own
+        // camera and the scene's every frame (the editor's Game view) does not make it again
+        void switchCamera(Entity camera);
         Entity getCamera() const;
         // Back to the scene's own default camera (a UI camera, made if needed): its camera
         // GameObject went to another scene (SceneManager::moveGameObjectToScene)
         void useDefaultCamera();
+        // The camera the display is drawn through: `own` (the camera a build wrote, the main
+        // camera) when it is one, else the default camera, made if needed, through which UI
+        // draws and the world does not. The one rule a game and the editor's Game view share
+        // (Unity: "No cameras rendering"); the scene's camera is not changed.
+        Entity resolveDisplayCamera(Entity own);
+        // the default camera: the scene has no camera of its own rendering to the display
+        bool isDefaultCamera(Entity camera) const;
+        // The display gets a world through `camera` (the scene's camera, a view's): not through
+        // the default camera, which draws the UI only, nor through a disabled camera or one on an
+        // inactive GameObject. The renderer's UI-only pass, the editor's "No cameras rendering"
+        // notice and the MCP tools' note all go by it, every frame.
+        bool drawsWorldThrough(Entity camera) const;
+        // The camera the display is drawn through this frame: the scene's camera while it renders,
+        // else the default camera (the UI only). What draws, and the UI's layout, read it; everything
+        // else (the audio listener, scripts' scene.camera, camera shakes) keeps the scene's camera.
+        Entity getDisplayCamera();
+        // The camera the frame's world is drawn for (its shadow maps, culled lists, the main camera's
+        // effects): the display camera while it draws a world, else the scene's camera while it
+        // renders into its texture, else the display camera (the UI only)
+        Entity getFrameCamera();
 
         void setBackgroundColor(Vector4 color);
         void setBackgroundColor(float red, float green, float blue);
@@ -243,6 +297,9 @@ namespace jasperengine{
         SceneBvh& getPickBvh();
         // null until a query made it
         SceneBvh* findPickBvh() const { return pickBvh.get(); }
+        // Debug Draw's shapes and lines (DebugDraw::*): made on first use, gone with the scene
+        DebugDrawState& getDebugDraw();
+        DebugDrawState* findDebugDraw() const { return debugDrawState.get(); }
         // the entity's bounds changed (RenderSystem): its leaf is refitted at the next query
         void markPickDirty(Entity entity) { if (pickBvh) notifyPickDirty(entity); }
 
@@ -322,6 +379,23 @@ namespace jasperengine{
         int getBakeBounceSamples() const;
         void setBakeDepthTileSize(int size);
         int getBakeDepthTileSize() const;
+        // docs/specs/baked-probes-and-indirect.md R1, R10, R23
+        void setBakeIndirect(bool indirect);
+        bool getBakeIndirect() const;
+        void setBakeIndirectBounces(int bounces);
+        int getBakeIndirectBounces() const;
+        void setBakeSkySamples(int samples);
+        int getBakeSkySamples() const;
+        void setBakeIndirectResolution(float pointsPerMeter);
+        float getBakeIndirectResolution() const;
+        void setBakeLightProbes(int mode);      // LightProbeBakeMode as an int
+        int getBakeLightProbes() const;
+        void setBakeProbeSpacing(float meters);
+        float getBakeProbeSpacing() const;
+        void setBakeMaxProbes(int probes);
+        int getBakeMaxProbes() const;
+        void setBakeReflectionBounces(int bounces);
+        int getBakeReflectionBounces() const;
 
         // The clock of this scene's game-time animation (library:water's waves, ripples and
         // caustics, any shader declaring a sceneTime member, Water.getTime): the seconds the scene
@@ -353,6 +427,27 @@ namespace jasperengine{
 
         void setSSAOEnabled(bool ssaoEnabled);
         bool isSSAOEnabled() const;
+
+        void setSSAOMethod(SSAOMethod method);
+        SSAOMethod getSSAOMethod() const;
+
+        void setSSAOQuality(SSAOQuality quality);
+        SSAOQuality getSSAOQuality() const;
+
+        void setSSAOCombine(SSAOCombine combine);
+        SSAOCombine getSSAOCombine() const;
+
+        void setSSAOBentNormals(bool enabled);
+        bool isSSAOBentNormals() const;
+
+        void setSSAOTemporal(bool enabled);
+        bool isSSAOTemporal() const;
+
+        void setSSAOHalfResolution(bool enabled);
+        bool isSSAOHalfResolution() const;
+
+        void setSSAODepthPyramid(bool enabled);
+        bool isSSAODepthPyramid() const;
 
         void setSSAORadius(float radius);
         float getSSAORadius() const;

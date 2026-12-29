@@ -13,6 +13,7 @@
 
 #include "math/Vector2.h"
 #include "terrain/TerrainDeterministic.h"
+#include "terrain/world/WorldLattice.h"
 
 #include <cmath>
 #include <cstddef>
@@ -92,13 +93,17 @@ namespace jasperengine::terraincore {
         int tilesCreated = 0;
     };
 
+    class TerrainMapStore;
+    class TiledMapStore;
+
     // R87: the undo of a block-by-block edit, which writes straight to the store. The caller keeps
-    // it with its undo step.
+    // it with its undo step, and gives the store the maps have now: a World makes its store again
+    // when Play starts and stops.
     class TerrainLargeEdit {
     public:
         virtual ~TerrainLargeEdit() = default;
-        virtual void undo() = 0;
-        virtual void redo() = 0;
+        virtual void undo(TerrainMapStore& store) = 0;
+        virtual void redo(TerrainMapStore& store) = 0;
     };
 
     // R86: undo and redo of what a store created on write (T4's auto-created tiles), and of the
@@ -106,8 +111,11 @@ namespace jasperengine::terraincore {
     class TerrainStoreUndoHook {
     public:
         virtual ~TerrainStoreUndoHook() = default;
-        virtual void undo() = 0;
-        virtual void redo() = 0;
+        // The World tiles it takes away and puts back: its step waits while the World has no store, and goes
+        // when another program changes one of them
+        virtual std::span<const TileCoord> madeTiles() const { return {}; }
+        virtual void undo(TerrainMapStore& store) = 0;
+        virtual void redo(TerrainMapStore& store) = 0;
     };
 
     class TerrainMapStore {
@@ -156,10 +164,38 @@ namespace jasperengine::terraincore {
         // The unit a large edit works in (T4's tile rectangle); kernels hold no more than this
         // plus a margin at once. The single-map store answers the whole map.
         virtual TexelRect preferredBlock(MapId map) const = 0;
+        // Whether a map holds only parts of its bounds (a World's tiles, in a lattice that is mostly
+        // empty): walking the bounds is then never the way to its texels, blocksOf is
+        virtual bool sparse() const { return false; }
+        // The blocks an edit of rect goes through, from its top row down, none past preferredBlock and
+        // no texel in two: every texel of rect the store holds. makes: the edit may also make what is
+        // absent (one given a place); without it only what is there (a whole map's edit).
+        virtual std::vector<TexelRect> blocksOf(MapId map, TexelRect rect, bool makes) const {
+            (void)makes;
+            std::vector<TexelRect> blocks;
+            if (rect.empty()) return blocks;
+            const TexelRect preferred = preferredBlock(map);
+            const int stepX = preferred.w > 0 ? preferred.w : rect.w;
+            const int stepY = preferred.h > 0 ? preferred.h : rect.h;
+            // always the same cells for the same store, whatever the rectangle
+            const auto firstOf = [](int value, int origin, int step) {
+                const int from = value - origin;
+                return origin + (from >= 0 ? from / step : -((-from + step - 1) / step)) * step;
+            };
+            for (int y = firstOf(rect.y, preferred.y, stepY); y < rect.bottom(); y += stepY) {
+                for (int x = firstOf(rect.x, preferred.x, stepX); x < rect.right(); x += stepX) {
+                    const TexelRect block = intersect(TexelRect{x, y, stepX, stepY}, rect);
+                    if (!block.empty()) blocks.push_back(block);
+                }
+            }
+            return blocks;
+        }
         // Null: use the overlay (R87)
         virtual std::unique_ptr<TerrainLargeEdit> beginLarge(MapId map, TexelRect rect) = 0;
         // Null: nothing created since the last take
         virtual std::unique_ptr<TerrainStoreUndoHook> takeUndoHook() = 0;
+        // The World's store these maps are in now, null for any other store: what its undo works on
+        virtual TiledMapStore* tiled() { return nullptr; }
     };
 
     // Floats per texel through read and write

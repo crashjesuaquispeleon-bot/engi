@@ -41,18 +41,25 @@ a controller, load the same way (the player's controller moved to an Animator).
    Inspector (Speed Greater 0.1, a trigger Jump...). A trigger stays set until a transition that
    tests it is taken, however late (Unity's rule): a Jump set while no transition can take it
    fires when one first can. `setTrigger(name, maxAge)` from Lua resets it when no transition took
-   it within `maxAge` seconds; `getBool(name)` is true while it waits.
+   it within `maxAge` seconds; `setTrigger(name, 0)` lets only the Animator's next update take it
+   (a one-frame intent, dropped when nothing could take it then); a negative `maxAge` is the same
+   as none. `getBool(name)` is true while it waits.
 5. Press **Preview** in the Animator window to run the controller in edit mode (the scene comes
    back when it stops), or press Play. While playing, the window shows the active state's
    progress, the transition's on its arrow, and the parameters: edit them there to test.
 
 ## The Animator window
 
-- **Layers** tab: add, rename, reorder (right-click), delete; select a layer to set its weight,
-  blending (Override, Additive), Avatar Mask and montage slot in the Inspector.
+- **Layers** tab: add, rename, reorder (drag, or right-click), delete; each row shows its weight. Select
+  a layer to set its weight, blending (Override, Additive), Avatar Mask and montage slot in the Inspector.
 - **Parameters** tab: add (Float, Int, Bool, Trigger), rename (Enter; conditions and blend trees
-  follow), default values; in Play and Preview the live values (triggers as buttons).
-- **Graph**: pan with the middle mouse (or Alt + drag), zoom with the wheel, box select or Shift /
+  follow), reorder (drag the type letter), default values; in Play and Preview the live values
+  (triggers as buttons). A list of 8 or more has a search field.
+- The two tabs sit beside the graph, above it in a tall narrow window, or take turns with it in a
+  small one. The columns button in the toolbar hides them.
+- **Graph**: the magnifying glass finds a state of the layer and shows it; the expand button frames
+  every state. A graph you have not panned or zoomed stays framed when the window is resized.
+  Pan with the middle mouse (or Alt + drag), zoom with the wheel, box select or Shift /
   Ctrl click to select several, drag to move (grid snap; several move and Delete removes them as
   one undo step; the Inspector shows the one clicked last, or after a box select the first state;
   Esc while dragging puts them back). Entry is green, Any State cyan, Exit red, the default state orange,
@@ -60,10 +67,42 @@ a controller, load the same way (the player's controller moved to an Animator).
   Right-click: Create State (Empty, From Clip, From New Blend Tree), Create Sub-State Machine,
   Make Transition, Make Transition from Any State, Set as Layer Default State, Delete (Del).
 - **Inspector**: a selected state (motion, speed and multiplier, cycle offset, motion time, loop,
-  tag, additive reference), transition (exit time, fixed duration, duration, offset, interruption
+  tag, additive reference, and its transitions: the checkbox mutes one, a drag reorders them, and the
+  first that can be taken wins), transition (exit time, fixed duration, duration, offset, interruption
   source, ordered interruption, can transition to self, mute, conditions; in Preview a Blend
   slider shows the transition at any point), layer, or blend tree.
 - Every edit is one undo step (Edit > Undo), named after what it did.
+
+## Variations
+
+A state can play one of several clips, picked at random: an idle with four fidgets, a hit reaction
+that does not play the same clip twice in a row. In the state's Inspector, **Variations** lists the
+clips with a **Weight** each (how often it is picked against the others; 0 never), **Avoid Repeat**
+(on by default: the clip picked last is left out while another can play), **Pick On** (**State
+Enter**, or **Each Loop**: a looping state picks again at each loop) and **Variation Parameter**
+(an Int parameter that receives the picked index, 0 for the first clip, so transitions and scripts
+can read it). Add clips with **Add Variation** or by dropping `.anim` files on it, reorder them by
+dragging the grip, remove them with the cross; every edit is one undo step.
+
+- The variations replace the state's Motion clip while the list is not empty (the first one added
+  starts from it). They are clips only: a Blend Tree state ignores them, and the validator says so.
+- Normalized time, exit times, transition durations, events and root motion follow the chosen
+  clip: an exit time of 1 is the end of whichever clip plays. At an Each Loop pick, the time past
+  the loop carries over in seconds.
+- The pick is the Sound Events' (weights, Avoid Repeat) from a generator of the Animator's own.
+  Its seed comes from the controller and the GameObject's place in the scene (its names and its
+  place among its siblings), so a scene plays the same picks in the editor and in a player, and
+  two instances of one prefab pick apart.
+  `animator:setRandomSeed(n)` (Lua) or `control_animator {seed}` (MCP) restarts it: the same seed
+  and the same frames replay the same picks.
+- `play` on the state that is already playing is a seek: it keeps the clip. Entering the state
+  again (from another state, or `crossFade`) picks again.
+- In Preview and Play the state's node shows the clip in play and its place, "Idle_Look (2/4)".
+- `animator:getCurrentState()` has `variation` (the index, -1 without variations) and
+  `variationClip`.
+- The validator (Problems strip, `check --anims`) reports weights that add up to 0 (the state
+  then plays its Motion), a variation without a clip or whose clip does not load, variations on a
+  Blend Tree state, and a Variation Parameter that is not an Int.
 
 ## Blend trees
 
@@ -183,7 +222,7 @@ Each update does these steps, every list in the order of the scene's Animator co
 3. **Property tracks that wait for the main thread**, with this frame's values:
    1. the values of every Animator: Lua fields, and the component values that could not run in the
       wave (a GameObject two Animators write, sprite frames, shader parameters and uniforms, a 2D
-      rigidbody's `enabled`);
+      rigidbody's `enabled`, a Text Mesh's `receiveFog`);
    2. then **GameObject Active** and a script's `enabled` of every Animator, where
       `onEnable` / `onDisable` run.
 4. **Callbacks**, Animator by Animator, on the main thread: root motion (`onAnimatorMove`),
@@ -278,6 +317,48 @@ target (a Look At: its aim within 0.1 degree, a Foot IK: on ground it found), me
 pose in world space, so a partial weight, a soft limit, a clamp or a target out of reach is not
 reached. It is false while a constraint does not solve: weight 0, disabled, culled.
 
+## Spring Bones
+
+**Spring Bones** (Add Component > Animation > Spring Bones) swing hair, tails, ears, skirts and
+antennae after the animation, with no clip and no script. Put it on the model's GameObject (or any
+GameObject above the bones) and give it **Chains**: each chain is a **Root Bone** (a bone's name, found
+under the GameObject) and every bone under it. The root follows the animation; the bones below swing.
+
+| Field | Meaning |
+|---|---|
+| Stiffness | 0..1: how strongly the bones return to the animated pose (0 loose, 1 rigid) |
+| Damping | 0..1: how fast the swing dies out (0 never, 1 no swing) |
+| Gravity | m/s², world: (0, -9.81, 0) is Earth's |
+| Drag | 0..1: how much the bones trail behind when the character moves (0 they move with it) |
+| Angle Limit | degrees a bone may swing from its animated direction (180: none) |
+| Radius | the bones' thickness against the colliders |
+
+**Colliders** (spheres and capsules on bones, sized with the bone's scale, a capsule's Length between
+its caps' centres) keep every chain out: the head, the body, the legs under a skirt. **Teleport
+Distance** resets a chain whose root jumps farther than that in one frame.
+
+- **Find Chains** adds a chain for each bone named like hair, a ponytail, a tail, an ear, a skirt, a cape,
+  cloth, an antenna, a braid or a tassel (not one under another), with the preset its name suggests;
+  **Apply Preset** sets Hair, Tail, Cloth or Antenna on every chain. Each is one undo step, like every
+  field. A Root Bone that is not under the GameObject is shown in red.
+- **When.** One late pass a frame, after everything else that moves bones (the Animation Player, the
+  Animator and its IK, the Pose Animator, ragdolls, scripts' `update`), with fixed 1/60 s steps (at most
+  4 a frame) blended for display, so the swing is the same at 30 and 144 fps and replays the same.
+  A frame longer than 0.25 s, a teleport, or enabling it resets the chains to the animated pose.
+- **It holds** (the bones show the animation) while the component is off, a Ragdoll above it is
+  simulated, the Animator above it culls (its Culling Mode), or the Device Tier's **Spring Bones** cell
+  is Off. It runs in Play; in edit mode the bones keep the pose the scene saves.
+- **Skins.** Every skin on the bones shows the swing: an Animator's own skins, outfits wearing the
+  character's skeleton (Wear on Skeleton), and Write Bones Exposed (the chains' bones are written).
+- **See it.** Gizmos > Animation > **Spring Bones** draws the selected component's chains, each bone's
+  Angle Limit cone and the colliders. In Play the Inspector says why it holds and has **Reset**.
+- **Tune it with numbers.** `sample_animation_pose {entity, simulate_seconds: 3, impulse: [0, 0, 2]}`
+  simulates from the pose (edit mode: the Animator's evaluated pose; the scene is unchanged) and gives
+  each chain's `max_deflection_deg`, `at_limit` and `settle_seconds`; a chain that does not settle gets
+  a `next` suggesting more Damping.
+- Lua: `SpringBones(scene, entity)` (`enabled`, `reset()`, `getChain`/`setChain`, `addImpulse(Vector3)`).
+- Cost: a few dozen floats per bone, CPU only, on every target; nothing when off.
+
 ## Seeing IK and root motion
 
 While the game plays, or an Animator previews in edit mode, the Animator's Inspector shows
@@ -361,7 +442,14 @@ for agents). Prepare and Finalize are main thread time; Wave is the wall time of
 `.controller` and `.mask` are JSON version 2, `.montage` version 1 (`"format":
 "jasperengine.controller"`, `"version"`, a `guid`), written in a canonical order with unknown keys
 kept. They are assets with GUIDs: references follow renames and moves, and renaming a clip
-rewrites the controllers and montages that use it.
+rewrites the controllers and montages that use it. So does opening the project after a clip, a mask or a
+model was renamed outside the editor (the Console names the files it wrote).
+
+A model's clip (`hero.gltf#Walk`) has the model's path and GUID beside it (`model`): a renamed model is
+followed by its GUID. If you edit the clip's path in the file, your path wins. A file an older
+editor wrote gets it with its next change. Until then, if the model was renamed outside the editor and
+the project is opened without its `.jasperengine` cache (a fresh clone), the controller keeps the old
+path, and a scene's Clip Override of that clip no longer applies: set the clip again in the controller.
 
 Version 1 files load converted: the Animator's earlier masks (true / false body parts, exact
 paths) and the controllers and masks of the Animation Player's former controller support (flat
@@ -377,6 +465,11 @@ The runtime never reads Unity's YAML. The editor imports it: **Assets > Import U
 (it asks first), or MCP `create: {unity: "<absolute path>"}` on `edit_animation`,
 `edit_animator_controller` and `edit_avatar_mask`. Each import is one undo step and the Console (or
 the result's `unity` report) lists what did not map. Nothing is written into the Unity project.
+The menu and the drop ask first, with **Mirror X (convert Unity's left-handed 3D)** on for an `.anim` or a
+`.controller`: turn it off for a 2D rig (MCP: `mirror_x: false`). A controller applies it to every clip
+it brings in. A clip already imported beside it from the same Unity file is reused as it is: the
+report says which mirror its keys match (`mirror_x`, null when it changed since), and a note says
+when that is not this import's (delete the clip, or import into another folder, to get it again).
 
 - **Clips** keep their position, rotation, Euler and scale curves, Transform, GameObject
   `m_IsActive`, renderer material, Light, Camera and AudioSource float curves, keys with their

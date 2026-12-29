@@ -19,6 +19,8 @@
 #include "texture/Texture.h"
 #include "tilemap/TilesetPool.h"
 #include "util/Sha256.h"
+#include "util/AssetDatabase.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -102,7 +104,7 @@ namespace jasperengine::editor::pixelart::aseprite {
         }
 
         // a sheet of pixelsPerUnit "project" takes the project's Pixels Per Unit (S41)
-        int projectPixelsPerUnit(const Project& project) { return project.getPixelsPerUnit(); }
+        int projectPixelsPerUnit(const Project& project) { return project.settings().getPixelsPerUnit(); }
 
     }
 

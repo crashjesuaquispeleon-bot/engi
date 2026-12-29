@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "StringTableDocument.h"
+#include "io/watch/FileWatcher.h"
 
 #include "dialogue/DialogueProgram.h"
 #include "graph/Graph.h"
@@ -274,6 +275,13 @@ std::map<fs::path, std::string> StringTableSet::files() const {
     return out;
 }
 
+std::vector<fs::path> StringTableSet::paths() const {
+    std::vector<fs::path> out;
+    if (!dialogue) out.push_back(owner);
+    for (const auto& entry : translations) out.push_back(translationPathFor(owner, entry.first));
+    return out;
+}
+
 double StringTableSet::coverage(const std::string& language) const {
     if (lower(language) == lower(table.sourceLanguage) || table.entries.empty()) return 1.0;
     return 1.0 - static_cast<double>(missing(language)) / static_cast<double>(table.entries.size());
@@ -371,7 +379,7 @@ std::vector<fs::path> findTables(const fs::path& projectPath) {
     for (fs::recursive_directory_iterator it(fs::exists(assets, ec) ? assets : projectPath, fs::directory_options::skip_permission_denied, ec), end;
             !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
-        if (it->is_directory(ec) && (name == ".jasperengine" || name == "build" || (!name.empty() && name[0] == '.') || ExcludedFolders::isExcluded(it->path()))) {
+        if (it->is_directory(ec) && (watch::isExcludedName(name) || ExcludedFolders::isExcluded(it->path()))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -388,7 +396,7 @@ std::vector<fs::path> findOwners(const fs::path& projectPath) {
     for (fs::recursive_directory_iterator it(fs::exists(assets, ec) ? assets : projectPath, fs::directory_options::skip_permission_denied, ec), end;
             !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
-        if (it->is_directory(ec) && (name == ".jasperengine" || name == "build" || (!name.empty() && name[0] == '.') || ExcludedFolders::isExcluded(it->path()))) {
+        if (it->is_directory(ec) && (watch::isExcludedName(name) || ExcludedFolders::isExcluded(it->path()))) {
             it.disable_recursion_pending();
             continue;
         }
@@ -570,28 +578,32 @@ bool applyOps(StringTableSet& set, const l10ndoc::Json& ops, std::string& error,
 
 // ---- references
 
+void forEachKeyReference(const std::string& text, const std::string& kind, const std::function<void(const std::string& key, int line)>& visit) {
+    // "ns.key", or a key alone for the Default Table (D-15)
+    static const std::regex html(R"re(data-l10n-(?:id|attr-[a-z-]+)\s*=\s*["']([a-z0-9_][a-z0-9_.-]*)["'])re");
+    static const std::regex scene(R"re(localizationKey:\s*["']?([a-z0-9_][a-z0-9_.-]*))re");
+    static const std::regex script(R"re(["']([a-z0-9_]+\.[a-z0-9_.-]+)["'])re");
+    // the Lua calls that take a key: Localization.get/has, setLocalized, localizationKey =
+    static const std::regex scriptCall(
+        R"re((?:Localization\s*\.\s*(?:get|has)\s*\(|:\s*setLocalized\s*\(|\.\s*localizationKey\s*=)\s*["']([a-z0-9_][a-z0-9_.-]*)["'])re");
+    const std::regex& pattern = kind == "html" ? html : kind == "scene" ? scene : kind == "script-call" ? scriptCall : script;
+    int line = 1;
+    size_t lineStart = 0;
+    for (std::sregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it) {
+        const size_t at = static_cast<size_t>(it->position(0));
+        line += static_cast<int>(std::count(text.begin() + static_cast<long>(lineStart), text.begin() + static_cast<long>(at), '\n'));
+        lineStart = at;
+        visit((*it)[1].str(), line);
+    }
+}
+
 namespace {
 
     void scanFile(const fs::path& projectPath, const fs::path& path, const std::string& kind,
                   const std::function<void(const std::string& key, int line)>& visit) {
         std::string text;
         if (!ProjectChecks::readFile(path, text)) return;
-        // "ns.key", or a key alone for the Default Table (D-15)
-        static const std::regex html(R"re(data-l10n-(?:id|attr-[a-z-]+)\s*=\s*["']([a-z0-9_][a-z0-9_.-]*)["'])re");
-        static const std::regex scene(R"re(localizationKey:\s*["']?([a-z0-9_][a-z0-9_.-]*))re");
-        static const std::regex script(R"re(["']([a-z0-9_]+\.[a-z0-9_.-]+)["'])re");
-        // the Lua calls that take a key: Localization.get/has, setLocalized, localizationKey =
-        static const std::regex scriptCall(
-            R"re((?:Localization\s*\.\s*(?:get|has)\s*\(|:\s*setLocalized\s*\(|\.\s*localizationKey\s*=)\s*["']([a-z0-9_][a-z0-9_.-]*)["'])re");
-        const std::regex& pattern = kind == "html" ? html : kind == "scene" ? scene : kind == "script-call" ? scriptCall : script;
-        int line = 1;
-        size_t lineStart = 0;
-        for (std::sregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it) {
-            const size_t at = static_cast<size_t>(it->position(0));
-            line += static_cast<int>(std::count(text.begin() + static_cast<long>(lineStart), text.begin() + static_cast<long>(at), '\n'));
-            lineStart = at;
-            visit((*it)[1].str(), line);
-        }
+        forEachKeyReference(text, kind, visit);
         (void)projectPath;
     }
 
@@ -601,7 +613,7 @@ namespace {
         for (fs::recursive_directory_iterator it(projectPath, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = it->path().filename().string();
             if (it->is_directory(ec)) {
-                if (name == "build" || (!name.empty() && name[0] == '.') || ExcludedFolders::isExcluded(it->path())) it.disable_recursion_pending();
+                if (watch::isExcludedName(name) || ExcludedFolders::isExcluded(it->path())) it.disable_recursion_pending();
                 continue;
             }
             const std::string extension = lower(it->path().extension().string());

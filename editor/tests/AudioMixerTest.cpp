@@ -12,6 +12,7 @@
 #include "camera/CameraType.h"
 
 #include "ScriptDataTestSupport.h"
+#include "support/AudioFundamental.h"
 
 #include "Generator.h"
 #include "PlatformConfig.h"
@@ -27,6 +28,7 @@
 #include "component/AnimationComponent.h"
 #include "component/AudioSnapshotComponent.h"
 #include "component/CameraComponent.h"
+#include "component/RigidbodyComponent.h"
 #include "io/UserSettings.h"
 #include "object/sound/AudioSource.h"
 #include "object/GameObject.h"
@@ -45,10 +47,15 @@
 #include "audio/AudioTap.h"
 #include "soloud_wav.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AudioMixerTest_cpp {
@@ -361,18 +368,19 @@ TEST(AudioMixerIOTest, InvalidFilesSayWhereAndWhy) {
 }
 
 TEST(AudioMixerIOTest, UnknownEffectsAreKeptAndInactive) {
+    // (a type this engine does not know: "pitchshifter" was one until the Pitch Shifter, whose label it reads as now)
     std::vector<std::string> warnings;
     AudioMixerDef def;
     std::string error;
     ASSERT_TRUE(AudioMixerIO::parse(R"({"format": "jasperengine.mixer", "groups": [{"id": "aaaaaaaa", "name": "Master",
-        "effects": [{"id": "eeeeeeee", "type": "pitchshifter", "params": {"pitch": 1.5}}]}]})", def, &error, &warnings)) << error;
+        "effects": [{"id": "eeeeeeee", "type": "granulator", "params": {"grains": 1.5}}]}]})", def, &error, &warnings)) << error;
     ASSERT_EQ(def.groups[0].effects.size(), 1u);
     EXPECT_EQ(def.groups[0].effects[0].type, AudioEffectType::Unknown);
     ASSERT_EQ(warnings.size(), 1u);
-    EXPECT_NE(warnings[0].find("pitchshifter"), std::string::npos);
+    EXPECT_NE(warnings[0].find("granulator"), std::string::npos);
     const std::string written = AudioMixerIO::write(def);
-    EXPECT_NE(written.find("\"pitchshifter\""), std::string::npos);
-    EXPECT_NE(written.find("\"pitch\": 1.5"), std::string::npos) << "round trip";
+    EXPECT_NE(written.find("\"granulator\""), std::string::npos);
+    EXPECT_NE(written.find("\"grains\": 1.5"), std::string::npos) << "round trip";
 }
 
 // ================================================================== AudioMixerMathTest
@@ -561,6 +569,7 @@ TEST_F(AudioMixerRuntimeTest, MetersVolumesMuteAndLowPass) {
 TEST_F(AudioMixerRuntimeTest, RememberedParametersComeBackWhenTheMixerLoads) {
     loadMusicMixer(22000.0f, true);
     ASSERT_TRUE(AudioMixer::setFloat("MusicVolume", -80.0f));
+    ASSERT_TRUE(AudioMixer::setFloat("lowPassCutoff", 525.0f));
     EXPECT_FALSE(UserSettings::hasKey("audio.mixer.MusicVolume")) << "written at the end of the frame";
     AudioMixer::update(0.0, 0.0);
     ASSERT_TRUE(UserSettings::hasKey("audio.mixer.MusicVolume"));
@@ -1209,6 +1218,10 @@ namespace jasperengine {
         static void applyVoiceParameters(AudioSystem& system, AudioSourceComponent& audio, unsigned int handle, bool use3D) {
             system.applyVoiceParameters(audio, handle, true, use3D);
         }
+        // the per-source work of its updates so far
+        static uint64_t spatialVisits(const AudioSystem& system) { return system.spatialVisits; }
+        static uint64_t occlusionRays(const AudioSystem& system) { return system.occlusionRays; }
+        static uint64_t groupResolves(const AudioSystem& system) { return system.groupResolves; }
     };
 }
 
@@ -1511,7 +1524,7 @@ TEST_F(AudioSourceTest, A2DSceneMovingInPixelsHasNoDoppler) {
         camera(view, type, Vector3(0, 0, 1), Vector3(0, 0, 0), 0, 800, 0, 600);
         for (double fps : {30.0, 60.0}) {
             SCOPED_TRACE(fps);
-            // a sprite crossing the screen at 600 px/s
+            // Below the teleport threshold so the 2D guard alone suppresses Doppler.
             AudioSource sound = source3d();
             Vector3 at(100, 300, 0);
             place(sound, at);
@@ -1521,7 +1534,7 @@ TEST_F(AudioSourceTest, A2DSceneMovingInPixelsHasNoDoppler) {
             const unsigned int handle = sound.getComponent<AudioSourceComponent>().handle;
             ASSERT_NE(handle, 0u);
             for (int i = 0; i < 5; i++) {
-                at.x += (float)(600.0 / fps);
+                at.x += (float)(120.0 / fps);
                 place(sound, at);
                 step(1.0 / fps);
             }
@@ -1962,6 +1975,499 @@ TEST_F(AudioSourceTest, MovedInPostUpdateIsHeardThereThatFrame) {
     Engine::systemUpdate();
     Engine::pauseGameEvents(!eventsWereEnabled);
     sound.stop();
+}
+
+// ================================================================== a source with no sound costs nothing
+// (owner request 2026-12-09, a Unity report: 500 ended sources on a mixer group kept costing until disabled)
+
+namespace {
+#ifdef JASPERENGINE_PHYSICS_3D
+    // a static box across the view down -Z, at `z`
+    Entity idleSourcesWall(Scene* scene, float z) {
+        const Entity wall = scene->createEntity();
+        Transform transform;
+        transform.position = transform.worldPosition = Vector3(10, 0, z);
+        scene->addComponent<Transform>(wall, transform);
+        RigidbodyComponent body;
+        body.type = BodyType::STATIC;
+        Collider3D box;
+        box.type = Collider3DType::BOX;
+        box.width = 60.0f;
+        box.height = 4.0f;
+        box.depth = 1.0f;
+        body.colliders = {box};
+        scene->addComponent<RigidbodyComponent>(wall, body);
+        scene->fixedUpdate(0.02f);
+        return wall;
+    }
+#endif
+
+    // the sources' last states, each reached from the one before: never played, ended, stopped,
+    // disabled, on an inactive GameObject; `check` runs in each
+    void idleSourcesEachState(std::vector<AudioSource>& sources, const std::function<void()>& frame, const std::function<void(const char*)>& check) {
+        check("never played");
+        for (AudioSource& sound : sources) sound.play();
+        frame();
+        for (int i = 0; i < 50; i++) frame();
+        check("ended");
+        for (AudioSource& sound : sources) {
+            sound.setLooping(true);
+            sound.play();
+        }
+        frame();
+        for (AudioSource& sound : sources) sound.stop();
+        frame();
+        check("stopped");
+        for (AudioSource& sound : sources) sound.play();
+        frame();
+        for (AudioSource& sound : sources) sound.setEnabled(false);
+        frame();
+        check("disabled");
+        // (enabled again, a source left Playing starts over)
+        for (AudioSource& sound : sources) sound.setEnabled(true);
+        frame();
+        for (AudioSource& sound : sources) sound.setActive(false);
+        frame();
+        check("inactive GameObject");
+        for (AudioSource& sound : sources) sound.setActive(true);
+        frame();
+    }
+}
+
+TEST_F(AudioSourceTest, EndedAndStoppedSourcesHoldNoVoiceAndNoBusInput) {
+    audioMixerWriteTone(root / "assets" / "short.wav", 0.1);
+    AudioConfig config;
+    config.maxVoices = 1000;
+    AudioSystem::configure(config);
+    loadMusicMixer();
+    ASSERT_TRUE(AudioSystem::init());
+    run(0.04);
+    // the mixer's buses are SoLoud voices of their own
+    const unsigned int buses = soloud().getActiveVoiceCount();
+    std::vector<AudioSource> sources;
+    for (int i = 0; i < 500; i++) sources.push_back(source("short.wav", "SFX"));
+    for (AudioSource& sound : sources) sound.play();
+    step(0.02);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 500u);
+    EXPECT_EQ(AudioSystem::getGroupVoices("5fx00001").size(), 500u);
+    // past the 32 real voices the others are virtual and keep their time: 500 x 0.1 s end well
+    // within this
+    run(2.5);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 0u) << "the one-shots ended";
+    EXPECT_TRUE(AudioSystem::getGroupVoices("5fx00001").empty());
+    EXPECT_EQ(soloud().getActiveVoiceCount(), buses) << "nothing left on the buses";
+
+    for (AudioSource& sound : sources) {
+        sound.setLooping(true);
+        sound.play();
+    }
+    step(0.02);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 500u);
+    for (AudioSource& sound : sources) sound.stop();
+    step(0.02);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 0u) << "stopped";
+    EXPECT_TRUE(AudioSystem::getGroupVoices("5fx00001").empty());
+    run(0.04);
+    EXPECT_EQ(soloud().getActiveVoiceCount(), buses);
+    AudioSystem::configure(AudioConfig());
+}
+
+TEST_F(AudioSourceTest, ASilentOrDisabledSourceIsNotPlacedNorRouted) {
+    audioMixerWriteTone(root / "assets" / "short.wav", 0.1);
+    AudioConfig config;
+    config.maxVoices = 1000;
+    config.maxRealVoices = 255;
+    AudioSystem::configure(config);
+    loadMusicMixer();
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    // 3D and blended sources (a Spatial Blend between 0 and 1 is panned by the engine), moving
+    std::vector<AudioSource> sources;
+    for (int i = 0; i < 200; i++) {
+        AudioSource sound = source3d("short.wav");
+        sound.setOutputGroup("SFX");
+        if (i % 2) sound.getComponent<AudioSourceComponent>().spatialBlend = 0.5f;
+        place(sound, Vector3((float)(i % 20), 0.0f, -5.0f - (float)(i / 20)));
+        sources.push_back(std::move(sound));
+    }
+    std::shared_ptr<AudioSystem> system = scene->getSystem<AudioSystem>();
+    auto frame = [&]() {
+        for (AudioSource& sound : sources) sound.getComponent<Transform>().worldPosition.x += 0.05f;
+        step(kFrame60);
+        system->updateLate(false);
+    };
+    idleSourcesEachState(sources, frame, [&](const char* state) {
+        SCOPED_TRACE(state);
+        const uint64_t spatial = AudioSystemTestAccess::spatialVisits(*system);
+        const uint64_t groups = AudioSystemTestAccess::groupResolves(*system);
+        for (int i = 0; i < 30; i++) frame();
+        EXPECT_EQ(AudioSystemTestAccess::spatialVisits(*system) - spatial, 0u) << "placed or panned";
+        EXPECT_EQ(AudioSystemTestAccess::groupResolves(*system) - groups, 0u) << "its mixer group looked up";
+        int tracked = 0;
+        for (AudioSource& sound : sources) tracked += sound.getComponent<AudioSourceComponent>().positionTracked ? 1 : 0;
+        EXPECT_EQ(tracked, 0) << "followed for Doppler";
+    });
+    // playing, each of them is placed once a frame
+    const uint64_t spatial = AudioSystemTestAccess::spatialVisits(*system);
+    for (int i = 0; i < 10; i++) frame();
+    EXPECT_EQ(AudioSystemTestAccess::spatialVisits(*system) - spatial, 2000u);
+    AudioSystem::configure(AudioConfig());
+}
+
+#ifdef JASPERENGINE_PHYSICS_3D
+TEST_F(AudioSourceTest, ASilentOrDisabledSourceCastsNoOcclusionRay) {
+    audioMixerWriteTone(root / "assets" / "short.wav", 0.1);
+    AudioConfig config;
+    config.maxVoices = 1000;
+    config.maxRealVoices = 255;
+    AudioSystem::configure(config);
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    idleSourcesWall(scene, -3.0f);
+    std::vector<AudioSource> sources;
+    for (int i = 0; i < 500; i++) {
+        AudioSource sound = source3d("short.wav");
+        sound.getComponent<AudioSourceComponent>().occlusion = true;
+        place(sound, Vector3((float)(i % 20), 0.0f, -5.0f - (float)(i / 20)));
+        sources.push_back(std::move(sound));
+    }
+    std::shared_ptr<AudioSystem> system = scene->getSystem<AudioSystem>();
+    auto frame = [&]() { step(0.02); };
+    idleSourcesEachState(sources, frame, [&](const char* state) {
+        SCOPED_TRACE(state);
+        const uint64_t rays = AudioSystemTestAccess::occlusionRays(*system);
+        run(1.0);
+        EXPECT_EQ(AudioSystemTestAccess::occlusionRays(*system) - rays, 0u) << "rays in a second";
+        int occluded = 0;
+        for (AudioSource& sound : sources) occluded += sound.getComponent<AudioSourceComponent>().occlusionAmount > 0.0f ? 1 : 0;
+        EXPECT_EQ(occluded, 0) << "a silent source is not occluded";
+    });
+    // playing, about ten a second each
+    const uint64_t rays = AudioSystemTestAccess::occlusionRays(*system);
+    run(1.0);
+    EXPECT_GE(AudioSystemTestAccess::occlusionRays(*system) - rays, 500u * 8u);
+    EXPECT_LE(AudioSystemTestAccess::occlusionRays(*system) - rays, 500u * 11u);
+    AudioSystem::configure(AudioConfig());
+}
+
+TEST_F(AudioSourceTest, AnOccludedSourceIsMuffledFromItsFirstFrame) {
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    AudioSource sound = source3d();
+    place(sound, Vector3(0, 0, -10));
+    sound.getComponent<AudioSourceComponent>().occlusion = true;
+    sound.getComponent<AudioSourceComponent>().occlusionVolume = 0.5f;
+    sound.setLooping(true);
+    const Entity wall = idleSourcesWall(scene, -5.0f);
+    run(1.0);
+    sound.play();
+    step(0.02);
+    unsigned int handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_FLOAT_EQ(sound.getComponent<AudioSourceComponent>().occlusionAmount, 1.0f) << "behind the wall from its first frame";
+    EXPECT_NEAR(soloud().getVolume(handle), 0.5f, 1e-3);
+
+    // silent, the wall goes: its next sound starts open
+    sound.stop();
+    step(0.02);
+    scene->destroyEntity(wall);
+    scene->fixedUpdate(0.02f);
+    run(0.5);
+    sound.play();
+    step(0.02);
+    handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_FLOAT_EQ(sound.getComponent<AudioSourceComponent>().occlusionAmount, 0.0f);
+    EXPECT_NEAR(soloud().getVolume(handle), 1.0f, 1e-3);
+
+    // and a wall that comes while it is silent muffles its next sound from the start
+    sound.stop();
+    step(0.02);
+    idleSourcesWall(scene, -5.0f);
+    run(0.5);
+    sound.play();
+    step(0.02);
+    handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_FLOAT_EQ(sound.getComponent<AudioSourceComponent>().occlusionAmount, 1.0f);
+    EXPECT_NEAR(soloud().getVolume(handle), 0.5f, 1e-3);
+}
+#endif
+
+TEST_F(AudioSourceTest, ASoundAfterASilenceStartsWithoutADopplerJump) {
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    AudioSource sound = source3d();
+    place(sound, Vector3(0, 0, -12));
+    sound.setLooping(true);
+    sound.play();
+    step(kFrame60);
+    sound.stop();
+    run(1.0, kFrame60);
+    // A two-metre move while silent would be audible without resetting the previous position.
+    place(sound, Vector3(0, 0, -10));
+    sound.play();
+    step(kFrame60);
+    const unsigned int handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_NEAR(doppler(handle), 1.0f, 1e-6f) << "where it was before the silence is no speed";
+    const Vector3 at = voicePosition(handle);
+    EXPECT_FLOAT_EQ(at.z, -10.0f) << "heard where it is";
+    // and moving from there, it has one
+    const float c = soloud().get3dSoundSpeed();
+    Vector3 position(0, 0, -10);
+    for (int i = 0; i < 3; i++) {
+        position.z += (float)(0.1 * c * kFrame60);
+        place(sound, position);
+        step(kFrame60);
+    }
+    EXPECT_NEAR(doppler(handle), 1.0f / 0.9f, 1e-3f);
+}
+
+TEST_F(AudioSourceTest, ASourceMovedWhileSilentPlaysFromWhereItIs) {
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    AudioSource sound = source3d();
+    place(sound, Vector3(-10, 0, -1));
+    sound.setLooping(true);
+    sound.play();
+    step(kFrame60);
+    sound.stop();
+    step(kFrame60);
+    place(sound, Vector3(10, 0, -1));
+    run(0.2, kFrame60);
+    sound.play();
+    step(kFrame60);
+    const unsigned int handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    const Vector3 at = voicePosition(handle);
+    EXPECT_FLOAT_EQ(at.x, 10.0f);
+    EXPECT_GT(channelVolume(handle, 1), channelVolume(handle, 0) + 0.5f) << "on the right";
+}
+
+TEST_F(AudioSourceTest, AMixerGroupChangedWhileSilentAppliesAtPlay) {
+    loadMusicMixer();
+    AudioSource sound = source("tone.wav", "SFX");
+    sound.setLooping(true);
+    sound.play();
+    step(kFrame60);
+    unsigned int handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_EQ(AudioSystem::getGroupVoices("5fx00001"), std::vector<unsigned int>{handle});
+    sound.stop();
+    step(kFrame60);
+    sound.setOutputGroup("Music");
+    run(0.1, kFrame60);
+    sound.play();
+    step(kFrame60);
+    handle = sound.getComponent<AudioSourceComponent>().handle;
+    ASSERT_NE(handle, 0u);
+    EXPECT_EQ(AudioSystem::getGroupVoices("9b51c0de"), std::vector<unsigned int>{handle});
+    EXPECT_TRUE(AudioSystem::getGroupVoices("5fx00001").empty());
+}
+
+// ---- virtual voices: a voice SoLoud does not mix keeps its time ----------------------------------
+// (the guide's and Project Settings' "virtualised": past Max Real Voices, or 3D-inaudible)
+
+// Past Max Real Voices (32) a one-shot is silent and ends on time, as a natural end: Stopped, onStop,
+// its voice freed. Red before the SoLoud patch: 8 of the 40 waited and started late
+TEST_F(AudioSourceTest, OneShotsPastMaxRealVoicesEndOnTime) {
+    audioMixerWriteTone(root / "assets" / "short.wav", 0.1);
+    std::vector<int> stops(40, 0);
+    std::vector<AudioSource> sources;
+    for (int i = 0; i < 40; i++) {
+        AudioSource sound = source("short.wav");
+        sound.getComponent<AudioSourceComponent>().onStop.add("test", std::function<void()>([&stops, i]() { stops[i]++; }));
+        sources.push_back(std::move(sound));
+    }
+    for (AudioSource& sound : sources) sound.play();
+    step(0.02);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 40u);
+    run(0.14);
+    int playing = 0;
+    int stopped = 0;
+    for (int i = 0; i < 40; i++) {
+        playing += sources[i].isPlaying() ? 1 : 0;
+        stopped += stops[i];
+    }
+    EXPECT_EQ(playing, 0) << "0.1 s one-shots, 0.16 s later";
+    EXPECT_EQ(stopped, 40) << "each one's onStop";
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 0u);
+}
+
+// A 3D one-shot too far to hear keeps its time and ends on time; red before the patch: it waited
+// where it went silent, playing forever
+TEST_F(AudioSourceTest, AFarAway3DOneShotEndsOnTime) {
+    camera(scene, CameraType::CAMERA_PERSPECTIVE, Vector3(0, 0, 0), Vector3(0, 0, -1));
+    AudioSource sound = source3d();
+    place(sound, Vector3(0, 0, -50));
+    AudioSourceComponent& audio = sound.getComponent<AudioSourceComponent>();
+    audio.attenuationModel = AudioSourceAttenuation::LINEAR_DISTANCE;
+    audio.minDistance = 1.0f;
+    audio.maxDistance = 10.0f;
+    audio.attenuationRolloffFactor = 1.0f;
+    int stops = 0;
+    audio.onStop.add("test", std::function<void()>([&stops]() { stops++; }));
+    sound.play();
+    step(kFrame60);
+    ASSERT_NE(sound.getComponent<AudioSourceComponent>().handle, 0u);
+    // the 0.5 s tone
+    run(0.6, kFrame60);
+    EXPECT_FALSE(sound.isPlaying());
+    EXPECT_EQ(stops, 1);
+    EXPECT_EQ(AudioSystem::getVoiceCount(), 0u);
+}
+
+
+// ================================================================== the Pitch Shifter (S97 REQ-48 to REQ-54)
+
+namespace {
+
+    const char* pitchShiftMixer = R"({"format": "jasperengine.mixer", "groups": [
+        {"id": "00000001", "name": "Master"},
+        {"id": "00000002", "name": "Voice", "parent": "00000001",
+         "effects": [{"id": "0000000e", "type": "pitchshift", "params": {"pitch": 0.5}}]}]})";
+
+}
+
+TEST(AudioMixerIOTest, APitchShifterIsAKnownEffectAndKeepsVersionOne) {
+    std::vector<std::string> warnings;
+    AudioMixerDef def;
+    std::string error;
+    ASSERT_TRUE(AudioMixerIO::parse(pitchShiftMixer, def, &error, &warnings)) << error;
+    EXPECT_TRUE(warnings.empty()) << warnings.front();
+    ASSERT_EQ(def.groups[1].effects.size(), 1u);
+    EXPECT_EQ(AudioEffects::typeName(def.groups[1].effects[0].type), "pitchshift");
+    const AudioEffectInfo* byLabel = AudioEffects::find("Pitch Shifter");
+    ASSERT_NE(byLabel, nullptr) << "Unity's name finds it";
+    EXPECT_STREQ(byLabel->name, "pitchshift");
+    EXPECT_NE(AudioEffects::findPerSource("pitchshift"), nullptr) << "an Audio Source can hold it";
+    // an optional new type: no version bump (an older engine keeps it in the file, inactive)
+    const std::string written = AudioMixerIO::write(def);
+    EXPECT_NE(written.find("\"version\": 1"), std::string::npos) << written;
+    EXPECT_NE(written.find("\"type\": \"pitchshift\""), std::string::npos) << written;
+    EXPECT_NE(written.find("\"pitch\": 0.5"), std::string::npos) << written;
+}
+
+TEST_F(AudioMixerRuntimeTest, APitchShifterGroupKeepsTheSpeedAndReportsItsDelay) {
+    loadMixer(pitchShiftMixer);
+    audioMixerWriteTone(root / "assets" / "voice220.wav", 1.5, 220.0);
+    AudioSource voice = source("voice220.wav", "Voice");
+    voice.play();
+    scene->getSystem<AudioSystem>()->update(0.0);
+    const double rate = soloud().getBackendSamplerate();
+    const size_t frames = (size_t)rate;
+    std::vector<float> out(frames * 2);
+    std::vector<float> block(512 * 2);
+    for (size_t done = 0; done < frames; done += 512) {
+        const unsigned int count = (unsigned int)std::min<size_t>(512, frames - done);
+        soloud().mix(block.data(), count);
+        std::copy(block.begin(), block.begin() + count * 2, out.begin() + (std::ptrdiff_t)(done * 2));
+    }
+    // an octave down, and the clip still plays at its speed: it has not ended after 1 s of 1.5 s
+    EXPECT_NEAR(jasperengine::test::fundamentalHz(out, 2, (size_t)(0.3 * rate), (size_t)(0.4 * rate), rate), 110.0, 1.1);
+    EXPECT_TRUE(voice.isPlaying());
+    // Playing more slowly would also leave the clip active.
+    scene->getSystem<AudioSystem>()->update(0.0);
+    EXPECT_NEAR(voice.getPlayingTime(), 1.0, 1.0 / rate);
+
+    // its average delay counts in the group's latency (audio_mixer get latency_ms, getOutputLatency)
+    const unsigned int delay = AudioMixer::getGroupLatencyFrames("Voice");
+    EXPECT_GE(delay, (unsigned int)std::lround(0.015 * rate));
+    EXPECT_LE(delay, (unsigned int)std::lround(0.025 * rate));
+    AudioMixerEffect shifter(AudioMixer::findEffectId("Voice", "pitchshift"));
+    ASSERT_TRUE(shifter.isValid());
+    ASSERT_TRUE(shifter.setParameter("pitch", 1.0f));
+    EXPECT_EQ(AudioMixer::getGroupLatencyFrames("Voice"), 0u) << "at pitch 1 it is off: no delay";
+    ASSERT_TRUE(shifter.setParameter("pitch", 1.85f));
+    EXPECT_GT(AudioMixer::getGroupLatencyFrames("Voice"), 0u);
+    shifter.setBypass(true);
+    EXPECT_EQ(AudioMixer::getGroupLatencyFrames("Voice"), 0u) << "bypassed: no delay";
+}
+
+TEST_F(AudioLuaTest, LuaMovesAPitchShiftersPitchOverTime) {
+    loadMixer(pitchShiftMixer);
+    ASSERT_EQ(luaL_dostring(L,
+        "local shifter = AudioMixer.getGroup('Voice'):getEffect('pitchshift')\n"
+        "assert(shifter ~= nil and shifter.type == 'pitchshift')\n"
+        "assert(shifter:getParameter('pitch') == 0.5)\n"
+        "assert(shifter:setParameter('pitch', 1.5, 1) == true)\n"), LUA_OK) << lua_tostring(L, -1);
+    AudioMixer::update(0.5, 0.5);
+    AudioMixerEffect shifter(AudioMixer::findEffectId("Voice", "pitchshift"));
+    float pitch = 0.0f;
+    ASSERT_TRUE(shifter.getParameter("pitch", pitch));
+    EXPECT_NEAR(pitch, 1.0f, 1e-4f) << "linearly, as Unity moves it";
+}
+
+namespace {
+
+    const char* chorusMixer = R"({"format": "jasperengine.mixer", "groups": [
+        {"id": "00000001", "name": "Master"},
+        {"id": "00000002", "name": "RAD_VOICE", "parent": "00000001", "effects": [
+            {"id": "0000000e", "type": "pitchshift", "params": {"pitch": 0.5}},
+            {"id": "0000000f", "type": "chorus", "params": {"dry": 0, "wet1": 1, "wet2": 0.708, "wet3": 1,
+                "delayMs": 54.2, "rate": 7.4, "depth": 0.39, "feedback": 0.09}}]}],
+        "snapshots": [{"name": "Slower", "values": {"0000000f/rate": 1.85}}]})";
+
+}
+
+TEST(AudioMixerIOTest, ChorusRoundTripsAfterPitchShiftWithoutChangingMixerVersion) {
+    AudioMixerDef def;
+    std::string error;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(AudioMixerIO::parse(chorusMixer, def, &error, &warnings)) << error;
+    ASSERT_TRUE(warnings.empty()) << warnings.front();
+    const std::string written = AudioMixerIO::write(def);
+    EXPECT_NE(written.find("\"version\": 1"), std::string::npos);
+    AudioMixerDef loaded;
+    ASSERT_TRUE(AudioMixerIO::parse(written, loaded, &error)) << error;
+    ASSERT_EQ(loaded.groups[1].effects.size(), 2u);
+    const auto& chain = loaded.groups[1].effects;
+    EXPECT_EQ(AudioEffects::typeName(chain[0].type), "pitchshift");
+    EXPECT_EQ(AudioEffects::typeName(chain[1].type), "chorus");
+    EXPECT_FLOAT_EQ(chain[1].params.at("wet2"), 0.708f);
+    EXPECT_FLOAT_EQ(chain[1].params.at("delayMs"), 54.2f);
+    EXPECT_EQ(AudioMixerIO::write(loaded), written);
+}
+
+TEST_F(AudioMixerRuntimeTest, ChorusDelaysItsTapsButAddsNoGroupLatency) {
+    loadMixer(chorusMixer);
+    AudioMixerEffect chorus(AudioMixer::findEffectId("RAD_VOICE", "chorus"));
+    ASSERT_TRUE(chorus.isValid());
+    AudioSource voice = source("tone.wav", "RAD_VOICE");
+    voice.play();
+    scene->getSystem<AudioSystem>()->update(0.0);
+    const unsigned int delay = AudioMixer::getGroupLatencyFrames("RAD_VOICE");
+    ASSERT_GT(delay, 0u);
+    const unsigned int rate = soloud().getBackendSamplerate();
+    std::vector<float> block(512 * 2);
+    float latePeak = 0.0f;
+    for (unsigned int i = 0; i < rate / 4; i += 512) {
+        soloud().mix(block.data(), 512);
+        const float peak = *std::max_element(block.begin(), block.end());
+        if (i + 512 < rate / 20) {
+            EXPECT_EQ(peak, 0.0f) << "dry 0 and no tap before 52.25 ms";
+        }
+        if (i > rate / 8) latePeak = std::max(latePeak, peak);
+    }
+    EXPECT_GT(latePeak, 0.05f);
+    chorus.setBypass(true);
+    EXPECT_EQ(AudioMixer::getGroupLatencyFrames("RAD_VOICE"), delay);
+}
+
+TEST_F(AudioLuaTest, ChorusUsesTheMixerCurvesAndControls) {
+    loadMixer(chorusMixer);
+    ASSERT_EQ(luaL_dostring(L,
+        "local fx = AudioMixer.getGroup('RAD_VOICE'):getEffect('chorus')\n"
+        "assert(fx.type == 'chorus' and fx:hasParameter('wet3'))\n"
+        "assert(fx:setParameter('depth', 0.79, 1))\n"
+        "assert(fx:setParameter('feedback', -2))\n"), LUA_OK) << lua_tostring(L, -1);
+    AudioMixer::update(0.5, 0.5);
+    AudioMixerEffect chorus(AudioMixer::findEffectId("RAD_VOICE", "chorus"));
+    float value = 0.0f;
+    ASSERT_TRUE(chorus.getParameter("depth", value));
+    EXPECT_NEAR(value, 0.59f, 1e-4f);
+    ASSERT_TRUE(chorus.getParameter("feedback", value));
+    EXPECT_FLOAT_EQ(value, -0.95f);
+    ASSERT_TRUE(AudioMixer::transitionTo("Slower", 1.0f));
+    AudioMixer::update(0.5, 0.5);
+    ASSERT_TRUE(chorus.getParameter("rate", value));
+    EXPECT_NEAR(value, 3.7f, 1e-4f) << "frequency moves logarithmically";
 }
 
 }  // namespace AudioMixerTest_cpp

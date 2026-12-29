@@ -23,7 +23,7 @@ from pathlib import Path
 from harness import Editor
 import ui_input
 
-EDITOR = {"xvfb": "harness", "create": True, "name": "Fog Profile Inspector"}
+EDITOR = {"xvfb": "harness", "create": True, "name": "Fog Profile Inspector", "ui_probe": True}
 CI = True
 TIMEOUT = 900
 
@@ -66,7 +66,7 @@ async def setup(ed: Editor) -> dict:
                   values={"fog": {"type": "height", "profile": PROFILE, "maxOpacity": 0.8}})
     await ed.call("tool_groups", enable=["editor_ux"])
     await ed.call("select_entities", scene=S["scene"], entities=[S["fog"]])
-    await ed.call("focus_window", window="inspector")
+    await S["ui"].focus_window("inspector")
     return S
 
 
@@ -106,7 +106,7 @@ async def test_ticked_row_edits_the_profile(ed: Editor):
     own = (await fog_values(ed, "attenuationDistance"))["attenuationDistance"]
     item = await ui.find("##fog_profile_value_attenuationDistance", "Inspector")
     ed.check(item, "a ticked row draws the profile's value")
-    await ui.double_click(ui.centre(item["rect"]))
+    ed.check(await ui.double_click(ui.centre(item["rect"]), until=lambda: ui_input.text_input_active(ed)), "the double click opens the value's text input")
     await ui.key("ctrl+a")
     await ui.type("60")
     await ui.key("Return")

@@ -63,6 +63,24 @@ namespace jasperengine{
         ATLAS           // the shadow atlases and static caches drawn over the view
     };
 
+    // Screen space ambient occlusion. The cooked settings store these numbers, append only.
+    enum class SSAOMethod {
+        CLASSIC = 0,
+        CORTAO = 1
+    };
+
+    enum class SSAOQuality {
+        LOW = 0,
+        MEDIUM = 1,
+        HIGH = 2
+    };
+
+    // How Lit combines screen visibility with material and baked vertex occlusion.
+    enum class SSAOCombine {
+        MULTIPLY = 0,
+        MINIMUM = 1
+    };
+
     // Shading quality of the built-in Lit (docs/specs/S11-materials-lighting.md). STANDARD is the
     // shader as it always was; HIGH adds geometric specular anti-aliasing (roughness widened by
     // the normal's screen-space variance, against shimmering highlights) and multiscatter energy
@@ -555,6 +573,16 @@ namespace jasperengine{
         int bakeBounceChannels = 4;         // 0, 4 or 8: bounce lights that may overlap at a texel
         int bakeBounceSamples = 32;         // 16..256
         int bakeDepthTileSize = 64;         // 32, 64 or 128
+        // docs/specs/baked-probes-and-indirect.md R1, R10, R23: Baked Indirect, Light Probes and the
+        // Baked Reflection Probes' passes, editor data like the rest (a player never bakes)
+        bool bakeIndirect = false;
+        int bakeIndirectBounces = 2;        // 0..4
+        int bakeSkySamples = 128;           // 16..1024
+        float bakeIndirectResolution = 4.0f;    // 0.5..32 gather points a metre
+        int bakeLightProbes = 0;            // LightProbeBakeMode: 0 off, 1 groups, 2 auto
+        float bakeProbeSpacing = 2.0f;      // 0.5..16 m
+        int bakeMaxProbes = 2048;           // 64..16384
+        int bakeReflectionBounces = 1;      // 1..3
 
         // lights evaluated per object (1..16); the rest of the lights reaching it are folded
         // into its spherical-harmonics ambient
@@ -589,8 +617,16 @@ namespace jasperengine{
         bool ssaoEnabled = false;
         float ssaoRadius = 0.5f;
         float ssaoIntensity = 1.0f;
-        float ssaoBias = 0.025f;
-        bool ssaoDebug = false;
+        float ssaoBias = 0.025f;   // Classic only
+        SSAOMethod ssaoMethod = SSAOMethod::CLASSIC;
+        SSAOCombine ssaoCombine = SSAOCombine::MULTIPLY;
+        // CORTAO options stay authored when switching to Classic or disabling AO.
+        SSAOQuality ssaoQuality = SSAOQuality::MEDIUM;
+        bool ssaoBentNormals = false;
+        bool ssaoTemporal = false;
+        bool ssaoHalfResolution = false;
+        bool ssaoDepthPyramid = false;
+        bool ssaoDebug = false;   // preview only, never saved
 
         bool ssrEnabled = false;
         float ssrMaxDistance = 8.0f;   // max ray length in view-space units

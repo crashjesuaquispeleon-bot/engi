@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "manager/ObjectManager.h"
+#include "manager/SceneManager.h"
 #include "component/ButtonComponent.h"
 #include "component/Transform.h"
 #include "component/InputFieldComponent.h"
@@ -9,14 +10,17 @@
 #include "component/PanelComponent.h"
 #include "component/ScrollbarComponent.h"
 #include "script/ScriptRuntime.h"
+#include "render/RuntimeDecals.h"
 #include "Scene.h"
 #include "lighting/BakedLightingData.h"
+#include "debug/DebugDraw.h"
 #include "component/ComponentEvents.h"
 #include "shader/ShaderGlobals.h"
 #include "script/AsyncOwner.h"
 
 #include "object/Camera.h"
 #include "Engine.h"
+#include "render/SystemRender.h"
 #include "Screen.h"
 
 #include "subsystem/RenderSystem.h"
@@ -35,11 +39,13 @@
 #include "subsystem/VfxSystem.h"
 #endif
 #include "subsystem/VideoPlayerSystem.h"
+#include "subsystem/SpringBonesSystem.h"
 #include "subsystem/ActionSystem.h"
 #include "subsystem/PoseAnimatorSystem.h"
 #include "subsystem/AnimatorSystem.h"
 #include "subsystem/AudioSystem.h"
 #include "subsystem/PhysicsSystem.h"
+#include "registry/PhysicsLayers.h"
 #include "subsystem/CullingSystem.h"
 #include "subsystem/NavigationSystem.h"
 #if JASPERENGINE_TERRAIN_WORLD
@@ -60,8 +66,29 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 using namespace jasperengine;
+
+namespace {
+    // Every Scene alive, for a view loss (Scene::releaseLiveScenesGpu). A Scene deleted on another
+    // thread while a view loss releases them waits for it to end, so the release never reaches a
+    // deleted one; one deleted on the releasing thread itself is skipped
+    struct LiveSceneRegistry {
+        std::mutex mutex;
+        std::condition_variable released;
+        std::vector<Scene*> scenes;
+        bool releasing = false;
+        std::thread::id releaser;
+    };
+
+    LiveSceneRegistry& liveSceneRegistry(){
+        static LiveSceneRegistry* registry = new LiveSceneRegistry();
+        return *registry;
+    }
+}
 
 Scene::Scene() : EntityRegistry() {
     init();
@@ -107,6 +134,10 @@ void Scene::init(){
     registerSystem<TitleArtSystem>();
     // after the scripts' frame, before RenderSystem converts the frames it hands over
     registerSystem<VideoPlayerSystem>();
+    // Spring Bones: the one late pass after every bone driver of the frame (the Animators, the
+    // lattices, the Vertex Animators, the ragdolls' interpolation, the scripts), before Render
+    // builds the world matrices and palettes (skeleton-sharing-spring-bones-variations.md D4)
+    registerSystem<SpringBonesSystem>();
     registerSystem<RenderSystem>();
     // after Render, whose update makes this frame's world transforms (the trails' heads)
     registerSystem<TrailSystem>();
@@ -139,9 +170,39 @@ void Scene::init(){
     // All persistent scene configuration (background, SSAO/SSR, gravity, default shaders, ...)
     // defaults through the SceneSettings member; see SceneSettings.h.
     uiEventState = UIEventState::NOT_SET;
+
+    // a scene made at runtime starts with its project's Physics 2D > New Scenes (off unless the
+    // project turns them on); a scene loaded from a file or a cooked record takes the file's
+    if (Physics2D::getNewSceneContinuousChains() || Physics2D::getNewSceneContinuousPairs()){
+        ScenePhysics2DSettings world = getPhysics2DWorldSettings();
+        world.continuousChains = Physics2D::getNewSceneContinuousChains();
+        world.continuousPairs = Physics2D::getNewSceneContinuousPairs();
+        setPhysics2DWorldSettings(world);
+    }
+
+    LiveSceneRegistry& live = liveSceneRegistry();
+    std::lock_guard<std::mutex> lock(live.mutex);
+    live.scenes.push_back(this);
 }
 
 Scene::~Scene(){
+    // a scene deleted while the Engine still lists it (a view's scene, a layer the editor drew
+    // through) would stay there: what walks the list reads freed memory, and a new Scene made at
+    // the same address would count as running (isSceneRunning compares pointers). Only then: a
+    // loading thread deleting a scene it never listed takes no frame semaphore
+    if (Engine::isSceneRunning(this))
+        Engine::removeScene(this);
+    // nor stay among the scenes out of the draw list the frames tick (Engine::parkedScenes)
+    Engine::forgetParkedScene(this);
+    // and by its id in SceneManager (an editor Play scene, a game's created scene)
+    SceneManager::forgetScenePtr(this);
+    {
+        LiveSceneRegistry& live = liveSceneRegistry();
+        std::unique_lock<std::mutex> lock(live.mutex);
+        if (live.releasing && live.releaser != std::this_thread::get_id())
+            live.released.wait(lock, [&live](){ return !live.releasing; });
+        live.scenes.erase(std::remove(live.scenes.begin(), live.scenes.end(), this), live.scenes.end());
+    }
     tearingDown = true;
     // async work owned by the scene or its GameObjects ends without its callbacks
     AsyncOwners::sceneDestroyed(this);
@@ -152,6 +213,8 @@ Scene::~Scene(){
     ObjectManager::forgetScene(this);
     // and the starts of its scripts still queued
     ScriptRuntime::forgetScene(this);
+    // its runtime decals (their entities go with the scene)
+    RuntimeDecals::forgetScene(this);
     // sounds of a deleted scene would play on; not in destroy(), which also runs on view recreation
     getSystem<AudioSystem>()->stopSceneSounds();
     destroy();
@@ -162,6 +225,10 @@ bool Scene::isActivationObserved() const{
 }
 
 void Scene::onActiveInHierarchyChanged(const std::vector<Entity>& changed, bool nowActive){
+    // out of the queries before their scripts' onDisable runs, whatever the frame's fixed steps (#1055)
+    if (!nowActive){
+        getSystem<PhysicsSystem>()->takeOutOfWorld(changed.data(), changed.size());
+    }
     ScriptRuntime::onActiveInHierarchyChanged(this, changed, nowActive);
 }
 
@@ -188,10 +255,22 @@ void Scene::setCamera(Entity camera){
     if (CameraComponent* cameracomp = findComponent<CameraComponent>(camera)){
         if (camera != this->camera){
             this->camera = camera;
-            if (defaultCamera != NULL_ENTITY){
+            if (defaultCamera != NULL_ENTITY && defaultCamera != camera){
                 destroyEntity(defaultCamera);
                 defaultCamera = NULL_ENTITY;
             }
+            cameracomp->needUpdate = true;
+            updateCameraSize();
+        }
+    }else{
+        Log::error("Invalid camera entity: need CameraComponent");
+    }
+}
+
+void Scene::switchCamera(Entity camera){
+    if (CameraComponent* cameracomp = findComponent<CameraComponent>(camera)){
+        if (camera != this->camera){
+            this->camera = camera;
             cameracomp->needUpdate = true;
             updateCameraSize();
         }
@@ -204,11 +283,49 @@ Entity Scene::getCamera() const{
     return camera;
 }
 
-void Scene::useDefaultCamera(){
+Entity Scene::resolveDisplayCamera(Entity own){
+    if (own != NULL_ENTITY && isEntityCreated(own) && findComponent<CameraComponent>(own)){
+        return own;
+    }
     if (defaultCamera == NULL_ENTITY || !isEntityCreated(defaultCamera)){
         defaultCamera = createDefaultCamera();
+        // (beside a scene camera that is off: sized as the scene's camera is, from the canvas)
+        if (camera != NULL_ENTITY && camera != defaultCamera)
+            getSystem<RenderSystem>()->updateCameraSize(defaultCamera);
     }
-    camera = defaultCamera;
+    return defaultCamera;
+}
+
+Entity Scene::getDisplayCamera(){
+    return drawsWorldThrough(camera) ? camera : resolveDisplayCamera(NULL_ENTITY);
+}
+
+Entity Scene::getFrameCamera(){
+    const Entity display = getDisplayCamera();
+    if (drawsWorldThrough(display) || camera == NULL_ENTITY || camera == display)
+        return display;
+    const CameraComponent* component = findComponent<CameraComponent>(camera);
+    return component && component->renderToTexture && component->enabled && isEntityActiveInHierarchy(camera) ? camera : display;
+}
+
+bool Scene::isDefaultCamera(Entity camera) const{
+    return camera != NULL_ENTITY && camera == defaultCamera;
+}
+
+bool Scene::drawsWorldThrough(Entity camera) const{
+    if (camera == NULL_ENTITY)
+        return true;
+    if (isDefaultCamera(camera))
+        return false;
+    // a disabled camera, or one on an inactive GameObject, renders nothing (Unity): the scene keeps
+    // it as its camera (a script turns it on again), and the display gets the UI only meanwhile; one
+    // that renders to a texture draws there, never to the display
+    const CameraComponent* component = const_cast<Scene*>(this)->findComponent<CameraComponent>(camera);
+    return component && component->enabled && !component->renderToTexture && isEntityActiveInHierarchy(camera);
+}
+
+void Scene::useDefaultCamera(){
+    camera = resolveDisplayCamera(NULL_ENTITY);
     if (CameraComponent* cameracomp = findComponent<CameraComponent>(camera)){
         cameracomp->needUpdate = true;
     }
@@ -491,6 +608,70 @@ int Scene::getBakeDepthTileSize() const{
     return settings.bakeDepthTileSize;
 }
 
+void Scene::setBakeIndirect(bool indirect){
+    settings.bakeIndirect = indirect;
+}
+
+bool Scene::getBakeIndirect() const{
+    return settings.bakeIndirect;
+}
+
+void Scene::setBakeIndirectBounces(int bounces){
+    settings.bakeIndirectBounces = bakedlighting::snapIndirectBounces(bounces);
+}
+
+int Scene::getBakeIndirectBounces() const{
+    return settings.bakeIndirectBounces;
+}
+
+void Scene::setBakeSkySamples(int samples){
+    settings.bakeSkySamples = bakedlighting::snapSkySamples(samples);
+}
+
+int Scene::getBakeSkySamples() const{
+    return settings.bakeSkySamples;
+}
+
+void Scene::setBakeIndirectResolution(float pointsPerMeter){
+    settings.bakeIndirectResolution = bakedlighting::snapIndirectResolution(pointsPerMeter);
+}
+
+float Scene::getBakeIndirectResolution() const{
+    return settings.bakeIndirectResolution;
+}
+
+void Scene::setBakeLightProbes(int mode){
+    settings.bakeLightProbes = std::clamp(mode, (int)LightProbeBakeMode::OFF, (int)LightProbeBakeMode::AUTO);
+}
+
+int Scene::getBakeLightProbes() const{
+    return settings.bakeLightProbes;
+}
+
+void Scene::setBakeProbeSpacing(float meters){
+    settings.bakeProbeSpacing = bakedlighting::snapProbeSpacing(meters);
+}
+
+float Scene::getBakeProbeSpacing() const{
+    return settings.bakeProbeSpacing;
+}
+
+void Scene::setBakeMaxProbes(int probes){
+    settings.bakeMaxProbes = bakedlighting::snapMaxProbes(probes);
+}
+
+int Scene::getBakeMaxProbes() const{
+    return settings.bakeMaxProbes;
+}
+
+void Scene::setBakeReflectionBounces(int bounces){
+    settings.bakeReflectionBounces = bakedlighting::snapReflectionBounces(bounces);
+}
+
+int Scene::getBakeReflectionBounces() const{
+    return settings.bakeReflectionBounces;
+}
+
 double Scene::getSceneTime() const{
     return Engine::hasPinnedShaderTime() ? Engine::getPinnedShaderTime() : sceneTime;
 }
@@ -555,8 +736,68 @@ bool Scene::isSSAOEnabled() const{
     return settings.ssaoEnabled;
 }
 
+void Scene::setSSAOMethod(SSAOMethod method){
+    if (method == SSAOMethod::CLASSIC || method == SSAOMethod::CORTAO)
+        settings.ssaoMethod = method;
+}
+
+SSAOMethod Scene::getSSAOMethod() const{
+    return settings.ssaoMethod;
+}
+
+void Scene::setSSAOQuality(SSAOQuality quality){
+    if (quality >= SSAOQuality::LOW && quality <= SSAOQuality::HIGH)
+        settings.ssaoQuality = quality;
+}
+
+SSAOQuality Scene::getSSAOQuality() const{
+    return settings.ssaoQuality;
+}
+
+void Scene::setSSAOCombine(SSAOCombine combine){
+    if (combine == SSAOCombine::MULTIPLY || combine == SSAOCombine::MINIMUM)
+        settings.ssaoCombine = combine;
+}
+
+SSAOCombine Scene::getSSAOCombine() const{
+    return settings.ssaoCombine;
+}
+
+void Scene::setSSAOBentNormals(bool enabled){
+    settings.ssaoBentNormals = enabled;
+}
+
+bool Scene::isSSAOBentNormals() const{
+    return settings.ssaoBentNormals;
+}
+
+void Scene::setSSAOTemporal(bool enabled){
+    settings.ssaoTemporal = enabled;
+}
+
+bool Scene::isSSAOTemporal() const{
+    return settings.ssaoTemporal;
+}
+
+void Scene::setSSAOHalfResolution(bool enabled){
+    settings.ssaoHalfResolution = enabled;
+}
+
+bool Scene::isSSAOHalfResolution() const{
+    return settings.ssaoHalfResolution;
+}
+
+void Scene::setSSAODepthPyramid(bool enabled){
+    settings.ssaoDepthPyramid = enabled;
+}
+
+bool Scene::isSSAODepthPyramid() const{
+    return settings.ssaoDepthPyramid;
+}
+
 void Scene::setSSAORadius(float radius){
-    settings.ssaoRadius = radius;
+    if (std::isfinite(radius))
+        settings.ssaoRadius = radius;
 }
 
 float Scene::getSSAORadius() const{
@@ -564,7 +805,8 @@ float Scene::getSSAORadius() const{
 }
 
 void Scene::setSSAOIntensity(float intensity){
-    settings.ssaoIntensity = intensity;
+    if (std::isfinite(intensity))
+        settings.ssaoIntensity = intensity;
 }
 
 float Scene::getSSAOIntensity() const{
@@ -572,7 +814,8 @@ float Scene::getSSAOIntensity() const{
 }
 
 void Scene::setSSAOBias(float bias){
-    settings.ssaoBias = bias;
+    if (std::isfinite(bias))
+        settings.ssaoBias = bias;
 }
 
 float Scene::getSSAOBias() const{
@@ -1505,14 +1748,23 @@ void Scene::setEnableUIEvents(bool enableUIEvents){
 
 void Scene::load(){
     if (camera == NULL_ENTITY){
-        camera = createDefaultCamera();
+        camera = resolveDisplayCamera(NULL_ENTITY);
     }
 
+    if (!Engine::isViewLoaded())
+        return;
+    // loaded in a lost context and not released at its loss (a scene a loading thread was
+    // building then): its objects go first, or its meshes would keep the lost context's handles
+    const uint64_t context = SystemRender::getContextId();
+    const uint64_t loadedIn = gpuContext.load();
+    if (loadedIn != 0 && loadedIn != context && !gpuReleased.load())
+        Engine::releaseSceneGpuOfLostContext(this);
+
     for (auto const &pair: systems) {
-        if (Engine::isViewLoaded()){
-            pair.second->load();
-        }
+        pair.second->load();
     }
+    gpuContext.store(context);
+    gpuReleased.store(false);
 }
 
 BakedLightingRuntime& Scene::getBakedLightingRuntime(){
@@ -1527,6 +1779,13 @@ SceneBvh& Scene::getPickBvh(){
         pickBvh = std::make_unique<SceneBvh>(this);
     }
     return *pickBvh;
+}
+
+DebugDrawState& Scene::getDebugDraw(){
+    if (!debugDrawState){
+        debugDrawState = std::make_unique<DebugDrawState>(this);
+    }
+    return *debugDrawState;
 }
 
 void Scene::notifyPickStructure(Signature components){
@@ -1551,18 +1810,48 @@ void Scene::releaseGpu(){
     for (auto const& pair : systems){
         pair.second->releaseGpu();
     }
+    gpuReleased.store(true);
 }
 
 void Scene::restoreGpu(){
     if (camera == NULL_ENTITY){
-        camera = createDefaultCamera();
+        camera = resolveDisplayCamera(NULL_ENTITY);
     }
 
+    if (!Engine::isViewLoaded())
+        return;
     for (auto const& pair : systems){
-        if (Engine::isViewLoaded()){
-            pair.second->restoreGpu();
-        }
+        pair.second->restoreGpu();
     }
+    gpuContext.store(SystemRender::getContextId());
+    gpuReleased.store(false);
+}
+
+void Scene::releaseLiveScenesGpu(){
+    LiveSceneRegistry& live = liveSceneRegistry();
+    std::vector<Scene*> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(live.mutex);
+        live.releasing = true;
+        live.releaser = std::this_thread::get_id();
+        snapshot = live.scenes;
+    }
+    // (outside the lock: a system's release may make or delete a Scene)
+    for (Scene* scene : snapshot){
+        {
+            std::lock_guard<std::mutex> lock(live.mutex);
+            if (std::find(live.scenes.begin(), live.scenes.end(), scene) == live.scenes.end())
+                continue;
+        }
+        if (scene->gpuContext.load() == 0 || scene->gpuReleased.load())
+            continue;
+        scene->releaseGpu();
+    }
+    {
+        std::lock_guard<std::mutex> lock(live.mutex);
+        live.releasing = false;
+    }
+    live.released.notify_all();
 }
 
 void Scene::scheduleSubSystem(const std::string& name, SubSystem* system, const SystemDescriptor& descriptor){
@@ -1626,10 +1915,21 @@ void Scene::updateCameraSize(){
     const Rect view = Engine::getViewRect();
     updateCanvasScale(view.getWidth(), view.getHeight(), (float)Engine::getCanvasWidth(), (float)Engine::getCanvasHeight(), Screen::getDpi());
 
+    // and the default camera the display falls back to while the scene's camera is off
+    const Entity fallback = (defaultCamera != NULL_ENTITY && defaultCamera != camera && isEntityCreated(defaultCamera)) ? defaultCamera : NULL_ENTITY;
+    // none before load() picks one, nor once its GameObject is destroyed: nothing to size (the
+    // display falls back to the default camera, drawsWorldThrough)
+    const Entity own = (camera != NULL_ENTITY && isEntityCreated(camera)) ? camera : NULL_ENTITY;
     if (isUIScaled()){
-        getSystem<RenderSystem>()->updateCameraSizeForCanvas(getCamera(), canvasScale.uiWidth, canvasScale.uiHeight);
+        if (own != NULL_ENTITY)
+            getSystem<RenderSystem>()->updateCameraSizeForCanvas(own, canvasScale.uiWidth, canvasScale.uiHeight);
+        if (fallback != NULL_ENTITY)
+            getSystem<RenderSystem>()->updateCameraSizeForCanvas(fallback, canvasScale.uiWidth, canvasScale.uiHeight);
     }else{
-        getSystem<RenderSystem>()->updateCameraSize(getCamera());
+        if (own != NULL_ENTITY)
+            getSystem<RenderSystem>()->updateCameraSize(own);
+        if (fallback != NULL_ENTITY)
+            getSystem<RenderSystem>()->updateCameraSize(fallback);
     }
 }
 

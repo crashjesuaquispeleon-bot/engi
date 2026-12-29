@@ -3,18 +3,24 @@
 
 #include "TextureCooker.h"
 
+#include "texture/IBLEnvironment.h"
 #include "texture/Ktx2.h"
+#include "texture/MipChain.h"
 #include "texture/TextureData.h"
 #include "texture/TextureDecode.h"
 #include "texture/TextureFallback.h"
 
 #include "htmlui/compat/Hash.h"
 #include "lighting/HdriSun.h"
+#include "util/Sha256.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <locale>
+#include <sstream>
 
 using namespace jasperengine;
 using namespace jasperengine::editor;
@@ -26,7 +32,7 @@ namespace {
         return mse <= 1e-12 ? 100.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
     }
 
-    // a cube's RGBA8 copy at <= 256 px (what IBLEnvironment reads), one level, every face
+    // a cube's (or a cube face's) RGBA8 copy at <= 256 px (what IBLEnvironment reads), one level, every face
     std::vector<uint8_t> makeCpuCopy(const PreparedTexture& prepared, std::string& error){
         int level = 0;
         while (level + 1 < prepared.levelCount() && std::max(prepared.faces[0][level].width, prepared.faces[0][level].height) > 256)
@@ -61,12 +67,58 @@ namespace {
         desc.faces = (uint32_t)prepared.faces.size();
         desc.levels.push_back(faces);
         desc.keyValues["JE.type"] = "default";
-        desc.keyValues["JE.flags"] = "cpu,cube";
+        desc.keyValues["JE.flags"] = prepared.faces.size() == 6 ? "cpu,cube" : "cpu";
         std::vector<uint8_t> out;
         if (!Ktx2::write(desc, out, error, 9, zstdCompress))
             out.clear();
         return out;
     }
+
+    // Convolution Type Specular (docs/specs/baked-probes-and-indirect.md R27): the six faces' levels
+    // become IBLEnvironment's GGX chain of the level-0 size, down to one texel
+    bool prefilterSpecularLevels(PreparedTexture& prepared, std::string& error){
+        if (prepared.faces.size() != 6 || prepared.layout != PreparedTexture::Layout::RGBA8 || prepared.levelCount() < 1 ||
+                prepared.width != prepared.height || prepared.width < 1){
+            error = "Convolution Type Specular needs a square colour cube (RGBA8 faces)";
+            return false;
+        }
+        const int size = prepared.width;
+        std::array<TextureData, 6> faces;
+        for (int f = 0; f < 6; f++){
+            MipLevel& base = prepared.faces[(size_t)f][0];
+            // (a view of the prepared pixels: no copy owns them)
+            TextureData face(base.width, base.height, (unsigned int)base.pixels.size(), ColorFormat::RGBA, 4, base.pixels.data());
+            face.setDataOwned(false);
+            faces[(size_t)f] = face;
+        }
+        // at most the runtime's levels (the shader reads lod roughness * ENV_GGX_LODS); a face under 128
+        // texels has fewer, its roughest level then standing for the rougher ones
+        int levels = 1;
+        while ((size >> levels) >= 1 && levels < IBLEnvironment::SPECULAR_MIPS) levels++;
+        std::vector<std::vector<uint8_t>> chain;
+        if (!IBLEnvironment::prefilterSpecular(faces, size, levels, chain)){
+            error = "the cube's faces could not be read for its specular convolution";
+            return false;
+        }
+        for (int f = 0; f < 6; f++){
+            std::vector<MipLevel> levelsOfFace((size_t)levels);
+            for (int level = 0; level < levels; level++){
+                const int side = std::max(size >> level, 1);
+                const size_t faceBytes = (size_t)side * (size_t)side * 4;
+                MipLevel& out = levelsOfFace[(size_t)level];
+                out.width = side;
+                out.height = side;
+                out.pixels.assign(chain[(size_t)level].begin() + (std::ptrdiff_t)(faceBytes * (size_t)f),
+                                  chain[(size_t)level].begin() + (std::ptrdiff_t)(faceBytes * (size_t)(f + 1)));
+            }
+            prepared.faces[(size_t)f] = std::move(levelsOfFace);
+        }
+        prepared.hasAlpha = false;
+        return true;
+    }
+
+    std::atomic<uint64_t> textureSourceDecodes{0};
+    std::atomic<uint64_t> textureEncodes{0};
 
     // what the sources table remembers a step's analysis under (the key can be long)
     std::string stepVariant(const TextureCookStep& step){
@@ -143,11 +195,21 @@ std::string TextureCooker::flagsText(uint32_t flags){
     add(TEXTURE_FLAG_CPU_READABLE, "cpu");
     add(TEXTURE_FLAG_STREAMABLE, "streamable");
     add(TEXTURE_FLAG_CUBE, "cube");
+    add(TEXTURE_FLAG_GGX, "ggx");
     return text;
 }
 
+uint64_t TextureCooker::sourceDecodes(){
+    return textureSourceDecodes.load();
+}
+
+uint64_t TextureCooker::encodes(){
+    return textureEncodes.load();
+}
+
 int TextureCooker::decodeSource(const fs::path& path, bool cube, std::array<TextureData, 6>& faces, std::string& error,
-                                bool removeSunDisc, std::string* sunDiscNote){
+                                bool removeSunDisc, std::string* sunDiscNote, std::string* pixelsSha256){
+    textureSourceDecodes++;
     TextureData image;
     if (!image.loadTextureFromFile(path.generic_string().c_str()) || !image.getData()){
         error = "cannot decode " + path.filename().generic_string();
@@ -155,6 +217,18 @@ int TextureCooker::decodeSource(const fs::path& path, bool cube, std::array<Text
     }
     // stb hands the pixels over: this object frees them
     image.setDataOwned(true);
+    if (pixelsSha256){
+        // the decoder's output is all a cook reads of the file: text chunks (a bake's recipe),
+        // colour profiles, the PNG's own compression leave the name as it is (owner decision 2026-12-08)
+        Sha256 hash;
+        std::ostringstream shape;
+        shape.imbue(std::locale::classic());
+        shape << "pixels 1 " << image.getWidth() << "x" << image.getHeight() << " format " << (int)image.getColorFormat()
+              << " channels " << image.getChannels() << " bytes " << image.getSize() << "\n";
+        hash.update(shape.str());
+        hash.update(image.getData(), image.getSize());
+        *pixelsSha256 = hash.finishHex();
+    }
     if (removeSunDisc){
         // before a cube's float texels narrow to RGBA8 below: the sun is found at its own brightness
         std::string why;
@@ -219,6 +293,10 @@ void TextureCooker::analyze(const std::array<TextureData, 6>& faces, int count, 
             const float* p = (const float*)face.getData();
             for (size_t i = 0; i < n && !out.inputAlpha; i++)
                 out.inputAlpha = p[i * 4 + 3] < 1.0f;
+            for (size_t i = 0; i < n && !out.negative; i++)
+                out.negative = p[i * 4] < 0.0f || p[i * 4 + 1] < 0.0f || p[i * 4 + 2] < 0.0f;
+            for (size_t i = 0; i < n && !out.valueAlpha; i++)
+                out.valueAlpha = p[i * 4 + 3] != 1.0f;      // (a NaN too: it cooks as 0)
             out.grayAlpha = true;
         }else if (face.getColorFormat() == ColorFormat::RED){
             const uint8_t* p = (const uint8_t*)face.getData();
@@ -249,12 +327,15 @@ bool TextureCooker::plan(TextureCookCache& cache, const TextureCookRequest& requ
     }
     out.resolved.cpuReadable = request.cpuReadable || out.resolved.readable;
     out.resolved.cpuReason = request.cpuReadable ? request.cpuReason : (out.resolved.readable ? "Read/Write" : "");
+    // (a cube's cook carries its copy whatever the references say)
+    out.resolved.cpuCopy = request.cpuCopy && out.resolved.shape != TextureShape::Cube;
     const bool cube = out.resolved.shape == TextureShape::Cube;
     // a step of a 2D source: its output's analysis is what gets selected for (S46 R33)
     const bool step = !request.step.key.empty() && !cube;
     if (!cache.sourceHash(request.source, out.sourceSha256, out.analysis, [&](TextureSourceAnalysis& analysis){
             std::array<TextureData, 6> faces;
-            const int count = decodeSource(request.source, cube, faces, error);
+            std::string pixels;
+            const int count = decodeSource(request.source, cube, faces, error, false, nullptr, &pixels);
             if (count == 0)
                 return false;
             TextureSourceAnalysis stepResult;
@@ -263,13 +344,16 @@ bool TextureCooker::plan(TextureCookCache& cache, const TextureCookRequest& requ
                 runCookStep(request.step, faces[0], out.sourceSha256, &stepResult, ignored);
             }
             analyze(faces, count, analysis);
+            analysis.pixelsSha256 = pixels;
             analysis.stepState = stepResult.stepState;
             analysis.stepVerdict = stepResult.stepVerdict;
             analysis.stepGuard = stepResult.stepGuard;
             for (TextureData& face : faces)
                 face.releaseImageData();
             return true;
-        }, step ? stepVariant(request.step) : std::string())){
+        // (an analysis stored before `negative` and `valueAlpha` existed has neither: a cook that keeps the file's
+        // values has its own, also with a step, which can leave a float source as it is)
+        }, (step ? stepVariant(request.step) : std::string()) + (request.fileValues ? "values" : ""), &out.sourceStamp)){
         if (error.empty())
             error = "cannot read " + request.assetPath;
         return false;
@@ -281,20 +365,26 @@ bool TextureCooker::plan(TextureCookCache& cache, const TextureCookRequest& requ
         if (count == 0)
             return false;
         // (cube was just requested: no step reaches here, a step's plan is never a cube's)
+        const std::string pixels = out.analysis.pixelsSha256;
         analyze(faces, count, out.analysis);
+        out.analysis.pixelsSha256 = pixels;
         for (TextureData& face : faces)
             face.releaseImageData();
     }
+    out.resolved.fileValues = request.fileValues && out.analysis.floatSource &&
+                              (out.resolved.cpuReadable || out.resolved.type == TextureImportType::HDR || out.resolved.type == TextureImportType::Lightmap);
     TextureProcessing processing = out.resolved.processing();
     int width = 0, height = 0;
     TexturePrepare::targetSize(out.analysis.width, out.analysis.height, processing, width, height);
     TextureFormatInputs inputs;
     inputs.family = request.family;
     inputs.settings = out.resolved;
-    inputs.hasAlpha = out.analysis.hasAlpha(out.resolved.alphaSource);
+    inputs.hasAlpha = out.resolved.fileValues && out.resolved.alphaSource == TextureAlphaSource::Input ? out.analysis.valueAlpha
+                                                                                                    : out.analysis.hasAlpha(out.resolved.alphaSource);
     inputs.floatSource = out.analysis.floatSource;
     inputs.sixteenBitSource = out.analysis.sixteenBit;
     inputs.singleChannelSource = out.analysis.singleChannel;
+    inputs.negative = out.analysis.negative;
     inputs.width = width;
     inputs.height = height;
     out.choice = TextureFormatSelector::select(inputs);
@@ -310,7 +400,10 @@ bool TextureCooker::plan(TextureCookCache& cache, const TextureCookRequest& requ
         const std::string why = out.analysis.stepState == "guarded" ? "needs a person (" + out.analysis.stepGuard + ")" : out.analysis.stepGuard;
         out.choice.warnings.push_back("Pixel Art Cleanup did not run: " + why + ". The source is cooked as it is.");
     }
-    out.key = TextureCookCache::key(out.sourceSha256, out.resolved, request.family, out.choice, step ? request.step.key : std::string());
+    const std::string stepKey = step ? request.step.key : std::string();
+    out.key = TextureCookCache::key(out.analysis.pixelsSha256, out.resolved, request.family, out.choice, stepKey,
+                                    step ? out.sourceSha256 : std::string());
+    cache.adoptLegacy(TextureCookCache::legacyKey(out.sourceSha256, out.resolved, request.family, out.choice, stepKey), out.key);
     return true;
 }
 
@@ -328,6 +421,8 @@ TextureCookResult TextureCooker::cook(TextureCookCache& cache, const TextureCook
         return result;
     const TextureCookPlan& plan = result.plan;
     if (cache.has(plan.key) && cache.load(plan.key, result.record)){
+        // (sources that decode the same share the record: the size is this file's)
+        result.record.sourceBytes = plan.analysis.bytes;
         result.ok = true;
         result.cacheHit = true;
         return result;
@@ -354,6 +449,11 @@ TextureCookResult TextureCooker::cook(TextureCookCache& cache, const TextureCook
         face.releaseImageData();
     if (!preparedOk)
         return result;
+    // docs/specs/baked-probes-and-indirect.md R27: Convolution Type Specular, the GGX chain in place of
+    // the mips (every level down to one texel), before the levels are encoded
+    const bool ggx = cube && plan.resolved.convolution == TextureConvolution::Specular;
+    if (ggx && !prefilterSpecularLevels(prepared, result.error))
+        return result;
     if (cancelled && cancelled()){
         result.cancelled = true;
         result.error = "cancelled";
@@ -364,10 +464,12 @@ TextureCookResult TextureCooker::cook(TextureCookCache& cache, const TextureCook
     if (prepared.hasAlpha) flags |= TEXTURE_FLAG_ALPHA;
     if (prepared.layout == PreparedTexture::Layout::RG8) flags |= TEXTURE_FLAG_NORMAL_RG;
     if (plan.resolved.preserveCoverage) flags |= TEXTURE_FLAG_COVERAGE;
-    if (prepared.layout == PreparedTexture::Layout::RGBAF) flags |= TEXTURE_FLAG_DISPLAY_ENCODED;
+    if (prepared.layout == PreparedTexture::Layout::RGBAF && !prepared.fileValues) flags |= TEXTURE_FLAG_DISPLAY_ENCODED;
     if (plan.resolved.cpuReadable) flags |= TEXTURE_FLAG_CPU_READABLE;
-    if (plan.resolved.streamable && !plan.resolved.cpuReadable && prepared.levelCount() > 1) flags |= TEXTURE_FLAG_STREAMABLE;
+    // (a GGX chain keeps every level: dropping the sharp ones would bind rough levels as sharp)
+    if (plan.resolved.streamable && !plan.resolved.cpuReadable && !ggx && prepared.levelCount() > 1) flags |= TEXTURE_FLAG_STREAMABLE;
     if (cube) flags |= TEXTURE_FLAG_CUBE;
+    if (ggx) flags |= TEXTURE_FLAG_GGX;
 
     TextureEncodeRequest encode;
     encode.prepared = &prepared;
@@ -381,13 +483,16 @@ TextureCookResult TextureCooker::cook(TextureCookCache& cache, const TextureCook
     encode.keyValues["JE.flags"] = flagsText(flags);
     const ITextureEncoder& encoder = textureEncoderFor(plan.choice);
     std::vector<uint8_t> ktx2;
+    textureEncodes++;
     if (!encoder.encode(encode, ktx2, result.error)){
         result.cancelled = cancelled && cancelled();
         return result;
     }
     std::vector<uint8_t> cpuCopy;
-    const bool needsCpuCopy = cube && (gpuFormatInfo(plan.choice.format).compressed || plan.choice.codec != TextureCodec::Raw ||
-                                       prepared.layout != PreparedTexture::Layout::RGBA8);
+    // (a prefiltered cube is bound as it is: nothing prefilters it on the CPU at load; a face of six
+    // files has its copy for IBL as a one-file cube has)
+    const bool needsCpuCopy = (cube || plan.resolved.cpuCopy) && !ggx && (gpuFormatInfo(plan.choice.format).compressed || plan.choice.codec != TextureCodec::Raw ||
+                                               prepared.layout != PreparedTexture::Layout::RGBA8);
     if (needsCpuCopy){
         cpuCopy = makeCpuCopy(prepared, result.error);
         if (cpuCopy.empty())
@@ -412,6 +517,9 @@ TextureCookResult TextureCooker::cook(TextureCookCache& cache, const TextureCook
     record.cpuBytes = cpuCopy.size();
     record.flags = flags;
     record.warnings = plan.choice.warnings;
+    if (prepared.alteredTexels > 0)
+        record.warnings.push_back(std::to_string(prepared.alteredTexels) + " texel(s) have a value a texture cannot hold: past 65504 or infinite " +
+                                  "(cooked as 65504, or -65504), or not a number (cooked as 0)");
     if (!sunDiscNote.empty())
         record.warnings.push_back(sunDiscNote);
     record.encoders.push_back(encoder.version() + (encoder.isaInvariant() ? std::string() : std::string(" (") + textureEncoderIsa() + ")"));
@@ -520,6 +628,12 @@ void TextureCooker::measure(const std::vector<uint8_t>& ktx2, const PreparedText
                     for (int c = 0; c < 3; c++){
                         uint16_t half;
                         std::memcpy(&half, &decoded[(at * 4 + c) * 2], 2);
+                        if (prepared.fileValues){
+                            const double d = (double)halfToFloat(half) - r[c];
+                            hdrError += d * d;
+                            hdrReference += (double)r[c] * r[c];
+                            continue;
+                        }
                         // compared in linear light, where HDR error matters, on [0, 16] (AC4)
                         const double value = std::min(16.0, std::pow((double)std::max(0.0f, halfToFloat(half)), 2.2));
                         const double expected = std::min(16.0, std::pow((double)std::max(0.0f, r[c]), 2.2));

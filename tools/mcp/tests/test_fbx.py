@@ -28,10 +28,13 @@ from pathlib import Path
 import yaml
 
 import harness
+import ui_input
 from harness import Editor, find_key, over_budget
+from job_result import wait_job
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_build_method import RUNTIME, runtime_archive  # noqa: E402
+from shader_lists import build_info, generated, listed  # noqa: E402
 
 EDITOR = {"create": True, "name": "FBX Test"}
 CI = True
@@ -58,15 +61,15 @@ def write_png(path: Path, size: int = 4) -> None:
     path.write_bytes(png)
 
 
-async def wait_until(ed: Editor, what: str, probe, timeout: float = 30.0):
-    deadline = time.monotonic() + timeout
-    while True:
+async def wait_until(ed: Editor, what: str, probe):
+    # Reloads land on later editor frames, even after the import job finishes.
+    for update in range(601):
+        if update:
+            await ui_input.frames(ed)
         value = await probe()
         if value:
             return value
-        if time.monotonic() > deadline:
-            ed.fail(f"timed out waiting for {what}")
-        await asyncio.sleep(0.5)
+    ed.fail(f"still waiting for {what} after 600 editor updates")
 
 
 async def test_import_files_converts_the_fbx(ed: Editor):
@@ -128,7 +131,15 @@ async def test_set_model_loads_the_fbx(ed: Editor):
     r = await ed.call("set_model", scene=S["scene"], create={"name": "Rig"}, path=S["fbx"])
     S["rig"] = find_key(r["model"], "id", "entity_id")
     ed.check_eq(r["file"], S["fbx"], "the model keeps its .fbx path")
-    ed.check(not r["loading"], "loaded")
+
+    # set_model answers once its own load is done; the reload the FBX's import queued runs on a later
+    # frame, and get_model_info says loading until then (as test_tools_answer_during_import)
+    async def rig_loaded():
+        info = await ed.call("get_model_info", scene=S["scene"], entity=S["rig"])
+        return info if not info["loading"] else None
+
+    r = await wait_until(ed, "the set model to finish loading", rig_loaded)
+    ed.check(r["loading"] is False, f"expected a completed load: {r!r}")
     ed.check(len(r["meshes"]) >= 1, f"{r!r}")
     ed.check_eq(r["bone_count"], 2, f"{r!r}")
     ed.check_eq(len(r["animations"]), 1, f"{r!r}")
@@ -160,8 +171,9 @@ async def test_fbx_edit_reloads_the_model(ed: Editor):
     await ed.call("rename_entity", scene=S["scene"], entity=S["box"], name="Crate")
     await ed.call("undo", scene=S["scene"])
     fbx = ed.project / S["fbx"]
-    fbx.write_text(fbx.read_text().replace("SubDeformer::Bulge", "SubDeformer::Swell"))
+    # read before the edit: the watcher can reimport it before the next line runs
     before = S["glb"].stat().st_mtime_ns
+    fbx.write_text(fbx.read_text().replace("SubDeformer::Bulge", "SubDeformer::Swell"))
 
     async def renamed():
         info = await ed.call("get_model_info", scene=S["scene"], entity=S["rig"])
@@ -312,7 +324,14 @@ async def test_tools_answer_during_import():
         # a model whose FBX was never imported: the call waits for the import, the others do not wait for it
         create = asyncio.ensure_future(ed.call("create_entity", scene=sid, type="model", name="D",
                                                model=f"{IMPORTS['models']}/d.fbx", select=False, timeout=300))
-        await asyncio.sleep(0.5)
+
+        async def pending():
+            status = await ed.call("editor_status")
+            ed.check(not create.done(), "create_entity must wait for D's import")
+            # The only other call is create_entity. Its wait and the import must overlap.
+            return status["waiting_calls"] and import_job(status)
+
+        await wait_until(ed, "create_entity to wait on the model import", pending)
         for tool, args in (("editor_status", {}), ("get_scene_tree", {"scene": sid}), ("read_console", {"limit": 20})):
             started = time.monotonic()
             await ed.call(tool, **args)
@@ -324,10 +343,20 @@ async def test_tools_answer_during_import():
         ed.check(job is not None and job["done"] < job["total"], f"the import job runs: {raw.value['jobs']}")
         ed.check_in("Importing models:", raw.text, "the status text names the import")
 
-        await wait_until(ed, "the scene's models to appear once imported", lambda: import_models_loaded(ed, sid), timeout=120.0)
+        # D's reply covers the slow conversion without repeatedly querying the scene.
         created = await create
         ed.check("entity" in created, f"{created!r}")
-        info = await ed.call("get_model_info", scene=sid, entity="D")
+        finished = await wait_job(ed, job)
+        ed.check_eq(finished["status"], "succeeded", str(finished))
+        await wait_until(ed, "the scene's models to appear once imported", lambda: import_models_loaded(ed, sid))
+
+        # create_entity answers once D's own load is done; the reload its import queued runs on a later
+        # frame, and get_model_info says loading until then
+        async def created_loaded():
+            info = await ed.call("get_model_info", scene=sid, entity="D")
+            return info if not info["loading"] else None
+
+        info = await wait_until(ed, "the created model to finish loading", created_loaded)
         ed.check(not info["loading"] and info["morph_targets"] == ["Bulge"], f"the created model loaded: {info!r}")
         ed.check(over_budget("tool calls during a 20 s FBX import", took, 1.0) == {}, "over budget")
 
@@ -343,11 +372,16 @@ async def test_pending_import_logs_no_error():
 
         async def loaded():
             job = import_job(await ed.call("editor_status"))
+            # Read pending models too. Let the import finish before counting reload frames.
+            ready = await import_models_loaded(ed, sid)
             if job:
                 jobs.append(job)
-            return await import_models_loaded(ed, sid)
+                finished = await wait_job(ed, job)
+                ed.check_eq(finished["status"], "succeeded", str(finished))
+                return False  # Recheck on the next frame after the import lands.
+            return ready
 
-        await wait_until(ed, "the scene's models to appear once imported", loaded, timeout=120.0)
+        await wait_until(ed, "the scene's models to appear once imported", loaded)
 
         args = {"since": cursor} if cursor is not None else {}
         problems = (await ed.call("read_console", only_problems=True, limit=1000, **args))["entries"]
@@ -369,6 +403,73 @@ async def test_pending_import_logs_no_error():
         # (the model cook queue's import of the unused d.fbx can join the batch)
         ed.check(max((job["total"] for job in jobs), default=0) >= len(IMPORT_MODELS), f"the job counts the scene's imports: {jobs}")
 
+
+
+
+def fresh_clone(project: Path) -> Path:
+    """What a clone has of the editor's own files: no shader list cache either (the report's copy)"""
+    (project / ".jasperengine" / "shader-lists.yaml").unlink(missing_ok=True)
+    return project
+
+
+async def test_play_during_first_import_logs_no_error():
+    """A game port's report (no issue): a fresh clone (no .jasperengine/imported): get_build_info, the scene
+    placing its FBX models opened and played at once. Before any "Importing" line the Console had "Model
+    file not found: <project>/.jasperengine/imported/...fbx.glb" and "Can't load GLTF model ... File open
+    error", 73 errors for 4 files: get_build_info's shader list loaded each unimported model on the main
+    thread, at every read."""
+    project = fresh_clone(await import_project_copy())
+    async with Editor(project=str(project), label="import-play", env={DELAY_ENV: "3000"}) as ed:
+        cursor = (await ed.call("read_console", limit=1)).get("next_cursor")
+        # the port's scenes are in its build (the copy's scene is not): what get_build_info reads
+        await ed.call("edit_build_scenes", action="add", scene=IMPORT_SCENE)
+        started = time.monotonic()
+        info = await ed.call("get_build_info")
+        print(f"[import-play] get_build_info took {time.monotonic() - started:.2f} s, shader_list_ms "
+              f"{info.get('shader_list_ms')}, scenes read {info.get('shader_list_scenes_read')}, shaders_complete "
+              f"{info.get('shaders_complete')}, pending {info.get('shaders_pending_scenes')}, scenes {info.get('scenes')}")
+        sid = (await ed.call("open_scene", scene=IMPORT_SCENE))["scene"]["id"]
+        startup = await ed.call("play", action="start", scene=sid, timeout_seconds=300)
+        try:
+            # Play drains the imports during startup and can return a job while it does.
+            if "status" in startup:
+                finished = await wait_job(ed, startup)
+                ed.check_eq(finished["status"], "succeeded", str(finished))
+            await wait_until(ed, "the scene's models to appear while playing", lambda: import_models_loaded(ed, sid))
+        finally:
+            await ed.call("play", action="stop")
+        args = {"since": cursor} if cursor is not None else {}
+        errors = (await ed.call("read_console", levels=["error", "fatal"], limit=1000, **args))["entries"]
+        messages = [e["message"] for e in errors]
+        print(f"[import-play] {len(messages)} error(s) since the start: {messages[:12]!r}")
+        bad = [m for m in messages if "Model file not found" in m or "Can't load GLTF model" in m or ".fbx.glb" in m
+               or "not retrying" in m]
+        ed.check(not bad, f"a model whose first import is pending is no failure, however it is read: {len(bad)} error(s): {bad[:8]!r}")
+
+
+async def test_shader_list_waits_for_the_first_imports():
+    """The same fresh clone: get_build_info answered its shader list complete without the variants of the
+    models whose first import had not landed, and generate_shaders built that short list. Now the list
+    says it is not complete until the imports land, and both name what an imported copy names."""
+    project = fresh_clone(await import_project_copy())
+    async with Editor(project=str(project), label="import-list", env={DELAY_ENV: "3000"}) as ed:
+        await ed.call("edit_build_scenes", action="add", scene=IMPORT_SCENE)
+        first = await ed.call("get_build_info", include_shaders=True)
+        ed.check(not first["shaders_complete"], f"the list waits for the imports: complete {first['shaders_complete']}, "
+                                                 f"pending {first.get('shaders_pending_scenes')}, read {first.get('shader_list_scenes_read')}, "
+                                                 f"scenes {first.get('scenes')}, {len(first['shaders'])} shaders")
+        waited = listed(await build_info(ed))
+        reference = listed(await build_info(ed))
+        ed.check_eq(sorted(waited), sorted(reference), "the list it completes is the imported copy's")
+    project = fresh_clone(await import_project_copy())
+    async with Editor(project=str(project), label="import-generate", env={DELAY_ENV: "3000"}) as ed:
+        await ed.call("edit_build_scenes", action="add", scene=IMPORT_SCENE)
+        built, _ = await generated(ed, ed.scratch.root / "fresh-shaders")
+        imported = listed(await build_info(ed))
+        print(f"[import-list] waited {len(waited)}, imported copy {len(reference)}, generated from a fresh clone {len(built)}, "
+              f"listed after {len(imported)}")
+        ed.check_eq(sorted(imported - built), [], "generate_shaders from a fresh clone builds what the imported copy lists")
+        ed.check_eq(sorted(reference - imported), [], "the two copies list the same")
 
 async def test_cli_prebuilt_build_imports_a_fresh_clone():
     """A prebuilt build from the command line of a fresh clone (no import cache) imports the FBX

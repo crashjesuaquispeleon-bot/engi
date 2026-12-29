@@ -27,18 +27,18 @@ namespace jasperengine::editor {
     // walked on a worker (prime(), when the project opens). A watcher overflow costs no walk here
     // (the service rescans that folder and journals what it found); falling behind the journal, a
     // changed project.yaml or tests.yaml below the root (they decide which folders are walked) and a
-    // change of the rules (Excluded Folders) walk again.
+    // change of the Excluded Folders (ExcludedFolders::version, read on every call, whoever calls:
+    // findProjectFiles, the model usage's background refresh, ProjectChecks) walk again.
     //
-    // What the watcher never sees is walked on every call: folders it leaves out by name that the
-    // project walk enters (node_modules, Trash, a "Build" folder) and, when the walk met a link, the
-    // whole project (a link's events come under another path).
+    // The project walk leaves out the folders the watcher does (watch::isExcludedName). When the
+    // walk met a link, the whole project is walked on every call (a link's events come under another
+    // path).
     //
     // Main thread only, except the walk prime() runs.
     class ProjectFileList {
     public:
         struct Walked {
             std::vector<std::string> files;          // project-relative, generic UTF-8
-            std::vector<std::string> blindFolders;   // walked on every call (see above)
             // the folders the project walk leaves out that ProjectChecks' walk enters (a nested
             // project, Recordings, EditorSettings, a Tests root): walked by checksFiles
             std::vector<std::string> checksOnlyFolders;
@@ -54,11 +54,13 @@ namespace jasperengine::editor {
         ProjectFileList(const ProjectFileList&) = delete;
         ProjectFileList& operator=(const ProjectFileList&) = delete;
 
-        // The project (and the rules' version: a change walks again)
+        // The project
         void setProject(const std::filesystem::path& root, const Walk& walk, const Keeps& keeps);
-        void setRulesVersion(uint64_t version);
         // Walks the project on a worker now, so the first files() takes no walk
         void prime();
+        // prime()'s walk is still running: files() now would wait for it (a reader that can come back
+        // next frame asks this first)
+        bool priming() const;
         void clear();
 
         // Every file, sorted. Applies the journal, or walks (on this thread) when it cannot.
@@ -74,8 +76,21 @@ namespace jasperengine::editor {
         // The last files() came from the journal (or a walk it can follow from)
         bool vouched() const { return journalVouched; }
 
-        // ProjectChecks::findProjectFiles of the project (its rules: only hidden, build and Excluded
-        // folders left out), absolute and sorted: this list, the folders only it enters walked.
+        // While one lives, files() asks the watcher (or walks) once and answers every later call with
+        // that: for one pass of the main thread that asks many times and writes no project file, as a
+        // scene save's shader keys (18 calls). A change made meanwhile comes with the next pass
+        class Hold {
+        public:
+            explicit Hold(ProjectFileList* list): list(list) { if (list && list->holds++ == 0) list->heldAnswer = false; }
+            ~Hold() { if (list) list->holds--; }
+            Hold(const Hold&) = delete;
+            Hold& operator=(const Hold&) = delete;
+        private:
+            ProjectFileList* list;
+        };
+
+        // ProjectChecks::findProjectFiles of the project (its rules: only watch::isExcludedName's and
+        // Excluded folders left out), absolute and sorted: this list, the folders only it enters walked.
         // False when this list cannot answer (no journal, a link): the caller walks
         // (`base`: the root as the caller names it, which the paths start with)
         bool checksFiles(const std::filesystem::path& base, const std::vector<std::string>& extensions, std::vector<std::filesystem::path>& out,
@@ -101,14 +116,14 @@ namespace jasperengine::editor {
         bool linked = false;
         bool journalVouched = false;
         bool barrierTaken = false;
+        int holds = 0;
+        bool heldAnswer = false;   // files() answered since the hold began
         uint64_t barrierFrame = 0;
         uint64_t cursor = 0;
         uint64_t nextSerial = 1;
         uint64_t listVersion = 0;
         std::map<std::string, uint64_t> entries;   // relative -> serial of its last change
-        std::vector<std::string> blind;
         std::vector<std::string> checksOnly;
-        std::map<std::string, uint64_t> blindEntries;
         std::vector<std::string> sorted;
         bool sortedDirty = true;
         Stats counters;
@@ -122,7 +137,6 @@ namespace jasperengine::editor {
         bool applyJournal(bool barrier);
         void addFolder(const std::string& relative);
         void eraseUnder(const std::string& relative);
-        void walkBlind();
         void touched();
     };
 

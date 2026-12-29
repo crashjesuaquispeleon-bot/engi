@@ -84,6 +84,10 @@ public:
     // the editor's new Trail Renderer: width 0.2 (8 in a 2D scene, whose minimum vertex
     // distance is 2 pixels), thinning (1 -> 0) and fading out (alpha 1 -> 0) to the tail
     static void setupNewTrailRenderer(TrailRendererComponent& trail, bool scene2D);
+    // the editor's new Image (GameObject > UI > Image and Button, Add Component, create_entity,
+    // create_ui): Unity's, children laid out against its whole rect and not clipped (#982). The
+    // component's own defaults (both true) stay the loader's and the scripts'
+    static void setupNewImage(ImageComponent& image);
 
     static Entity getLockedEntityParent(Scene* scene, Entity entity);
     // getLockedEntityParent's UI part (a control's label, bar, ... below it); `checkPanels`
@@ -126,6 +130,9 @@ public:
     // The parent whose branch the Transform array splits (a GameObject of it comes after one
     // outside it), the first one found; NULL_ENTITY when every branch is in one run
     static Entity findSplitBranch(EntityRegistry* registry);
+    // The GameObjects of `top`'s branch by parent, `top` with none too, each list in Transform order
+    // (Stream::encodeEntity's walk)
+    static std::unordered_map<Entity, std::vector<Entity>> getBranchChildren(const EntityRegistry* registry, Entity top);
     // Whether a GameObject's branch sits where it belongs: in its parent's branch, and not between
     // another GameObject and that one's children
     static bool isBranchPlace(EntityRegistry* registry, Entity entity);

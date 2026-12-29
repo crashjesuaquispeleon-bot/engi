@@ -8,6 +8,8 @@
 #include "input/InputActions.h"
 #include "io/AtomicFile.h"
 #include "io/FileData.h"
+#include "project/ProjectSettings.h"
+#include "project/ProjectCook.h"
 
 #include <fstream>
 #include <iterator>
@@ -34,10 +36,10 @@ namespace {
 
 editor::InputActionsCmd::InputActionsCmd(Project* project, const std::vector<InputManagerAction>& actions)
     : project(project), after(actions) {
-    beforeAsset = project->getInputActionsAsset();
+    beforeAsset = project->settings().getInputActionsAsset();
     InputActionAssetDesc asset;
     std::string error;
-    if (!beforeAsset.empty() && project->readInputActionsAsset(beforeText) && InputActionAssetDesc::parse(beforeText, asset, error)){
+    if (!beforeAsset.empty() && project->settings().readInputActionsAsset(beforeText) && InputActionAssetDesc::parse(beforeText, asset, error)){
         afterAsset = beforeAsset;
     }else{
         // no asset (or one that cannot be read, which stays as it is): a new one
@@ -70,9 +72,9 @@ bool editor::InputActionsCmd::apply(bool undoing){
             }
         }
     }
-    project->setInputActionsAsset(asset);
+    project->settings().setInputActionsAsset(asset);
     // the standalone build's main.cpp loads the asset
-    project->markGeneratedSourcesDirty();
+    project->cook().markGeneratedSourcesDirty();
 
     // a running Play takes the edit at once (its maps keep their state)
     if (project->getPlaySessionSceneId() != NULL_PROJECT_SCENE){
@@ -103,4 +105,13 @@ std::vector<editor::Command::Touched> editor::InputActionsCmd::touchedPaths(bool
     if (project->getProjectPath().empty())
         return {};
     return {{project->getProjectPath() / "project.yaml", false}, {project->getProjectPath() / afterAsset, created}};
+}
+
+std::vector<editor::StepFile> editor::InputActionsCmd::stepFiles(bool undo) const{
+    // (project.yaml goes through its own save, which asks)
+    if (project->getProjectPath().empty() || project->isSettingsSnapshot())
+        return {};
+    const auto before = stepText(beforeText, !created);
+    const auto now = stepText(afterText);
+    return {{project->getProjectPath() / afterAsset, undo ? now : before, undo ? before : now}};
 }

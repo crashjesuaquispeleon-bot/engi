@@ -11,6 +11,7 @@
 #include "object/Primitive.h"
 #include "profiler/GpuMemory.h"
 #include "profiler/Profile.h"
+#include "render/RenderCost.h"
 #include "render/SystemRender.h"
 #include "subsystem/RenderSystem.h"
 #include "sokol/SokolCmdQueue.h"
@@ -22,6 +23,9 @@
 #include "sokol_gfx.h"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+
 
 namespace ProfilerGpuTest_cpp {
 
@@ -94,15 +98,26 @@ TEST_F(GpuTimerGpu, EveryPassIsTimed){
     EXPECT_FALSE(list.gpuPending) << "resolved " << timer.resolvedCommits << ", dropped (overflow " << timer.droppedOverflow
                                   << ", disjoint " << timer.droppedDisjoint << "), " << list.passes.size() << " passes";
     ASSERT_TRUE(list.gpuFrameValid);
+    // a device without per-pass timers (Metal without stage-boundary counter sampling) times the frame
+    // and says why its passes have none; every other device times each pass
+    const bool passesTimed = timer.passReason.empty();
+    if (!passesTimed){
+        EXPECT_EQ(timer.passReason, "device_unsupported");
+    }
     double sum = 0.0;
     for (const PassRecord& pass : list.passes){
         if (!pass.executed)
             continue;
-        EXPECT_TRUE(pass.gpuValid) << pass.label;
+        EXPECT_EQ(pass.gpuValid, passesTimed) << pass.label << " (" << timer.passReason << ")";
         EXPECT_GE(pass.gpuMs, 0.0) << pass.label;
         sum += pass.gpuMs;
     }
-    EXPECT_GT(sum, 0.0);
+    if (passesTimed){
+        EXPECT_GT(sum, 0.0);
+    }else{
+        EXPECT_EQ(sum, 0.0);
+        EXPECT_GT(list.gpuFrameMs, 0.0);
+    }
     // pass times fit in the frame (the GL family's frame is their sum)
     EXPECT_LE(sum, list.gpuFrameMs * 1.05 + 1e-6);
     const GpuTimingState state = SystemRender::getGpuTimingState();
@@ -141,6 +156,87 @@ TEST_F(PassRecorderGpu, ListsTheFramePassesInOrder){
         if (!pass.swapchain && !pass.compute){
             EXPECT_GT(pass.width, 0) << pass.label;
         }
+    }
+}
+
+// Render Cost (docs/specs/profiler-attribution.md AC7): while a lease records draws, each draw
+// names the GameObject it is for, and the rolled-up rows add up to the passes; two consumers' leases
+// overlap (the shorter one ending does not end the other's), and once both end no draw is recorded.
+// Leases count frames, so the test waits for frames, not time
+TEST_F(PassRecorderGpu, DrawsCarryTheirGameObject){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(render());
+    SystemRender::leaseDrawList(1);      // a consumer that stops at once
+    SystemRender::leaseDrawList(6);      // and one that goes on
+    GpuEnvironment::drawFrames(3);
+    const PassList list = SystemRender::getPassList(SystemRender::FRAME_STATS_FRAME, false);
+    ASSERT_FALSE(list.draws.empty()) << "the longer lease still records";
+    const RenderCostFrame cost = RenderCost::build(list);
+    const RenderCostRow* row = nullptr;
+    for (const RenderCostRow& candidate : cost.rows){
+        if (candidate.scene == &scene && candidate.entity == plane.getEntity())
+            row = &candidate;
+    }
+    ASSERT_TRUE(row) << cost.rows.size() << " rows";
+    EXPECT_GE(row->draws, 1u);
+    EXPECT_GE(row->triangles, 2u);
+    uint32_t draws = cost.unattributed.allDraws();
+    uint64_t triangles = cost.unattributed.triangles;
+    for (const RenderCostRow& candidate : cost.rows){
+        draws += candidate.allDraws();
+        triangles += candidate.triangles;
+    }
+    EXPECT_EQ(draws, cost.draws);
+    EXPECT_EQ(triangles, cost.triangles);
+
+    // both leases over: totals only
+    GpuEnvironment::drawFrames(8);
+    EXPECT_TRUE(SystemRender::getPassList(SystemRender::FRAME_STATS_FRAME, false).draws.empty());
+}
+
+// The editor draws its thumbnails and previews in the game's commit: each view lists its own passes,
+// draws and time
+TEST_F(PassRecorderGpu, AnotherViewsPassesInTheCommitAreListedApart){
+    JASPER_REQUIRE_GPU();
+    ASSERT_TRUE(render());
+    constexpr uint32_t PREVIEW = SystemRender::EDITOR_DRAWS;
+    SystemRender::acquireGpuTiming();
+    SystemRender::leaseDrawList(10);
+    GpuEnvironment::drawFrames(3);
+    const PassList alone = SystemRender::getPassList(SystemRender::FRAME_STATS_FRAME, false);
+    ASSERT_FALSE(alone.draws.empty());
+
+    SystemRender::setViewTag(PREVIEW);
+    scene.draw();
+    GpuEnvironment::drawFrames(1);
+    const PassList frame = SystemRender::getPassList(SystemRender::FRAME_STATS_FRAME, false);
+    const PassList preview = SystemRender::getPassList(PREVIEW, false);
+    EXPECT_EQ(frame.commits, preview.commits) << "one commit held both";
+    ASSERT_EQ(frame.passes.size(), alone.passes.size());
+    ASSERT_EQ(frame.draws.size(), alone.draws.size());
+    for (size_t i = 0; i < frame.passes.size(); i++){
+        EXPECT_STREQ(frame.passes[i].label, alone.passes[i].label);
+        EXPECT_EQ(frame.passes[i].index, (uint32_t)i);
+        EXPECT_EQ(frame.passes[i].draws, alone.passes[i].draws) << frame.passes[i].label;
+        EXPECT_EQ(frame.passes[i].firstDraw, alone.passes[i].firstDraw) << frame.passes[i].label;
+    }
+    EXPECT_GT(SystemRender::getRenderStats(PREVIEW).drawCalls, 0u);
+    const std::vector<uint32_t> tags = SystemRender::getRecordedViewTags();
+    EXPECT_NE(std::find(tags.begin(), tags.end(), PREVIEW), tags.end());
+
+#if defined(JASPER_TEST_HAS_GPU)
+    ASSERT_TRUE(finishGpu());
+#endif
+    GpuEnvironment::drawFrames(1);
+    const PassList timed = SystemRender::getPassList(PREVIEW, true);
+    const bool passesTimed = SystemRender::getGpuTimingState().passReason.empty();
+    SystemRender::releaseGpuTiming();
+    ASSERT_TRUE(timed.gpuFrameValid);
+    double sum = 0.0;
+    for (const PassRecord& pass : timed.passes)
+        sum += pass.gpuMs;
+    if (passesTimed){
+        EXPECT_NEAR(timed.gpuFrameMs, sum, 1e-6) << "the time of its own passes";
     }
 }
 

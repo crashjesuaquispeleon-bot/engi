@@ -19,6 +19,7 @@
 #include "json.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -104,6 +105,7 @@ namespace jasperengine::editor::l10n {
         std::vector<std::string> languages() const;
         // the files this set is, as written: absolute path -> text
         std::map<std::filesystem::path, std::string> files() const;
+        std::vector<std::filesystem::path> paths() const;   // files() without their texts
         // per language the share of entries with a text (the source: 1)
         double coverage(const std::string& language) const;
         size_t missing(const std::string& language) const;
@@ -140,5 +142,9 @@ namespace jasperengine::editor::l10n {
     // every key the project's HTML and scenes name (for the unknown-key checks); with `scriptCalls`
     // also the literal keys Lua passes to Localization.get/has, setLocalized and localizationKey
     std::map<std::string, KeyReference> referencedKeys(const std::filesystem::path& projectPath, bool scriptCalls = false);
+    // the keys one text names, as those read it: `kind` html (data-l10n-*), scene (a scene's or a
+    // prefab's Text localizationKey), script (a quoted "ns.key") or script-call (Localization.get/has,
+    // setLocalized, localizationKey =); `line` is 1-based
+    void forEachKeyReference(const std::string& text, const std::string& kind, const std::function<void(const std::string& key, int line)>& visit);
 
 }

@@ -13,6 +13,7 @@
 #include "support/EditorTestSupport.h"
 
 #include "AppSettings.h"
+#include "Catalog.h"
 #include "EditorHost.h"
 #include "JasperEngine.h"
 #include "Project.h"
@@ -21,9 +22,11 @@
 #include "command/type/CreatePrefabCmd.h"
 #include "component/CameraComponent.h"
 #include "component/MeshComponent.h"
+#include "component/Transform.h"
 #include "util/CameraTextureLink.h"
 
 #include "support/PosixCompat.h"
+#include "project/ProjectPrefabs.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -104,7 +107,7 @@ TEST(CameraTextureLink, AGameObjectWithASystemRangeIdIsBoundByAWholeSceneBindAnd
     sceneProject->entities.push_back(lens);
     CommandHandle::get(sceneId)->addCommandNoMerge(new CreatePrefabCmd(cameraTextureLinkProject(), sceneId, fs::path("camera_link") / "Eye.prefab",
         Stream::encodeEntity(eye, scene, cameraTextureLinkProject(), sceneProject)));
-    ASSERT_TRUE(cameraTextureLinkProject()->isPrefabInstanceRoot(sceneId, eye));
+    ASSERT_TRUE(cameraTextureLinkProject()->prefabs().isPrefabInstanceRoot(sceneId, eye));
 
     // a GameObject an older file saved at id 1000, its material showing the lens
     const Entity made = scene->createEntity();
@@ -134,10 +137,36 @@ TEST(CameraTextureLink, AGameObjectWithASystemRangeIdIsBoundByAWholeSceneBindAnd
     const std::string id = texture.getId();
     texture.setFramebuffer(nullptr); // clears the id
     texture.setId(id);
-    ASSERT_TRUE(cameraTextureLinkProject()->reimportPrefabInstance(sceneProject, eye, YAML::Node()));
+    ASSERT_TRUE(cameraTextureLinkProject()->prefabs().reimportPrefabInstance(sceneProject, eye, YAML::Node()));
     ASSERT_TRUE(scene->isEntityCreated(lens) && scene->findComponent<CameraComponent>(lens));
     EXPECT_EQ(screenTexture(scene, screen).getFramebuffer(), lensFramebuffer(scene, lens)) << "the apply's bind binds it";
     sceneProject->isModified = false;
+}
+
+// Reference walks (a prefab import's remap, a bind) list a component's properties only when it can
+// name a GameObject. A material texture the shortcut did not know turned it off for every Mesh
+TEST(CameraTextureLink, AMeshMayHoldReferencesOnlyWithATextureNamingAGameObject) {
+    EntityRegistry registry;
+    const Entity entity = registry.createUserEntity();
+    MeshComponent mesh;
+    mesh.submeshes.resize(1);
+    mesh.numSubmeshes = 1;
+    registry.addComponent<MeshComponent>(entity, mesh);
+    registry.addComponent<Transform>(entity, Transform());
+    EXPECT_FALSE(Catalog::mayHoldReferences(&registry, entity, ComponentType::Transform, true, true));
+    EXPECT_FALSE(Catalog::mayHoldReferences(&registry, entity, ComponentType::MeshComponent, true, true));
+
+    size_t textures = 0;
+    for (const auto& [name, property] : Catalog::findEntityProperties(&registry, entity, ComponentType::MeshComponent)) {
+        if (property.type != PropertyType::Texture || name.rfind("submeshes[0].", 0) != 0) continue;
+        textures++;
+        Texture* texture = static_cast<Texture*>(property.ref);
+        texture->setId(CameraTextureLink::makeId(7));
+        EXPECT_TRUE(Catalog::mayHoldReferences(&registry, entity, ComponentType::MeshComponent, true, true)) << name;
+        *texture = Texture();
+    }
+    EXPECT_EQ(textures, 13u);
+    EXPECT_FALSE(Catalog::mayHoldReferences(&registry, entity, ComponentType::MeshComponent, true, true));
 }
 
 }  // namespace CameraTextureLinkTest_cpp

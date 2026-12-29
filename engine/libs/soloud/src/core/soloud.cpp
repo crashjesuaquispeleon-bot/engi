@@ -1693,10 +1693,30 @@ namespace SoLoud
 						// ended inside it (up to 511 frames, more when resampled).
 						if (!(voice->mFlags & (AudioSourceInstance::LOOPING | AudioSourceInstance::DISABLE_AUTOSTOP)) && voice->hasEnded())
 						{
-							unsigned int k;
-							for (k = 0; k < voice->mChannels; k++)
-								memset(aScratch + k * aBufferSize + outofs, 0, sizeof(float) * (aSamplesToRead - outofs));
-							break;
+							// JasperEngine local patch: effect tails. A voice without one (mTailSeconds 0)
+							// pays this one compare, here at its end. One with a tail reads silence below
+							// (an ended voice gets no getAudio), so its filters ring out, block by block,
+							// until its frames are played; its last tenth fades through mTailGain.
+							if (voice->mTailSeconds <= 0 || (voice->mTailOf != 0 && voice->mTailPlayed >= voice->mTailFrames))
+							{
+								unsigned int k;
+								for (k = 0; k < voice->mChannels; k++)
+									memset(aScratch + k * aBufferSize + outofs, 0, sizeof(float) * (aSamplesToRead - outofs));
+								break;
+							}
+							if (voice->mTailOf == 0)
+								startTail_internal(mActiveVoice[i]);
+							voice->mTailPlayed += blockFrames;
+							const double left = voice->mTailPlayed >= voice->mTailFrames ? 0.0 : (double)(voice->mTailFrames - voice->mTailPlayed);
+							double fade = voice->mTailFrames / 10.0;
+							if (fade > voice->mSamplerate)
+								fade = voice->mSamplerate;
+							const float gain = fade > 0 && left < fade ? (float)(left / fade) : (left > 0 ? 1.0f : 0.0f);
+							if (gain != voice->mTailGain)
+							{
+								voice->mTailGain = gain;
+								updateVoiceVolume_internal(mActiveVoice[i]);
+							}
 						}
 
 						// Swap resample buffers (ping-pong)
@@ -1860,8 +1880,10 @@ namespace SoLoud
 				// Handle panning and channel expansion (and/or shrinking)
 				panAndExpand(voice, aBuffer, aSamplesToRead, aBufferSize, aScratch, aChannels);
 
-				// clear voice if the sound is over (and its last block written, the patch above)
-				if (!(voice->mFlags & (AudioSourceInstance::LOOPING | AudioSourceInstance::DISABLE_AUTOSTOP)) && voice->hasEnded() && voice->mLeftoverSamples == 0)
+				// clear voice if the sound is over (and its last block written, the patch above; and its
+				// effect tail played, the tail patch)
+				if (!(voice->mFlags & (AudioSourceInstance::LOOPING | AudioSourceInstance::DISABLE_AUTOSTOP)) && voice->hasEnded() && voice->mLeftoverSamples == 0 &&
+					(voice->mTailSeconds <= 0 || (voice->mTailOf != 0 && voice->mTailPlayed >= voice->mTailFrames)))
 				{
 					stopVoice_internal(mActiveVoice[i]);
 				}
@@ -2030,6 +2052,13 @@ namespace SoLoud
 		}
 	}
 
+	// JasperEngine local patch: effect tails. Past the voices mixed at once a voice playing a tail is
+	// the least audible one: it is the one held, and a held tail ends (advanceHeldVoices_internal)
+	static inline float activeVoiceRank_internal(const AudioSourceInstance *aVoice)
+	{
+		return aVoice->mTailOf != 0 ? -1.0f : aVoice->mOverallVolume;
+	}
+
 	void Soloud::calcActiveVoices_internal()
 	{
 		// TODO: consider whether we need to re-evaluate the active voices all the time.
@@ -2090,7 +2119,7 @@ namespace SoLoud
 			{                
 				if (pos == 24) len = stack[pos = 0]; 
 				int pivot = data[left];
-				float pivotvol = mVoice[pivot]->mOverallVolume;
+				float pivotvol = activeVoiceRank_internal(mVoice[pivot]);
 				stack[pos++] = len;      
 				for (right = left - 1;;) 
 				{
@@ -2098,12 +2127,12 @@ namespace SoLoud
 					{
 						right++;
 					} 
-					while (mVoice[data[right]]->mOverallVolume > pivotvol);
+					while (activeVoiceRank_internal(mVoice[data[right]]) > pivotvol);
 					do
 					{
 						len--;
 					}
-					while (pivotvol > mVoice[data[len]]->mOverallVolume);
+					while (pivotvol > activeVoiceRank_internal(mVoice[data[len]]));
 					if (right >= len) break;       
 					int temp = data[right];
 					data[right] = data[len];
@@ -2117,6 +2146,104 @@ namespace SoLoud
 		}	
 		// TODO: should the rest of the voices be flagged INAUDIBLE?
 		mapResampleBuffers_internal();
+	}
+
+	// JasperEngine local patch: virtual voices. The mix reads only the loudest mMaxActiveVoices voices
+	// and skips a 3D-inaudible one; upstream left every other voice where it was (its delay, its
+	// position, its end), so a one-shot past the limit played late, seconds after it was asked for, and
+	// a far 3D sound went on from where it went silent. Here such a voice keeps its time without being
+	// read: once per mix, at its real rate (relative play speed and Doppler) for this call's frames,
+	// after its start delay; a voice that does not loop ends where its sound ends, as at a natural end;
+	// a loop wraps at its loop point. A voice under a paused bus, or with no bus left, stands still.
+	// When the mix reads it again, applyHeld catches the source up first. One pass over the voices, no
+	// allocation; nothing is decoded while it is held (an in-memory Wav moves its offset, a WavStream
+	// seeks once when mixed again, other sources read and drop the frames then).
+	void Soloud::advanceHeldVoices_internal(unsigned int aSamples)
+	{
+		unsigned char mixed[VOICE_COUNT];
+		memset(mixed, 0, mHighestVoice);
+		unsigned int i;
+		for (i = 0; i < mActiveVoiceCount; i++)
+		{
+			mixed[mActiveVoice[i]] = 1;
+		}
+		for (i = 0; i < mHighestVoice; i++)
+		{
+			AudioSourceInstance *voice = mVoice[i];
+			if (!voice || (voice->mFlags & AudioSourceInstance::PAUSED))
+				continue;
+			const bool read = mixed[i] && (!(voice->mFlags & AudioSourceInstance::INAUDIBLE) || (voice->mFlags & AudioSourceInstance::INAUDIBLE_TICK));
+			if (read)
+			{
+				if (voice->mPendingFrames != 0)
+					voice->applyHeld(mScratch.mData, mScratchSize);
+				voice->mHeldFrames = 0;
+				continue;
+			}
+			// effect tails patch: a tail the mix does not read is not heard; it ends
+			if (voice->mTailOf != 0)
+			{
+				stopVoice_internal(i);
+				continue;
+			}
+			// its bus and theirs up to the output: one paused (a paused mixer group, the paused master), or gone
+			bool stands = false;
+			for (unsigned int bus = voice->mBusHandle, depth = 0; bus != 0 && !stands; depth++)
+			{
+				const int busVoice = getVoiceFromHandle_internal(bus);
+				stands = busVoice < 0 || depth >= VOICE_COUNT || (mVoice[busVoice]->mFlags & AudioSourceInstance::PAUSED);
+				if (!stands)
+					bus = mVoice[busVoice]->mBusHandle;
+			}
+			if (stands)
+				continue;
+			unsigned int frames = aSamples;
+			if (voice->mDelaySamples)
+			{
+				const unsigned int delay = voice->mDelaySamples < frames ? voice->mDelaySamples : frames;
+				voice->mDelaySamples -= delay;
+				frames -= delay;
+			}
+			if (frames == 0)
+				continue;
+			double owed = frames * (double)voice->mSamplerate / (double)mSamplerate;
+			// what it read ahead of its playhead is part of that time; it reads afresh when mixed again
+			if (voice->mLeftoverSamples)
+			{
+				const double ahead = SAMPLE_GRANULARITY - voice->mSrcOffset / (double)FIXPOINT_FRAC_MUL;
+				if (ahead > 0)
+					owed -= ahead;
+				voice->mLeftoverSamples = 0;
+			}
+			voice->mSrcOffset = 0;
+			voice->mHeldFrames += owed;
+			if (voice->mHeldFrames < 1)
+				continue;
+			const unsigned int whole = (unsigned int)voice->mHeldFrames;
+			voice->mHeldFrames -= whole;
+			if (voice->skipHeld(whole) && !(voice->mFlags & (AudioSourceInstance::LOOPING | AudioSourceInstance::DISABLE_AUTOSTOP)))
+				stopVoice_internal(i);
+		}
+	}
+
+	// JasperEngine local patch: effect tails (Soloud::setVoiceTail). The voice's sound ended: it takes
+	// a new play index, so the handle the game holds is no longer valid (its sound ended, as without a
+	// tail), and its filters play on for the tail's frames at the rate it plays at now.
+	void Soloud::startTail_internal(unsigned int aVoice)
+	{
+		AudioSourceInstance *voice = mVoice[aVoice];
+		const handle ended = getHandleFromVoice_internal(aVoice);
+		voice->mTailOf = ended;
+		voice->mPlayIndex = mPlayIndex;
+		mPlayIndex++;
+		// 20 bits, skip the last one (top bits full = voice group), as play does
+		if (mPlayIndex == 0xfffff)
+			mPlayIndex = 0;
+		if (m3dData[aVoice].mHandle == ended)
+			m3dData[aVoice].mHandle = getHandleFromVoice_internal(aVoice);
+		const double frames = ceil((double)voice->mTailSeconds * voice->mSamplerate);
+		voice->mTailFrames = frames < 1 ? 1u : frames > 0x7fffffff ? 0x7fffffffu : (unsigned int)frames;
+		voice->mTailPlayed = 0;
 	}
 
 	void Soloud::mix_internal(unsigned int aSamples, unsigned int aStride)
@@ -2266,6 +2393,8 @@ namespace SoLoud
 
 		if (mActiveVoiceDirty)
 			calcActiveVoices_internal();
+
+		advanceHeldVoices_internal(aSamples);
 	
 		mixBus_internal(mOutputScratch.mData, aSamples, aStride, mScratch.mData, 0, (float)mSamplerate, mChannels, mResampler);
 

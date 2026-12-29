@@ -952,12 +952,76 @@ TEST_F(PixelPerfectGpu, ParticleCentres){
         return count;
     };
     ASSERT_TRUE(render());
-    GpuEnvironment::drawFrames(4);
+    // the bursts come on the effects' first tick (30 a second): after a thirtieth of a second of game
+    // time, which a fast machine's first frames, a few tenths of a millisecond each once its shaders
+    // are cached, do not add up to
+    const auto emitted = [&systems](){
+        for (const std::unique_ptr<ParticleSystem>& system : systems)
+            if (system->getParticleCount() != 1)
+                return false;
+        return true;
+    };
+    ASSERT_TRUE(GpuEnvironment::runFrames(emitted)) << "the bursts never came";
     EXPECT_EQ(misses(pixelPerfectReadImage()), 0u) << "particles off their snapped centres";
     ppc.setPixelSnapping(false);
     ASSERT_TRUE(render());
     GpuEnvironment::drawFrames(4);
     EXPECT_GT(misses(pixelPerfectReadImage()), 0u) << "the snap did nothing";
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// A warm program can draw the sprite snapped before its vertex buffer carries the snap pivot.
+// The next mesh update changes the layout and asks for another program. A loading screen must
+// not uncover the scene between the two.
+TEST_F(PixelPerfectGpu, SpritesAreNotLoadedUntilTheirSnapPivotsAre){
+    JASPER_REQUIRE_GPU();
+    GpuEnvironment::setView(320, 180, 320, 180, Scaling::LETTERBOX);
+    Sprite& hero = sprite("pixelart|snap-load", pixelArtTexture(8, 8, &whiteTexel), 8, 8, 40.0f, 40.0f);
+    ASSERT_TRUE(render());
+    const MeshComponent& mesh = scene.getComponent<MeshComponent>(hero.getEntity());
+    ASSERT_TRUE(mesh.loaded);
+    ASSERT_GT(mesh.numSubmeshes, 0u);
+    const uint64_t snapped = mesh.submeshes[0].shaderProperties | ShaderPool::getPixelSnapProperty(ShaderType::MESH);
+    const auto warm = ShaderPool::get(ShaderType::MESH, snapped);
+    ASSERT_TRUE(SystemRender::waitGpuCreationIdle(30000));
+    ASSERT_TRUE(warm->isCreated());
+
+    PixelPerfectCamera ppc = pixelPerfect(320, 180);
+    ppc.setKeepProjectCanvas(true);
+    GpuEnvironment::drawFrames(1);
+    RenderSystem& system = *scene.getSystem<RenderSystem>();
+    EXPECT_FALSE(system.isAllLoaded()) << "the sprite's layout is still the one before snapping";
+    ASSERT_TRUE(render());
+    EXPECT_TRUE(system.isAllLoaded());
+    EXPECT_NE(mesh.batchAttributes & MeshBatchAttribute_SnapPivot, 0);
+    EXPECT_NE(mesh.submeshes[0].shaderProperties &
+              ShaderPool::getSpriteBatchProperty(ShaderType::MESH, ShaderPool::SpriteBatchInput::SNAP_PIVOT), 0u);
+    EXPECT_NO_ENGINE_ERRORS();
+}
+
+// A scene that starts snapping makes its particles' render again with their snapped variant: until
+// that render is made the scene is not loaded (a wait for the loads ended a frame early, and the
+// frames after it drew no particle while the variant built)
+TEST_F(PixelPerfectGpu, ParticlesAreNotLoadedUntilTheirSnappedVariantIs){
+    JASPER_REQUIRE_GPU();
+    GpuEnvironment::setView(320, 180, 320, 180, Scaling::LETTERBOX);
+    const char* const effect = R"({"version": 1, "duration": 1, "looping": false, "maxParticles": 1, "modules": [
+        {"type": "main", "startLifetime": 1000, "startSpeed": 0, "startSize": 2, "startColor": [1, 1, 1, 1]},
+        {"type": "emission", "rateOverTime": 0, "bursts": [{"time": 0, "count": 1}]},
+        {"type": "renderer", "untexturedShape": "square"}]})";
+    ParticleSystem particles(&scene);
+    ASSERT_TRUE(particles.setInlineEffect(effect));
+    particles.setPosition(40.0f, 40.0f, 0.0f);
+    ASSERT_TRUE(render());
+    RenderSystem& system = *scene.getSystem<RenderSystem>();
+    ASSERT_TRUE(system.isAllLoaded());
+
+    PixelPerfectCamera ppc = pixelPerfect(320, 180);
+    // the frame that starts snapping: the particles' render is still the unsnapped one
+    GpuEnvironment::drawFrames(1);
+    EXPECT_FALSE(system.isAllLoaded()) << "the particles' render is for the variant before snapping";
+    ASSERT_TRUE(render());
+    EXPECT_TRUE(system.isAllLoaded());
     EXPECT_NO_ENGINE_ERRORS();
 }
 

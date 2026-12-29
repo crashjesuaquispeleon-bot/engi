@@ -9,10 +9,12 @@
 
 #include "../terrain/TerrainProjectFixture.h"
 
-#include "EditorHost.h"
+#include "support/QueuedEditorHost.h"
+#include "component/SplineComponent.h"
 #include "component/TerrainWorldComponent.h"
+#include "component/Transform.h"
 #include "foliage/FoliageOpRunner.h"
-#include "jobs/JobSystem.h"
+#include "foliage/TreeDataFile.h"
 #include "subsystem/FoliageSystem.h"
 #include "subsystem/TerrainWorldRuntime.h"
 #include "subsystem/TerrainWorldSystem.h"
@@ -23,17 +25,15 @@
 #include "terrainworld/TerrainWorldFiles.h"
 #include "terrainworld/TerrainWorldTrees.h"
 #include "util/FileUtils.h"
+#include "util/TerrainSplineBake.h"
 #include "window/TerrainFoliagePanel.h"
 
 #include "zstd.h"
 
-#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <map>
-#include <mutex>
 #include <sstream>
-#include <thread>
 
 namespace TerrainWorldTreesTest_cpp {
 
@@ -43,25 +43,6 @@ using namespace jasperengine::terraincore;
 namespace {
 
     constexpr float TREES_TILE = 64.0f;
-
-    // The App's side of enqueueMainThreadTask: tasks wait for the next editor frame
-    struct TreesLoopHost : EditorHost {
-        std::mutex mutex;
-        std::vector<std::function<void()>> tasks;
-
-        void enqueueMainThreadTask(std::function<void()> task) override {
-            std::lock_guard<std::mutex> lock(mutex);
-            tasks.push_back(std::move(task));
-        }
-        void processMainThreadTasks() override {
-            std::vector<std::function<void()>> now;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                now.swap(tasks);
-            }
-            for (std::function<void()>& task : now) task();
-        }
-    };
 
     std::map<std::string, std::string> treesFolderFiles(const fs::path& folder) {
         std::map<std::string, std::string> out;
@@ -95,14 +76,14 @@ namespace {
 
     class TerrainWorldTreesTest : public TerrainProjectFixture {
     protected:
-        TreesLoopHost host;
+        jasperengine::editor::test::QueuedEditorHost host;
         Entity world = NULL_ENTITY;
         fs::path folder;
         std::unique_ptr<TerrainFoliagePanel> panel;
 
         void SetUp() override {
             TerrainProjectFixture::SetUp();
-            setEditorHost(&host);
+            jasperengine::editor::test::useEditorHost(&host);
             registerFoliageOps();
             installTerrainWorldHost(project.get());
             TerrainWorldSettings settings;
@@ -126,7 +107,7 @@ namespace {
         void TearDown() override {
             panel.reset();
             TerrainWorldSystem::setHost(TerrainWorldSystem::Host());
-            setEditorHost(nullptr);
+            jasperengine::editor::test::useEditorHost(nullptr);
             TerrainProjectFixture::TearDown();
         }
 
@@ -144,15 +125,33 @@ namespace {
             TerrainWorldRuntime* live = runtime();
             live->tiles().budgets().gpu = false;
             live->addFocus(0.0f, 0.0f);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            while (std::chrono::steady_clock::now() < deadline) {
-                if (jobs::hasSystem() && jobs::system().isSingleThreaded()) jobs::system().pump(4.0);
-                scene->scene->getSystem<TerrainWorldSystem>()->pump(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
-                foliage()->update(0.016);
-                if (foliage()->getRegionCount(world) == 4) return true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            for (int z = -1; z <= 0; z++) {
+                for (int x = -1; x <= 0; x++) {
+                    if (!live->loadNow(TileCoord(x, z))) return false;
+                }
             }
-            return false;
+            scene->scene->getSystem<TerrainWorldSystem>()->pump(0.0);
+            foliage()->update(0.016);
+            return foliage()->getRegionCount(world) == 4;
+        }
+
+        // a road along z = 30
+        Entity addRoad(float fromX, float toX) { return addRoad(fromX, 30.0f, toX, 30.0f); }
+
+        // a road 5 m wide on each side, 5 m over the ground
+        Entity addRoad(float fromX, float fromZ, float toX, float toZ) {
+            const Entity road = scene->scene->createEntity();
+            scene->scene->addComponent<Transform>(road, {});
+            SplineComponent spline;
+            jasperengine::spline::SplineKnot a;
+            a.position = Vector3(fromX, 9.0f, fromZ);
+            a.radius = 5.0f;
+            jasperengine::spline::SplineKnot b = a;
+            b.position = Vector3(toX, 9.0f, toZ);
+            spline.spline.setKnots({a, b});
+            scene->scene->addComponent<SplineComponent>(road, spline);
+            scene->entities.push_back(road);
+            return road;
         }
 
         std::vector<Vector3> points(std::initializer_list<std::pair<float, float>> xz) {
@@ -294,12 +293,7 @@ TEST_F(TerrainWorldTreesTest, MassPlaceDistributesPerTile) {
         outcome = done;
         finished = true;
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (!finished && std::chrono::steady_clock::now() < deadline) {
-        host.processMainThreadTasks();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_TRUE(finished);
+    ASSERT_TRUE(host.runUntil(finished));
     ASSERT_TRUE(outcome.error.empty()) << outcome.error;
 
     const std::map<std::string, std::string> after = treesFolderFiles(folder);
@@ -320,6 +314,202 @@ TEST_F(TerrainWorldTreesTest, MassPlaceDistributesPerTile) {
 
     ASSERT_TRUE(history()->undo());
     EXPECT_EQ(treesFolderFiles(folder), before) << "one undo takes the four files back out";
+}
+
+// #1637: another program changed a tile's tree file (a pull) while the tile is in memory
+TEST_F(TerrainWorldTreesTest, AStrokeKeepsTheTreesOfAFileThatChanged) {
+    ASSERT_TRUE(makeResident());
+    const TileCoord tile(0, 0);
+    const std::string name = jasperengine::terrainWorldTreeName(tile);
+    CommandHistory* history = CommandHandle::get(scene->id);
+    const size_t position = history->position();
+    int changed = 0;
+    std::string error;
+    ASSERT_TRUE(panel->scriptedStroke(scene, world, points({{16, 16}, {20, 16}}), 4.0f, false, 0, 0.5f, changed, error)) << error;
+    ASSERT_GT(changed, 0);
+    TreeStore pulled = treesOfFile(treesFolderFiles(folder), tile);
+    TreeRecord theirs{};
+    theirs.u = 0.9f;
+    theirs.v = 0.9f;
+    theirs.scale = 1.0f;
+    theirs.prototypeId = 7;
+    theirs.rotation[3] = 32767;
+    pulled.add(theirs);
+    std::vector<uint8_t> bytes;
+    TreeDataFile::encode(pulled, bytes);
+    jasperengine::test::TestTempDir::write(folder / name, std::string(bytes.begin(), bytes.end()));
+
+    int more = 0;
+    ASSERT_TRUE(panel->scriptedStroke(scene, world, points({{40, 40}, {44, 40}}), 4.0f, false, 0, 0.5f, more, error)) << error;
+    ASSERT_GT(more, 0);
+    EXPECT_EQ(treesOfFile(treesFolderFiles(folder), tile).size(), pulled.size() + static_cast<size_t>(more)) << "the pulled tree went";
+
+    // the watcher's report comes after the stroke: the first stroke's step holds the trees from before the pull
+    worldFileChanged(*project, folder / name);
+    ASSERT_TRUE(history->undo());
+    EXPECT_EQ(treesOfFile(treesFolderFiles(folder), tile).size(), pulled.size());
+    EXPECT_EQ(history->position(), position) << "a step from before the pull is still there";
+}
+
+// T4 R26: a spline's bake reads the World's own lattice, height and tiles. The bed, the painted band and
+// the cleared trees cross a border as one step
+TEST_F(TerrainWorldTreesTest, ASplineBakeCrossesTheBorder) {
+    ASSERT_TRUE(makeResident());
+    std::string error;
+    int planted = 0;
+    ASSERT_TRUE(panel->scriptedStroke(scene, world, points({{-12, 30}, {-8, 30}, {-4, 30}, {0, 30}, {4, 30}, {8, 30}, {12, 30}}), 8.0f, false, 0, 0.5f, planted, error)) << error;
+    ASSERT_GT(planted, 0);
+
+    const Entity road = addRoad(-20.0f, 20.0f);
+    SplineComponent& spline = scene->scene->getComponent<SplineComponent>(road);
+    spline.terrain.clearTrees = true;
+    spline.terrain.paint = true;
+    spline.terrain.paintLayer = 1;
+    // no Terrain set, and no other terrain has a knot over it
+    scene->scene->getComponent<Transform>(terrainEntity).modelMatrix = Matrix4::translateMatrix(5000.0f, 0.0f, 0.0f);
+    EXPECT_EQ(TerrainSplineBake::findTerrain(scene->scene, road), world);
+    spline.terrain.terrain = world;
+
+    const MapId heights{MapKind::Height, 0}, blend{MapKind::Blend, 0};
+    const auto texel = [&](MapId map, float x, float z) {
+        TiledMapStore& store = runtime()->store();
+        const jasperengine::Vector2 at = store.texelOfWorld(map, x, z);
+        std::vector<float> value(static_cast<size_t>(floatChannels(map, store.format(map))));
+        EXPECT_TRUE(store.read(map, TexelRect{static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y)), 1, 1}, value));
+        return value;
+    };
+    MapFormat format = runtime()->store().format(blend);
+    format.channels = 4;
+    format.bitsPerChannel = 8;
+    ASSERT_TRUE(runtime()->store().createMap(blend, format, 0.0f).ok);
+    const std::map<std::string, std::string> before = treesFolderFiles(folder);
+    const size_t steps = history()->position();
+    TerrainBakeChanges changes;
+    ASSERT_TRUE(TerrainSplineBake::apply(project.get(), scene->id, road, changes, error)) << error;
+    EXPECT_TRUE(changes.warnings.empty()) << changes.warnings.front();
+    EXPECT_EQ(history()->position(), steps + 1) << "one step";
+    for (const float x : {-16.0f, 0.0f, 16.0f}) {
+        EXPECT_NEAR(texel(heights, x, 30.0f)[0] * 32.0f, 9.0f, 0.01f) << "the bed at x = " << x;
+        EXPECT_NEAR(texel(heights, x, 50.0f)[0] * 32.0f, 4.0f, 0.01f) << "past the falloff at x = " << x;
+        EXPECT_NEAR(texel(blend, x, 30.0f)[1], 1.0f, 0.01f) << "the painted layer at x = " << x;
+        EXPECT_NEAR(texel(blend, x, 50.0f)[1], 0.0f, 0.01f);
+    }
+    for (int x = -1; x <= 0; x++) {
+        ASSERT_GT(treesOfFile(before, TileCoord(x, 0)).size(), 0u);
+        EXPECT_LT(treesOfFile(treesFolderFiles(folder), TileCoord(x, 0)).size(), treesOfFile(before, TileCoord(x, 0)).size());
+    }
+
+    ASSERT_TRUE(history()->undo());
+    for (int x = -1; x <= 0; x++) {
+        EXPECT_EQ(treesOfFile(treesFolderFiles(folder), TileCoord(x, 0)).size(), treesOfFile(before, TileCoord(x, 0)).size());
+    }
+    for (const float x : {-16.0f, 0.0f, 16.0f}) {
+        EXPECT_NEAR(texel(heights, x, 30.0f)[0] * 32.0f, 4.0f, 0.01f);
+        EXPECT_NEAR(texel(blend, x, 30.0f)[1], 0.0f, 0.01f);
+    }
+}
+
+// Live Terrain past the World's edge makes the tile it reaches: a cancel takes it back, and so does the
+// undo of the finished session
+TEST_F(TerrainWorldTreesTest, ALiveSplineTakesBackTheTilesItMade) {
+    ASSERT_TRUE(makeResident());
+    const Entity road = addRoad(50.0f, 80.0f);
+    scene->scene->getComponent<SplineComponent>(road).terrain.terrain = world;
+    const TileCoord past(1, 0);
+    ASSERT_FALSE(runtime()->present(past));
+    const size_t steps = history()->position();
+    std::string error;
+    TerrainSplineLiveSession live;
+    ASSERT_TRUE(live.begin(project.get(), scene->id, road, error)) << error;
+    EXPECT_TRUE(runtime()->present(past));
+    live.cancel();
+    EXPECT_FALSE(runtime()->present(past)) << "cancelled";
+    EXPECT_EQ(history()->position(), steps);
+
+    ASSERT_TRUE(live.begin(project.get(), scene->id, road, error)) << error;
+    live.end();
+    ASSERT_TRUE(runtime()->present(past));
+    EXPECT_EQ(history()->position(), steps + 1);
+    ASSERT_TRUE(history()->undo());
+    EXPECT_FALSE(runtime()->present(past)) << "undone";
+    ASSERT_TRUE(history()->redo());
+    EXPECT_TRUE(runtime()->present(past)) << "redone";
+}
+
+// Clear Details empties the density of every layer in the mask along the road, on both sides of a border
+TEST_F(TerrainWorldTreesTest, ASplineBakeClearsDetailsAcrossTheBorder) {
+    ASSERT_TRUE(makeResident());
+    const Entity road = addRoad(-20.0f, 20.0f);
+    SplineComponent& spline = scene->scene->getComponent<SplineComponent>(road);
+    spline.terrain.terrain = world;
+    spline.terrain.flatten = false;
+    spline.terrain.clearFoliage = true;
+    spline.terrain.foliageMask = 2;   // the second layer
+    const auto density = [](int layer) { return MapId{MapKind::Density, layer}; };
+    const auto texelAt = [&](int layer, float x, float z) {
+        const jasperengine::Vector2 at = runtime()->store().texelOfWorld(density(layer), x, z);
+        return TexelRect{static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y)), 1, 1};
+    };
+    const auto value = [&](int layer, float x, float z) {
+        std::vector<float> out(1, -1.0f);
+        EXPECT_TRUE(runtime()->store().read(density(layer), texelAt(layer, x, z), out));
+        return out[0];
+    };
+    for (int layer = 0; layer < 2; layer++) {
+        scene->scene->getComponent<TerrainComponent>(world).foliageLayers.emplace_back();
+        ASSERT_TRUE(runtime()->store().createMap(density(layer), runtime()->store().format(density(layer)), 0.0f).ok);
+        const TexelRect low = texelAt(layer, -60.0f, -60.0f), high = texelAt(layer, 60.0f, 60.0f);
+        const TexelRect all{low.x, low.y, high.x - low.x + 1, high.y - low.y + 1};
+        ASSERT_TRUE(runtime()->store().write(density(layer), all, std::vector<float>(static_cast<size_t>(all.area()), 1.0f)).ok);
+    }
+    const size_t steps = history()->position();
+    std::string error;
+    TerrainBakeChanges changes;
+    ASSERT_TRUE(TerrainSplineBake::apply(project.get(), scene->id, road, changes, error)) << error;
+    EXPECT_TRUE(changes.warnings.empty()) << changes.warnings.front();
+    ASSERT_EQ(history()->position(), steps + 1);
+    for (const float x : {-16.0f, 0.0f, 16.0f}) {
+        EXPECT_EQ(value(1, x, 30.0f), 0.0f) << "on the road at x = " << x;
+        EXPECT_EQ(value(1, x, 50.0f), 1.0f) << "past the falloff at x = " << x;
+        EXPECT_EQ(value(0, x, 30.0f), 1.0f) << "a layer out of the mask at x = " << x;
+    }
+    ASSERT_TRUE(history()->undo());
+    for (const float x : {-16.0f, 0.0f, 16.0f}) EXPECT_EQ(value(1, x, 30.0f), 1.0f) << "undone at x = " << x;
+}
+
+// A diagonal road past the World's edge makes the tiles it runs over, not the others of its bounding box
+TEST_F(TerrainWorldTreesTest, ADiagonalSplineMakesOnlyTheTilesItReaches) {
+    ASSERT_TRUE(makeResident());
+    // along z = x - 20, at least 14 m from every tile corner; it reaches 7.5 m to each side
+    const Entity road = addRoad(40.0f, 20.0f, 220.0f, 200.0f);
+    scene->scene->getComponent<SplineComponent>(road).terrain.terrain = world;
+    const auto tiles = [&] {
+        std::vector<std::pair<int, int>> out;
+        for (int z = -3; z <= 6; z++) {
+            for (int x = -3; x <= 6; x++) {
+                if (runtime()->present(TileCoord(x, z))) out.emplace_back(x, z);
+            }
+        }
+        return out;
+    };
+    const std::vector<std::pair<int, int>> before = {{-1, -1}, {0, -1}, {-1, 0}, {0, 0}};
+    const std::vector<std::pair<int, int>> after = {{-1, -1}, {0, -1}, {-1, 0}, {0, 0}, {1, 0}, {1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 3}};
+    ASSERT_EQ(tiles(), before);
+
+    std::string error;
+    TerrainBakeChanges changes;
+    ASSERT_TRUE(TerrainSplineBake::apply(project.get(), scene->id, road, changes, error)) << error;
+    ASSERT_EQ(tiles(), after) << "Apply";
+    ASSERT_TRUE(history()->undo());
+    EXPECT_EQ(tiles(), before);
+
+    TerrainSplineLiveSession live;
+    ASSERT_TRUE(live.begin(project.get(), scene->id, road, error)) << error;
+    ASSERT_EQ(tiles(), after) << "Live Terrain";
+    live.end();
+    EXPECT_EQ(tiles(), after);
+    ASSERT_TRUE(history()->undo());
+    EXPECT_EQ(tiles(), before);
 }
 
 }  // namespace TerrainWorldTreesTest_cpp

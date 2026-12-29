@@ -52,6 +52,18 @@ namespace jasperengine::editor {
         std::function<void()> openAnyway;
     };
 
+    // A checkbox a confirm alert shows under its message (registerConfirmAlert)
+    struct ConfirmCheckbox {
+        std::string label;
+        std::string tooltip;
+        // what MCP's view of the alert adds: an agent answers with the shown value, so how to choose another
+        std::string agentNote;
+        bool value = true;
+        // the buttons' names where No does something too (respond_dialog's yes and no); Cancel is beside them then
+        std::string yesLabel = "Yes";
+        std::string noLabel = "No";
+    };
+
     class EditorHost {
     public:
         virtual ~EditorHost() = default;
@@ -77,6 +89,12 @@ namespace jasperengine::editor {
         // (editor settings). Only a person's interactive editor does: false for the command line,
         // agents' editors (stdio MCP, headless) and benchmarks, which work on scratch copies.
         virtual bool recordsRecentProjects() const;
+        // Whether the editor's frames draw its open scenes, which loads what their objects need (the
+        // App). The command line's host draws none: an open scene stays as its file loaded it.
+        virtual bool drawsScenes() const;
+        // Whether a frame loop applies the assets a project's open found added while the editor was
+        // closed (Project::applyOpenAssetChanges, spread over frames): else the load applies them
+        virtual bool appliesOpenAssetChanges() const;
         virtual void updateResourcesPath();
         virtual void updateWindowTitle(const std::string& projectName);
         virtual void stopTransientPreviews();
@@ -85,6 +103,10 @@ namespace jasperengine::editor {
         virtual void requestScenePlayFocus(uint32_t sceneId);
         // Play is about to start (Project::start): the Recorder's Record on Play arms here
         virtual void playStarting(uint32_t sceneId);
+        // Gives the Engine's view the Game view's render size and turn (its fixed resolution or the
+        // tab's size): Play's scripts read the screen before the game's first frame, as an exported
+        // game knows its window before any scene loads.
+        virtual void applyPlayViewSize();
         // Why a human action can't start now because background work holds what it needs
         // (an MCP agent's export or C++ script build job); empty when it can.
         // action: "play" or "export".
@@ -95,6 +117,10 @@ namespace jasperengine::editor {
 
         virtual void registerAlert(std::string title, std::string message);
         virtual void registerConfirmAlert(std::string title, std::string message, std::function<void()> onYes, std::function<void()> onNo = nullptr);
+        // Yes / No with a checkbox under the message (no label: none); onYes gets its value (the base host:
+        // the default). With an onNo the alert has a Cancel too, which does nothing
+        virtual void registerCheckboxConfirmAlert(std::string title, std::string message, ConfirmCheckbox checkbox, std::function<void(bool)> onYes,
+                                          std::function<void()> onNo = nullptr);
         virtual void registerThreeButtonAlert(std::string title, std::string message, std::function<void()> onYes, std::function<void()> onNo = nullptr, std::function<void()> onCancel = nullptr);
         // Save / Discard Changes / Cancel (Unity's dialog for leaving modified content)
         virtual void registerSaveDiscardAlert(std::string title, std::string message, std::function<void()> onSave,

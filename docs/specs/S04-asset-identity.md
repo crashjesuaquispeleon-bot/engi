@@ -57,7 +57,7 @@ Out of scope:
   calls `Util::isPrefabFile`). The contract is in `editor/project/PREFABS.md` §3–5.
 - Prefab references are `{name, path, guid}` (`PrefabComponent::guid`, the scene `prefabs:`
   list, `project.yaml standalonePrefabs`), resolved by
-  `Project::resolvePrefabPath(guid, pathHint)` (`editor/project/ProjectPrefabPaths.cpp:32`).
+  `ProjectPrefabs::resolvePrefabPath(guid, pathHint)` (`editor/project/ProjectPrefabPaths.cpp:32`).
   An unknown GUID is Missing even when a file sits at the hint (Unity semantics). The refresh
   runs every 2 s from `App.cpp:2526` → `ProjectPrefabPaths.cpp:135`, and changes are applied
   in `applyAssetChanges` (`:159`).
@@ -669,3 +669,15 @@ Recorded by the implementer; each is the closest correct alternative to the text
     rewrites them identically; it is still a write per asset (about 5 s for 25,000 assets on
     the build server, 1 s to open it again), which R22's 1 s identity budget (measured with
     metas present) does not cover.
+20. **An in-file GUID waits for its file (R1, R3).** A file found without a GUID, or with the GUID
+    of the file it is a copy of, may still be being written: replacing it with the bytes read so
+    far plus the GUID line takes the rest of what its writer writes. The database gives it its
+    GUID at once, in memory, and writes it only when the file was the same, by size and time, for
+    2 s; `open()` also takes a file last written longer ago than that. The editor's own writes do
+    not wait. The editor starts the walk that ends the wait. When the file shows a GUID of its own
+    meanwhile, that one is the asset's, and references to the first one find it by their path
+    hint, a prefab's through the database until the project closes. The end of a session and a
+    commit wait 3 s at most and name what is still being written; a build waits 10 s, then stops.
+    Two gaps stay: the rename that publishes the file, and a writer that pauses for more than 2 s.
+    The sub-assets the database puts into a meta that is there wait the same way, and so does the
+    fresh id of a scene whose file claims another scene's.

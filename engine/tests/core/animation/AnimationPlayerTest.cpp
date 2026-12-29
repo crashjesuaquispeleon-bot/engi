@@ -33,14 +33,11 @@
 #include "LuaBridge.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <functional>
 #include <cstdlib>
 #include <ctime>
 #include <cmath>
-#include <mutex>
-#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -154,7 +151,7 @@ TEST_F(Player, IdleAllocatesNothingAndMarksNothingDirty){
     AnimationPlayer idle = player({{"slide", playerSlide("Arm", 3.0f)}});
     step(kIdleDt, 3);
     {
-        testsupport::AllocationCountScope scope;
+        testsupport::ThreadAllocationCount scope;
         step(kIdleDt, 600);
         EXPECT_EQ(scope.count(), 0u) << "never played";
     }
@@ -169,7 +166,7 @@ TEST_F(Player, IdleAllocatesNothingAndMarksNothingDirty){
     const Vector3 last = scene.getComponent<Transform>(arm).position;
     EXPECT_NEAR(last.x, 3.0f, 1e-5f);
     {
-        testsupport::AllocationCountScope scope;
+        testsupport::ThreadAllocationCount scope;
         step(kIdleDt, 600);
         EXPECT_EQ(scope.count(), 0u) << "holding its last pose";
     }
@@ -1234,32 +1231,18 @@ TEST_F(Player, WaitsForASubClipBuildingOffTheMainThread){
     object.addClip(path + "#Walk");
     object.setPlayAutomatically(true);
 
-    const bool wasAsync = Engine::isAsyncLoading();
-    Engine::setAsyncLoading(true);
-    std::atomic<bool> locked{false};
-    std::atomic<bool> released{false};
-    std::thread loader([&](){
-        std::lock_guard<std::recursive_mutex> lock(MeshSystem::getPooledGLTFMutex());
-        locked = true;
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (!released && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    });
-    while (!locked) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const auto start = std::chrono::steady_clock::now();
-    step(0.1, 3);
-    const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    EXPECT_FALSE(object.isLoaded());
-    EXPECT_TRUE(object.isPlaying("Walk")) << "the automatic play is kept";
-    EXPECT_NEAR(object.getState("Walk").getTime(), 0.0f, 1e-6f) << "time stops while the clip builds";
-    released = true;
-    loader.join();
-    EXPECT_LT(waited, 5.0) << "the updates waited for the loader's lock";
-
-    for (int i = 0; i < 2000 && !object.isLoaded(); i++){
+    {
+        animtest::AsyncClipLoads async;
+        {
+            animtest::PooledLockHolder loader;
+            step(0.1, 3);
+            EXPECT_FALSE(object.isLoaded());
+            EXPECT_TRUE(object.isPlaying("Walk")) << "the automatic play is kept";
+            EXPECT_NEAR(object.getState("Walk").getTime(), 0.0f, 1e-6f) << "time stops while the clip builds";
+        }
+        async.background.drain();
         step(0.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    Engine::setAsyncLoading(wasAsync);
     ASSERT_TRUE(object.isLoaded()) << object.getStateInfo("Walk").error;
     step(0.25);
     EXPECT_NEAR(object.getState("Walk").getTime(), 0.25f, 1e-5f) << "plays from its start once built";

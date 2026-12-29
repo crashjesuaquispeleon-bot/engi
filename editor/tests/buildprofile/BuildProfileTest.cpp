@@ -8,7 +8,9 @@
 
 #include "Project.h"
 #include "Stream.h"
+#include "asset/AssetMap.h"
 #include "buildprofile/BuildProfile.h"
+#include "command/CommandHistory.h"
 #include "command/type/EditBuildProfileCmd.h"
 #include "cook/GameConfig.h"
 #include "render/LightingTiers.h"
@@ -17,6 +19,8 @@
 #include "settings/SettingsRegistry.h"
 #include "support/EditorTestSupport.h"
 #include "support/TestTempDir.h"
+#include "project/ProjectSettings.h"
+#include "organisation/AssetLabels.h"
 
 #include <chrono>
 #include <cstdio>
@@ -24,6 +28,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -133,8 +138,9 @@ namespace {
                 for (size_t i = 0; i < current.size(); i++) turned.push_back(current[(i + 1) % current.size()]);
                 if (turned != current) values.push_back(turned);
             }
-            // one entry in each list format the settings take: names, URLs, lines, records
-            for (const mcp::Json& entry : {mcp::Json("GameKit"), mcp::Json("vibrate"), mcp::Json("com.example:lib:1.0"),
+            // one entry in each list format the settings take: names, URLs, lines, records, digests, engine module ids
+            for (const mcp::Json& entry : {mcp::Json("GameKit"), mcp::Json("vibrate"), mcp::Json("video"), mcp::Json("com.example:lib:1.0"),
+                                           mcp::Json("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
                                            mcp::Json("https://repo.example.com/maven"), mcp::Json("org.gradle.jvmargs=-Xmx2g"),
                                            mcp::Json("android.permission.VIBRATE"), mcp::Json("https://cdn.example.com/sdk.js"),
                                            mcp::Json{{"name", "Firebase/Analytics"}},
@@ -288,30 +294,30 @@ TEST(BuildProfileResolve, TypedFieldsWriteThePlatformKeys) {
     openProjectWithIcon(dir, project);
     auto nameOf = [](const Project& p, BuildPlatform platform) -> std::string {
         switch (platform) {
-            case BuildPlatform::Android: return p.getAndroidProjectSettings().applicationName;
-            case BuildPlatform::IOS: return p.getIOSProjectSettings().applicationName;
-            case BuildPlatform::MacOS: return p.getMacOSProjectSettings().applicationName;
-            case BuildPlatform::Windows: return p.getWindowsProjectSettings().productName;
-            case BuildPlatform::Linux: return p.getLinuxProjectSettings().applicationName;
-            case BuildPlatform::Web: return p.getWebProjectSettings().applicationName;
+            case BuildPlatform::Android: return p.settings().getAndroidProjectSettings().applicationName;
+            case BuildPlatform::IOS: return p.settings().getIOSProjectSettings().applicationName;
+            case BuildPlatform::MacOS: return p.settings().getMacOSProjectSettings().applicationName;
+            case BuildPlatform::Windows: return p.settings().getWindowsProjectSettings().productName;
+            case BuildPlatform::Linux: return p.settings().getLinuxProjectSettings().applicationName;
+            case BuildPlatform::Web: return p.settings().getWebProjectSettings().applicationName;
         }
         return {};
     };
     auto identifierOf = [](const Project& p, BuildPlatform platform) -> std::string {
         switch (platform) {
-            case BuildPlatform::Android: return p.getAndroidProjectSettings().packageName;
-            case BuildPlatform::IOS: return p.getIOSProjectSettings().bundleIdentifier;
-            case BuildPlatform::MacOS: return p.getMacOSProjectSettings().bundleIdentifier;
-            default: return p.getApplicationSettings().identifier;
+            case BuildPlatform::Android: return p.settings().getAndroidProjectSettings().packageName;
+            case BuildPlatform::IOS: return p.settings().getIOSProjectSettings().bundleIdentifier;
+            case BuildPlatform::MacOS: return p.settings().getMacOSProjectSettings().bundleIdentifier;
+            default: return p.settings().getApplicationSettings().identifier;
         }
     };
     auto iconOf = [](const Project& p, BuildPlatform platform) -> std::string {
         switch (platform) {
-            case BuildPlatform::Android: return p.getAndroidProjectSettings().launcherIcon.generic_string();
-            case BuildPlatform::IOS: return p.getIOSProjectSettings().icon.generic_string();
-            case BuildPlatform::MacOS: return p.getMacOSProjectSettings().icon.generic_string();
-            case BuildPlatform::Web: return p.getWebProjectSettings().favicon.generic_string();
-            default: return p.getWindowIcon().generic_string();
+            case BuildPlatform::Android: return p.settings().getAndroidProjectSettings().launcherIcon.generic_string();
+            case BuildPlatform::IOS: return p.settings().getIOSProjectSettings().icon.generic_string();
+            case BuildPlatform::MacOS: return p.settings().getMacOSProjectSettings().icon.generic_string();
+            case BuildPlatform::Web: return p.settings().getWebProjectSettings().favicon.generic_string();
+            default: return p.settings().getWindowIcon().generic_string();
         }
     };
     for (BuildPlatform platform : {BuildPlatform::Android, BuildPlatform::IOS, BuildPlatform::MacOS, BuildPlatform::Windows,
@@ -332,14 +338,14 @@ TEST(BuildProfileResolve, TypedFieldsWriteThePlatformKeys) {
         EXPECT_EQ(nameOf(*snapshot, platform), "Box Demo");
         EXPECT_EQ(identifierOf(*snapshot, platform), "com.studio.boxdemo");
         EXPECT_EQ(iconOf(*snapshot, platform), "art/icon.png");
-        EXPECT_EQ(snapshot->getWindowTitle(), "Box Demo") << "the project has no window title of its own";
-        EXPECT_EQ(snapshot->getAndroidProjectSettings().versionName, project.getApplicationVersion() + "-demo");
+        EXPECT_EQ(snapshot->settings().getWindowTitle(), "Box Demo") << "the project has no window title of its own";
+        EXPECT_EQ(snapshot->settings().getAndroidProjectSettings().versionName, project.settings().getApplicationVersion() + "-demo");
         // the open project keeps its own values
         EXPECT_EQ(nameOf(project, platform), "");
-        EXPECT_EQ(project.getWindowTitle(), "");
+        EXPECT_EQ(project.settings().getWindowTitle(), "");
     }
     // a project with its own window title keeps it
-    project.setWindowTitle("Box: The Game");
+    project.settings().setWindowTitle("Box: The Game");
     BuildProfile profile;
     profile.name = "Demo";
     profile.productName = "Box Demo";
@@ -347,21 +353,21 @@ TEST(BuildProfileResolve, TypedFieldsWriteThePlatformKeys) {
     std::string error;
     const std::shared_ptr<Project> titled = resolveBuildSettings(project, &profile, warnings, error);
     ASSERT_TRUE(titled) << error;
-    EXPECT_EQ(titled->getWindowTitle(), "Box: The Game");
+    EXPECT_EQ(titled->settings().getWindowTitle(), "Box: The Game");
     // the adaptive pair goes with an Android Icon (it would win over the launcher icon)
-    project.getAndroidProjectSettings().adaptiveIconForeground = "art/fg.png";
+    project.settings().getAndroidProjectSettings().adaptiveIconForeground = "art/fg.png";
     profile.platform = BuildPlatform::Android;
     profile.icon = "art/icon.png";
     const std::shared_ptr<Project> android = resolveBuildSettings(project, &profile, warnings, error);
     ASSERT_TRUE(android) << error;
-    EXPECT_TRUE(android->getAndroidProjectSettings().adaptiveIconForeground.empty());
-    EXPECT_EQ(project.getAndroidProjectSettings().adaptiveIconForeground.generic_string(), "art/fg.png");
+    EXPECT_TRUE(android->settings().getAndroidProjectSettings().adaptiveIconForeground.empty());
+    EXPECT_EQ(project.settings().getAndroidProjectSettings().adaptiveIconForeground.generic_string(), "art/fg.png");
     editor::test::closeProject(project);
 }
 
 TEST(BuildProfileResolve, SuffixSkipsNumericVersions) {
     Project project;
-    project.getApplicationSettings().version = "1.2.0";
+    project.settings().getApplicationSettings().version = "1.2.0";
     for (BuildPlatform platform : {BuildPlatform::MacOS, BuildPlatform::IOS, BuildPlatform::Windows, BuildPlatform::Linux, BuildPlatform::Android,
                                    BuildPlatform::Web}) {
         SCOPED_TRACE(buildPlatformName(platform));
@@ -374,12 +380,12 @@ TEST(BuildProfileResolve, SuffixSkipsNumericVersions) {
         const std::shared_ptr<Project> snapshot = resolveBuildSettings(project, &profile, warnings, error);
         ASSERT_TRUE(snapshot) << error;
         // the text version (game.json, the Android package)
-        EXPECT_EQ(snapshot->getAndroidProjectSettings().versionName, "1.2.0-demo");
+        EXPECT_EQ(snapshot->settings().getAndroidProjectSettings().versionName, "1.2.0-demo");
         // never the numeric ones
-        EXPECT_EQ(snapshot->getMacOSProjectSettings().versionName, "");
-        EXPECT_EQ(snapshot->getIOSProjectSettings().versionName, "");
-        EXPECT_EQ(snapshot->getWindowsProjectSettings().fileVersion, "");
-        EXPECT_EQ(snapshot->getApplicationSettings().version, "1.2.0");
+        EXPECT_EQ(snapshot->settings().getMacOSProjectSettings().versionName, "");
+        EXPECT_EQ(snapshot->settings().getIOSProjectSettings().versionName, "");
+        EXPECT_EQ(snapshot->settings().getWindowsProjectSettings().fileVersion, "");
+        EXPECT_EQ(snapshot->settings().getApplicationSettings().version, "1.2.0");
         const bool numeric = platform == BuildPlatform::MacOS || platform == BuildPlatform::IOS || platform == BuildPlatform::Windows;
         size_t said = 0;
         for (const BuildWarning& warning : warnings) said += warning.code == "W-PROFILE-SUFFIX-NUMERIC";
@@ -387,11 +393,28 @@ TEST(BuildProfileResolve, SuffixSkipsNumericVersions) {
     }
 }
 
+// Asset.path and the sounds' GUIDs ask the open project; an export with a Build Profile makes a settings
+// snapshot, a Project of its own, and lets it go
+TEST(BuildProfileResolve, AProjectThatGoesLeavesAnothersAssetResolver) {
+    struct OpenProject : AssetMap::Resolver {
+        bool findPath(const Guid&, std::string&, AssetType&) const override { return false; }
+        Guid findGuid(const std::string&) const override { return Guid(); }
+    } open;
+    const AssetMap::Resolver* before = AssetMap::getResolver();
+    auto project = std::make_unique<Project>();
+    AssetMap::setResolver(&open);
+    Project::makeSettingsSnapshot(*project).reset();
+    EXPECT_EQ(AssetMap::getResolver(), &open) << "a settings snapshot";
+    project.reset();
+    EXPECT_EQ(AssetMap::getResolver(), &open) << "a project whose resolver is not the one in use";
+    AssetMap::setResolver(before);
+}
+
 TEST(BuildProfileResolve, TheOpenProjectNeverChanges) {
     jasperengine::test::TestTempDir dir("build-profile-isolation");
     Project project;
     openProjectWithIcon(dir, project);
-    project.getApplicationSettings().version = "2.0";
+    project.settings().getApplicationSettings().version = "2.0";
     // a project.yaml of 2,000 lines (the label colours are one line each)
     std::vector<LabelColor> labels;
     for (int i = 0; i < 2000; i++) labels.push_back({"label" + std::to_string(i), "#336699"});
@@ -413,7 +436,7 @@ TEST(BuildProfileResolve, TheOpenProjectNeverChanges) {
     profile.overrides["player.window_width"] = 640;
     profile.overrides["player.application_name"] = "Shared Demo";
     profile.overrides["graphics.canvas_width"] = 320;
-    profile.overrides[std::string("graphics.shadow_tier.") + Project::getShadowTierPlatformName(0)] = other == ShadowTier::LOW ? "low" : "high";
+    profile.overrides[std::string("graphics.shadow_tier.") + ProjectSettings::getShadowTierPlatformName(0)] = other == ShadowTier::LOW ? "low" : "high";
     profile.overrides["graphics.dynamic_batching"] = false;
     profile.overrides["quality.vsync"] = false;
     profile.overrides["android.package_format"] = "apk";
@@ -425,19 +448,19 @@ TEST(BuildProfileResolve, TheOpenProjectNeverChanges) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     ASSERT_TRUE(snapshot) << error;
     // every override landed in the snapshot
-    EXPECT_EQ(snapshot->getWindowSettings().width, 640u);
-    EXPECT_EQ(snapshot->getApplicationSettings().name, "Shared Demo");
-    EXPECT_EQ(snapshot->getCanvasWidth(), 320u);
-    EXPECT_EQ(snapshot->getShadowTier(0), other);
-    EXPECT_FALSE(snapshot->isDynamicBatching());
-    EXPECT_FALSE(snapshot->isVSyncEnabled());
-    EXPECT_EQ(snapshot->getAndroidProjectSettings().packageFormat, "apk");
-    EXPECT_TRUE(snapshot->isDevelopmentBuild());
+    EXPECT_EQ(snapshot->settings().getWindowSettings().width, 640u);
+    EXPECT_EQ(snapshot->settings().getApplicationSettings().name, "Shared Demo");
+    EXPECT_EQ(snapshot->settings().getCanvasWidth(), 320u);
+    EXPECT_EQ(snapshot->settings().getShadowTier(0), other);
+    EXPECT_FALSE(snapshot->settings().isDynamicBatching());
+    EXPECT_FALSE(snapshot->settings().isVSyncEnabled());
+    EXPECT_EQ(snapshot->settings().getAndroidProjectSettings().packageFormat, "apk");
+    EXPECT_TRUE(snapshot->settings().isDevelopmentBuild());
     EXPECT_EQ(snapshot->getAssetLabels().entries().size(), 2000u);
     // and nothing of the open project, its file or the engine moved
     EXPECT_EQ(encoded(project), before);
     EXPECT_EQ(ShadowTiers::getPlatformTier(0), tierBefore);
-    EXPECT_FALSE(project.isDevelopmentBuild());
+    EXPECT_FALSE(project.settings().isDevelopmentBuild());
 
     std::printf("[ bench ] settings snapshot of a %zu-line project.yaml: %.1f ms (budget 50)\n",
                 static_cast<size_t>(std::count(before.begin(), before.end(), '\n')), ms);
@@ -521,6 +544,10 @@ TEST(BuildProfileResolve, EveryOverridableKeyLeavesTheProjectFilesAlone) {
         {"player.loading_scene", "names a saved scene; the fixture has none"},
         {"graphics.shipped_terrain_tiers", "follows from the terrain settings; it refuses a value"},
         {"graphics.screen_transitions.ramp", "names a .palette ramp; the fixture has none"},
+        {"windows.signing.certificate", "a .pfx outside the project folder; the candidates name none"},
+        {"windows.signing.endpoint", "an https:// URL; the candidates are not"},
+        {"windows.signing.timestamp_url", "an http(s) URL or none; the candidates are not"},
+        {"windows.signing.description_url", "an http(s) URL; the candidates are not"},
     };
     EXPECT_GE(overridable, 150u);
     for (const std::string& key : notChanged)
@@ -557,6 +584,35 @@ TEST(BuildProfileFile, UndoOfARenameToTheSameFileKeepsIt) {
     EXPECT_EQ(editor::test::readText(oldName), text);
     ASSERT_TRUE(project.getProjectCommandHistory()->redo());
     ASSERT_TRUE(fs::is_regular_file(newName)) << "redo removed the profile it wrote";
+    editor::test::closeProject(project);
+}
+
+// Typing in a field writes at every key, merged into one step
+TEST(BuildProfileFile, UndoOfTypingGoesBackToTheStart) {
+    jasperengine::test::TestTempDir dir("build-profile-typing");
+    Project project;
+    std::ofstream(dir.path() / "project.yaml") << "name: Box\n";
+    project.setSkipProjectLock(true);
+    ASSERT_TRUE(project.loadProject(dir.path(), false));
+    BuildProfile profile;
+    profile.name = "demo";
+    const fs::path file = BuildProfileFile::pathOf(dir.path(), profile.name);
+    fs::create_directories(file.parent_path());
+    ASSERT_TRUE(BuildProfileFile::write(file, profile).ok());
+    const std::string original = editor::test::readText(file);
+    CommandHistory* history = project.getProjectCommandHistory();
+    for (const char* typed : {"B", "Bo", "Box"}) {
+        profile.productName = typed;
+        auto* command = new EditBuildProfileCmd("Edit Build Profile 'demo'", {{file, editor::test::readText(file), BuildProfileFile::encode(profile)}});
+        command->setMergeKey("demo:productName");
+        ASSERT_TRUE(history->addCommand(command));
+    }
+    const std::string typed = editor::test::readText(file);
+    ASSERT_TRUE(history->undo());
+    EXPECT_EQ(editor::test::readText(file), original) << "undo took back the last key only";
+    EXPECT_FALSE(history->canUndo()) << "the typing is one step";
+    ASSERT_TRUE(history->redo());
+    EXPECT_EQ(editor::test::readText(file), typed);
     editor::test::closeProject(project);
 }
 
@@ -668,8 +724,8 @@ TEST(BuildProfileCompile, GameConfigHasTheSceneListAndTheProfilesSettings) {
     project.getScene(level)->childScenes.push_back({hud, true});
 
     const std::shared_ptr<Project> snapshot = Project::makeSettingsSnapshot(project);
-    snapshot->setCanvasSize(320, 200);
-    snapshot->setLightMode(LightMode::TILED);
+    snapshot->settings().setCanvasSize(320, 200);
+    snapshot->settings().setLightMode(LightMode::TILED);
     const std::set<uint32_t> shipped = {level, hud};
     editor::cook::GameConfigTarget target;
     target.startScene = level;

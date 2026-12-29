@@ -7,16 +7,36 @@
 
 #include "diag/HangWatchdog.h"
 #include "jobs/JobSystem.h"
-#include "jobs/detail/TimedWait.h"
+#include "jobs/Primitives.h"
+#include "support/AllocationCounter.h"
+#include "support/AsyncReceipts.h"
 
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#include <signal.h>
+#endif
+
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,10 +52,23 @@ __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
-void stallFunctionOfTheTest(int ms) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+void stallFunctionOfTheTest(jobs::Event& reported) {
+    reported.waitFor(700.0);
     std::atomic_signal_fence(std::memory_order_seq_cst);
 }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// Waits with every signal but the faults masked: the capture signal stays pending, as on a main
+// thread the kernel holds where no handler runs
+__attribute__((noinline)) void stallMaskedOfTheTest(jobs::Event& reported) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    for (int fault : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP}) sigdelset(&all, fault);
+    pthread_sigmask(SIG_BLOCK, &all, &previous);
+    reported.waitFor(10000.0);
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+}
+#endif
 
 namespace {
 
@@ -101,46 +134,45 @@ namespace {
 }
 
 TEST(HangWatchdog, InjectedStallReports) {
-    std::mutex mutex;
-    std::condition_variable recovered;
+    jobs::Event reported, sampled, recovered;
     std::vector<HangReport> reports;
     size_t recoveries = 0;
+    bool sawUnresponsive = false;
     WatchdogConfig config;
     config.thresholdMs = 200;
     config.pollMs = 20;
     config.onReport = [&](const HangReport& report) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (report.recovered) recoveries++;
-        else reports.push_back(report);
-        recovered.notify_all();
+        if (report.recovered) {
+            recoveries++;
+            recovered.set();
+        } else {
+            reports.push_back(report);
+            sawUnresponsive = !watchdog::health().responsive;
+            reported.set();
+            // The main thread must be able to report recovery before the next poll.
+            sampled.wait();
+        }
     };
     watchdog::start(config);
-    // (Windows: the stack names its frames once the symbols loaded beside the watchdog)
-    ASSERT_TRUE(watchdog::detail::waitForSymbolsForTest(std::chrono::seconds(120)));
-    for (int i = 0; i < 4; i++) {
-        heartbeat();
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // On Windows the stack names its frames once the symbols have loaded.
+    const bool ready = watchdog::detail::waitForSymbolsForTest(std::chrono::seconds(120));
+    if (!ready) {
+        sampled.set();
+        watchdog::stop();
     }
-    bool sawUnresponsive = false;
-    std::thread asker([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(450));
-        sawUnresponsive = !watchdog::health().responsive;
-    });
+    ASSERT_TRUE(ready);
     {
         PhaseScope phase("test:stall");
-        stallFunctionOfTheTest(700);
+        heartbeat();
+        stallFunctionOfTheTest(reported);
     }
-    asker.join();
+    const HealthSnapshot stalled = watchdog::health();
     heartbeat();
-    {
-        std::unique_lock<std::mutex> lock(mutex);
-        // Scheduling under a concurrent native build can exceed a fixed 100 ms
-        // sleep. Wait for the observed recovery, with a bounded failure deadline.
-        jobs::detail::timedWait(recovered, lock, std::chrono::seconds(1), [&] { return recoveries != 0; });
-    }
+    const HealthSnapshot alive = watchdog::health();
+    sampled.set();
+    recovered.waitFor(1000.0);
     watchdog::stop();
 
-    std::lock_guard<std::mutex> lock(mutex);
     ASSERT_EQ(reports.size(), 1u);
     EXPECT_GE(reports[0].stalledMs, 200u);
     EXPECT_EQ(reports[0].phase, "test:stall");
@@ -148,22 +180,23 @@ TEST(HangWatchdog, InjectedStallReports) {
     EXPECT_NE(reports[0].text.find("stack:\n"), std::string::npos);
     EXPECT_NE(reports[0].text.find("stallFunctionOfTheTest"), std::string::npos) << reports[0].text;
     EXPECT_EQ(recoveries, 1u);
+    EXPECT_FALSE(stalled.responsive);
+    EXPECT_GE(stalled.stalledMs, 200u);
+    EXPECT_TRUE(alive.responsive) << "the main thread beat again: alive before the watchdog polls";
+    EXPECT_EQ(alive.stalledMs, 0u);
     EXPECT_TRUE(sawUnresponsive) << "health() answers from another thread while the main thread stalls";
 }
 
 TEST(HangWatchdog, SteadyBeatsNeverReport) {
-    std::atomic<int> reports{0};
-    WatchdogConfig config;
-    config.thresholdMs = 200;
-    config.pollMs = 20;
-    config.onReport = [&](const HangReport&) { reports++; };
-    watchdog::start(config);
-    for (int i = 0; i < 18; i++) {
+    ManualWatchdog dog;
+    for (uint64_t ms = 0; ms < 900; ms += 50) {
         heartbeat();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        dog.at(ms);
+        dog.at(ms + 20);
+        dog.at(ms + 40);
     }
-    watchdog::stop();
-    EXPECT_EQ(reports.load(), 0);
+    EXPECT_TRUE(dog.reportsSoFar().empty());
+    EXPECT_EQ(dog.recoveredCount(), 0u);
 }
 
 TEST(HangWatchdog, NotArmedBeforeFirstBeat) {
@@ -291,11 +324,11 @@ TEST(HangWatchdog, ReportsJobOccupancy) {
     jobs::Config config;
     config.workers = 2;
     jobs::JobSystem system(config);
-    std::atomic<bool> release{false};
+    jobs::Event occupied, release;
     std::atomic<int> started{0};
     auto block = [&]() {
-        started++;
-        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (++started == 2) occupied.set();
+        release.wait();
     };
     jobs::SubmitOptions a;
     a.name = "occupancy job A";
@@ -303,23 +336,70 @@ TEST(HangWatchdog, ReportsJobOccupancy) {
     b.name = "occupancy job B";
     auto first = system.submit(block, a);
     auto second = system.submit(block, b);
-    for (int i = 0; i < 500 && started.load() < 2; i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    ASSERT_EQ(started.load(), 2);
-
-    std::string text;
+    const bool bothRunning = occupied.waitFor(1000.0);
+    std::vector<HangReport> reports;
     {
         ManualWatchdog dog;
         heartbeat();
         dog.at(0);
         dog.at(500);
-        ASSERT_EQ(dog.reportsSoFar().size(), 1u);
-        text = dog.reportsSoFar()[0].text;
+        reports = dog.reportsSoFar();
     }
-    release = true;
+    release.set();
     first.wait();
     second.wait();
+    ASSERT_TRUE(bothRunning);
+    ASSERT_EQ(started.load(), 2);
+    ASSERT_EQ(reports.size(), 1u);
+    const std::string& text = reports[0].text;
     EXPECT_NE(text.find("occupancy job A for "), std::string::npos) << text;
     EXPECT_NE(text.find("occupancy job B for "), std::string::npos) << text;
+}
+
+// #1394: the main thread took its job slot on its first job, so a stall in the editor's first
+// frames, after Engine::systemInit marked it but before any job, was reported without a main
+// thread in the job list. A fresh thread is the main thread here: it touches the job system only
+// through markMainThread, and the watchdog polls from another thread, as its own thread does. The
+// binary's main() ran Engine::systemInit, so its thread is listed as a main thread too.
+TEST(HangWatchdog, MainThreadIsListedBeforeItsFirstJob) {
+    std::optional<ManualWatchdog> dog;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool watched = false;
+    bool done = false;
+    std::thread mainThread([&]() {
+        jobs::markMainThread();
+        dog.emplace();
+        std::unique_lock<std::mutex> lock(mutex);
+        watched = true;
+        changed.notify_all();
+        changed.wait(lock, [&]() { return done; });
+    });
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&]() { return watched; });
+    }
+    heartbeat();
+    dog->at(0);
+    dog->at(500);
+    const std::vector<HangReport> reports = dog->reportsSoFar();
+    dog.reset();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+    }
+    changed.notify_all();
+    mainThread.join();
+    ASSERT_EQ(reports.size(), 1u);
+    std::vector<jobs::ThreadOccupancy> threads(64);
+    threads.resize(jobs::snapshotOccupancy(threads.data(), threads.size()));
+    const auto others = std::count_if(threads.begin(), threads.end(),
+        [](const jobs::ThreadOccupancy& thread) { return thread.kind == jobs::ThreadKind::Main; });
+    const std::string& text = reports[0].text;
+    const std::string line = "je-main (main): no job";
+    std::ptrdiff_t listed = 0;
+    for (size_t at = text.find(line); at != std::string::npos; at = text.find(line, at + 1)) listed++;
+    EXPECT_EQ(listed, others + 1) << text;
 }
 
 TEST(HangWatchdog, LuaPhaseIsLocatedAndInterrupted) {
@@ -447,55 +527,162 @@ TEST(HangWatchdog, DisabledByEnvironmentStartsNoThread) {
     EXPECT_FALSE(watchdog::health().enabled);
 }
 
-TEST(HangWatchdog, HealthSeesABeatBeforeTheNextPoll) {
+// #1361: a stall outside every scope (phase unknown) still says whether the main thread computed
+// or waited through it
+TEST(HangWatchdog, UnscopedStallSaysWhetherTheMainThreadComputed) {
+    ManualWatchdog dog;
+    heartbeat();
+    dog.at(0);
+    dog.at(300);
+    heartbeat();
+    dog.at(400);
+    dog.descheduledUntil(800);
+    const std::vector<HangReport> reports = dog.reportsSoFar();
+    ASSERT_EQ(reports.size(), 2u);
+    EXPECT_EQ(reports[0].phase, "unknown");
+    EXPECT_NE(reports[0].text.find("main_thread_cpu_ms: 300 (100% of the stall: computing)"), std::string::npos) << reports[0].text;
+    EXPECT_NE(reports[1].text.find("main_thread_cpu_ms: 0 (0% of the stall: waiting)"), std::string::npos) << reports[1].text;
+}
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// #1361: one capture the main thread did not answer in time (its signal masked, as a thread held in
+// the kernel) used to turn stack capture off for the session: every later report said "capture
+// timed out (disabled for session)". The next stall's report has the stack.
+TEST(HangWatchdog, CaptureTimeoutDoesNotDisableTheNextStack) {
+    jobs::Event firstReported, secondReported;
+    std::mutex mutex;
+    std::vector<HangReport> reports;
     WatchdogConfig config;
     config.thresholdMs = 200;
-    config.pollMs = 0;
+    config.pollMs = 20;
+    config.onReport = [&](const HangReport& report) {
+        if (report.recovered) return;
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            reports.push_back(report);
+            count = reports.size();
+        }
+        (count == 1 ? firstReported : secondReported).set();
+    };
     watchdog::start(config);
     heartbeat();
-    watchdog::poll();
-    stallFunctionOfTheTest(300);
-    watchdog::poll();
-    const HealthSnapshot stalled = watchdog::health();
+    stallMaskedOfTheTest(firstReported);
+    // the pending signal lands here, after its request was withdrawn
     heartbeat();
-    const HealthSnapshot alive = watchdog::health();
+    stallFunctionOfTheTest(secondReported);
+    heartbeat();
     watchdog::stop();
-    EXPECT_FALSE(stalled.responsive);
-    EXPECT_GE(stalled.stalledMs, 200u);
-    EXPECT_TRUE(alive.responsive) << "the main thread beat again: alive before the watchdog polls";
-    EXPECT_EQ(alive.stalledMs, 0u);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    ASSERT_GE(reports.size(), 2u);
+    EXPECT_NE(reports[0].text.find("stack: capture timed out"), std::string::npos) << reports[0].text;
+#if defined(__linux__)
+    EXPECT_NE(reports[0].text.find("blocks the capture signal"), std::string::npos) << reports[0].text;
+    EXPECT_NE(reports[0].text.find("main_thread_syscall: "), std::string::npos) << "where it waits, read without it" << reports[0].text;
+#endif
+    EXPECT_NE(reports[1].text.find("stack:\n"), std::string::npos) << reports[1].text;
+    EXPECT_NE(reports[1].text.find("stallFunctionOfTheTest"), std::string::npos) << reports[1].text;
 }
+#endif
 
 #if defined(_WIN32)
 TEST(HangWatchdog, WalkerDeadlineResumesMainThread) {
     WatchdogConfig config;
     config.pollMs = 0;
     watchdog::start(config);
-    watchdog::detail::forceWalkerStallForTest(true);
-    std::atomic<bool> capturing{false};
-    std::atomic<bool> done{false};
+    EXPECT_TRUE(watchdog::detail::forceWalkerStallForTest(true));
+    jobs::Event done;
     std::string failure;
-    const auto begin = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration took{};
     std::thread capture([&] {
-        capturing.store(true);
         char stack[8192];
         const char* why = nullptr;
-        EXPECT_EQ(watchdog::detail::captureMainThreadStack(stack, sizeof(stack), &why), 0u);
+        // The deadline applies to the capture, independent of thread startup and assertion overhead.
+        const auto entered = std::chrono::steady_clock::now();
+        const size_t written = watchdog::detail::captureMainThreadStack(stack, sizeof(stack), &why);
+        took = std::chrono::steady_clock::now() - entered;
+        EXPECT_EQ(written, 0u);
+        failure = why ? why : "";
+        done.set();
+    });
+    // The main thread must resume while the walker is still held.
+    const bool returned = done.waitFor(2000.0);
+    capture.join();
+    const bool idle = watchdog::detail::forceWalkerStallForTest(false);
+    watchdog::stop();
+    EXPECT_TRUE(returned);
+    EXPECT_TRUE(idle) << "the helper must discard the abandoned walk before the next capture";
+    // The walker's stall lasts up to one second. Budget only the 250 ms walk deadline plus return overhead.
+    const auto deadline = std::chrono::milliseconds(250);
+    const double tookMs = std::chrono::duration<double, std::milli>(took).count();
+    const double budgetMs = static_cast<double>(deadline.count()) + 50.0 * testsupport::perfSlack();
+    std::printf("[bench] HangWatchdog capture with a stalled walker: %.1f ms (its deadline %lld ms, budget %.1f ms)\n", tookMs,
+                static_cast<long long>(deadline.count()), budgetMs);
+    if (testsupport::perfSlack() > 0.0) {
+        EXPECT_LT(tookMs, budgetMs);
+    }
+    EXPECT_NE(failure.find("timed out"), std::string::npos) << "returned on its own deadline, not the walker's: " << failure;
+}
+
+// What a hang report costs the game on a machine saturated by normal-priority threads (the
+// moments the watchdog is for): the main thread stays suspended for the capture's deadline (the
+// 250 ms of HangStackCapture.cpp's waitForWalk) plus a margin, not until the capture's thread
+// gets the CPU again. The main thread spins at the highest priority and times the longest gap
+// between two of its own clock reads: the suspended window
+TEST(HangWatchdog, SuspendedMainThreadResumesOnTheDeadlineUnderLoad) {
+    WatchdogConfig config;
+    config.pollMs = 0;
+    watchdog::start(config);
+    EXPECT_TRUE(watchdog::detail::forceWalkerStallForTest(true));
+    std::atomic<bool> stopLoad{false};
+    std::vector<std::thread> load;
+    for (unsigned i = 0; i < std::max(2u, std::thread::hardware_concurrency()); i++) {
+        load.emplace_back([&] {
+            while (!stopLoad.load(std::memory_order_relaxed)) {}
+        });
+    }
+    const int mainPriority = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    std::atomic<bool> done{false};
+    std::string failure;
+    // read before the capture thread exists: it can suspend this thread before the loop starts
+    auto last = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration suspended{};
+    std::thread capture([&] {
+        char stack[8192];
+        const char* why = nullptr;
+        watchdog::detail::captureMainThreadStack(stack, sizeof(stack), &why);
         failure = why ? why : "";
         done.store(true);
     });
-    while (!capturing.load()) std::this_thread::yield();
-    // A stuck walker owns no resume responsibility; the main thread must run again while
-    // the helper is still asleep, and the capture caller must return on its own deadline.
-    while (!done.load() && std::chrono::steady_clock::now() - begin < std::chrono::seconds(2)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (!done.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        suspended = std::max(suspended, now - last);
+        last = now;
     }
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    // a window that ended just before `done` was seen is only counted here
+    suspended = std::max(suspended, std::chrono::steady_clock::now() - last);
+    SetThreadPriority(GetCurrentThread(), mainPriority);
     capture.join();
-    watchdog::detail::forceWalkerStallForTest(false);
+    stopLoad.store(true);
+    for (std::thread& thread : load) thread.join();
+    const bool idle = watchdog::detail::forceWalkerStallForTest(false);
     watchdog::stop();
-    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
-    EXPECT_NE(failure.find("timed out"), std::string::npos);
+    EXPECT_TRUE(idle) << "the helper must discard the abandoned walk before the next capture";
+    // the capture's deadline (walkDeadlineMs, internal to HangStackCapture.cpp)
+    const double deadlineMs = 250.0;
+    const double suspendedMs = std::chrono::duration<double, std::milli>(suspended).count();
+    const double budgetMs = deadlineMs + 20.0 * testsupport::perfSlack();
+    std::printf("[bench] HangWatchdog main thread suspended under %zu busy threads: %.1f ms (the deadline %.0f ms, budget %.1f ms)\n",
+                load.size(), suspendedMs, deadlineMs, budgetMs);
+    EXPECT_NE(failure.find("timed out"), std::string::npos) << failure;
+    // the stalled walker never answers, so the main thread stays suspended until the deadline ends
+    // the wait (a timeout returns at most a tick early): a shorter gap is a window this loop missed
+    EXPECT_GE(suspendedMs, deadlineMs / 2) << "the suspended window was not measured";
+    if (testsupport::perfSlack() > 0.0) {
+        EXPECT_LT(suspendedMs, budgetMs);
+    }
 }
 #endif
 

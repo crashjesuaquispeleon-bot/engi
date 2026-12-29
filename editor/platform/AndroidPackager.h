@@ -16,7 +16,9 @@
 #include "Project.h"
 #include "ShippingTypes.h"
 #include "util/CommandRunner.h"
+#include "project/ProjectSettingsTypes.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -36,6 +38,12 @@ namespace jasperengine::editor::platform {
         unsigned int versionCode = 1;
         std::string versionName = "1.0";
         bool astc = true;                      // supports-gl-texture ASTC (no ETC2 fallback)
+        // the <uses-permission> names (Exporter::androidManifestPermissions: the ticked ones and what the
+        // game's code and settings need); android.extra_permissions (settings) are declared beside them
+        std::vector<std::string> permissions;
+        // Project Settings > Player > Allow Insecure HTTP: the package's network security config
+        // (Exporter::androidNetworkSecurityConfig) allows plain http:// to every host, not only localhost
+        bool allowInsecureHttp = false;
         std::filesystem::path runtimeDir;      // the player runtime's android/
         std::filesystem::path contentDir;      // the game's content (assets/game of the package)
         std::filesystem::path projectPath;     // the project's icons are relative to it
@@ -88,8 +96,20 @@ namespace jasperengine::editor::platform {
     // Run cannot reach its packages
     bool androidRuntimeHasDebuggableMarker(const std::filesystem::path& runtimeAndroidDir);
 
+    // The <application> attributes that keep data://bundles/ (files/bundles: content the game can
+    // download again) out of Android's Auto Backup, whose 25 MB quota a large file would exceed
+    // (the whole backup is then skipped): the rules of API 23 to 30 and those of 31 and later, each
+    // when the SDK the manifest is linked against (the target SDK) has its attribute. The rule files
+    // are resources of the player (engine/workspaces/androidstudio/app/src/main/res/xml). "" when
+    // the app is not backed up at all. A template's {{BACKUP_RULES}} marker takes them
+    std::string androidBackupRulesAttributes(bool allowBackup, unsigned int targetSdk);
+
+    // the network security config a package compiles into its own resources (a runtime's template names none)
+    extern const char* const kAndroidNetworkSecurityConfig;
+
     // the AndroidManifest.xml of a package (the runtime's template with the settings filled in;
-    // {{DEBUGGABLE}}, when the template has it, says android:debuggable="true" for a debug package)
+    // {{DEBUGGABLE}}, when the template has it, says android:debuggable="true" for a debug package;
+    // <application> names the package's network security config, kAndroidNetworkSecurityConfig)
     bool writeAndroidManifest(const AndroidPackage& package, const std::string& templateText, std::string& manifest, std::string& error);
 
     bool buildAndroidPackage(const AndroidPackage& package, CommandRunner& runner, const std::function<bool()>& cancelled,
@@ -116,6 +136,13 @@ namespace jasperengine::editor::platform {
     bool writeTemplateManifest(const AndroidPackage& package, const std::string& mergedManifest, const std::vector<std::string>& expected,
                                std::string& manifest, std::string& error);
 
+    // content-bundles R61: the SHA-256 of the certificate of the key the package is signed with (the
+    // project's keystore, its passwords checked as signing checks them), what a protected build binds
+    // its content key to. `bound` false, and no digest, for the debug keystore: a debug-signed build
+    // is not bound (W-ANDROID-DEBUG-KEY says it is not for release)
+    bool androidSigningCertificate(const AndroidPackage& package, CommandRunner& runner, std::vector<BuildWarning>& warnings,
+                                   std::array<uint8_t, 32>& digest, bool& bound, std::string& error);
+
     // the project's selected ABIs (Project Settings > Android > Architectures), in package order
     std::vector<std::string> selectedAndroidAbis(const AndroidProjectSettings& settings);
 
@@ -126,6 +153,18 @@ namespace jasperengine::editor::platform {
     // a target API level below kGooglePlayMinTargetSdk (W-ANDROID-TARGET-SDK), a 32-bit ABI without
     // its 64-bit pair (W-ANDROID-64-BIT). Both build routes warn, Play does the refusing
     std::vector<BuildWarning> googlePlayWarnings(const AndroidProjectSettings& settings);
+    // The documented limits of a native debug symbols upload, in bytes: 800 MB (Play Console Help,
+    // support.google.com/googleplay/android-developer/answer/9848633) and 1.6 GB
+    // (developer.android.com/build/include-native-symbols). Neither source says compressed or uncompressed, so the
+    // build warns past either reading; whether Play refuses such a bundle is not known
+    constexpr uint64_t kPlaySymbolsLimitCompressed = 800'000'000;
+    constexpr uint64_t kPlaySymbolsLimitUncompressed = 1'600'000'000;
+    // W-ANDROID-SYMBOLS-SIZE for an App Bundle whose native debug symbols (BUNDLE-METADATA/
+    // com.android.tools.build.debugsymbols/) are over kPlaySymbolsLimitCompressed compressed in the bundle or over
+    // kPlaySymbolsLimitUncompressed uncompressed; none when within both. A warning: the build goes on
+    std::vector<BuildWarning> bundleSymbolsSizeWarnings(uint64_t compressed, uint64_t uncompressed);
+    // those of each App Bundle (.aab) a build made (an APK carries no debug symbols)
+    std::vector<BuildWarning> bundleSymbolsSizeWarnings(const std::vector<std::filesystem::path>& packages);
     // the bytes of each ABI's native libraries in a player runtime's android/ (lib/<abi>/*.so):
     // what an APK of that ABI carries, stored (Build Settings shows the package sizes from it)
     std::vector<std::pair<std::string, uint64_t>> androidLibrarySizes(const std::filesystem::path& runtimeAndroidDir,

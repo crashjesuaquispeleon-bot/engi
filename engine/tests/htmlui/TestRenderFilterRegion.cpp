@@ -142,6 +142,9 @@ namespace {
 // at the edge (no blue at all there).
 TEST(RenderFilterRegion, BlurReadsTheContentBeyondTheViewport){
     JASPER_REQUIRE_GPU();
+    // Keep shader references alive across the cases. Each document still gets a fresh renderer.
+    RmlRenderer programs;
+    programs.loadPipelines();
     LayerCacheOff cacheOff;
     for (int samples : {1, 4}){
         for (Edge edge : {Edge::LEFT, Edge::RIGHT, Edge::TOP, Edge::BOTTOM}){
@@ -234,6 +237,9 @@ TEST(RenderFilterRegion, TransformedElementAtTheEdge){
 // square and shadow 64 px further in draw them
 TEST(RenderFilterRegion, DropShadowCastOntoTheScreenFromBeyondIt){
     JASPER_REQUIRE_GPU();
+    // Keep shader references alive across the cases. Each document still gets a fresh renderer.
+    RmlRenderer programs;
+    programs.loadPipelines();
     LayerCacheOff cacheOff;
     for (int samples : {1, 4}){
         for (bool above : {true, false}){
@@ -323,24 +329,31 @@ namespace {
 // whole (they were cut at the parent's box: its filter region left out the child's filter)
 TEST(RenderFilterRegion, DescendantFilterExtentInTheParentsRegion){
     JASPER_REQUIRE_GPU();
+    // Keep shader references alive across the cases. Each document still gets a fresh renderer.
+    RmlRenderer programs;
+    programs.loadPipelines();
     const char* childFilters[] = {"drop-shadow(#2040e0 40px 40px 0px)", "drop-shadow(#2040e0 40px 40px 4px)", "drop-shadow(#2040e0 -36px 0px 2px)"};
     for (int samples : {1, 4}){
-        for (const char* parentFilter : {"brightness(1)", "grayscale(1)"}){
-            for (const char* childFilter : childFilters){
+        for (const char* childFilter : childFilters){
+            Frame reference;
+            ASSERT_TRUE(renderLayer(descendantDocument("none", childFilter), samples, reference));
+            for (const char* parentFilter : {"brightness(1)", "grayscale(1)"}){
                 SCOPED_TRACE(std::string(parentFilter) + " parent, " + childFilter + " child, " + std::to_string(samples) + " samples");
-                Frame filtered, reference;
+                Frame filtered;
                 ASSERT_TRUE(renderLayer(descendantDocument(parentFilter, childFilter), samples, filtered));
-                ASSERT_TRUE(renderLayer(descendantDocument("none", childFilter), samples, reference));
                 EXPECT_LE(maxAlphaDifference(filtered.rgba, reference.rgba), 1) << "the child's filter was cut by its parent's filter region";
                 if (std::string(parentFilter) == "brightness(1)") {
                     EXPECT_LE(maxDifference(filtered.rgba, 0, 0, reference.rgba, 0, 0, kSize, kSize), 1);
                 }
             }
-            // a blurred child at the parent's edge: its blur spreads 18 px beyond the parent's box
+        }
+        // a blurred child at the parent's edge: its blur spreads 18 px beyond the parent's box
+        Frame reference;
+        ASSERT_TRUE(renderLayer(descendantDocument("none", "blur(6px)", "left: 24px;"), samples, reference));
+        for (const char* parentFilter : {"brightness(1)", "grayscale(1)"}){
             SCOPED_TRACE(std::string(parentFilter) + " parent, blurred child at its edge");
-            Frame filtered, reference;
+            Frame filtered;
             ASSERT_TRUE(renderLayer(descendantDocument(parentFilter, "blur(6px)", "left: 24px;"), samples, filtered));
-            ASSERT_TRUE(renderLayer(descendantDocument("none", "blur(6px)", "left: 24px;"), samples, reference));
             EXPECT_LE(maxAlphaDifference(filtered.rgba, reference.rgba), 1) << "the child's blur was cut by its parent's filter region";
         }
     }

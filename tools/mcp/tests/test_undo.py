@@ -6,6 +6,7 @@ Runs in one new empty project; tests run in order and share the editor.
 """
 
 import uuid
+from pathlib import Path
 
 from harness import Editor
 
@@ -180,6 +181,73 @@ async def test_batch_undo_group_linked(ed: Editor):
     ed.check(exists.is_error, "the material file is gone")
     redone = await ed.call("redo", scope="timeline", scene=s["scene"])
     ed.check_eq(len(redone["redone"]), 2, f"one redo, both parts: {redone}")
+
+
+async def test_another_programs_change_is_refused(ed: Editor):
+    """AC19: an agent's undo or redo of a file step refuses, naming the file, once another program
+    changed it; nothing is written and the step stays where it was."""
+    s = await setup(ed)
+    path = "scripts/theirs_" + uuid.uuid4().hex[:6] + ".lua"
+    file = Path(ed.project) / path
+    await ed.call("write_file", path=path, content="-- one\n")
+    step = (await ed.call("write_file", path=path, content="-- two\n"))["undo"]["id"]
+
+    async def refused(tool: str, scope: str, applied: bool):
+        file.write_text("-- theirs\n")
+        r = await ed.call_raw(tool, {"scope": scope, "scene": s["scene"]})
+        ed.check(r.is_error, f"{tool} {scope} should refuse: {r.text}")
+        ed.check_in(path, r.text, "the error names the file")
+        ed.check_in("changed on disk", r.text, "and says why")
+        ed.check_eq(file.read_text(), "-- theirs\n", "their change stays")
+        entry = next(e for e in (await history(ed, limit=20))["entries"] if e["id"] == step)
+        ed.check_eq(entry["applied"], applied, "the step stays where it was")
+        ed.check(not (await ed.call("editor_status")).get("dialog"), "an agent opens no question")
+
+    await refused("undo", "timeline", True)
+    await refused("undo", "project", True)
+    file.write_text("-- two\n")
+    await ed.call("undo", scope="timeline", scene=s["scene"])
+    ed.check_eq(file.read_text(), "-- one\n", "undone once the file is the step's again")
+    await refused("redo", "timeline", False)
+
+
+async def test_a_file_made_and_changed_since_is_kept(ed: Editor):
+    """The undo of a copy, a new prefab or an overwritten scene refuses, naming the file, once another
+    program changed it; as the step left it, it is undone."""
+    s = await setup(ed)
+    tag = uuid.uuid4().hex[:6]
+    root = Path(ed.project)
+    await ed.call("write_file", path=f"scripts/a_{tag}.lua", content="-- one\n")
+
+    async def kept(path: str, scope: str):
+        file = root / path
+        made = file.read_bytes()
+        file.write_bytes(made + b"\n# theirs\n")
+        r = await ed.call_raw("undo", {"scope": scope, "scene": s["scene"]})
+        ed.check(r.is_error, f"undo of {path} should refuse: {r.text}")
+        ed.check_in(path, r.text, "the error names the file")
+        ed.check_in("changed on disk", r.text, "and says why")
+        ed.check_eq(file.read_bytes(), made + b"\n# theirs\n", "their change stays")
+        file.write_bytes(made)
+        await ed.call("undo", scope=scope, scene=s["scene"])
+
+    copy = f"scripts/b_{tag}.lua"
+    await ed.call("move_asset", path=f"scripts/a_{tag}.lua", to=copy, copy=True)
+    await kept(copy, "project")
+    ed.check(not (root / copy).exists(), "the copy goes with its undo")
+
+    prefab = f"prefabs/made_{tag}.prefab"
+    entity = await box(ed, "Made_" + tag)
+    await ed.call("create_prefab", scene=s["scene"], entity=entity, path=prefab)
+    await kept(prefab, "scene")
+    ed.check(not (root / prefab).exists(), "the prefab goes with its undo")
+
+    scene = f"scenes/over_{tag}.scene"
+    await ed.call("create_scene", name="Over " + tag, path=scene)
+    before = (root / scene).read_bytes()
+    await ed.call("create_scene", name="New " + tag, path=scene, overwrite=True)
+    await kept(scene, "project")
+    ed.check_eq((root / scene).read_bytes(), before, "the scene's file is as it was")
 
 
 async def test_select_entities_undo(ed: Editor):

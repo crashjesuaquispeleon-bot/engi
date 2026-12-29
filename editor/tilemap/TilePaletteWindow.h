@@ -72,7 +72,7 @@ namespace jasperengine::editor::tilemap {
         std::vector<Entity> syncedSelection;
 
         void drawToolbar();
-        void drawActiveTilemap();
+        void drawActiveTilemap(float width);
         void drawLayers();
         void drawBody();
         void drawTiles(const std::shared_ptr<const TilesetRuntime>& tileset);
@@ -88,7 +88,8 @@ namespace jasperengine::editor::tilemap {
         // a layer under the Grid: the active layer's tileset (R102: the project's only one for a first layer)
         void createLayer(SceneProject* sceneProject, Entity grid);
         // the tile set document for edits, with the layer's file; false when none
-        bool writeTileset(const TilesetData& data, const std::string& stepName);
+        // `before`: the tileset the edit was made from
+        bool writeTileset(const TilesetData& before, const TilesetData& data, const std::string& stepName);
         void syncActiveLayerFromSelection();
     };
 

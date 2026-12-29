@@ -162,6 +162,9 @@ namespace jasperengine::pixelart {
 
         static bool isActive();
         static bool isCovered();
+        // fully covered and holding: nothing under the cover is seen this frame (Engine: the shader
+        // creation's covered budget, spec S32 deviation 8)
+        static bool isHolding();
         static float getCoverage();
         static TransitionPhase getPhase();
         static TransitionKind getKind();
@@ -213,7 +216,8 @@ namespace jasperengine::pixelart {
         static void reset();
         // the view's GPU objects are gone (the program is made again on the next use)
         static void releaseGpu();
-        // true once the program exists (R17: never before the first transition)
+        // true while the program exists (R17: never before the first transition; not after the shader
+        // pool was cleared, until a transition drew again)
         static bool isProgramCreated();
     };
 

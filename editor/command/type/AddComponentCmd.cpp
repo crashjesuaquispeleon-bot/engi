@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "AddComponentCmd.h"
+#include "preset/Preset.h"
 #include "component/SplineComponent.h"
 #include "component/TrailRendererComponent.h"
+#include "component/ImageComponent.h"
 #include "component/ActionComponent.h"
 #include "component/ParticleSystemComponent.h"
 #include "component/RectTransformComponent.h"
@@ -23,6 +25,9 @@
 #include "component/Light2DComponent.h"
 #include "util/CameraTextureLink.h"
 #include "util/ProjectUtils.h"
+#include "Stream.h"
+#include "project/ProjectModels.h"
+#include "project/ProjectPrefabs.h"
 
 using namespace jasperengine;
 
@@ -63,7 +68,7 @@ bool editor::AddComponentCmd::execute() {
                 for (ComponentType need : needs){
                     if (std::find(has.begin(), has.end(), need) == has.end()){
                         ProjectUtils::addEntityComponent(scene, entity, need, sceneProject->entities);
-                        project->recordPrefabComponentAdded(sceneId, entity, need);
+                        project->prefabs().recordPrefabComponentAdded(sceneId, entity, need);
                         required.emplace_back(entity, need);
                     }
                 }
@@ -76,7 +81,7 @@ bool editor::AddComponentCmd::execute() {
                 if (std::find(has.begin(), has.end(), ComponentType::Rigidbody2DComponent) == has.end() &&
                         Catalog::getComponentConflict(scene, entity, ComponentType::Rigidbody2DComponent).empty()){
                     ProjectUtils::addEntityComponent(scene, entity, ComponentType::Rigidbody2DComponent, sceneProject->entities);
-                    project->recordPrefabComponentAdded(sceneId, entity, ComponentType::Rigidbody2DComponent);
+                    project->prefabs().recordPrefabComponentAdded(sceneId, entity, ComponentType::Rigidbody2DComponent);
                     required.emplace_back(entity, ComponentType::Rigidbody2DComponent);
                 }
             }
@@ -96,7 +101,7 @@ bool editor::AddComponentCmd::execute() {
                 for (ComponentType need : needs){
                     if (std::find(has.begin(), has.end(), need) != has.end()) continue;
                     ProjectUtils::addEntityComponent(scene, entity, need, sceneProject->entities);
-                    project->recordPrefabComponentAdded(sceneId, entity, need);
+                    project->prefabs().recordPrefabComponentAdded(sceneId, entity, need);
                     required.emplace_back(entity, need);
                 }
             }
@@ -104,11 +109,22 @@ bool editor::AddComponentCmd::execute() {
             // comes in the same undo step
             if (componentType == ComponentType::DecalProjectorComponent && !scene->findComponent<MeshComponent>(entity)){
                 ProjectUtils::addEntityComponent(scene, entity, ComponentType::MeshComponent, sceneProject->entities);
-                project->recordPrefabComponentAdded(sceneId, entity, ComponentType::MeshComponent);
+                project->prefabs().recordPrefabComponentAdded(sceneId, entity, ComponentType::MeshComponent);
                 required.emplace_back(entity, ComponentType::MeshComponent);
                 MeshComponent& decalMesh = scene->getComponent<MeshComponent>(entity);
                 decalMesh.submeshes[0].material = DecalProjector::defaultMaterial();
                 decalMesh.castShadows = false;
+            }
+            // a Text Mesh draws the Text on its GameObject through its renderer: both come with it in
+            // the same undo step (S107 R21); removing it later leaves them
+            if (componentType == ComponentType::TextMeshComponent){
+                for (ComponentType need : {ComponentType::UIComponent, ComponentType::TextComponent}){
+                    const std::vector<ComponentType> has = Catalog::findComponents(scene, entity);
+                    if (std::find(has.begin(), has.end(), need) != has.end()) continue;
+                    ProjectUtils::addEntityComponent(scene, entity, need, sceneProject->entities);
+                    project->prefabs().recordPrefabComponentAdded(sceneId, entity, need);
+                    required.emplace_back(entity, need);
+                }
             }
             ProjectUtils::addEntityComponent(scene, entity, componentType, sceneProject->entities);
             // a 2D scene's splines lie in the XY plane (S18 R13)
@@ -130,6 +146,16 @@ bool editor::AddComponentCmd::execute() {
                 }
             }
 
+            // an Image added in the editor (Add Component, add_component, one a component needs)
+            // starts as a created one: Unity's, its children not inset nor clipped (#982)
+            const bool imageAdded = componentType == ComponentType::ImageComponent ||
+                std::find(required.begin(), required.end(), std::make_pair(entity, ComponentType::ImageComponent)) != required.end();
+            if (imageAdded){
+                if (ImageComponent* image = scene->findComponent<ImageComponent>(entity)){
+                    ProjectUtils::setupNewImage(*image);
+                }
+            }
+
             // a Mesh that comes to a Sprite or a Tilemap (Add Component, add_component, a Title Art
             // Renderer's) starts unlit, as a created one (CreateEntityCmd, #364); a Mesh already
             // there keeps its Receive Lights
@@ -141,12 +167,19 @@ bool editor::AddComponentCmd::execute() {
                     mesh->receiveLights = false;
                 }
             }
+            // a Mesh whose geometry a component generates has, before that first build, the
+            // submeshes it loads with, as a created one (CreateEntityCmd)
+            if (MeshComponent* mesh = scene->findComponent<MeshComponent>(entity)){
+                const Signature signature = scene->getSignature(entity);
+                if (Stream::isGeneratedMesh(scene, signature))
+                    mesh->numSubmeshes = Stream::savedSubmeshCount(*mesh, scene, signature);
+            }
 
             // a Model added in the editor follows Project Settings > Mesh > Preserve Hierarchy for New
             // Models, as a created one does (S94 F44)
             if (componentType == ComponentType::ModelComponent){
                 if (ModelComponent* model = scene->findComponent<ModelComponent>(entity)){
-                    model->preserveHierarchy = project->getModelSettings().preserveHierarchyForNewModels;
+                    model->preserveHierarchy = project->models().getModelSettings().preserveHierarchyForNewModels;
                 }
             }
 
@@ -190,7 +223,7 @@ bool editor::AddComponentCmd::execute() {
                     scene->getEntityName(entity).c_str());
             }
 
-            project->recordPrefabComponentAdded(sceneId, entity, componentType);
+            project->prefabs().recordPrefabComponentAdded(sceneId, entity, componentType);
         }
 
         // textures that name this fluid or player ("fluid|<entity>", "video|<entity>") show its output now
@@ -209,10 +242,40 @@ bool editor::AddComponentCmd::execute() {
         }
         executed = true;
 
+        // R11: the default preset of each GameObject, the same values on redo
+        if (applyDefaultPresets) {
+            for (Entity entity : entities) {
+                if (std::find(presetsResolved.begin(), presetsResolved.end(), entity) != presetsResolved.end()) continue;
+                presetsResolved.push_back(entity);
+                const DefaultPreset* row = nullptr;
+                std::shared_ptr<const Preset> preset = presets::defaultFor(project, scene, entity, componentType, &row);
+                if (!preset) continue;
+                std::string error;
+                const std::string name = row ? row->path : std::string("default preset");
+                std::unique_ptr<Command> apply(presets::buildApply(project, (uint32_t)sceneId, {entity}, *preset, name, {}, error));
+                if (!apply) {
+                    Out::warning("Preset Manager: %s not applied to \"%s\": %s", name.c_str(), scene->getEntityName(entity).c_str(), error.c_str());
+                    continue;
+                }
+                presetApplies.push_back({entity, name, std::move(apply)});
+            }
+            for (PresetApply& apply : presetApplies) apply.command->execute();
+        }
+
         sceneProject->isModified = true;
     }
 
     return true;
+}
+
+std::vector<std::string> editor::AddComponentCmd::appliedPresets() const {
+    std::vector<std::string> out;
+    SceneProject* sceneProject = project->getScene(sceneId);
+    for (const PresetApply& apply : presetApplies) {
+        const std::string name = sceneProject && sceneProject->scene ? sceneProject->scene->getEntityName(apply.entity) : std::to_string(apply.entity);
+        out.push_back(name + ": " + apply.name);
+    }
+    return out;
 }
 
 void editor::AddComponentCmd::undo() {
@@ -220,6 +283,8 @@ void editor::AddComponentCmd::undo() {
     if (sceneProject) {
         Scene* scene = sceneProject->scene;
 
+        // the default presets went on after the add
+        for (auto it = presetApplies.rbegin(); it != presetApplies.rend(); ++it) it->command->undo();
         // the model reloads ran after the component was added
         PlayerModelLayout::undoReloads(layoutReloads);
 
@@ -263,6 +328,12 @@ bool editor::AddComponentCmd::mergeWith(Command* otherCommand){
             layoutReloads = std::move(reloads);
 
             wasModified = wasModified && otherCmd->wasModified;
+            // the older command's presets went on first
+            applyDefaultPresets = applyDefaultPresets || otherCmd->applyDefaultPresets;
+            std::vector<PresetApply> applies = std::move(otherCmd->presetApplies);
+            for (PresetApply& apply : presetApplies) applies.push_back(std::move(apply));
+            presetApplies = std::move(applies);
+            presetsResolved.insert(presetsResolved.end(), otherCmd->presetsResolved.begin(), otherCmd->presetsResolved.end());
 
             return true;
         }

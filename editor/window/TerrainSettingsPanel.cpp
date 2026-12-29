@@ -28,11 +28,15 @@
 #include "util/FileDialogs.h"
 #include "util/FileUtils.h"
 #include "util/FloatImage.h"
+#include "util/Responsive.h"
 #include "util/TerrainMapFileWriter.h"
+#include "util/TextFit.h"
 #include "util/UIUtils.h"
+#include "widget/PanelRows.h"
 #include "window/EditorModal.h"
 #include "window/HeightImportFields.h"
 #include "window/SceneWindow.h"
+#include "project/ProjectSettings.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -83,7 +87,7 @@ namespace {
 
     bool settingsTableBegin(const char* id) {
         if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) return false;
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, std::min(ImGui::GetFontSize() * 9.0f, ImGui::GetContentRegionAvail().x * 0.45f));
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, std::min(ImGui::CalcTextSize("Keep World Heights").x + ImGui::GetStyle().ItemInnerSpacing.x, ImGui::GetContentRegionAvail().x * 0.54f));
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
         return true;
     }
@@ -92,9 +96,7 @@ namespace {
     bool settingsRow(const char* label, const char* tooltip = nullptr) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(label);
-        if (tooltip) ImGui::SetItemTooltip("%s", tooltip);
+        ui::panelLabel(label, tooltip);
         const bool clicked = ImGui::IsItemClicked();
         ImGui::TableSetColumnIndex(1);
         ImGui::SetNextItemWidth(-1);
@@ -131,10 +133,21 @@ bool editor::TerrainEditWindow::setTerrainProperty(const char* property, const T
 }
 
 void editor::TerrainEditWindow::drawIssuesBanner(SceneProject* sceneProject, TerrainComponent& terrain){
-    const std::vector<TerrainIssue> issues = TerrainIssues::check(terrain, TerrainMapFileWriter::get().failedCount());
+    std::vector<TerrainIssue> issues = TerrainIssues::check(terrain, TerrainMapFileWriter::get().failedCount());
+    std::erase_if(issues, [](const TerrainIssue& issue){ return issue.severity == TerrainIssueSeverity::Info && issue.fix == TerrainIssueFix::None; });
+    std::stable_sort(issues.begin(), issues.end(), [](const TerrainIssue& a, const TerrainIssue& b){ return a.severity > b.severity; });
+    // Errors are always read. Past a couple of others they fold into one line, so the tools under
+    // them stay in view in a short panel
+    const size_t errors = static_cast<size_t>(std::count_if(issues.begin(), issues.end(), [](const TerrainIssue& issue){ return issue.severity == TerrainIssueSeverity::Error; }));
+    const size_t others = issues.size() - errors;
     for (size_t i = 0; i < issues.size(); i++){
         const TerrainIssue& issue = issues[i];
-        if (issue.severity == TerrainIssueSeverity::Info && issue.fix == TerrainIssueFix::None) continue;
+        if (i == errors && others > 2){
+            ImGui::PushStyleColor(ImGuiCol_Text, severityColor(issue.severity));
+            const bool open = Theme::foldoutHeader((std::string(ICON_FA_TRIANGLE_EXCLAMATION " ") + std::to_string(others) + " warnings###TerrainWarnings").c_str());
+            ImGui::PopStyleColor();
+            if (!open) break;
+        }
         ImGui::PushID(static_cast<int>(i));
         ImGui::PushStyleColor(ImGuiCol_Text, severityColor(issue.severity));
         ImGui::TextWrapped("%s %s", issue.severity == TerrainIssueSeverity::Error ? ICON_FA_CIRCLE_EXCLAMATION : ICON_FA_TRIANGLE_EXCLAMATION,
@@ -264,13 +277,22 @@ void editor::TerrainEditWindow::drawSettingsTool(SceneProject* sceneProject, Ter
             settingsRow(name.c_str());
             Texture* texture = terrainMapTexture(terrain, map);
             const std::string file = texture ? texture->getPath(0) : std::string();
-            ImGui::Text("%d x %d, %d-bit%s%s", format.bounds.w, format.bounds.h, format.bitsPerChannel, file.empty() ? "" : ", ",
-                        file.empty() ? "" : FileUtils::pathToUtf8(std::filesystem::path(file).filename()).c_str());
+            char size[64];
+            std::snprintf(size, sizeof(size), "%d x %d, %d-bit", format.bounds.w, format.bounds.h, format.bitsPerChannel);
+            ImGui::BeginGroup();
+            responsive::Flow flow;
+            flow.nextText(size);
+            ImGui::TextWrapped("%s", size);
+            if (!file.empty()){
+                const std::string name = FileUtils::pathToUtf8(std::filesystem::path(file).filename());
+                flow.nextText(name.c_str());
+                responsive::pathText(name.c_str());
+            }
             if (map.kind == MapKind::Height && format.bitsPerChannel < 16){
-                ImGui::SameLine();
+                flow.nextSmallButton("Convert to 16-bit");
                 if (ImGui::SmallButton("Convert to 16-bit") && !convertHeightMapTo16Bit(sceneProject->id, selectedEntity, error)) Out::error("%s", error.c_str());
             }
-            ImGui::SameLine();
+            flow.nextSmallButton("Resize...");
             ImGui::PushID(name.c_str());
             if (ImGui::SmallButton("Resize...")){
                 resizeMap = ResizeMapDialog();
@@ -280,10 +302,11 @@ void editor::TerrainEditWindow::drawSettingsTool(SceneProject* sceneProject, Ter
                 resizeMap.size = format.bounds.w;
             }
             if (map.kind == MapKind::Blend){
-                ImGui::SameLine();
+                flow.nextSmallButton("Remove");
                 if (ImGui::SmallButton("Remove")) deleteMapForTarget(TerrainMapRef(TerrainMapTarget::BlendMap, map.index));
             }
             ImGui::PopID();
+            ImGui::EndGroup();
         }
         ImGui::EndTable();
     }
@@ -295,7 +318,7 @@ void editor::TerrainEditWindow::drawSettingsTool(SceneProject* sceneProject, Ter
             if (!chosen.empty()){
                 importRaw = ImportRawDialog();
                 importRaw.path = chosen;
-                std::ifstream file(std::filesystem::u8path(chosen), std::ios::binary);
+                std::ifstream file(jasperengine::editor::FileUtils::pathFromUtf8(chosen), std::ios::binary);
                 importRaw.bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
                 importRaw.preview = TerrainRawIO::decode(chosen, importRaw.bytes, importRaw.options);
                 importRaw.open = true;
@@ -457,7 +480,7 @@ void editor::TerrainEditWindow::drawImportRawDialog(SceneProject* sceneProject, 
     if (!EditorModal::begin("Import Raw Heightmap", &importRaw.open, ImGuiWindowFlags_AlwaysAutoResize)){
         return;
     }
-    EditorModal::message("Import " + FileUtils::pathToUtf8(std::filesystem::u8path(importRaw.path).filename()) +
+    EditorModal::message("Import " + FileUtils::pathToUtf8(jasperengine::editor::FileUtils::pathFromUtf8(importRaw.path).filename()) +
                          " as the height map: depth, resolution and byte order are detected, the marked ones guessed.");
     EditorModal::error(importRaw.preview.ok ? importRaw.message : importRaw.preview.error);
     drawHeightImportFields(importRaw.path, importRaw.bytes, importRaw.options, importRaw.preview, terrain.maxHeight, &importRaw.setHeightFromRange);
@@ -576,7 +599,7 @@ void editor::TerrainEditWindow::drawExportRawDialog(SceneProject* sceneProject, 
             }else{
                 std::vector<uint8_t> bytes;
                 written = TerrainRawIO::encode(heights, format.bounds.w, format.bounds.h, exportRaw.options, bytes, error);
-                if (written && !FileUtils::writeFileReplacing(std::filesystem::u8path(chosen), std::string(bytes.begin(), bytes.end()))){
+                if (written && !FileUtils::writeFileReplacing(jasperengine::editor::FileUtils::pathFromUtf8(chosen), std::string(bytes.begin(), bytes.end()))){
                     written = false;
                     error = std::strerror(errno);
                 }
@@ -599,7 +622,7 @@ void editor::TerrainEditWindow::drawExportRawDialog(SceneProject* sceneProject, 
 void editor::TerrainEditWindow::drawInfoPanel(SceneProject* sceneProject, TerrainComponent& terrain){
     if (!Theme::foldoutHeader("Terrain Info", ImGuiTreeNodeFlags_DefaultOpen)) return;
     if (!infoValid || infoEntity != selectedEntity){
-        ImGui::TextDisabled("Point at the terrain in the Scene view.");
+        textfit::wrappedDisabled("Point at the terrain in the Scene view.");
         return;
     }
     const terraincore::SurfaceSample sample = querySurface(terrain, infoLocal.x, infoLocal.z);
@@ -671,7 +694,7 @@ void editor::TerrainEditWindow::drawInfoPanel(SceneProject* sceneProject, Terrai
 
 void editor::TerrainEditWindow::drawPaintByRules(SceneProject* sceneProject, TerrainComponent& terrain){
     if (!Theme::foldoutHeader("Paint by Rules")) return;
-    TerrainEditorSettings& ts = project->getTerrainEditorSettings();
+    TerrainEditorSettings& ts = project->settings().getTerrainEditorSettings();
     std::vector<TerrainPaintRule>& rules = ts.paintRules;
     const std::vector<TerrainPaintRule> rulesBefore = rules;
     const int seedBefore = ts.paintRulesSeed;
@@ -683,44 +706,54 @@ void editor::TerrainEditWindow::drawPaintByRules(SceneProject* sceneProject, Ter
         ImGui::PushID(static_cast<int>(i));
         ImGui::Separator();
         int layer = std::clamp(rule.layer + 1, 0, static_cast<int>(layers.size()) - 1);
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+        const float rowButtons = textfit::buttonWidth(ICON_FA_ARROW_UP) + textfit::buttonWidth(ICON_FA_TRASH) + ImGui::GetStyle().ItemSpacing.x * 2.0f;
+        ImGui::SetNextItemWidth(std::max(responsive::em(4.0f), ImGui::GetContentRegionAvail().x - rowButtons));
         if (ImGui::BeginCombo("##rule_layer", layers[static_cast<size_t>(layer)].c_str())){
             for (int l = 0; l < static_cast<int>(layers.size()); l++){
                 if (ImGui::Selectable(layers[static_cast<size_t>(l)].c_str(), l == layer)) rule.layer = l - 1;
             }
             ImGui::EndCombo();
         }
+        ImGui::SetItemTooltip("The layer this rule paints; a rule lower in the list paints over the ones above it");
         ImGui::SameLine();
         ImGui::BeginDisabled(i == 0);
         if (ImGui::SmallButton(ICON_FA_ARROW_UP)) moveUp = static_cast<int>(i);
         ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Move this rule up");
         ImGui::SameLine();
         if (ImGui::SmallButton(ICON_FA_TRASH)) remove = static_cast<int>(i);
+        ImGui::SetItemTooltip("Remove this rule");
+        // a filter and its range on a line, the range as wide as what is left
+        const float filterWidth = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + std::max(ImGui::CalcTextSize("Slope").x, ImGui::CalcTextSize("Height").x);
+        const float rangeX = ImGui::GetCursorPosX() + filterWidth + ImGui::GetStyle().ItemSpacing.x;
         ImGui::Checkbox("Slope", &rule.useSlope);
-        ImGui::SameLine();
+        ImGui::SameLine(rangeX);
+        ImGui::SetNextItemWidth(-1.0f);
         ImGui::BeginDisabled(!rule.useSlope);
         ImGui::DragFloatRange2("##rule_slope", &rule.slopeMin, &rule.slopeMax, 0.5f, 0.0f, 90.0f, "%.0f deg", "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
         ImGui::EndDisabled();
         ImGui::Checkbox("Height", &rule.useHeight);
-        ImGui::SameLine();
+        ImGui::SameLine(rangeX);
+        ImGui::SetNextItemWidth(-1.0f);
         ImGui::BeginDisabled(!rule.useHeight);
         ImGui::DragFloatRange2("##rule_height", &rule.heightMin, &rule.heightMax, 0.005f, 0.0f, 1.0f, "%.2f", "%.2f", ImGuiSliderFlags_AlwaysClamp);
         ImGui::EndDisabled();
         ImGui::Checkbox("Invert", &rule.invert);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
-        ImGui::SliderFloat("Opacity", &rule.opacity, 0.0f, 1.0f, "%.2f");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
-        ImGui::SliderFloat("Noise", &rule.noise, 0.0f, 1.0f, "%.2f");
+        ImGui::SetItemTooltip("Paint where the slope and height are outside the ranges");
+        responsive::Form form(5.0f, 5.0f);
+        form.row("Opacity");
+        ImGui::SliderFloat("##Opacity", &rule.opacity, 0.0f, 1.0f, "%.2f");
+        form.row("Noise", "Breaks up the edge of what the rule paints");
+        ImGui::SliderFloat("##Noise", &rule.noise, 0.0f, 1.0f, "%.2f");
         ImGui::PopID();
     }
     if (moveUp > 0) std::swap(rules[static_cast<size_t>(moveUp)], rules[static_cast<size_t>(moveUp) - 1]);
     if (remove >= 0) rules.erase(rules.begin() + remove);
     if (ImGui::Button(ICON_FA_PLUS " Add Rule")) rules.push_back(TerrainPaintRule());
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.0f);
-    ImGui::InputInt("Seed", &ts.paintRulesSeed);
+    ImGui::SetItemTooltip("Paint a layer wherever the slope and the height are in a range");
+    responsive::Form seedForm(5.0f, 5.0f);
+    seedForm.row("Seed", "Changes the noise of every rule");
+    ImGui::InputInt("##Seed", &ts.paintRulesSeed);
     ts.paintRulesSeed = std::max(0, ts.paintRulesSeed);
     if (!samePaintRules(rules, rulesBefore) || ts.paintRulesSeed != seedBefore) TerrainOverlay::clearPreview(sceneProject->scene, selectedEntity);
 
@@ -764,8 +797,7 @@ void editor::TerrainEditWindow::drawPaintByRules(SceneProject* sceneProject, Ter
     }
     ImGui::EndDisabled();
     if (!paintRulesMessage.empty()){
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", paintRulesMessage.c_str());
+        textfit::wrappedDisabled(paintRulesMessage.c_str());
     }
 }
 

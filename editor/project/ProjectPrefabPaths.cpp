@@ -8,10 +8,12 @@
 // 9.R8): its references are Animation Player entries {clip: path hint, guid}.
 
 #include "Project.h"
+#include "project/ProjectImpl.h"
 #include "component/VertexAnimatorComponent.h"
 #include "component/AnimationPlayerComponent.h"
 #include "component/PrefabComponent.h"
 #include "command/CommandHistory.h"
+#include "command/MadeFiles.h"
 #include "asset/AssetFileWrite.h"
 #include "EditorHost.h"
 #include "DocumentFile.h"
@@ -34,49 +36,55 @@
 #include "util/YamlNumbers.h"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 
 using namespace jasperengine;
 
 // ---- GUIDs ----
 
-std::string editor::Project::getPrefabGuid(const std::filesystem::path& filepath) const {
+std::string editor::ProjectPrefabs::getPrefabGuid(const std::filesystem::path& filepath) const {
     if (filepath.empty()) {
         return {};
     }
-    return assetDatabase.getGuid(normalizeToProjectRelative(filepath));
+    return impl->assetDatabase.getGuid(facade().normalizeToProjectRelative(filepath));
 }
 
-std::filesystem::path editor::Project::getPrefabAssetPath(const std::filesystem::path& filepath) const {
+std::filesystem::path editor::ProjectPrefabs::getPrefabAssetPath(const std::filesystem::path& filepath) const {
     AssetDatabase::AssetInfo info;
-    if (assetDatabase.isOpen() && assetDatabase.getInfo(normalizeToProjectRelative(filepath), info)) {
+    if (impl->assetDatabase.isOpen() && impl->assetDatabase.getInfo(facade().normalizeToProjectRelative(filepath), info)) {
         return info.path;
     }
     return filepath;
 }
 
-std::filesystem::path editor::Project::resolvePrefabPath(const std::string& guid, const std::filesystem::path& pathHint) {
-    const fs::path hint = normalizeToProjectRelative(pathHint);
+std::filesystem::path editor::ProjectPrefabs::resolvePrefabPath(const std::string& guid, const std::filesystem::path& pathHint) {
+    const fs::path hint = facade().normalizeToProjectRelative(pathHint);
     std::error_code ec;
-    const bool hintExists = !hint.empty() && !projectPath.empty() && fs::is_regular_file(projectPath / hint, ec);
+    const bool hintExists = !hint.empty() && !impl->projectPath.empty() && fs::is_regular_file(impl->projectPath / hint, ec);
 
-    if (!assetDatabase.isOpen()) {
+    if (!impl->assetDatabase.isOpen()) {
         return hintExists ? hint : fs::path();
     }
 
     if (!guid.empty()) {
-        fs::path path = assetDatabase.getPath(guid);
-        if (path.empty() && hintExists && assetDatabase.getGuid(hint).empty() &&
-            AssetDatabase::readGuid(projectPath / hint) == guid) {
+        fs::path path = impl->assetDatabase.getPath(guid);
+        if (path.empty() && hintExists && impl->assetDatabase.getGuid(hint).empty() &&
+            AssetDatabase::readGuid(impl->projectPath / hint) == guid) {
             // Made outside the editor since the last refresh. Resolving happens in the middle
             // of imports, so what else the database learns waits for the next refresh.
-            std::vector<AssetDatabase::Change> changes = assetDatabase.importAssets(hint);
-            pendingAssetChanges.insert(pendingAssetChanges.end(), changes.begin(), changes.end());
-            path = assetDatabase.getPath(guid);
+            std::vector<AssetDatabase::Change> changes = impl->assetDatabase.importAssets(hint);
+            impl->pendingAssetChanges.insert(impl->pendingAssetChanges.end(), changes.begin(), changes.end());
+            path = impl->assetDatabase.getPath(guid);
+        }
+        // made while the file was still being written, with a GUID the file turned out not to have
+        if (path.empty()) {
+            if (const Guid now = impl->assetDatabase.replacementOf(Guid::parse(guid)); !now.isNull()) path = impl->assetDatabase.getPath(now);
         }
         return path;
     }
@@ -85,18 +93,18 @@ std::filesystem::path editor::Project::resolvePrefabPath(const std::string& guid
     if (hint.empty()) {
         return {};
     }
-    fs::path path = assetDatabase.getPath(AssetDatabase::legacyGuid(hint));
+    fs::path path = impl->assetDatabase.getPath(AssetDatabase::legacyGuid(hint));
     if (!path.empty()) {
         return path;
     }
-    if (hintExists && assetDatabase.getGuid(hint).empty()) {
-        std::vector<AssetDatabase::Change> changes = assetDatabase.importAssets(hint);
-        pendingAssetChanges.insert(pendingAssetChanges.end(), changes.begin(), changes.end());
+    if (hintExists && impl->assetDatabase.getGuid(hint).empty()) {
+        std::vector<AssetDatabase::Change> changes = impl->assetDatabase.importAssets(hint);
+        impl->pendingAssetChanges.insert(impl->pendingAssetChanges.end(), changes.begin(), changes.end());
     }
-    return assetDatabase.getGuid(hint).empty() ? fs::path() : getPrefabAssetPath(hint);
+    return impl->assetDatabase.getGuid(hint).empty() ? fs::path() : getPrefabAssetPath(hint);
 }
 
-bool editor::Project::resolvePrefabReference(PrefabComponent& component, bool* pathChanged) {
+bool editor::ProjectPrefabs::resolvePrefabReference(PrefabComponent& component, bool* pathChanged) {
     if (pathChanged) {
         *pathChanged = false;
     }
@@ -104,12 +112,16 @@ bool editor::Project::resolvePrefabReference(PrefabComponent& component, bool* p
     if (resolved.empty()) {
         return false;
     }
-    const bool changed = fs::path(component.path).lexically_normal() != resolved.lexically_normal();
+    bool changed = fs::path(component.path).lexically_normal() != resolved.lexically_normal();
     if (changed) {
         component.path = resolved.string();
     }
+    if (const Guid now = impl->assetDatabase.replacementOf(Guid::parse(component.guid)); !now.isNull()) {
+        component.guid = now.str();
+        changed = true;
+    }
     if (component.guid.empty()) {
-        component.guid = assetDatabase.getGuid(resolved);
+        component.guid = impl->assetDatabase.getGuid(resolved);
     }
     if (pathChanged) {
         *pathChanged = changed;
@@ -117,7 +129,7 @@ bool editor::Project::resolvePrefabReference(PrefabComponent& component, bool* p
     return true;
 }
 
-void editor::Project::resolveRegistryPrefabRefs(EntityRegistry* registry) {
+void editor::Project::Impl::resolveRegistryPrefabRefs(EntityRegistry* registry) {
     if (!registry) {
         return;
     }
@@ -125,18 +137,18 @@ void editor::Project::resolveRegistryPrefabRefs(EntityRegistry* registry) {
     for (size_t i = 0; i < components->size(); i++) {
         PrefabComponent& component = components->getComponentFromIndex(i);
         if (!component.path.empty() || !component.guid.empty()) {
-            resolvePrefabReference(component);
+            facade().prefabs().resolvePrefabReference(component);
         }
     }
     // the other asset references of the prefab's GameObjects, in memory only like these
-    resolveRegistryAssetRefs(registry, true);
+    facade().resolveRegistryAssetRefs(registry, true);
     // the clips the prefab's Animation Players use follow their GUIDs the same way
-    resolveRegistryClipRefs(registry);
+    facade().resolveRegistryClipRefs(registry);
 }
 
-void editor::Project::resolveScenePrefabInfos(SceneProject& sceneProject) {
+void editor::Project::Impl::resolveScenePrefabInfos(SceneProject& sceneProject) {
     for (PrefabSceneInfo& info : sceneProject.prefabs) {
-        const fs::path resolved = resolvePrefabPath(info.guid, info.prefabPath);
+        const fs::path resolved = facade().prefabs().resolvePrefabPath(info.guid, info.prefabPath);
         if (resolved.empty()) {
             continue;
         }
@@ -149,7 +161,7 @@ void editor::Project::resolveScenePrefabInfos(SceneProject& sceneProject) {
     }
 }
 
-void editor::Project::invalidateClosedSceneSources(const std::function<bool(const PrefabSceneInfo&)>& affected) {
+void editor::Project::Impl::invalidateClosedSceneSources(const std::function<bool(const PrefabSceneInfo&)>& affected) {
     bool invalidated = false;
     for (const SceneProject& sceneProject : scenes) {
         if (sceneProject.scene || sceneProject.filepath.empty()) {
@@ -165,7 +177,7 @@ void editor::Project::invalidateClosedSceneSources(const std::function<bool(cons
     }
 }
 
-void editor::Project::waitForAssetScan() {
+void editor::Project::Impl::waitForAssetScan() {
     if (assetScan.isValid()) {
         assetScan.wait();
         assetScan = jobs::Task<AssetDatabase::DiskScan>();
@@ -174,62 +186,81 @@ void editor::Project::waitForAssetScan() {
 
 void editor::Project::refreshAssetDatabase(bool force) {
     // Not while a scene plays or saves (a background save writes prefab files)
-    if (!assetDatabase.isOpen() || isAnyScenePlaying()) {
+    if (!impl->assetDatabase.isOpen() || isAnyScenePlaying()) {
         return;
     }
     std::vector<AssetDatabase::Change> found;
     if (force) {
         // the disk as it is now
-        waitForAssetScan();
-        assetScanRequested = false;
-        found = assetDatabase.refresh();
-    } else if (assetScan.isValid()) {
+        impl->waitForAssetScan();
+        impl->assetScanRequested = false;
+        found = impl->assetDatabase.refresh();
+    } else if (impl->assetScan.isValid()) {
         // the walk runs as a Background job (R23), its result is applied here
-        if (!assetScan.isReady()) {
+        if (!impl->assetScan.isReady()) {
             return;
         }
-        jobs::Task<AssetDatabase::DiskScan> done = std::move(assetScan);
-        assetScan = jobs::Task<AssetDatabase::DiskScan>();
+        jobs::Task<AssetDatabase::DiskScan> done = std::move(impl->assetScan);
+        impl->assetScan = jobs::Task<AssetDatabase::DiskScan>();
         if (done.status() != jobs::TaskStatus::Completed) {
             return;   // cancelled (shutdown)
         }
         const AssetDatabase::DiskScan& scan = done.get();
-        if (scan.valid && scan.version != assetDatabase.getVersion()) {
+        if (scan.valid && scan.version != impl->assetDatabase.getVersion()) {
             // the editor changed the database during the walk (refresh ignores such a scan)
-            assetScanRequested = true;
+            impl->assetScanRequested = true;
         } else {
-            found = assetDatabase.refresh(scan);
+            found = impl->assetDatabase.refresh(scan);
         }
-    } else if (assetScanRequested || assetDatabase.isMetaRestoreDue()) {
-        // the file watcher saw a change (applyFileChanges): one walk for every batch since. Or a
-        // deleted meta is due to be written again (no event comes for that)
-        assetScanRequested = false;
-        const AssetDatabase* database = &assetDatabase;
+    } else if (impl->assetScanRequested || impl->assetDatabase.identitiesDue()) {
+        // the file watcher saw a change (applyFileChanges): one walk for every batch since. Or a file
+        // kept still for long enough to get its GUID, and nothing else will bring a walk
+        impl->assetScanRequested = false;
+        const AssetDatabase* database = &impl->assetDatabase;
         jobs::SubmitOptions options;
         options.lane = jobs::Lane::Background;
         options.name = "asset-refresh-walk";
-        assetScan = jobs::submit([database] { return database->scanDisk(); }, options);
+        impl->assetScan = jobs::submit([database] { return database->scanDisk(); }, options);
         // the idle editor loop wakes to apply it (a continuation: the walk is ready by then)
         options.name = "asset-refresh-wake";
-        assetScan.then([]() { editor::getEditorHost().enqueueMainThreadTask([]() {}); }, options);
+        impl->assetScan.then([]() { editor::getEditorHost().enqueueMainThreadTask([]() {}); }, options);
         return;
-    } else if (pendingAssetChanges.empty()) {
+    } else if (impl->pendingAssetChanges.empty()) {
         return;
     }
-    std::vector<AssetDatabase::Change> changes = std::move(pendingAssetChanges);
-    pendingAssetChanges.clear();
+    std::vector<AssetDatabase::Change> changes = std::move(impl->pendingAssetChanges);
+    impl->pendingAssetChanges.clear();
     // A removal a read found (forgetGonePrefabFile) whose file is back, the same asset at the same
     // path: nothing went. Its Added (this walk's, or a resolve's) relinks what the read left
     // Missing, and the instances made from the file since stay as they are
     changes.erase(std::remove_if(changes.begin(), changes.end(), [&](const AssetDatabase::Change& change) {
         return change.type == AssetDatabase::Change::Type::Removed && !change.guid.empty() &&
-            assetDatabase.getPath(change.guid) == change.path;
+            impl->assetDatabase.getPath(change.guid) == change.path;
     }), changes.end());
     changes.insert(changes.end(), found.begin(), found.end());
     onAssetFilesChanged(changes);
 }
 
-void editor::Project::forgetGonePrefabFile(const fs::path& filepath) {
+std::vector<std::string> editor::Project::settleAssetIdentities(std::chrono::milliseconds limit) {
+    std::vector<std::string> waiting = impl->assetDatabase.waitingIdentities();
+    const auto start = std::chrono::steady_clock::now();
+    while (!isAnyScenePlaying()) {
+        writeWaitingSceneIds();
+        if ((waiting.empty() && impl->sceneIdsWaiting.empty()) || std::chrono::steady_clock::now() - start >= limit) break;
+        if (impl->assetDatabase.identitiesDue()) refreshAssetDatabase(true);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        waiting = impl->assetDatabase.waitingIdentities();
+    }
+    for (const auto& [id, still] : impl->sceneIdsWaiting) {
+        const SceneProject* sceneProject = getScene(id);
+        if (!sceneProject) continue;
+        const std::string file = FileUtils::pathToGenericUtf8(sceneProject->filepath);
+        if (std::find(waiting.begin(), waiting.end(), file) == waiting.end()) waiting.push_back(file);
+    }
+    return waiting;
+}
+
+void editor::Project::Impl::forgetGonePrefabFile(const fs::path& filepath) {
     // The editor saw the file gone (a Missing Prefab instance is made from that) while the
     // database still lists it: a file put back before its next walk would look unchanged to it
     // (no Added), and those instances would never be relinked
@@ -238,15 +269,15 @@ void editor::Project::forgetGonePrefabFile(const fs::path& filepath) {
     }
     std::error_code ec;
     const fs::path full = filepath.is_absolute() ? filepath : projectPath / filepath;
-    if (fs::exists(full, ec) || ec || assetDatabase.getGuid(normalizeToProjectRelative(full)).empty()) {
+    if (fs::exists(full, ec) || ec || assetDatabase.getGuid(facade().normalizeToProjectRelative(full)).empty()) {
         return;
     }
-    std::vector<AssetDatabase::Change> removed = assetDatabase.removeAssets(normalizeToProjectRelative(full));
+    std::vector<AssetDatabase::Change> removed = assetDatabase.removeAssets(facade().normalizeToProjectRelative(full));
     pendingAssetChanges.insert(pendingAssetChanges.end(), removed.begin(), removed.end());
 }
 
 bool editor::Project::applyFileChanges(std::span<const FileChange> fileChanges) {
-    if (!assetDatabase.isOpen() || projectPath.empty()) {
+    if (!impl->assetDatabase.isOpen() || impl->projectPath.empty()) {
         return true;
     }
     if (isAnyScenePlaying()) {
@@ -259,19 +290,19 @@ bool editor::Project::applyFileChanges(std::span<const FileChange> fileChanges) 
     // without it, a copy, an edit): a batch asks for a walk of the disk, not per-path updates.
     // The walk is a Background job (an MCP call's pick-up too: a tool answering from the
     // database refreshes it first)
-    assetScanRequested = true;
+    impl->assetScanRequested = true;
     updateAssetScan();
     return true;
 }
 
-void editor::Project::importPrefabFiles(const std::filesystem::path& path, bool copy, std::map<std::string, std::string>* copyGuids) {
-    if (projectPath.empty()) {
+void editor::ProjectPrefabs::importPrefabFiles(const std::filesystem::path& path, bool copy, std::map<std::string, std::string>* copyGuids) {
+    if (impl->projectPath.empty()) {
         return;
     }
-    applyAssetChanges(assetDatabase.importAssets(path, copy, copyGuids));
+    impl->applyAssetChanges(impl->assetDatabase.importAssets(path, copy, copyGuids));
 }
 
-void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>& allChanges) {
+void editor::Project::Impl::applyAssetChanges(const std::vector<AssetDatabase::Change>& allChanges) {
     // the audio clips back at a path: the Sound Events naming them by GUID follow
     std::map<std::string, fs::path> movedAudio;
     for (const AssetDatabase::Change& change : allChanges) {
@@ -280,7 +311,7 @@ void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>
             movedAudio[change.guid] = (projectPath / change.path).lexically_normal();
         }
     }
-    SoundEventDocument::relinkGuids(this, movedAudio);
+    SoundEventDocument::relinkGuids(&facade(), movedAudio);
 
     // the Title Art documents naming a moved font, image or SVG by GUID take its new path (R5)
     {
@@ -288,7 +319,7 @@ void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>
         for (const AssetDatabase::Change& change : allChanges) {
             if (change.type == AssetDatabase::Change::Type::Moved && !change.guid.empty()) moved[change.guid] = projectPath / change.path;
         }
-        if (!moved.empty()) TitleArtDocument::relinkGuids(this, moved);
+        if (!moved.empty()) TitleArtDocument::relinkGuids(&facade(), moved);
     }
 
     // the database tracks every asset type: the .anim clips' and .vat Vertex Animations'
@@ -326,6 +357,7 @@ void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>
         if (change.type == AssetDatabase::Change::Type::Removed) {
             convertPrefabInstancesToMissing(change.path);
             prefabFileCache.erase(projectPath / change.path);
+            shaderKeyPreviews.scenes.erase(change.path);
         }
     }
     for (const AssetDatabase::Change& change : changes) {
@@ -337,31 +369,38 @@ void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>
         }
     }
     // Edited outside the editor: the loaded prefab is read again and its open instances
-    // follow (unsaved changes made in the editor win, and are written over it on save)
+    // follow (one with unsaved changes made in the editor asks, the Scene view's bar). A new
+    // file too, when something (the cook pass) loaded the prefab before the file was whole
     for (const AssetDatabase::Change& change : changes) {
-        if (change.type != AssetDatabase::Change::Type::Modified) {
+        if (change.type != AssetDatabase::Change::Type::Modified &&
+                !(change.type == AssetDatabase::Change::Type::Added && facade().prefabs().prefabFileDiffers(change.path))) {
             continue;
         }
         prefabFileCache.erase(projectPath / change.path);
-        Prefab* prefab = getPrefab(change.path);
+        Prefab* prefab = facade().prefabs().getPrefab(change.path);
         if (!prefab) {
             continue;
         }
         if (prefab->isModified) {
-            Out::warning("Prefab \"%s\" changed on disk but has unsaved changes in the editor: the editor's are kept",
-                change.path.string().c_str());
+            if (facade().prefabs().prefabFileReplaced(change.path)) {
+                replacedPrefabs.insert(change.path);
+                Out::warning("Prefab \"%s\" changed on disk but has unsaved changes in the editor: choose Reload or Keep Mine in the "
+                    "Scene view. Until then it is not saved.", change.path.string().c_str());
+            } else {
+                replacedPrefabs.erase(change.path); // (the file is what was read again: nothing to ask)
+            }
             continue;
         }
         Out::info("Prefab \"%s\" changed on disk: its instances are updated", change.path.string().c_str());
-        refreshPrefabInstances(change.path, true);
+        facade().prefabs().refreshPrefabInstances(change.path, true);
     }
     if (added) {
         for (const fs::path& prefabPath : std::vector<fs::path>(standalonePrefabs)) {
-            if (!getPrefab(prefabPath)) {
+            if (!facade().prefabs().getPrefab(prefabPath)) {
                 loadStandalonePrefab(prefabPath);
             }
         }
-        relinkMissingPrefabs();
+        facade().prefabs().relinkMissingPrefabs();
     }
     invalidateClosedSceneSources([&](const PrefabSceneInfo& info) {
         return !info.guid.empty() && touchedGuids.count(info.guid);
@@ -370,7 +409,7 @@ void editor::Project::applyAssetChanges(const std::vector<AssetDatabase::Change>
 
 // ---- Rename, move, delete ----
 
-void editor::Project::remapPrefabPathsInMemory(const fs::path& oldRelative, const fs::path& newRelative) {
+void editor::Project::Impl::remapPrefabPathsInMemory(const fs::path& oldRelative, const fs::path& newRelative) {
     if (oldRelative.empty() || newRelative.empty()) {
         return;
     }
@@ -400,6 +439,14 @@ void editor::Project::remapPrefabPathsInMemory(const fs::path& oldRelative, cons
         prefabAssets.emplace(std::move(filepath), std::move(prefab));
     }
 
+    for (const fs::path& prefabPath : std::vector<fs::path>(prefabsCookedUnsaved.begin(), prefabsCookedUnsaved.end())) {
+        fs::path updatedPath;
+        if (remapRelativePath(oldRelative, newRelative, prefabPath, updatedPath)) {
+            prefabsCookedUnsaved.erase(prefabPath);
+            prefabsCookedUnsaved.insert(updatedPath);
+        }
+    }
+
     bool standaloneChanged = false;
     for (fs::path& prefabPath : standalonePrefabs) {
         fs::path updatedPath;
@@ -410,7 +457,7 @@ void editor::Project::remapPrefabPathsInMemory(const fs::path& oldRelative, cons
     }
 
     if (standaloneChanged) {
-        saveProject();
+        facade().saveProject();
     }
 
     // Nested prefab references held by loaded prefabs: the files keep the GUID, which is
@@ -464,7 +511,7 @@ void editor::Project::remapPrefabPathsInMemory(const fs::path& oldRelative, cons
     }
 
     for (uint32_t sceneId : affectedSceneIds) {
-        if (SceneProject* sceneProject = getScene(sceneId)) {
+        if (SceneProject* sceneProject = facade().getScene(sceneId)) {
             sceneProject->isModified = true;
             if (sceneProject->scene) {
                 updateScenePrefabs(sceneProject);
@@ -487,7 +534,7 @@ bool editor::Project::resolveAssetReference(std::string& path, std::string& guid
     if (path.empty() && guid.empty()) {
         return false;
     }
-    if (!assetDatabase.isOpen() || projectPath.empty()) {
+    if (!impl->assetDatabase.isOpen() || impl->projectPath.empty()) {
         return false;
     }
 
@@ -497,18 +544,18 @@ bool editor::Project::resolveAssetReference(std::string& path, std::string& guid
         hint.clear();
     }
     std::error_code ec;
-    const bool hintExists = !hint.empty() && fs::is_regular_file(projectPath / hint, ec);
+    const bool hintExists = !hint.empty() && fs::is_regular_file(impl->projectPath / hint, ec);
 
     fs::path resolved;
     if (!guid.empty()) {
-        resolved = assetDatabase.getPath(guid);
-        if (resolved.empty() && mayImport && hintExists && assetDatabase.getGuid(hint).empty() &&
-            AssetDatabase::readGuid(projectPath / hint) == guid) {
+        resolved = impl->assetDatabase.getPath(guid);
+        if (resolved.empty() && mayImport && hintExists && impl->assetDatabase.getGuid(hint).empty() &&
+            AssetDatabase::readGuid(impl->projectPath / hint) == guid) {
             // made outside the editor since the last refresh (what else the database learns
             // waits for the next refresh, as for prefabs)
-            std::vector<AssetDatabase::Change> found = assetDatabase.importAssets(hint);
-            pendingAssetChanges.insert(pendingAssetChanges.end(), found.begin(), found.end());
-            resolved = assetDatabase.getPath(guid);
+            std::vector<AssetDatabase::Change> found = impl->assetDatabase.importAssets(hint);
+            impl->pendingAssetChanges.insert(impl->pendingAssetChanges.end(), found.begin(), found.end());
+            resolved = impl->assetDatabase.getPath(guid);
         }
         if (resolved.empty()) {
             return false;   // no file has it: Missing, the hint stays (an undone delete relinks it)
@@ -517,15 +564,15 @@ bool editor::Project::resolveAssetReference(std::string& path, std::string& guid
         if (hint.empty()) {
             return false;
         }
-        std::string found = assetDatabase.getGuid(hint);
+        std::string found = impl->assetDatabase.getGuid(hint);
         if (found.empty() && mayImport && hintExists) {
-            std::vector<AssetDatabase::Change> imported = assetDatabase.importAssets(hint);
-            pendingAssetChanges.insert(pendingAssetChanges.end(), imported.begin(), imported.end());
-            found = assetDatabase.getGuid(hint);
+            std::vector<AssetDatabase::Change> imported = impl->assetDatabase.importAssets(hint);
+            impl->pendingAssetChanges.insert(impl->pendingAssetChanges.end(), imported.begin(), imported.end());
+            found = impl->assetDatabase.getGuid(hint);
         }
         if (found.empty()) {
             // written before the file had a GUID, and moved since: the GUID its path got
-            const fs::path moved = assetDatabase.getPath(AssetDatabase::legacyGuid(hint));
+            const fs::path moved = impl->assetDatabase.getPath(AssetDatabase::legacyGuid(hint));
             if (moved.empty()) {
                 return false;
             }
@@ -538,7 +585,7 @@ bool editor::Project::resolveAssetReference(std::string& path, std::string& guid
         guid = found;
     }
 
-    const std::string form = normalizeToAssetsRelative(projectPath / resolved).generic_string();
+    const std::string form = normalizeToAssetsRelative(impl->projectPath / resolved).generic_string();
     if (fs::path(path).lexically_normal().generic_string() == form) {
         return false;
     }
@@ -582,21 +629,23 @@ bool editor::Project::resolveRegistryClipRefs(EntityRegistry* registry, bool may
     return changed;
 }
 
-void editor::Project::applyClipAssetChanges(const std::vector<AssetDatabase::Change>& changes) {
+void editor::Project::Impl::applyClipAssetChanges(const std::vector<AssetDatabase::Change>& changes) {
     std::vector<fs::path> touched;
     // the clips and masks back at a path: the controllers naming them by GUID follow
     std::map<std::string, fs::path> relinked;
+    std::map<std::string, std::string> movedModels;
     for (const AssetDatabase::Change& change : changes) {
         if (Util::isModelFile(change.path.string()) && !Util::isAnimationClipFile(change.path.string())) {
             // a model moved: "<model>#<clip>" entries are path-only, their model part follows (R26)
-            const std::string from = normalizeToAssetsRelative(projectPath / change.oldPath).generic_string();
-            const std::string to = normalizeToAssetsRelative(projectPath / change.path).generic_string();
+            const std::string from = facade().normalizeToAssetsRelative(projectPath / change.oldPath).generic_string();
+            const std::string to = facade().normalizeToAssetsRelative(projectPath / change.path).generic_string();
+            if (change.type == AssetDatabase::Change::Type::Moved && !change.oldPath.empty()) movedModels[from] = to;
             auto remap = [&](std::string& path) {
                 if (path != from) return false;
                 path = to;
                 return true;
             };
-            for (SceneProject* sceneProject : getScenesAndPrefabStages()) {
+            for (SceneProject* sceneProject : facade().getScenesAndPrefabStages()) {
                 if (sceneProject->scene && visitClipPathsInRegistry(sceneProject->scene, remap)) {
                     sceneProject->isModified = true;
                 }
@@ -617,7 +666,7 @@ void editor::Project::applyClipAssetChanges(const std::vector<AssetDatabase::Cha
         }
         // moved outside the editor, or back (an undone delete): every entry with the GUID
         // points at the file again
-        const std::string form = normalizeToAssetsRelative(projectPath / change.path).generic_string();
+        const std::string form = facade().normalizeToAssetsRelative(projectPath / change.path).generic_string();
         if (!change.guid.empty() && (Util::isAnimationClipFile(change.path.string()) || Util::isAvatarMaskFile(change.path.string()))) {
             relinked[change.guid] = (projectPath / change.path).lexically_normal();
         }
@@ -673,7 +722,7 @@ void editor::Project::applyClipAssetChanges(const std::vector<AssetDatabase::Cha
             }
             return changed;
         };
-        for (SceneProject* sceneProject : getScenesAndPrefabStages()) {
+        for (SceneProject* sceneProject : facade().getScenesAndPrefabStages()) {
             if (sceneProject->scene && relink(sceneProject->scene)) {
                 sceneProject->isModified = true;
             }
@@ -683,15 +732,37 @@ void editor::Project::applyClipAssetChanges(const std::vector<AssetDatabase::Cha
             relink(prefab.registry.get());
         }
     }
-    // the controllers and montages naming them by GUID (their documents reload there)
-    AnimatorAssetDocument::relinkGuids(this, relinked);
-    AnimationClipDocument::filesChanged(touched, this);
+    // the controllers and montages naming them by GUID, or a moved model's clips (their documents reload there)
+    AnimatorAssetDocument::relinkGuids(&facade(), relinked, movedModels);
+    AnimationClipDocument::filesChanged(touched, &facade());
     // Vertex Animations: their documents reload, the pool drops them, their animators reload
-    VatDocument::filesChanged(touched, this);
+    VatDocument::filesChanged(touched, &facade());
+}
+
+void editor::Project::Impl::relinkAnimatorFiles(const std::vector<AssetDatabase::Change>& moves) {
+    std::map<std::string, fs::path> files;
+    std::map<std::string, std::string> models;
+    for (const AssetDatabase::Change& move : moves) {
+        const std::string name = move.path.string();
+        if (Util::isAnimationClipFile(name) || Util::isAvatarMaskFile(name)) {
+            files[move.guid] = (projectPath / move.path).lexically_normal();
+        } else if (Util::isModelFile(name)) {
+            files[move.guid] = (projectPath / move.path).lexically_normal();
+            if (!move.oldPath.empty()) models[facade().normalizeToAssetsRelative(projectPath / move.oldPath).generic_string()] = facade().normalizeToAssetsRelative(projectPath / move.path).generic_string();
+        }
+    }
+    const std::vector<fs::path> written = AnimatorAssetDocument::relinkGuids(&facade(), files, models);
+    if (written.empty()) return;
+    // nobody asked for these writes: version control would show them unexplained
+    std::string list;
+    for (size_t i = 0; i < std::min<size_t>(written.size(), 5); i++)
+        list += (i ? ", " : "") + FileUtils::pathToGenericUtf8(facade().normalizeToProjectRelative(written[i]));
+    if (written.size() > 5) list += " and " + std::to_string(written.size() - 5) + " more";
+    Out::info("Clips, masks or models they name were renamed or moved outside the editor, so their paths were updated in: %s", list.c_str());
 }
 
 void editor::Project::remapClipFilePath(const std::filesystem::path& oldPath, const std::filesystem::path& newPath) {
-    if (projectPath.empty()) {
+    if (impl->projectPath.empty()) {
         return;
     }
     // open .vat documents go with their files (and reload below)
@@ -709,21 +780,21 @@ void editor::Project::remapClipFilePath(const std::filesystem::path& oldPath, co
     VatDocument::filesChanged({oldPath.lexically_normal(), newPath.lexically_normal()}, this);
 }
 
-void editor::Project::forEachPrefabAsset(const std::function<void(const std::filesystem::path& path, Prefab& prefab)>& visit) {
-    for (auto& [prefabPath, prefab] : prefabAssets) {
+void editor::ProjectPrefabs::forEachPrefabAsset(const std::function<void(const std::filesystem::path& path, Prefab& prefab)>& visit) {
+    for (auto& [prefabPath, prefab] : impl->prefabAssets) {
         visit(prefabPath, prefab);
     }
 }
 
 // ---- Standalone prefabs ----
 
-const std::vector<std::filesystem::path>& editor::Project::getStandalonePrefabs() const {
-    return standalonePrefabs;
+const std::vector<std::filesystem::path>& editor::ProjectPrefabs::getStandalonePrefabs() const {
+    return impl->standalonePrefabs;
 }
 
-bool editor::Project::isStandalonePrefab(const std::filesystem::path& filepath) const {
+bool editor::ProjectPrefabs::isStandalonePrefab(const std::filesystem::path& filepath) const {
     const std::string key = filepath.generic_string();
-    for (const fs::path& prefabPath : standalonePrefabs) {
+    for (const fs::path& prefabPath : impl->standalonePrefabs) {
         if (prefabPath.generic_string() == key) {
             return true;
         }
@@ -731,8 +802,8 @@ bool editor::Project::isStandalonePrefab(const std::filesystem::path& filepath) 
     return false;
 }
 
-void editor::Project::loadStandalonePrefab(const std::filesystem::path& filepath) {
-    const fs::path fullPath = getProjectPath() / filepath;
+void editor::Project::Impl::loadStandalonePrefab(const std::filesystem::path& filepath) {
+    const fs::path fullPath = facade().getProjectPath() / filepath;
     std::error_code ec;
     if (prefabAssets.count(filepath) || !fs::exists(fullPath, ec)) {
         return;
@@ -745,23 +816,23 @@ void editor::Project::loadStandalonePrefab(const std::filesystem::path& filepath
 }
 
 // Loads the listed prefabs, dropping the ones whose file is gone or cannot be read
-void editor::Project::setStandalonePrefabs(std::vector<std::filesystem::path> prefabPaths) {
-    standalonePrefabs = std::move(prefabPaths);
+void editor::ProjectPrefabs::setStandalonePrefabs(std::vector<std::filesystem::path> prefabPaths) {
+    impl->standalonePrefabs = std::move(prefabPaths);
 
-    for (auto it = prefabAssets.begin(); it != prefabAssets.end();) {
+    for (auto it = impl->prefabAssets.begin(); it != impl->prefabAssets.end();) {
         if (it->second.instances.empty() && !isStandalonePrefab(it->first)) {
-            it = prefabAssets.erase(it);
+            it = impl->prefabAssets.erase(it);
         } else {
             ++it;
         }
     }
 
-    for (auto it = standalonePrefabs.begin(); it != standalonePrefabs.end();) {
-        loadStandalonePrefab(*it);
+    for (auto it = impl->standalonePrefabs.begin(); it != impl->standalonePrefabs.end();) {
+        impl->loadStandalonePrefab(*it);
 
-        if (!prefabAssets.count(*it)) {
+        if (!impl->prefabAssets.count(*it)) {
             Out::warning("Prefab \"%s\" is not available, removed from the standalone prefabs", it->string().c_str());
-            it = standalonePrefabs.erase(it);
+            it = impl->standalonePrefabs.erase(it);
             continue;
         }
 
@@ -769,51 +840,194 @@ void editor::Project::setStandalonePrefabs(std::vector<std::filesystem::path> pr
     }
 }
 
-std::vector<std::filesystem::path> editor::Project::findPrefabFiles() const {
-    return findProjectFiles(&Util::isPrefabFile);
+std::vector<std::filesystem::path> editor::ProjectPrefabs::findPrefabFiles() const {
+    return impl->findProjectFiles(&Util::isPrefabFile);
 }
 
 // ---- Prefab files ----
 
-editor::SaveResult editor::Project::savePrefabToDisk(const std::filesystem::path& filepath, DegradedSavePolicy policy) {
+bool editor::ProjectPrefabs::prefabFileDiffers(const std::filesystem::path& filepath) const {
+    const Prefab* prefab = getPrefab(filepath);
+    if (!prefab || prefab->diskSha1.empty()) {
+        return false;
+    }
+    // (no hash: the file is gone or cannot be read, maybe between a delete and its new version)
+    return DocumentFiles::fileSha1(facade().getProjectPath() / filepath) != prefab->diskSha1;
+}
+
+bool editor::ProjectPrefabs::prefabFileReplaced(const std::filesystem::path& filepath) const {
+    return prefabFileDiffers(filepath) && !impl->isFileAsRead(filepath, getPrefab(filepath)->diskSha1);
+}
+
+bool editor::ProjectPrefabs::readPrefabIfChanged(const std::filesystem::path& filepath) {
+    if (!prefabFileDiffers(filepath)) {
+        return true;
+    }
+    for (const auto& [sceneId, instances] : getPrefab(filepath)->instances) {
+        const SceneProject* sceneProject = facade().getScene(sceneId);
+        if (sceneProject && sceneProject->playState == ScenePlayState::SAVING) {
+            return false;
+        }
+    }
+    impl->prefabFileCache.erase(facade().getProjectPath() / filepath);
+    refreshPrefabInstances(filepath, true);
+    if (prefabFileDiffers(filepath)) {
+        return false;
+    }
+    Out::info("Prefab \"%s\" changed on disk: read again before the save.", filepath.generic_string().c_str());
+    return true;
+}
+
+void editor::ProjectPrefabs::followPrefabFile(const std::filesystem::path& filepath) {
+    if (!prefabFileDiffers(filepath)) {
+        return;
+    }
+    if (getPrefab(filepath)->isModified || facade().isAnyScenePlaying()) {
+        impl->replacedPrefabs.insert(filepath); // (updateReplacedPrefabs reads one without changes)
+    } else {
+        readPrefabIfChanged(filepath);
+    }
+}
+
+std::vector<std::filesystem::path> editor::ProjectPrefabs::getReplacedPrefabs(uint32_t sceneId) const {
+    std::vector<std::filesystem::path> paths;
+    for (const std::filesystem::path& path : impl->replacedPrefabs) {
+        const Prefab* prefab = getPrefab(path);
+        if (prefab && prefab->hasInstances(sceneId)) {
+            paths.push_back(path);
+        }
+    }
+    return paths;
+}
+
+bool editor::ProjectPrefabs::reloadPrefabFile(const std::filesystem::path& filepath) {
+    if (!getPrefab(filepath)) {
+        impl->replacedPrefabs.erase(filepath);
+        return true;
+    }
+    if (facade().isAnyScenePlaying()) {
+        Out::warning("Prefab \"%s\" not reloaded: a scene is playing.", filepath.generic_string().c_str());
+        return false;
+    }
+    impl->prefabFileCache.erase(facade().getProjectPath() / filepath);
+    refreshPrefabInstances(filepath, true);
+    if (prefabFileDiffers(filepath)) {
+        return false; // (logged)
+    }
+    impl->replacedPrefabs.erase(filepath);
+    Out::info("Prefab \"%s\" reloaded from disk", filepath.generic_string().c_str());
+    return true;
+}
+
+void editor::ProjectPrefabs::keepPrefabFile(const std::filesystem::path& filepath) {
+    if (Prefab* prefab = getPrefab(filepath)) {
+        prefab->diskSha1 = DocumentFiles::fileSha1(facade().getProjectPath() / filepath);
+    }
+    impl->replacedPrefabs.erase(filepath);
+}
+
+void editor::ProjectPrefabs::updateReplacedPrefabs() {
+    if (impl->replacedPrefabs.empty() || facade().isAnyScenePlaying()) {
+        return;
+    }
+    for (const std::filesystem::path& path : std::vector<std::filesystem::path>(impl->replacedPrefabs.begin(), impl->replacedPrefabs.end())) {
+        const Prefab* prefab = getPrefab(path);
+        if (!prefab || !prefab->isModified) {
+            impl->replacedPrefabs.erase(path); // (closed, undone or saved)
+            readPrefabIfChanged(path);
+        }
+    }
+}
+
+std::vector<std::filesystem::path> editor::ProjectPrefabs::prefabsSavedWith(uint32_t sceneId) const {
+    std::vector<std::filesystem::path> paths;
+    for (const auto& [filepath, prefab] : impl->prefabAssets) {
+        if (prefab.instances.count(sceneId) && (prefab.isModified || prefab.needsUpgrade)) {
+            paths.push_back(filepath);
+        }
+    }
+    return paths;
+}
+
+bool editor::Project::Impl::refuseReplacedPrefabFile(const std::filesystem::path& filepath) {
+    const Prefab* prefab = facade().prefabs().getPrefab(filepath);
+    if (!prefab || !prefab->isModified || !facade().prefabs().prefabFileReplaced(filepath) ||
+            DocumentFiles::fileSha1(facade().getProjectPath() / filepath).empty()) {
+        return false;
+    }
+    replacedPrefabs.insert(filepath);
+    refusedPrefabFileSaves++;
+    Out::warning("Prefab \"%s\" not saved: another program changed its file since it was read. Choose Reload or Keep Mine in the "
+                 "Scene view.", filepath.generic_string().c_str());
+    return true;
+}
+
+editor::SaveResult editor::ProjectPrefabs::savePrefabToDisk(const std::filesystem::path& filepath, DegradedSavePolicy policy) {
+    // the GUIDs it records have their metas on disk: a meta deleted alone is written now (no refresh writes it)
+    impl->assetDatabase.writeMissingMetas();
     Prefab* prefab = getPrefab(filepath);
     if (!prefab) {
         return SaveResult::Failed;
     }
+    // Without an edit of the user the save only brings the file to the current version: never over
+    // what another program wrote since it was read
+    if (!prefab->isModified && prefab->needsUpgrade) {
+        if (!readPrefabIfChanged(filepath)) {
+            Out::warning("Prefab \"%s\" not upgraded: its file changed on disk and cannot be read now. The file was left as it is.",
+                         filepath.generic_string().c_str());
+            return SaveResult::Failed;
+        }
+        prefab = getPrefab(filepath);
+        if (!prefab) {
+            return SaveResult::Failed;
+        }
+        if (!prefab->needsUpgrade) {
+            return SaveResult::Saved;
+        }
+    }
     // a prefab file that did not load completely is not written over unless the loss was accepted
-    if (prefabSaveScopeDepth > 0 && prefabSaveScopePolicy == DegradedSavePolicy::SaveAnyway) {
+    if (impl->prefabSaveScopeDepth > 0 && impl->prefabSaveScopePolicy == DegradedSavePolicy::SaveAnyway) {
         policy = DegradedSavePolicy::SaveAnyway;
     }
+    // Another program wrote the file since this session read or wrote it: this save does not replace
+    // what the user has not seen (a file that is gone is written again). Looked at first: the answer to
+    // the lost values (allow_data_loss) writes over both, so a refusal names both
+    const bool replaced = policy == DegradedSavePolicy::Refuse && impl->refuseReplacedPrefabFile(filepath);
     if (prefab->loadReport.dropped() > 0 && policy == DegradedSavePolicy::Refuse) {
-        if (prefabSaveScopeDepth > 0 &&
-                std::find(refusedPrefabSaves.begin(), refusedPrefabSaves.end(), filepath) == refusedPrefabSaves.end()) {
-            refusedPrefabSaves.push_back(filepath);
+        if (impl->prefabSaveScopeDepth > 0 &&
+                std::find(impl->refusedPrefabSaves.begin(), impl->refusedPrefabSaves.end(), filepath) == impl->refusedPrefabSaves.end()) {
+            impl->refusedPrefabSaves.push_back(filepath);
         }
         Out::warning("Prefab \"%s\" not saved: it did not load completely and saving it would remove %zu value(s) "
                      "this editor could not read.", filepath.generic_string().c_str(), prefab->loadReport.dropped());
         return SaveResult::RefusedDegraded;
     }
+    if (replaced) {
+        return SaveResult::Failed;
+    }
     if (prefab->registry && editor::getEditorHost().isMainThread()) {
         // paths assigned in the prefab since it loaded get their assets' GUIDs (S04); a
         // background scene save had it done before it started
-        resolveRegistryAssetRefs(prefab->registry.get(), false);
+        facade().resolveRegistryAssetRefs(prefab->registry.get(), false);
     }
     YAML::Node encodedNode = encodePrefabNode(filepath);
     if (!encodedNode || encodedNode.IsNull()) {
         return SaveResult::Failed;
     }
-    std::filesystem::path fullPrefabPath = getProjectPath() / filepath;
+    std::filesystem::path fullPrefabPath = facade().getProjectPath() / filepath;
     // the prefab's GUID and the former GUIDs the database keeps for it
-    const Guid guid = prepareDocumentIdentity(encodedNode, filepath);
+    const Guid guid = facade().prepareDocumentIdentity(encodedNode, filepath);
     // a file of a Windows checkout keeps its \r\n
     const std::string text = FileUtils::withLineEndings(fullPrefabPath, YAML::Dump(encodedNode));
+    const bool held = MadeDocuments::holds(fullPrefabPath);
     const io::WriteResult written = DocumentFiles::write(fullPrefabPath, text);
     if (!written.ok()) {
         const std::string message = DocumentFiles::saveFailureMessage(filepath, written);
         Out::error(message);
-        alertUser("Error", message);
+        impl->alertUser("Error", message);
         return SaveResult::Failed;
     }
+    MadeDocuments::saved(fullPrefabPath, held);
     prefab->diskSha1 = DocumentFiles::sha1(text);
     if (prefab->loadReport.dropped() > 0) {
         Out::warning("Saved prefab \"%s\" without %zu value(s) this editor could not read.",
@@ -821,31 +1035,32 @@ editor::SaveResult editor::Project::savePrefabToDisk(const std::filesystem::path
         prefab->loadReport.clearDropped();
     }
     prefab->isModified = false;
+    impl->prefabsCookedUnsaved.erase(filepath);
     prefab->savedAt = CommandHistory::stampSave();
     prefab->needsUpgrade = false;
-    markReferencedSceneIdsPersisted(prefab->registry.get());
+    impl->markReferencedSceneIdsPersisted(prefab->registry.get());
     // the database keeps the GUID and learns the file's new time and size
-    assetDatabase.registerAsset(filepath, guid.str());
-    assetIndex.updateReferrer(normalizeToProjectRelative(filepath).generic_string());
+    impl->assetDatabase.registerAsset(filepath, guid.str());
+    impl->assetIndex.updateReferrer(facade().normalizeToProjectRelative(filepath).generic_string());
     return SaveResult::Saved;
 }
 
-void editor::Project::beginPrefabSaveScope(DegradedSavePolicy policy) {
-    if (prefabSaveScopeDepth++ == 0) {
-        refusedPrefabSaves.clear();
+void editor::ProjectPrefabs::beginPrefabSaveScope(DegradedSavePolicy policy) {
+    if (impl->prefabSaveScopeDepth++ == 0) {
+        impl->refusedPrefabSaves.clear();
     }
-    prefabSaveScopePolicy = policy;
+    impl->prefabSaveScopePolicy = policy;
 }
 
-std::vector<std::filesystem::path> editor::Project::endPrefabSaveScope() {
-    if (prefabSaveScopeDepth > 0 && --prefabSaveScopeDepth == 0) {
-        prefabSaveScopePolicy = DegradedSavePolicy::Refuse;
-        return std::move(refusedPrefabSaves);
+std::vector<std::filesystem::path> editor::ProjectPrefabs::endPrefabSaveScope() {
+    if (impl->prefabSaveScopeDepth > 0 && --impl->prefabSaveScopeDepth == 0) {
+        impl->prefabSaveScopePolicy = DegradedSavePolicy::Refuse;
+        return std::move(impl->refusedPrefabSaves);
     }
     return {};
 }
 
-YAML::Node editor::Project::encodePrefabNode(const std::filesystem::path& filepath) const {
+YAML::Node editor::ProjectPrefabs::encodePrefabNode(const std::filesystem::path& filepath) const {
     // a prefab file: without the values loading computes (S29 R20)
     reflect::DocumentEncodeScope document;
     const Prefab* prefab = getPrefab(filepath);
@@ -855,7 +1070,7 @@ YAML::Node editor::Project::encodePrefabNode(const std::filesystem::path& filepa
 
     std::string guid = getPrefabGuid(filepath);
     if (guid.empty()) {
-        guid = AssetDatabase::legacyGuid(normalizeToProjectRelative(filepath));
+        guid = AssetDatabase::legacyGuid(facade().normalizeToProjectRelative(filepath));
     }
 
     // Prefab file v3 (editor/project/PREFABS.md): the header always, the root GameObject
@@ -875,7 +1090,7 @@ YAML::Node editor::Project::encodePrefabNode(const std::filesystem::path& filepa
     if (prefab->placement) {
         prefabNode[prefabplacement::KEY] = prefabplacement::encode(*prefab->placement);
     }
-    std::vector<Entity> topLevel = getTopLevelEntities(prefab->registry.get(), prefab->registryEntities);
+    std::vector<Entity> topLevel = Project::getTopLevelEntities(prefab->registry.get(), prefab->registryEntities);
     auto rootIt = std::find(topLevel.begin(), topLevel.end(), prefab->root);
     if (rootIt != topLevel.end() && rootIt != topLevel.begin()) {
         topLevel.erase(rootIt);
@@ -951,45 +1166,54 @@ YAML::Node editor::Project::encodePrefabNode(const std::filesystem::path& filepa
     return prefabNode;
 }
 
-YAML::Node editor::Project::loadPrefabFile(const std::filesystem::path& fullPath, std::string* sha1, bool* migrated) {
-    // What reading the file gives, parsed again only when the file changed
-    std::error_code timeError;
-    std::error_code sizeError;
-    const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(fullPath, timeError);
-    const std::uintmax_t size = std::filesystem::file_size(fullPath, sizeError);
-    if (timeError || sizeError) {
-        prefabFileCache.erase(fullPath);
-        DocumentFile document = DocumentFiles::read(fullPath, DocumentKind::Prefab); // throws as before for a missing file
-        if (sha1) *sha1 = document.sha1;
-        if (migrated) *migrated = document.migration.migrated();
-        return document.root;
-    }
-    auto cached = prefabFileCache.find(fullPath);
-    if (cached != prefabFileCache.end() && cached->second.writeTime == writeTime && cached->second.size == size) {
-        DocumentFiles::recordVersionIssues(DocumentKind::Prefab, cached->second.migration);
-        if (sha1) *sha1 = cached->second.sha1;
-        if (migrated) *migrated = cached->second.migration.migrated();
-        return cached->second.node;
-    }
+editor::Project::Impl::PrefabFileCache editor::Project::Impl::parsePrefabFile(const std::filesystem::path& fullPath) {
+    // the time and size from before the read: a file written meanwhile does not pass for the one read
+    PrefabFileCache file;
+    std::error_code gone;   // (DocumentFiles::read says so)
+    file.writeTime = std::filesystem::last_write_time(fullPath, gone);
+    file.size = std::filesystem::file_size(fullPath, gone);
     DocumentFile document = DocumentFiles::read(fullPath, DocumentKind::Prefab);
-    PrefabFileCache& entry = prefabFileCache[fullPath];
-    entry.writeTime = writeTime;
-    entry.size = size;
-    entry.node.reset(document.root);
-    entry.sha1 = document.sha1;
-    entry.migration = document.migration;
-    if (sha1) *sha1 = document.sha1;
-    if (migrated) *migrated = document.migration.migrated();
-    return document.root;
+    file.node = document.root;
+    file.sha1 = std::move(document.sha1);
+    file.migration = std::move(document.migration);
+    return file;
 }
 
-void editor::Project::cleanupPrefabsForScene(uint32_t sceneId){
-    for (auto it = prefabAssets.begin(); it != prefabAssets.end(); ) {
+bool editor::Project::Impl::isPrefabFileCached(const std::filesystem::path& fullPath) const {
+    const auto cached = prefabFileCache.find(fullPath);
+    if (cached == prefabFileCache.end()) {
+        return false;
+    }
+    std::error_code timeError;
+    std::error_code sizeError;
+    return std::filesystem::last_write_time(fullPath, timeError) == cached->second.writeTime &&
+           std::filesystem::file_size(fullPath, sizeError) == cached->second.size && !timeError && !sizeError;
+}
+
+YAML::Node editor::Project::Impl::loadPrefabFile(const std::filesystem::path& fullPath, std::string* sha1, bool* migrated) {
+    // What reading the file gives, parsed again only when the file changed
+    if (isPrefabFileCached(fullPath)) {
+        DocumentFiles::recordVersionIssues(DocumentKind::Prefab, prefabFileCache.at(fullPath).migration);
+    } else {
+        prefabFileCache.erase(fullPath);
+        prefabFileCache.emplace(fullPath, parsePrefabFile(fullPath)); // throws for a missing file
+    }
+    const PrefabFileCache& file = prefabFileCache.at(fullPath);
+    if (sha1) *sha1 = file.sha1;
+    if (migrated) *migrated = file.migration.migrated();
+    return file.node;
+}
+
+void editor::ProjectPrefabs::cleanupPrefabsForScene(uint32_t sceneId, std::vector<std::map<fs::path, Prefab>::node_type>* unloaded){
+    for (auto it = impl->prefabAssets.begin(); it != impl->prefabAssets.end(); ) {
         it->second.instances.erase(sceneId);
-        if (it->second.instances.empty() && !isStandalonePrefab(it->first)) {
-            it = prefabAssets.erase(it);
-        } else {
-            ++it;
+        const auto prefab = it++;
+        if (prefab->second.instances.empty() && !isStandalonePrefab(prefab->first)) {
+            if (unloaded) {
+                unloaded->push_back(impl->prefabAssets.extract(prefab));
+            } else {
+                impl->prefabAssets.erase(prefab);
+            }
         }
     }
 }

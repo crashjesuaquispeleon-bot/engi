@@ -36,6 +36,12 @@ overrides. Without them a program's first draw with a new state compiles on the 
 The render thread finishes what the worker or the driver created within a per-frame budget
 (**Main Thread Budget**, 2 ms by default). At least one creation finishes every frame.
 
+Under a screen transition's held cover nothing is seen, so a frame may spend more: twice the rest of
+the last frame (its raster, its scripts), 50 ms at least and 500 ms at most, or 16 ms when something
+still draws over the cover (Cover UI off, the debug overlay); `deferred` then takes every program due
+instead of one a frame. Scripts and physics under the cover then tick a few times a second, their
+delta clamped to `Engine.maxDeltatime` (0.25 s by default): the rest of the time is skipped.
+
 ## While a variant is not ready
 
 - **Meshes, terrain and sprites** draw the nearest variant that is ready, the same one a build
@@ -63,7 +69,7 @@ scene the frames do not run yet it makes the whole entity tree; for a scene the 
 reads the file into `ModelPool`, and the main thread makes the tree in a coming frame
 (`MeshSystem::prepareLoadOnMainThread`), so `loadModel` has returned before the entities exist. Only
 a thumbnail (`setImageDecodeMaxDimension`) bakes the nodes into one mesh. Its GPU objects are the
-frames' to make (`SokolCmdQueue`, executed on the main thread), and `Engine::executeSceneOnce` keeps that thread off the frames with their semaphore.
+frames' to make (`SokolCmdQueue`, executed on the main thread), and `Engine::executePreviewOnce` keeps that thread off the frames with their semaphore.
 On the main thread the scope does nothing: that thread runs the queue, so it would wait for itself
 (a script's init runs before the view starts the queue), and it makes its objects at once anyway. A
 loading thread needs no shared GL context on any backend (GLES3 and WebGL have none): it only queues.
@@ -126,7 +132,19 @@ end
 -- variants and pipelines still being created, and whether none is
 local pending = ShaderPool.getPendingShaderCount() + ShaderPool.getPendingPipelineCount()
 local idle = ShaderPool.isGpuCreationIdle()
+-- the creation run in progress (the last one once idle): a loading scene's bar
+local total = ShaderPool.getShaderCreationTotal()
+local bar = total > 0 and ShaderPool.getCreatedShaderCount() / total or 1.0
 ```
+
+A creation run starts when a shader or pipeline is pending and ends when none is. Its total is what
+it created plus what is pending now, so it grows while scenes still ask for variants.
+
+`Transition.loadScene` reveals once the new scenes have drawn a frame, and a scene has loaded only
+when every object has its own variant (a stand-in does not count). A slow GPU can hold the cover
+for minutes: a game that wants something on screen meanwhile shows a loading scene
+(`SceneManager.setLoadingScene`, `loadingDelay`), which the transition reveals while the load runs,
+and draws the bar there.
 
 ## Settings
 
@@ -141,6 +159,33 @@ local idle = ShaderPool.isGpuCreationIdle()
 For tests, `JASPER_ASYNC_SHADERS=sync|worker|parallel|deferred` forces a mode, and
 `JASPER_ASYNC_SHADERS_DELAY_MS=<n>` holds every creation on the worker for n ms.
 
+## The compiled-shader cache
+
+**Project Settings > Graphics > Shader Creation > Cache Compiled Shaders** (on): what the GPU driver
+compiles is kept in the cache folder, so the next launch on the same device loads it instead of
+compiling (spec S32 deviation 10). Nothing ships: each device builds its own.
+
+| Backend | What is kept |
+|---|---|
+| GL 4.1, GLES3 | the program binary (`glProgramBinary`), in the worker, parallel and deferred modes |
+| Vulkan | the pipeline cache (`VkPipelineCache`) |
+| D3D11, Metal | not yet: the setup line says `off (not implemented on this backend yet)` |
+| WebGL2 | nothing: no program-binary API (the browser caches compiled programs itself) |
+
+- Where a driver keeps its own disk cache (real Android phones, Mesa) a second launch is already
+  fast, and the cache adds little; it helps drivers without one.
+- GL stores one file per program in `<cache folder>/shadercache/<backend>-<device>/`. The oldest
+  entries go first when the cache reaches 64 MB. A driver or cache format change starts a new folder
+  and removes the old one. A damaged entry or one the driver refuses is compiled again. The first
+  driver refusal is logged.
+- Off (or the GPU quirk `gl_no_program_binary`, or a driver without binary formats): every program
+  is compiled as before, and nothing is read or written.
+- The log: `[gpu] compiled-shader cache: on (<folder>)` or `off (<reason>)` at start, then
+  `[gpu] compiled-shader cache: N of M programs loaded from the cache, K compiled` after the first
+  creation run.
+- Lua: `ShaderPool.getCachedShaderCount()`, `ShaderPool.clearShaderCache()`. The editor command
+  **Clear Compiled Shader Cache** (the Clear button beside the setting) clears the editor's own.
+
 ## Measuring it
 
 - The editor's status bar shows "Compiling shaders N" while anything is pending. Its tooltip gives
@@ -150,3 +195,10 @@ For tests, `JASPER_ASYNC_SHADERS=sync|worker|parallel|deferred` forces a mode, a
   monitors are "Shaders pending" and "Pipelines pending".
 - `get_render_stats` returns `shader_creation` (mode, pending counts, `last_frame_main_ms`,
   `max_main_ms`, warm-up state).
+- A game's log: a creation run longer than 2 s logs `[gpu] creating shaders: N of M (T s)` at most
+  every 5 s (with the pipelines pending, if any), and `[gpu] shaders ready: N in T s` when it ends.
+  A quicker run logs nothing. A `Transition.loadScene` cover held 5 s past its cover logs
+  `[transition] cover held ...: waiting for scene '<name>' to load (P %)` (or to draw its first
+  frame), with the shaders' N of M while a run is in progress, and again every 30 s.
+- The `Engine ready` line is the smoke tests' signal: only with `JASPERENGINE_READY_SIGNAL` (the
+  Android property `debug.jasperengine.ready_signal`) or the player's `--after-ready`.

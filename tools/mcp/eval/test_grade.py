@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 import grade  # noqa: E402
 import sim_hook  # noqa: E402
 import stub_server  # noqa: E402
-from cases import CASES  # noqa: E402
+from cases import AREAS, CASES  # noqa: E402
 
 
 def stream(*blocks, result="done", subtype="success"):
@@ -46,11 +46,11 @@ class GradeTest(unittest.TestCase):
 
     def test_no_case_was_merged_into_another(self):
         # a merge that drops the "}, {" between two cases still parses: the later keys silently win
-        tree = ast.parse((Path(__file__).parent / "cases.py").read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Dict):
-                keys = [key.value for key in node.keys if isinstance(key, ast.Constant)]
-                self.assertEqual(len(keys), len(set(keys)), f"duplicate keys in the dict at line {node.lineno}")
+        for path in sorted((HERE / "case_areas").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Dict):
+                    keys = [key.value for key in node.keys if isinstance(key, ast.Constant)]
+                    self.assertEqual(len(keys), len(set(keys)), f"duplicate keys in {path.name}'s dict at line {node.lineno}")
 
     def test_parse(self):
         self.assertEqual([c["tool"] for c in self.trace.calls], ["editor_status", "play", "read_console"])
@@ -78,6 +78,16 @@ class GradeTest(unittest.TestCase):
         self.assertTrue(grade.check({"min_calls": {"play": 2}}, self.trace))
         self.assertEqual(grade.check({"last_call": {"tool": "read_console"}}, self.trace), [])
         self.assertTrue(grade.check({"last_call": {"tool": "play"}}, self.trace))
+
+        # The first image gave the hint. A later Game image must count even if another tool follows.
+        game = {"tool": "screenshot", "args": {"view": "game"}, "defaults": {"view": "game"}}
+        after = {"sequence": ["send_input", game]}
+        early = [mcp("screenshot"), mcp("send_input"), mcp("screenshot", view="scene")]
+        self.assertTrue(grade.check(after, grade.parse_stream(stream(*early))))
+        trace = grade.parse_stream(stream(*early, mcp("screenshot"), mcp("editor_status")))
+        self.assertEqual(grade.check(after, trace), [])
+        trace.calls[-2]["is_error"] = True
+        self.assertTrue(grade.check(after, trace))
 
     def test_shell_reply_edits(self):
         self.assertEqual(grade.check({"shell_must": [r"grep"]}, self.trace), [])
@@ -256,14 +266,26 @@ class HookTest(unittest.TestCase):
 
 
 class CasesTest(unittest.TestCase):
+    def test_ids_are_unique_across_areas(self):
+        seen = {}
+        for area, cases in AREAS.items():
+            for c in cases:
+                self.assertIsNone(seen.get(c["id"]), f"{c['id']} is in {seen.get(c['id'])}.py and {area}.py: rename one")
+                seen[c["id"]] = area
+
+    def test_each_area_is_in_id_order(self):
+        # a new case goes where its id sorts, not at the end: two branches adding to one area then rarely meet
+        for area, cases in AREAS.items():
+            ids = [c["id"] for c in cases]
+            for before, after in zip(ids, ids[1:]):
+                self.assertLess(before, after, f"case_areas/{area}.py: move {after} before {before} (cases sort by id)")
+
     def test_cases_are_well_formed(self):
-        ids = [c["id"] for c in CASES]
-        self.assertEqual(len(ids), len(set(ids)))
         for c in CASES:
             self.assertIn(c["kind"], {"bad", "guard", "control"}, c["id"])
             for key in ("prompt", "what_happened", "text_at_issue", "source", "checks"):
                 self.assertIn(key, c, f"{c['id']} lacks {key}")
-            known = {"calls", "must_not_call", "order", "max_calls", "last_call", "shell_must", "shell_must_not",
+            known = {"calls", "must_not_call", "order", "sequence", "max_calls", "last_call", "shell_must", "shell_must_not",
                      "reply_must", "reply_must_not", "edits_must_not", "any_of", "max_errors", "file_must", "min_calls",
                      "file_must_not"}
             self.assertLessEqual(set(c["checks"]), known, c["id"])

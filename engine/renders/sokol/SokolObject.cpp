@@ -3,16 +3,22 @@
 
 #include "render/RenderBackendTime.h"
 #include "SokolObject.h"
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    #include "../../tests/core/support/AsyncReceipts.h"
+#endif
 #include "math/Vector3.h"
 #include "math/Vector4.h"
 #include "math/Matrix4.h"
 #include "Log.h"
 #include "SokolAsyncCreate.h"
 #include "SokolCmdQueue.h"
+#include "SokolPassRecorder.h"
 #include "SokolPipelineCache.h"
 #include "SokolShader.h"
 #include "SokolSystem.h"
 #include "Engine.h"
+#include "render/DrawSource.h"
+#include "render/RenderContext.h"
 #include "render/SystemRender.h"
 #include "render/ViewDrawMode.h"
 #include "profiler/Profile.h"
@@ -21,12 +27,21 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 using namespace jasperengine;
 
 namespace {
+    // Render-thread state as for uniformsDropped. A held batch keeps the tag
+    // alone, never a pointer back into a camera or a scene.
+    bool submissionTagged = false;
+    uint32_t taggedSubmissions = 0;
+
     // binds and draws the draw set up (its pipeline and uniforms applied): its bindings only when
     // they are not the ones applied last (SokolSystem); false when the frame's descriptor buffer
     // has no room for it (Vulkan: skipped and counted)
@@ -44,13 +59,15 @@ namespace {
         return true;
     }
 
-    bool bindAndDraw(const sg_bindings& bind, int baseElement, int numElements, int numInstances){
+    bool bindAndDraw(const sg_bindings& bind, int baseElement, int numElements, int numInstances, uint32_t tagged){
         const bool rebind = !sokolObjectBindingsEmpty(bind) && !SokolSystem::isBindingsApplied(bind);
         if (!SokolSystem::reserveDescriptorBytes(rebind))
             return false;
         if (rebind)
             SokolSystem::applyBindings(bind);
         SokolSystem::draw(baseElement, numElements, numInstances);
+        if (tagged)
+            taggedSubmissions += tagged;
         return true;
     }
 
@@ -86,11 +103,28 @@ namespace {
     // result is kept (a cached shadow slot, a probe capture) draws again when it grew meanwhile
     uint32_t waitingDraws = 0;
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    // first draws after a variant switch that drew without their warm draw (spec S32 deviation 9)
+    uint32_t warmBackstopDraws = 0;
+#endif
+
+    // a capture frame's draws left out because the object was made for the window only: it has its
+    // swapchain pipeline and none for the offscreen target (SokolObject::watchWindowOnlyDraws)
+    bool watchingWindowOnly = false;
+    uint32_t windowOnlyDraws = 0;
+    std::string windowOnlyFirst;
+
     void destroyPipeline(sg_pipeline pipeline){
         if (pipeline.id == SG_INVALID_ID)
             return;
         livePipelines--;
         SokolPipelineCache::release(pipeline);
+    }
+
+    // one that went with its context (still counted until its object lets it go)
+    void forgetPipeline(sg_pipeline pipeline){
+        if (pipeline.id != SG_INVALID_ID)
+            livePipelines--;
     }
 
 }
@@ -140,8 +174,22 @@ bool SokolObject::isWarm(sg_pipeline pipeline, int index, WarmShader shaderTable
         return true;
     if (key == 0)
         key = SokolAsyncCreate::requestWarmDraw(pipeline, bind);
-    if (!SokolAsyncCreate::isWarm(key) || !SokolAsyncCreate::beginFirstDraw(warmShader))
+    const uint32_t typeBit = 1u << index;
+    // an object that was on screen and switched variants: its warm draw was made ahead with the
+    // bindings its load gives it (prewarmWith); one that could not be known then (a texture its
+    // load binds otherwise) does not hide the object meanwhile, which draws and pays the driver's
+    // compile once (spec S32 deviation 9). Never while the worker draws the program
+    const bool switched = shaderTable == WarmShader::BASE && shader.id == switchShader && (switchTypes & typeBit);
+    if (!SokolAsyncCreate::isWarm(key) && !switched)
         return false;
+    if (!SokolAsyncCreate::beginFirstDraw(warmShader))
+        return false;
+#ifdef JASPERENGINE_TEST_RECEIPTS
+    if (!SokolAsyncCreate::isWarm(key))
+        warmBackstopDraws++;
+#endif
+    if (shaderTable == WarmShader::BASE)
+        switchTypes &= ~typeBit;
     warmed = pipeline.id;
     key = 0;
     return true;
@@ -211,7 +259,7 @@ SokolObject::LoadingDesc::LoadingDesc(){
     loadingDescs++;
 }
 
-SokolObject::LoadingDesc::LoadingDesc(const LoadingDesc& other): desc(other.desc){
+SokolObject::LoadingDesc::LoadingDesc(const LoadingDesc& other): desc(other.desc), shaderIdentity(other.shaderIdentity), shaderRender(other.shaderRender){
     loadingDescs++;
 }
 
@@ -536,6 +584,7 @@ void SokolObject::beginLoad(PrimitiveType primitiveType){
     for (sg_pipeline& pipeline : pipelines){
         pipeline = {0};
     }
+    context = SystemRender::getContextId();
     loadingDesc() = {};
     base.reset();
     shader = {};
@@ -583,6 +632,13 @@ namespace {
 
 void SokolObject::setShader(ShaderRender* shader){
     loadingDesc().shader = shader->backend.get();
+    // a load on another shader than the one prewarmWith switched to
+    if (loadingDesc().shader.id != switchShader){
+        switchShader = SG_INVALID_ID;
+        switchTypes = 0;
+    }
+    loadDesc.make().shaderIdentity = shader->identity;
+    loadDesc.make().shaderRender = shader;
     shaderInputs = 0;
     for (const ShaderStage& stage : shader->shaderData.stages){
         if (stage.type != ShaderStageType::VERTEX)
@@ -637,7 +693,25 @@ void SokolObject::addAttribute(int slot, BufferRender* buffer, unsigned int elem
             attrOffset = 0;
         }
         
-        const BufferInfo info{vbuf.id, bufferOffset, stride, perInstance};
+        BufferInfo info{vbuf.id, bufferOffset, stride, perInstance};
+        sg_pipeline_desc& desc = loadingDesc();
+        // An attribute at offset 0 of a slot another attribute already reads at offset 0 (equal
+        // bytes shared by content, one zero buffer feeding several unfed inputs, two glTF
+        // attributes of one accessor) binds the buffer again in a slot of its own: when every
+        // offset of a pipeline is 0, sokol lays a slot's attributes out one after the other, and
+        // the second read the next vertex's bytes, past the buffer at the last vertex
+        for (auto found = bufferToBindSlot.find(info); attrOffset == 0 && found != bufferToBindSlot.end() && bindSlotIndex < SG_MAX_VERTEXBUFFER_BINDSLOTS;
+             found = bufferToBindSlot.find(info)){
+            bool taken = false;
+            for (int other = 0; other < SG_MAX_VERTEX_ATTRIBUTES && !taken; other++){
+                const sg_vertex_attr_state& attr = desc.layout.attrs[other];
+                taken = other != slot && attr.format != SG_VERTEXFORMAT_INVALID && attr.buffer_index == (int)found->second &&
+                        attr.offset == (int)attrOffset;
+            }
+            if (!taken)
+                break;
+            info.copy++;
+        }
         if (bufferToBindSlot.count(info) == 0){
             bind.vertex_buffers[bindSlotIndex] = vbuf;
             bind.vertex_buffer_offsets[bindSlotIndex] = bufferOffset;
@@ -656,7 +730,6 @@ void SokolObject::addAttribute(int slot, BufferRender* buffer, unsigned int elem
         if (perInstance && slot >= 0 && slot < 64)
             perInstanceInputs |= (uint64_t)1 << slot;
 
-        sg_pipeline_desc& desc = loadingDesc();
         desc.layout.attrs[slot].buffer_index = indexBuf;
         desc.layout.attrs[slot].offset = attrOffset;
         desc.layout.attrs[slot].format = getVertexFormat(elements, dataType, normalized);
@@ -783,16 +856,58 @@ bool SokolObject::isReady() const{
     return true;
 }
 
+// The bindings this object will have on another variant of its shader, for that variant's warm
+// draws: each texture and sampler at the new shader's slot of its name (a variant drops or adds
+// resources, so the slots of the others move), from the object's own bindings at the current
+// shader's slot of that name, and over those what the load binds (predicted: the load's own
+// binding into a scratch object) for the textures a load binds
+sg_bindings SokolObject::bindingsFor(ShaderData& target, ShaderData* current, const SokolObject* predicted) const{
+    sg_bindings out = bind;
+    if (!current && !predicted)
+        return out;
+    for (const ShaderStage& stage : target.stages){
+        for (const ShaderTexture& texture : stage.textures){
+            const std::pair<int, int> slot = target.getTextureIndexByName(texture.name);
+            if (slot.first < 0 || slot.first >= SG_MAX_VIEW_BINDSLOTS)
+                continue;
+            const bool hasSampler = slot.second >= 0 && slot.second < SG_MAX_SAMPLER_BINDSLOTS;
+            if (predicted && predicted->bind.views[slot.first].id != SG_INVALID_ID){
+                out.views[slot.first] = predicted->bind.views[slot.first];
+                if (hasSampler)
+                    out.samplers[slot.second] = predicted->bind.samplers[slot.second];
+                continue;
+            }
+            const std::pair<int, int> from = current ? current->getTextureIndexByName(texture.name) : std::pair<int, int>(-1, -1);
+            const bool hadView = from.first >= 0 && from.first < SG_MAX_VIEW_BINDSLOTS;
+            out.views[slot.first] = hadView ? bind.views[from.first] : sg_view{SG_INVALID_ID};
+            if (hasSampler){
+                const bool hadSampler = hadView && from.second >= 0 && from.second < SG_MAX_SAMPLER_BINDSLOTS;
+                out.samplers[slot.second] = hadSampler ? bind.samplers[from.second] : sg_sampler{SG_INVALID_ID};
+            }
+        }
+    }
+    return out;
+}
+
 // The pipelines this object will have on another variant of its shader (spec S32 R4, R8), made
-// ahead with its description and warmed with its bindings: it keeps drawing until they are ready,
-// and once it loads again on that variant its pipelines are these (interned), so it switches
-// without a frame left empty. Held until destroy()
-bool SokolObject::prewarmWith(ShaderRender* shader){
+// ahead with its description and warmed with the bindings it will have on it (bindingsFor): it
+// keeps drawing until they are ready, and once it loads again on that variant its pipelines are
+// these (interned), so it switches without a frame left empty. Held until destroy()
+bool SokolObject::prewarmWith(ShaderRender* shader, ShaderData* current, const SokolObject* predicted){
     if (immediatePipelines || !shader)
         return true;
     const sg_shader target = shader->backend.get();
     if (!base || target.id == SG_INVALID_ID || target.id == this->shader.id || sg_query_shader_state(target) != SG_RESOURCESTATE_VALID)
         return true;
+    // the types it draws now, which the reload will draw on the new variant (spec S32 deviation 9)
+    if (switchShader != target.id){
+        switchShader = target.id;
+        switchTypes = 0;
+    }
+    for (int index = 0; index < PIPELINE_TYPES; index++){
+        if (pipelines[index].id != SG_INVALID_ID && sg_query_pipeline_state(pipelines[index]) == SG_RESOURCESTATE_VALID)
+            switchTypes |= 1u << index;
+    }
     // A variant with other vertex inputs (the right variant of an object that loaded on a
     // stand-in: a_tangent where the stand-in had a_color) needs the layout its own load binds.
     // Made on this one, its pipelines read inputs no buffer feeds: zero on GL, undefined on
@@ -810,6 +925,7 @@ bool SokolObject::prewarmWith(ShaderRender* shader){
         }
     }
     const bool warmDraws = SokolAsyncCreate::warmDrawsActive();
+    const sg_bindings warmBindings = warmDraws ? bindingsFor(shader->shaderData, current, predicted) : sg_bindings{};
     bool ready = true;
     for (int index = 0; index < PIPELINE_TYPES; index++){
         if (pipelines[index].id == SG_INVALID_ID || sg_query_pipeline_state(pipelines[index]) != SG_RESOURCESTATE_VALID)
@@ -832,12 +948,16 @@ bool SokolObject::prewarmWith(ShaderRender* shader){
         if (state == SG_RESOURCESTATE_ALLOC){
             ready = false;
         }else if (state == SG_RESOURCESTATE_VALID && warmDraws &&
-                !SokolAsyncCreate::isWarm(SokolAsyncCreate::requestWarmDraw(entry->pipeline, bind))){
+                !SokolAsyncCreate::isWarm(SokolAsyncCreate::requestWarmDraw(entry->pipeline, warmBindings))){
             ready = false;
         }
         // (a failed one is not waited for: the load shows it)
     }
     return ready;
+}
+
+bool SokolObject::isViewDrawn() const{
+    return viewDrawn;
 }
 
 bool SokolObject::isDrawWaiting() const{
@@ -848,9 +968,64 @@ uint32_t SokolObject::getWaitingDrawCount(){
     return waitingDraws;
 }
 
+#ifdef JASPERENGINE_TEST_RECEIPTS
+uint32_t jasperengine::test::getWarmBackstopDrawCount(){
+    return warmBackstopDraws;
+}
+#endif
+
+void SokolObject::tagSubmission(){
+    submissionTagged = true;
+}
+
+uint32_t SokolObject::getTaggedSubmissionCount(){
+    return taggedSubmissions;
+}
+
+void SokolObject::noteWindowOnlyDraw(PipelineType pipType) const{
+    PipelineType window;
+    if (pipType == PIP_RTT)
+        window = PIP_DEFAULT;
+    else if (pipType == PIP_RTT_NODEPTH)
+        window = PIP_DEFAULT_NODEPTH;
+    else
+        return;
+    if (pipelines[pipelineIndex(window)].id == SG_INVALID_ID)
+        return;
+    windowOnlyDraws++;
+    if (windowOnlyDraws <= 3){
+        if (!windowOnlyFirst.empty())
+            windowOnlyFirst += ", ";
+        windowOnlyFirst += std::string(pipType == PIP_RTT ? "PIP_RTT" : "PIP_RTT_NODEPTH") + " of shader " + std::to_string(shader.id);
+    }
+}
+
+void SokolObject::watchWindowOnlyDraws(bool watch){
+    watchingWindowOnly = watch;
+    if (watch){
+        windowOnlyDraws = 0;
+        windowOnlyFirst.clear();
+    }
+}
+
+uint32_t SokolObject::getWindowOnlyDrawCount(){
+    return windowOnlyDraws;
+}
+
+const std::string& SokolObject::describeWindowOnlyDraws(){
+    return windowOnlyFirst;
+}
+
 uint32_t SokolObject::getPipelineId(PipelineType pipType) const{
     const int index = pipelineIndex(pipType);
     return index < PIPELINE_TYPES ? pipelines[index].id : (uint32_t)SG_INVALID_ID;
+}
+
+uint32_t SokolObject::getPipelineSortKey(PipelineType pipType) const{
+    const int index = pipelineIndex(pipType);
+    if (index >= PIPELINE_TYPES || pipelines[index].id == SG_INVALID_ID)
+        return 0;
+    return SokolPipelineCache::sortKey(pipelines[index]);
 }
 
 void SokolObject::setImmediatePipelines(bool immediate){
@@ -1105,6 +1280,10 @@ sg_pipeline& SokolObject::pipelineOf(PipelineType pipType){
 // the shader declares drew nothing on NVIDIA once earlier draws had left garbage there.
 // The callers bind every input (RenderSystem::bindUnfedMorphInputs); one left out is
 // reported here, and counted for the tests.
+// The warning names what a reader needs to find the load: the inputs by name, the shader variant
+// (its name carries the variant's properties, 'Ist' instancing, 'Aui' automatic instancing...) and
+// the object and load path of the scope it ran in (LoadOwner). One per load, as before: loads run
+// when an object changes, not every frame, and the tests count them.
 void SokolObject::checkVertexInputs(){
     uint32_t unfed = 0;
     for (int slot = 0; slot < SG_MAX_VERTEX_ATTRIBUTES; slot++){
@@ -1113,13 +1292,95 @@ void SokolObject::checkVertexInputs(){
     }
     if (unfed){
         unfedVertexInputLoads++;
-        Log::warn("A pipeline leaves vertex inputs of its shader (locations mask 0x%x) without a buffer: undefined on Vulkan", unfed);
+        const ShaderRender* shaderRender = loadDesc ? loadDesc->shaderRender : nullptr;
+        std::string inputs = shaderRender ? describeVertexInputs(shaderRender->shaderData, unfed) : std::string();
+        std::string variant;
+        if (shaderRender){
+            for (const ShaderStage& stage : shaderRender->shaderData.stages){
+                if (stage.type == ShaderStageType::VERTEX)
+                    variant = stage.name;
+            }
+        }
+        const LoadOwner* owner = currentLoadOwner();
+        std::string object = (owner && owner->describe) ? owner->describe(*owner) : std::string();
+        Log::warn("A pipeline leaves vertex inputs of its shader without a buffer (undefined on Vulkan, invalid on Metal and D3D11): "
+                  "%s (locations mask 0x%x) of shader %s, loading %s%s%s",
+                  inputs.empty() ? "?" : inputs.c_str(), unfed, variant.empty() ? "?" : variant.c_str(),
+                  object.empty() ? "an object of no load scope" : object.c_str(),
+                  (owner && owner->path && owner->path[0]) ? " in the " : "",
+                  (owner && owner->path && owner->path[0]) ? owner->path : "");
     }
+}
+
+const SokolObject::LoadOwner*& SokolObject::currentLoadOwner(){
+    thread_local const LoadOwner* owner = nullptr;
+    return owner;
+}
+
+const SokolObject::LoadOwner* SokolObject::swapLoadOwner(const LoadOwner* owner){
+    const LoadOwner*& current = currentLoadOwner();
+    const LoadOwner* previous = current;
+    current = owner;
+    return previous;
+}
+
+std::string SokolObject::describeVertexInputs(const ShaderData& shaderData, uint32_t locations){
+    // the vertex stage's inputs at those locations, by location
+    std::vector<std::pair<int, std::string>> named;
+    uint32_t unnamed = locations;
+    for (const ShaderStage& stage : shaderData.stages){
+        if (stage.type != ShaderStageType::VERTEX)
+            continue;
+        for (const ShaderAttr& attr : stage.attributes){
+            if (attr.location >= 0 && attr.location < 32 && (locations & (1u << attr.location)) && (unnamed & (1u << attr.location))){
+                named.emplace_back(attr.location, attr.name);
+                unnamed &= ~(1u << attr.location);
+            }
+        }
+    }
+    for (int location = 0; location < 32; location++){
+        if (unnamed & (1u << location))
+            named.emplace_back(location, "location " + std::to_string(location));
+    }
+    std::sort(named.begin(), named.end());
+
+    // a name's stem and number ("i_matrix_col", 1): runs of one stem counting up join
+    auto split = [](const std::string& name, std::string& stem, int& number){
+        size_t digits = name.size();
+        while (digits > 0 && name[digits - 1] >= '0' && name[digits - 1] <= '9')
+            digits--;
+        stem = name.substr(0, digits);
+        number = (digits < name.size() && name.size() - digits < 9) ? std::stoi(name.substr(digits)) : -1;
+    };
+    std::string text;
+    size_t i = 0;
+    while (i < named.size()){
+        std::string stem;
+        int first = -1;
+        split(named[i].second, stem, first);
+        size_t end = i + 1;
+        int last = first;
+        while (first >= 0 && end < named.size() && named[end].first == named[end - 1].first + 1){
+            std::string nextStem;
+            int next = -1;
+            split(named[end].second, nextStem, next);
+            if (nextStem != stem || next != last + 1)
+                break;
+            last = next;
+            end++;
+        }
+        if (!text.empty())
+            text += ", ";
+        text += (end - i > 1) ? stem + std::to_string(first) + ".." + std::to_string(last) : named[i].second;
+        i = end;
+    }
+    return text;
 }
 
 bool SokolObject::endLoad(uint32_t types, const RenderState& state, int samples){
     loadState = state;
     checkVertexInputs();
+    const uint64_t shaderIdentity = loadDesc.make().shaderIdentity;
     // the working description becomes the shared base the pipelines and variants are made from
     base = SokolPipelineCache::internBase(loadingDesc());
     shader = base->shader;
@@ -1144,10 +1405,18 @@ bool SokolObject::endLoad(uint32_t types, const RenderState& state, int samples)
             continue;
         }
         sg_pipeline& pipeline = pipelineOf(type);
-        pipeline = makePipeline(makePipelineDesc(type), immediatePipelines);
+        sg_pipeline_desc desc = makePipelineDesc(type);
+        pipeline = makePipeline(desc, immediatePipelines);
         if (pipeline.id == SG_INVALID_ID){
             return false;
         }
+        // the shader by identity, not by handle (a program ShaderPool did not make keeps its handle)
+        if (shaderIdentity != 0)
+            desc.shader.id = 0;
+        uint64_t key = SokolPipelineCache::descHash(desc) ^ (shaderIdentity * 1099511628211ull);
+        key ^= key >> 32;
+        key ^= key >> 16;
+        SokolPipelineCache::setSortKey(pipeline, (uint16_t)key != 0 ? (uint16_t)key : 1);
     }
 
     return true;
@@ -1197,12 +1466,16 @@ bool SokolObject::loadAlike(const SokolObject& source, ShaderRender* shader){
 
 void SokolObject::shareBindings(const SokolObject& source){
     bind = source.bind;
+    context = source.context;
 }
 
 bool SokolObject::beginAccumulationDraw(PipelineType colorType, bool mirrored){
+    // (an object of a lost context: its ids may name other objects now)
+    if (!isCurrentRenderContext(context))
+        return false;
     // a batcher's held draws first (SokolSystem::setDeferredFlush)
     SokolSystem::beforeForeignDraw();
-    uniformsDropped = false; // a new draw: its uniforms come next
+    uniformsDropped = submissionTagged = false; // a new draw: its uniforms come next
     RenderBackendTime::Scope backendTime;   // (tests: the backend's share of a frame)
     drawWaiting = false;
     if (!base || shader.id == SG_INVALID_ID || sg_query_shader_state(shader) != SG_RESOURCESTATE_VALID){
@@ -1259,19 +1532,15 @@ bool SokolObject::beginAccumulationDraw(PipelineType colorType, bool mirrored){
     return true;
 }
 
-bool SokolObject::beginDraw(const PipelineState& state){
-    // a batcher's held draws first (SokolSystem::setDeferredFlush)
-    SokolSystem::beforeForeignDraw();
-    uniformsDropped = false; // a new draw: its uniforms come next
-    RenderBackendTime::Scope backendTime;   // (tests: the backend's share of a frame)
+// the pipeline of a dynamic object for a state, asked for when it was not made yet; false while it is
+// being created or warmed (drawWaiting), or when it failed
+bool SokolObject::selectDynamicPipeline(const PipelineState& state, sg_pipeline& pipeline){
     drawWaiting = false;
     if (!dynamicLoaded || sg_query_shader_state(shader) != SG_RESOURCESTATE_VALID){
         drawWaiting = dynamicLoaded && sg_query_shader_state(shader) == SG_RESOURCESTATE_ALLOC;
-        waitingDraws += drawWaiting ? 1 : 0;
         return false;
     }
 
-    sg_pipeline pipeline;
     const uint32_t generation = SokolPipelineCache::generation();
     if (lastDynamicPipeline.id != SG_INVALID_ID && lastDynamicGeneration == generation && lastDynamicState == state){
         pipeline = lastDynamicPipeline;
@@ -1285,14 +1554,42 @@ bool SokolObject::beginDraw(const PipelineState& state){
     // created (spec S32) or warmed
     if (pipeline.id == SG_INVALID_ID || sg_query_pipeline_state(pipeline) != SG_RESOURCESTATE_VALID){
         drawWaiting = pipeline.id != SG_INVALID_ID && sg_query_pipeline_state(pipeline) == SG_RESOURCESTATE_ALLOC;
+        return false;
+    }
+    drawWaiting = !isDynamicWarm(pipeline);
+    return !drawWaiting;
+}
+
+bool SokolObject::isStateReady(const PipelineState& state){
+    sg_pipeline pipeline;
+    return isCurrentRenderContext(context) && selectDynamicPipeline(state, pipeline);
+}
+
+bool SokolObject::floatTargets = false;
+
+namespace {
+    // the open pass draws into an RGBA16F colour
+    bool floatPass = false;
+    bool floatVariantFailed = false;
+    // by the pipeline it stands for; the pipeline itself where the pass takes it as it is
+    std::unordered_map<uint32_t, sg_pipeline> floatVariants;
+}
+
+bool SokolObject::beginDraw(const PipelineState& state){
+    // (an object of a lost context: its ids may name other objects now)
+    if (!isCurrentRenderContext(context))
+        return false;
+    // a batcher's held draws first (SokolSystem::setDeferredFlush)
+    SokolSystem::beforeForeignDraw();
+    uniformsDropped = submissionTagged = false; // a new draw: its uniforms come next
+    RenderBackendTime::Scope backendTime;   // (tests: the backend's share of a frame)
+    sg_pipeline pipeline;
+    if (!selectDynamicPipeline(state, pipeline)){
         waitingDraws += drawWaiting ? 1 : 0;
         return false;
     }
-    if (!isDynamicWarm(pipeline)){
-        drawWaiting = true;
-        waitingDraws++;
+    if (floatPass && !toFloatTarget(pipeline))
         return false;
-    }
 
     // (drawn directly: what a batch holds goes first)
     SokolDrawBatch::flush();
@@ -1315,6 +1612,62 @@ void SokolObject::setOverdraw(bool overdraw){
 #else
     (void)overdraw;
 #endif
+}
+
+void SokolObject::setFloatTargets(bool on){
+#ifdef JE_VIEW_DRAW_MODES
+    if (on == floatTargets)
+        return;
+    floatTargets = on;
+    floatPass = false;
+    floatVariantFailed = false;
+    for (const auto& [id, variant] : floatVariants){
+        if (variant.id != id)
+            SokolAsyncCreate::destroyPipeline(variant);
+    }
+    floatVariants.clear();
+#else
+    (void)on;
+#endif
+}
+
+void SokolObject::beginFloatPass(const sg_pass& pass){
+    const sg_view color = pass.attachments.colors[0];
+    floatPass = color.id != SG_INVALID_ID &&
+        sg_query_image_desc(sg_query_view_desc(color).color_attachment.image).pixel_format == SG_PIXELFORMAT_RGBA16F;
+}
+
+void SokolObject::endFloatPass(){
+    floatPass = false;
+}
+
+size_t SokolObject::getFloatVariantCount(){
+    return (size_t)std::count_if(floatVariants.begin(), floatVariants.end(), [](const auto& entry){ return entry.second.id != entry.first; });
+}
+
+bool SokolObject::hasFloatVariantFailed(){
+    return floatVariantFailed;
+}
+
+bool SokolObject::toFloatTarget(sg_pipeline& pipeline){
+    auto found = floatVariants.find(pipeline.id);
+    if (found == floatVariants.end()){
+        sg_pipeline variant = pipeline;
+        sg_pipeline_desc desc = sg_query_pipeline_desc(pipeline);
+        if (desc.colors[0].pixel_format == SG_PIXELFORMAT_RGBA8){
+            // made at once: the capture is offline, a frame may wait for it
+            desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA16F;
+            desc.label = "float-target-pipeline";
+            variant = sg_make_pipeline(desc);
+        }
+        found = floatVariants.emplace(pipeline.id, variant).first;
+    }
+    if (found->second.id == SG_INVALID_ID || sg_query_pipeline_state(found->second) != SG_RESOURCESTATE_VALID){
+        floatVariantFailed = true;
+        return false;
+    }
+    pipeline = found->second;
+    return true;
 }
 
 SokolObject::Selection SokolObject::selectPipeline(PipelineType pipType, bool disableFaceCulling, bool mirrored, ShaderRender* lodFadeShader, ShaderRender* viewShader,
@@ -1432,12 +1785,16 @@ SokolObject::Selection SokolObject::selectPipeline(PipelineType pipType, bool di
 }
 
 bool SokolObject::beginDraw(PipelineType pipType, bool disableFaceCulling, bool mirrored, ShaderRender* lodFadeShader, ShaderRender* viewShader){
+    // (an object of a lost context: its ids may name other objects now)
+    if (!isCurrentRenderContext(context))
+        return false;
     // a batcher's held draws first (SokolSystem::setDeferredFlush)
     SokolSystem::beforeForeignDraw();
-    uniformsDropped = false; // a new draw: its uniforms come next
+    uniformsDropped = submissionTagged = false; // a new draw: its uniforms come next
     RenderBackendTime::Scope backendTime;   // (tests: the backend's share of a frame)
     sg_pipeline selectedPipeline = pipelineOf(pipType);
     drawWaiting = false;
+    viewDrawn = false;
 
     // Deferred resource creation can leave an allocated handle in FAILED state.
     // Never apply it: doing so would turn one creation error into a cascade of
@@ -1447,6 +1804,8 @@ bool SokolObject::beginDraw(PipelineType pipType, bool disableFaceCulling, bool 
         sg_query_pipeline_state(selectedPipeline) != SG_RESOURCESTATE_VALID){
         drawWaiting = selectedPipeline.id != SG_INVALID_ID && sg_query_pipeline_state(selectedPipeline) == SG_RESOURCESTATE_ALLOC;
         waitingDraws += drawWaiting ? 1 : 0;
+        if (watchingWindowOnly && selectedPipeline.id == SG_INVALID_ID)
+            noteWindowOnlyDraw(pipType);
         return false;
     }
     // A pipeline outlives the shader it was built on when the shader goes before the objects
@@ -1477,6 +1836,7 @@ bool SokolObject::beginDraw(PipelineType pipType, bool disableFaceCulling, bool 
         waitingDraws += drawWaiting ? 1 : 0;
         return false;
     }
+    viewDrawn = viewShader != nullptr;
 
     {
         const int index = pipelineIndex(pipType);
@@ -1488,6 +1848,9 @@ bool SokolObject::beginDraw(PipelineType pipType, bool disableFaceCulling, bool 
             return false;
         }
     }
+    // (its instanced batches have no copy: not the plain pipeline, so never batched)
+    if (floatPass && !toFloatTarget(selectedPipeline))
+        return false;
 
     appliedPipeline = selectedPipeline.id;
     lastPipelineIndex = pipelineIndex(pipType);
@@ -1546,8 +1909,9 @@ void SokolObject::applyUniformBlock(int slot, unsigned int count, void* data){
 
 bool SokolObject::draw(unsigned int baseElement, unsigned int vertexCount, unsigned int instanceCount){
     RenderBackendTime::Scope backendTime;   // (tests: the backend's share of a frame)
+    const bool tagged = std::exchange(submissionTagged, false);
     // held (SokolDrawBatch): drawn and counted when its batch is
-    if (SokolDrawBatch::holdDraw(this, baseElement, vertexCount, instanceCount))
+    if (SokolDrawBatch::holdDraw(this, baseElement, vertexCount, instanceCount, tagged))
         return false;
     nextBatchVariant = nullptr;
     if (uniformsDropped){
@@ -1558,18 +1922,26 @@ bool SokolObject::draw(unsigned int baseElement, unsigned int vertexCount, unsig
     SokolDrawBatch::flush();
     // past the frame's descriptor buffer (Vulkan): skipped (SokolSystem counts and logs it),
     // where sokol would drop it and every draw after it in the frame
-    return bindAndDraw(bind, (int)baseElement, (int)vertexCount, (int)instanceCount);
+    return bindAndDraw(bind, (int)baseElement, (int)vertexCount, (int)instanceCount, tagged);
 }
 
 void SokolObject::destroy(){
     // let go of its pipelines and their shared variants (resetPipelines): each is destroyed
-    // with its last holder
-    if (sg_isvalid()){
+    // with its last holder. Those of a lost context went with its cache (their ids may be other
+    // objects' pipelines now): only forgotten
+    if (sg_isvalid() && isCurrentRenderContext(context)){
         for (sg_pipeline& pipeline : pipelines){
             destroyPipeline(pipeline);
         }
         for (Prewarmed& made : prewarmed){
             destroyPipeline(made.pipeline);
+        }
+    }else{
+        for (sg_pipeline& pipeline : pipelines){
+            forgetPipeline(pipeline);
+        }
+        for (Prewarmed& made : prewarmed){
+            forgetPipeline(made.pipeline);
         }
     }
     prewarmed.clear();
@@ -1621,6 +1993,7 @@ namespace {
         sg_pipeline pipeline = {};
         int pipelineIndex = -1;
         bool plain = false;
+        bool tagged = false;
         sg_primitive_type primitive = SG_PRIMITIVETYPE_TRIANGLES;
         sg_bindings bind = {};
         std::vector<HeldUniform> uniforms;
@@ -1632,6 +2005,8 @@ namespace {
         uint32_t variantPipeline = SG_INVALID_ID;  // its pipeline of this draw's type
         int objectSlot = -1;
         float lodFade = 0.0f;
+        // the GameObject it draws for (render/DrawSource.h), back in place when it is submitted
+        DrawSource source;
 
         void reset(SokolObject* drawing, sg_pipeline drawPipeline){
             object = drawing;
@@ -1813,7 +2188,7 @@ namespace {
 
     // b can be an instance of a's batch; else the reason is counted
     bool batchesWith(const HeldDraw& a, const HeldDraw& b, SokolDrawBatch::FrameStats& stats){
-        if (a.pipeline.id != b.pipeline.id || a.pipelineIndex != b.pipelineIndex || a.objectSlot != b.objectSlot ||
+        if (a.pipeline.id != b.pipeline.id || a.pipelineIndex != b.pipelineIndex || a.objectSlot != b.objectSlot || a.tagged != b.tagged ||
                 a.variantPipeline != b.variantPipeline){
             stats.splitPipeline++;
             return false;
@@ -1850,7 +2225,7 @@ namespace {
             SokolSystem::countSkippedDraw();
             return;
         }
-        if (!bindAndDraw(draw.bind, (int)draw.base, (int)draw.count, (int)draw.instances))
+        if (!bindAndDraw(draw.bind, (int)draw.base, (int)draw.count, (int)draw.instances, draw.tagged))
             return;
         Engine::addDrawStats(draw.instances, trianglesOf(draw.primitive, draw.count) * (draw.instances > 0 ? draw.instances : 1),
                             (uint64_t)draw.count * (draw.instances > 0 ? draw.instances : 1));
@@ -1940,7 +2315,7 @@ bool SokolDrawBatch::holdUniforms(SokolObject* object, int slot, unsigned int si
     return true;
 }
 
-bool SokolDrawBatch::holdDraw(SokolObject* object, unsigned int base, unsigned int count, unsigned int instances){
+bool SokolDrawBatch::holdDraw(SokolObject* object, unsigned int base, unsigned int count, unsigned int instances, bool tagged){
     BatchState& state = batchState();
     if (!state.recording || !state.currentOpen || state.current.object != object)
         return false;
@@ -1950,9 +2325,13 @@ bool SokolDrawBatch::holdDraw(SokolObject* object, unsigned int base, unsigned i
     draw.base = base;
     draw.count = count;
     draw.instances = instances;
+    draw.tagged = tagged;
     draw.variant = object->nextBatchVariant;
     draw.objectSlot = object->nextBatchObjectSlot;
     draw.lodFade = object->nextBatchLodFade;
+#if JASPERENGINE_PROFILER
+    draw.source = drawsource::current;
+#endif
     object->nextBatchVariant = nullptr;
     draw.variantPipeline = (draw.variant && draw.pipelineIndex >= 0 && draw.pipelineIndex < SokolObject::PIPELINE_TYPES)
         ? draw.variant->pipelines[draw.pipelineIndex].id : (uint32_t)SG_INVALID_ID;
@@ -2017,6 +2396,8 @@ void SokolDrawBatch::flush(){
     state.headOpen = false;
     HeldDraw& head = state.head;
     const uint32_t count = state.heldInstances;
+    // the batch is its first object's (docs/specs/profiler-attribution.md R5)
+    const DrawSourceScope source(head.source);
     if (count == 1){
         drawHeld(head);
         return;
@@ -2063,8 +2444,13 @@ void SokolDrawBatch::flush(){
         SokolSystem::countSkippedDraw();
         return;
     }
-    if (!bindAndDraw(bindings, (int)head.base, (int)head.count, (int)count))
+    if (drawsource::recording)
+        SokolPassRecorder::annotateNextInstances((uint16_t)std::min<uint32_t>(count, UINT16_MAX));
+    if (!bindAndDraw(bindings, (int)head.base, (int)head.count, (int)count, head.tagged ? count : 0)){
+        if (drawsource::recording)
+            SokolPassRecorder::annotateNextInstances(0);
         return;
+    }
     Engine::addDrawStats(count, trianglesOf(head.primitive, head.count) * count, (uint64_t)head.count * count);
     state.frame.instancedDraws++;
     state.frame.batchedInstances += count;

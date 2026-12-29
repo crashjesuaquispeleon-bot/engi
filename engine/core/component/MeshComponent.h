@@ -24,6 +24,7 @@
 #include "pool/MeshLodPool.h"
 #include "render/LodFade.h"
 #include "math/Rect.h"
+#include "lighting/LightingTypes.h"
 #include "lattice/LatticeTypes.h"
 #include <deque>
 #include <map>
@@ -90,6 +91,8 @@ namespace jasperengine{
         SubmeshOverride_PropertyOverrides        = 1ull << 35,
         // material.uvTransform (Tiling and Offset, #592)
         SubmeshOverride_UvTransform              = 1ull << 36,
+        // material.emissionGI (docs/specs/baked-probes-and-indirect.md R2): a model file never sets it
+        SubmeshOverride_EmissionGI               = 1ull << 37,
 
         SubmeshOverride_ShaderLibrary = SubmeshOverride_Shader | SubmeshOverride_ShaderParams |
                                         SubmeshOverride_ShaderTextures | SubmeshOverride_ShaderFeatures |
@@ -108,7 +111,7 @@ namespace jasperengine{
                                    SubmeshOverride_OcclusionTexture | SubmeshOverride_NormalTexture |
                                    SubmeshOverride_FoliageTransmission | SubmeshOverride_ShaderLibrary |
                                    SubmeshOverride_StochasticTiling | SubmeshOverride_PbrExtensions |
-                                   SubmeshOverride_EmissiveStrength
+                                   SubmeshOverride_EmissiveStrength | SubmeshOverride_EmissionGI
     };
 
     // The lights reaching a mesh (an instanced batch counts as one mesh), picked by
@@ -130,6 +133,18 @@ namespace jasperengine{
         bool foldedDirectional = false;
         // picked for a directional-only ('Dlo') variant: its point and spot lights went into the SH
         bool directionalOnly = false;
+        // docs/specs/baked-probes-and-indirect.md R18, R20: the light probes' blend replaces the scene
+        // ambient (ambientSh); what lights.glsl's counts.z carries
+        bool environmentFromSh = false;
+        // R8: a receiver that samples the bake's indirect light. ambientSh stays the scene's: each draw
+        // whose variant adds that light drops it (RenderSystem::composeObjectAmbient), every other draw
+        // of the mesh (a library shader, a fork, a submesh without the baked variant) keeps it
+        bool receiverIndirect = false;
+        // the mesh's Light Probes when picked: an edit (Inspector, MCP, Lua) picks again
+        LightProbeUsage probeUsage = LightProbeUsage::BLEND_PROBES;
+        // the ambient its SH starts from, before the lights over the cap fold in (the Tiled form's,
+        // whose tiles hold every light)
+        Vector4 ambientSh[3];
     };
 
     // The extra draw of a submesh whose material has an extra pass (Material::extraPass,
@@ -162,6 +177,7 @@ namespace jasperengine{
         int16_t baked = -1;
         int16_t bakedLights = -1;
         int16_t bakedLights2 = -1;
+        int16_t bakedIndirect = -1;   // docs/specs/baked-probes-and-indirect.md R41: a receiver variant's alone
         uint16_t size = 0;
     };
 
@@ -240,6 +256,8 @@ namespace jasperengine{
         std::vector<unsigned char> bytes;
         ExternalBuffer buffer;
         unsigned int count = 0;
+        // one past the largest vertex its indices name (what a partial upload of the mesh keeps)
+        unsigned int vertexEnd = 0;
 
         ShadowIndexBuffer() = default;
         ShadowIndexBuffer(const ShadowIndexBuffer&) = delete;
@@ -573,8 +591,9 @@ namespace jasperengine{
         // which, once): not drawn and counted as settled (RenderSystem::isAllLoaded), not as
         // loading; loaded again when the pools have room (SystemRender::hasResourcePoolRoom)
         bool loadFailed = false;
-        // a submesh's attribute names a buffer the mesh does not have: not drawn and settled as
-        // above, and not tried again until the mesh is reloaded
+        // a submesh's attribute names a buffer the mesh does not have, or a buffer's released bytes
+        // cannot be read again (ModelCpuData::ensure): not drawn and settled as above, and not
+        // tried again until the mesh is reloaded
         bool loadMissingBuffer = false;
 
         // the .mesh asset holding the geometry (S98 F1, model/MeshAsset.h), relative to the assets
@@ -701,6 +720,9 @@ namespace jasperengine{
         bool contributeBakedLighting = false;
         // Scale In Lightmap: a multiplier on the texels the bake gives it (0.01..16)
         float lightmapScale = 1.0f;
+        // Light Probes (docs/specs/baked-probes-and-indirect.md R16): a mesh that moves takes its
+        // ambient from the scene's baked light probes near it
+        LightProbeUsage lightProbeUsage = LightProbeUsage::BLEND_PROBES;
         // runtime (editor): the contributeBakedLighting a built-in primitive's lightmap UV set was
         // last matched to; MeshSystem builds the primitive again when they differ (S105 R16)
         bool primitiveLightmapMatched = false;
@@ -714,6 +736,10 @@ namespace jasperengine{
         // drawn in the transparent queue (the derived value with autoTransparency, else the
         // authored one)
         bool isTransparent() const { return autoTransparency ? derivedTransparent : transparent; }
+        // set at load (runtime): every submesh blends additive or multiply with no depth write, no
+        // stencil and no extra pass, so the order its instances draw in cannot change the picture
+        // and an Instanced Mesh's Auto sort leaves them unsorted
+        bool orderFreeBlend = false;
         // what its arrays hold outside the component (ComponentArray::arrayHeapBytes)
         size_t arrayHeapBytes() const {
             size_t bytes = submeshes.storageBytes() + eBuffers.storageBytes() + bonesMatrix.storageBytes();

@@ -57,8 +57,15 @@ namespace {
     };
 
     bool loadVariant(Variant& variant, int index){
-        if (variant.loaded)
-            return true;
+        if (variant.loaded){
+            if (variant.shader->isCreated())
+                return true;
+            // the pool destroyed the shader under it (ShaderPool::clear): a draw with it fails
+            // and the preview would be the target's clear colour, so it is made again
+            variant.render.destroy();
+            variant.shader.reset();
+            variant.loaded = false;
+        }
         const uint32_t properties = index == 0 ? 0u : (1u << (index - 1));
         variant.shader = ShaderPool::get(ShaderType::PASS_PREVIEW, properties);
         // built on demand by the editor: not there yet on the first frames
@@ -162,10 +169,14 @@ namespace {
         }
 
         PreviewParams params = {};
-        params.params[0] = (float)std::clamp(request.mode, 0, 5);
+        params.params[0] = (float)std::clamp(request.mode, 0, PassPreviewRequest::VISIBILITY);
         const int slices = type == SG_IMAGETYPE_3D ? std::max(sg_query_image_num_slices(image) >> attachment->mip, 1) : 1;
         params.params[1] = type == SG_IMAGETYPE_3D ? ((float)attachment->slice + 0.5f) / (float)slices : (float)attachment->slice;
-        params.params[2] = 0.0f;
+        // Classic and CORTAO keep the depth buffer's native row order through every
+        // pass. ImGui and PNG readback both present row zero at the top. Ordinary
+        // offscreen colour already gets that orientation from the camera projection.
+        const bool ao = request.label == "ssao" || request.label.rfind("ssao ", 0) == 0;
+        params.params[2] = ao && !sg_query_features().origin_top_left ? 1.0f : 0.0f;
         const bool linear = request.farPlane > request.nearPlane && request.nearPlane > 0.0f;
         params.params[3] = linear ? 1.0f : 0.0f;
         params.range[0] = request.nearPlane;
@@ -214,8 +225,10 @@ void SokolPassPreview::request(const PassPreviewRequest& request){
     s.requested = true;
 }
 
-void SokolPassPreview::cancel(){
-    state().requested = false;
+void SokolPassPreview::cancel(const PassPreviewRequest* expected){
+    State& s = state();
+    if (!expected || s.request == *expected)
+        s.requested = false;
 }
 
 bool SokolPassPreview::isRequested(){

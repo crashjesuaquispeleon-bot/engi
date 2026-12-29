@@ -14,6 +14,8 @@
 #include "platform/DeviceLogPump.h"
 #include "platform/DeviceRecords.h"
 
+#include "json.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -42,6 +44,9 @@ namespace jasperengine::editor::platform {
         std::string executableName;         // the iOS app's process (its log predicate)
         bool development = false;
         bool headless = false;              // no Simulator window, no browser opened
+        // the run's remote-console token (console-variables-and-remote-console R18): DeviceRuns
+        // makes a fresh one for every run
+        std::string consoleToken;
     };
 
     struct DeviceRunState {
@@ -77,6 +82,9 @@ namespace jasperengine::editor::platform {
         virtual DeviceRunState state() const = 0;
         // the app still answers on the device (pm path, simctl get_app_container)
         virtual bool installed(const std::string& appId) = 0;
+        // one request to the running game's remote console ({"command"} or {"complete", "cursor"}):
+        // its answer within timeoutMs (blocks: not on the main thread), or why not
+        virtual bool console(const nlohmann::json& request, nlohmann::json& answer, int timeoutMs, std::string& error) = 0;
     };
 
     std::unique_ptr<DeviceRunner> makeRunner(const RunDevice& device);
@@ -129,6 +137,10 @@ namespace jasperengine::editor::platform {
         std::optional<DeviceRunState> state(const std::string& deviceId) const;
         bool stop(const std::string& deviceId);
         bool screenshot(const std::string& deviceId, std::vector<uint8_t>& png, std::string& error);
+        // a request to the run's remote console (DeviceRunner::console); blocks
+        bool console(const std::string& deviceId, const nlohmann::json& request, nlohmann::json& answer, std::string& error,
+                     int timeoutMs = CONSOLE_TIMEOUT_MS);
+        static constexpr int CONSOLE_TIMEOUT_MS = 10000;
         // the screenshot saved as <project>/Recordings/Device/<device>-<UTC time>.png
         bool saveScreenshot(const std::string& deviceId, std::filesystem::path& saved, std::string& error);
         // a run that ended (exited, crashed, stopped) leaves the list
@@ -137,8 +149,13 @@ namespace jasperengine::editor::platform {
         // every run released: the games keep running, nothing follows them
         void releaseAll();
 
-        // this computer's player window, captured as run_build does (BuildTools registers it)
-        using HostCapture = std::function<bool(long pid, std::vector<uint8_t>& png, std::string& error)>;
+        // this computer's player window, captured as run_build does (BuildTools registers it):
+        // windows lists the display's windows as the player starts (none: not listed); capture takes
+        // the window of pid, else one not in `before` (null: the launch recorded none, pid only)
+        struct HostCapture {
+            std::function<std::optional<std::vector<unsigned long>>()> windows;
+            std::function<bool(long pid, const std::vector<unsigned long>* before, std::vector<uint8_t>& png, std::string& error)> capture;
+        };
         static void setHostCapture(HostCapture capture);
         static const HostCapture& hostCapture();
 

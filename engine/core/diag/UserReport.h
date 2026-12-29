@@ -27,8 +27,10 @@ namespace jasperengine::diag::userreport {
 
     constexpr int kDefaultMaxWidth = 1280;
     constexpr size_t kDefaultMaxBytes = 600u << 10;
-    // frames a capture may wait for shaders and pipelines being made (S32) before it fails
+    // a capture waits for shaders and pipelines being made (S32) for this many frames, and for this long,
+    // before it fails: 30 frames alone are 40 ms where nothing limits the frame rate
     constexpr int kMaxCaptureFrames = 30;
+    constexpr double kMaxCaptureSeconds = 2.0;
     constexpr size_t kMaxNoteBytes = 4000;
     constexpr size_t kMaxFields = 16;
 
@@ -92,9 +94,6 @@ namespace jasperengine::diag::userreport {
     // Box-downscales to at most maxWidth, then JPEG at quality 80, 70, 60, 50, 40 until it fits
     // maxBytes; then once at half the width and quality 40
     JASPERENGINE_API Encoded encode(std::vector<uint8_t> rgba, int width, int height, int maxWidth, size_t maxBytes);
-
-    // Test seam: what says whether shaders, pipelines or textures are still being made
-    JASPERENGINE_API void setCreationIdleProbeForTesting(bool (*probe)());
 
 }
 

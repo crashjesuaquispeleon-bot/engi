@@ -17,6 +17,7 @@
 #include "shader/ShaderVariantCompiler.h"
 #include "shader/ShaderManifest.h"
 #include "util/SHA1.h"
+#include "project/ProjectShaders.h"
 
 #include <cstring>
 #include <cstdint>
@@ -64,7 +65,7 @@ bool readTextFile(const std::filesystem::path& path, std::string& content) {
 
 // a library shader resolves the same in any project; its DEPTH variant is another program
 std::string customSourceCacheKey(editor::Project* project, const std::string& customShader, ShaderType shaderType) {
-    // (with the assets directory, which a fork path may be relative to: Project::findShaderFile)
+    // (with the assets directory, which a fork path may be relative to: ProjectShaders::findShaderFile)
     const std::string root = (project && !ShaderReference::isLibrary(customShader))
         ? project->getProjectPath().lexically_normal().generic_string() + '\n' + project->getAssetsPath().lexically_normal().generic_string()
         : std::string();
@@ -100,8 +101,8 @@ std::shared_ptr<const CustomSourceSnapshot> resolveCustomSources(editor::Project
         // entry points and includes: project-relative, else assets-relative, as the game reads
         // them (a UI effect's: assets-relative first)
         reader = [projectRoot, assetsRoot, fragmentOnly](const std::string& relativePath, std::string& content) {
-            const std::filesystem::path path = fragmentOnly ? editor::Project::findShaderFile(assetsRoot, projectRoot, relativePath)
-                                                            : editor::Project::findShaderFile(projectRoot, assetsRoot, relativePath);
+            const std::filesystem::path path = fragmentOnly ? editor::ProjectShaders::findShaderFile(assetsRoot, projectRoot, relativePath)
+                                                            : editor::ProjectShaders::findShaderFile(projectRoot, assetsRoot, relativePath);
             return !path.empty() && readTextFile(path, content);
         };
     }
@@ -211,12 +212,19 @@ ShaderBuildResult editor::ShaderBuilder::buildShader(ShaderKey shaderKey, Projec
                 return ShaderBuildResult(data, ResourceLoadState::Finished);
             } catch (const std::exception& e) {
                 pendingBuilds.erase(shaderKey);
-                return ShaderBuildResult({}, ResourceLoadState::Failed);
+                // stopped by the editor's close: nothing failed, nothing will draw with it
+                return ShaderBuildResult({}, shutdownRequested ? ResourceLoadState::Loading : ResourceLoadState::Failed);
             }
         } else {
             // Still building
             return ShaderBuildResult({}, ResourceLoadState::Loading);
         }
+    }
+
+    // The editor is closing (a scene still being set up asks for its shaders): a build started now
+    // would only stop at once, and ShaderPool would report that as a failed shader
+    if (shutdownRequested) {
+        return ShaderBuildResult({}, ResourceLoadState::Loading);
     }
 
     if (!Engine::isAsyncLoading()) {
@@ -233,7 +241,7 @@ ShaderBuildResult editor::ShaderBuilder::buildShader(ShaderKey shaderKey, Projec
 
             return ShaderBuildResult(data, ResourceLoadState::Finished);
         } catch (const std::exception& e) {
-            return ShaderBuildResult({}, ResourceLoadState::Failed);
+            return ShaderBuildResult({}, shutdownRequested ? ResourceLoadState::Loading : ResourceLoadState::Failed);
         }
     }
 
@@ -324,7 +332,8 @@ ShaderData editor::ShaderBuilder::compileShader(ShaderKey shaderKey, Project* pr
         std::string setupError;
         const std::string customShader = ShaderPool::getCustomShaderName(customId);
         if (!project && !ShaderReference::isLibrary(customShader) && !ShaderReference::isBuiltin(customShader)) {
-            setupError = "Custom shader requested without a project";
+            setupError = "Custom shader " + customShader + " needs its project: open the project (check_shader compiles its "
+                         "shaders for any backend)";
         } else {
             if (customShader.empty()) {
                 setupError = "Unknown custom shader id";
@@ -388,6 +397,12 @@ ShaderData editor::ShaderBuilder::compileShader(ShaderKey shaderKey, Project* pr
     // the variants of a GLES3 build that render Ultra shadows without PCSS (docs/rendering/shadows.md)
     if (compileLog.find(ShaderVariantCompiler::PCSS_LEFT_OUT) != std::string::npos){
         Out::build("Shader %s (%s): no PCSS, its textures leave no texture unit for it; Ultra soft shadows use the High tier's filter",
+                   getShaderDisplayName(shaderKey).c_str(), ShaderPool::getShaderLangStr(backend).c_str());
+    }
+    // the transparent surfaces' variants with no texture unit for the volumetric fog's slices
+    if (compileLog.find(ShaderVariantCompiler::FOG_SLICES_LEFT_OUT) != std::string::npos){
+        Out::build("Shader %s (%s): no volumetric fog slices, its textures leave no texture unit for them; it takes the analytic fog, "
+                   "without shadows, lights or Local Volumetric Fog",
                    getShaderDisplayName(shaderKey).c_str(), ShaderPool::getShaderLangStr(backend).c_str());
     }
     // the painted terrain variants whose lights' records leave no unit for the spot lights' masks
@@ -523,6 +538,10 @@ void editor::ShaderBuilder::primeCache(ShaderKey shaderKey, const ShaderData& da
 
 void editor::ShaderBuilder::dropSourceSnapshot(const std::string& fork) {
     clearCustomSourceCache([&fork](const std::string& name) { return name == fork; });
+}
+
+void editor::ShaderBuilder::dropSourceSnapshots() {
+    clearCustomSourceCache([](const std::string&) { return true; });
 }
 
 void editor::ShaderBuilder::invalidateCustomShaders(const std::function<bool(const std::string& fork)>& which) {

@@ -13,6 +13,9 @@
 //   sample_animation_pose    bone world transforms of an evaluated pose (state, parameters, time)
 // The Animator component itself is edited with add_component / set_properties (S08 tables).
 
+#include "animation/ClipBinding.h"
+#include "animation/SpringBones.h"
+#include "component/SpringBonesComponent.h"
 #include "McpTools.h"
 #include "W4Shared.h"
 
@@ -50,6 +53,7 @@
 #include "util/ProjectChecks.h"
 #include "util/Util.h"
 #include "unity/UnityControllerImport.h"
+#include "asset/AssetTypes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -437,6 +441,18 @@ Json machineJson(const StateMachineDef& machine) {
         if (s.mirror) state["mirror"] = true;
         if (s.footIK) state["foot_ik"] = true;
         if (s.retarget) state["retarget"] = true;
+        if (!s.variations.empty()) {
+            Json variations = Json::array();
+            for (const StateVariationDef& v : s.variations) {
+                Json item = {{"clip", v.clip.path}};
+                if (v.weight != 1.0f) item["weight"] = v.weight;
+                variations.push_back(item);
+            }
+            state["variations"] = variations;
+        }
+        if (!s.avoidRepeat) state["avoid_repeat"] = false;
+        if (s.pickOn != VariationPickOn::StateEnter) state["pick_on"] = variationPickOnName(s.pickOn);
+        if (!s.variationParameter.empty()) state["variation_parameter"] = s.variationParameter;
         states.push_back(state);
     }
     Json subs = Json::array();
@@ -584,6 +600,9 @@ Json liveJson(const AnimatorTarget& target, AnimatorInstance& instance) {
         const AnimatorInstance::StateInfo current = instance.currentState((int)l);
         Json layer = {{"name", instance.controller->layers[l].name}, {"weight", instance.getLayerWeight((int)l)},
                       {"state", current.fullPath}, {"normalized_time", current.normalizedTime}, {"length", current.length}};
+        if (current.variationCount > 0) {
+            layer["variation"] = {{"index", current.variation}, {"clip", current.variationClip}, {"count", current.variationCount}};
+        }
         if (instance.isInTransition((int)l)) {
             layer["next"] = instance.nextState((int)l).fullPath;
             layer["transition_progress"] = instance.transitionProgress((int)l);
@@ -645,9 +664,28 @@ Json rigJson(const AnimatorInstance& instance) {
     return out;
 }
 
+// ------------------------------------------------------------------ waiting for a bind
+
+// how long a tool waits for the Animator to bind (its models and clips loading)
+constexpr int BIND_WAIT_MS = 30000;
+constexpr const char* STILL_LOADING = "The Animator's models or clips are still loading: call again.";
+
+// Runs `attempt` now, then once a frame until it completes the call. It leaves the call open while the
+// Animator's models or clips load, but on its `last` run, when BIND_WAIT_MS is over
+void onceBound(const CallPtr& call, void (*attempt)(const CallPtr&, bool last)) {
+    attempt(call, false);
+    if (call->completed()) return;
+    call->waitUntil([call, attempt]() {
+        attempt(call, false);
+        return call->completed();
+    }, BIND_WAIT_MS, [call, attempt](bool) {
+        if (!call->completed()) attempt(call, true);
+    });
+}
+
 // ------------------------------------------------------------------ get_animator
 
-void getAnimatorTool(const CallPtr& call) {
+void getAnimator(const CallPtr& call, bool last) {
     const Json& args = call->args();
     Project* project = call->ctx().project();
     std::string error;
@@ -684,7 +722,10 @@ void getAnimatorTool(const CallPtr& call) {
         // edit mode: bind once to report the rig and clips, then put everything back
         std::string bindError;
         inspected = system->preview(target.entity, 0.0f, &bindError);
+        const bool pending = !inspected && animator_tools::bindPending(c.runtime.get());
+        if (pending && !last) return;
         if (!inspected) out["bind_error"] = bindError;
+        if (pending) out["next"] = STILL_LOADING;
     }
     AnimatorInstance* instance = c.runtime.get();
     if (instance && instance->controller && instance->bound) {
@@ -702,6 +743,8 @@ void getAnimatorTool(const CallPtr& call) {
     }
     call->ok(text + ".", out);
 }
+
+void getAnimatorTool(const CallPtr& call) { onceBound(call, getAnimator); }
 
 // ------------------------------------------------------------------ edit_animator_controller
 
@@ -726,7 +769,7 @@ void renameParameterEverywhere(StateMachineDef& machine, const std::string& from
     for (StateDef& s : machine.states) {
         fix(s.transitions);
         renameParameterEverywhere(s.motion, from, to);
-        for (std::string* p : {&s.speedParameter, &s.cycleOffsetParameter, &s.timeParameter}) if (*p == from) *p = to;
+        for (std::string* p : {&s.speedParameter, &s.cycleOffsetParameter, &s.timeParameter, &s.variationParameter}) if (*p == from) *p = to;
     }
     for (StateMachineDef& sub : machine.subMachines) renameParameterEverywhere(sub, from, to);
 }
@@ -772,6 +815,69 @@ bool applyStateFields(Project* project, const ControllerDef& def, const Json& op
     if (op.contains("mirror")) s.mirror = op["mirror"].get<bool>();
     if (op.contains("foot_ik")) s.footIK = op["foot_ik"].get<bool>();
     if (op.contains("retarget")) s.retarget = op["retarget"].get<bool>();
+    // Variations: the list is replaced as a whole ([] clears it)
+    if (op.contains("variations")) {
+        if (s.motion.isTree() && !op["variations"].empty()) {
+            error = "variations: \"" + s.name + "\" plays a Blend Tree; variations are clips only (set a clip motion first)";
+            return false;
+        }
+        std::vector<StateVariationDef> variations;
+        for (size_t i = 0; i < op["variations"].size(); i++) {
+            const Json& item = op["variations"][i];
+            const std::string at = "variations[" + std::to_string(i) + "]";
+            if (!item.is_object() || !item.contains("clip") || !item["clip"].is_string()) {
+                error = at + ": {clip: \".anim or model#clip\", weight}";
+                return false;
+            }
+            for (auto it = item.begin(); it != item.end(); ++it) {
+                if (it.key() != "clip" && it.key() != "weight") {
+                    error = at + ": unknown field \"" + it.key() + "\" (clip, weight)";
+                    return false;
+                }
+            }
+            MotionDef motion;
+            if (!readMotion(project, def, Json{{"clip", item["clip"]}}, motion, error, 0)) {
+                error = at + ": " + error;
+                return false;
+            }
+            StateVariationDef variation;
+            variation.clip = motion.clip;
+            if (item.contains("weight")) {
+                const double weight = item["weight"].is_number() ? item["weight"].get<double>() : -1.0;
+                if (!(weight >= 0.0 && weight <= VARIATION_WEIGHT_MAX)) {
+                    error = at + ".weight must be a number from 0 to 100";
+                    return false;
+                }
+                variation.weight = (float)weight;
+            }
+            variations.push_back(std::move(variation));
+        }
+        s.variations = std::move(variations);
+    }
+    if (op.contains("avoid_repeat")) s.avoidRepeat = op["avoid_repeat"].get<bool>();
+    if (op.contains("pick_on")) {
+        const std::string pick = op["pick_on"].get<std::string>();
+        if (!variationPickOnFromName(pick, s.pickOn)) {
+            error = "pick_on \"" + pick + "\": state_enter or each_loop";
+            return false;
+        }
+    }
+    if (op.contains("variation_parameter")) {
+        const std::string value = op["variation_parameter"].is_null() ? std::string() : op["variation_parameter"].get<std::string>();
+        if (!value.empty()) {
+            const int index = def.findParameter(value);
+            if (index < 0) {
+                error = "variation_parameter: no parameter \"" + value + "\"";
+                return false;
+            }
+            if (def.parameters[(size_t)index].type != AnimatorParameterType::Int) {
+                error = "variation_parameter: \"" + value + "\" is a " + parameterTypeName(def.parameters[(size_t)index].type) +
+                        "; the chosen index needs an Int parameter";
+                return false;
+            }
+        }
+        s.variationParameter = value;
+    }
     return true;
 }
 
@@ -824,7 +930,7 @@ bool checkOpFields(const Json& op, std::string& error) {
         {"index", Num}, {"conditions", Arr}, {"has_exit_time", Bool}, {"exit_time", Num}, {"fixed_duration", Bool},
         {"duration", Num}, {"offset", Num}, {"interruption_source", Str}, {"ordered_interruption", Bool},
         {"can_transition_to_self", Bool}, {"mute", Bool}, {"motion", Obj}, {"mirror", Bool}, {"foot_ik", Bool}, {"retarget", Bool},
-        {"mesh_space_rotation", Bool}};
+        {"mesh_space_rotation", Bool}, {"variations", Arr}, {"avoid_repeat", Bool}, {"pick_on", Str}, {"variation_parameter", Any}};
     for (auto it = op.begin(); it != op.end(); ++it) {
         auto found = std::find_if(fields.begin(), fields.end(), [&](const auto& f) { return it.key() == f.first; });
         if (found == fields.end()) {
@@ -1104,11 +1210,22 @@ bool importUnityAnimatorAsset(const CallPtr& call, Project* project, const fs::p
     if (!args.contains("create") || !args["create"].is_object()) return false;
     const Json& create = args["create"];
     const std::string ext = std::string(".") + kind;
+    const bool controller = std::string(kind) == "controller";
     for (auto it = create.begin(); it != create.end(); ++it) {
-        if (it.key() != "unity") {
-            call->fail("create: unknown key \"" + it.key() + "\" (create is true, or {unity: \"<absolute Unity " + ext + " path>\"}).");
+        if (it.key() == "mirror_x" && controller) continue;
+        if (it.key() == "mirror_x") {
+            call->fail("create.mirror_x applies to a Unity .controller (the clips it imports); a mask has no curves to mirror.");
             return true;
         }
+        if (it.key() != "unity") {
+            call->fail("create: unknown key \"" + it.key() + "\" (create is true, or {unity: \"<absolute Unity " + ext + " path>\"" +
+                       (controller ? ", mirror_x?" : "") + "}).");
+            return true;
+        }
+    }
+    if (create.contains("mirror_x") && !create["mirror_x"].is_boolean()) {
+        call->fail("create.mirror_x must be true (the default: Unity's left-handed X mirrored, for 3D) or false (2D rigs).");
+        return true;
     }
     for (const char* other : {"ops", "from_player", "default", "body_parts", "root_hierarchy", "paths", "from_model", "preview_model"}) {
         if (args.contains(other)) {
@@ -1130,6 +1247,7 @@ bool importUnityAnimatorAsset(const CallPtr& call, Project* project, const fs::p
     unity::AssetImportOptions options;
     options.file = file;
     options.dest = absolute;
+    options.mirrorX = create.value("mirror_x", true);
     const unity::AssetImportResult result = unity::importUnityAnimationIntoProject(project, options);
     if (!result.ok) {
         call->fail("create.unity: " + result.error);
@@ -1141,9 +1259,16 @@ bool importUnityAnimatorAsset(const CallPtr& call, Project* project, const fs::p
     std::string text = stored + ": imported " + result.report.value("source", std::string()) + " (" + std::to_string(files.size()) +
                        " file(s), one project undo step)";
     const size_t unmapped = result.report.contains("unmapped") ? result.report["unmapped"].size() : 0;
+    std::string next;
+    for (const Json& note : result.report.value("notes", Json::array())) {
+        if (note.value("code", std::string()) != "reused-mirror") continue;
+        next += (next.empty() ? "" : "; ") + note.value("message", std::string());
+        text += "\n" + note.value("message", std::string());
+    }
     if (unmapped) {
-        out["next"] = "unity.unmapped lists what has no engine equivalent: fix each with edit_animator_controller ops (a model's clip: "
-                      "set_state {clip: \"<model>#<clip>\"} once the model is in the project)";
+        next += std::string(next.empty() ? "" : "; ") +
+                "unity.unmapped lists what has no engine equivalent: fix each with edit_animator_controller ops (a model's clip: "
+                "set_state {clip: \"<model>#<clip>\"} once the model is in the project)";
         text += "; " + std::to_string(unmapped) + " unmapped item(s): see unity.unmapped";
         size_t shown = 0;
         for (const Json& miss : result.report["unmapped"]) {
@@ -1151,6 +1276,7 @@ bool importUnityAnimatorAsset(const CallPtr& call, Project* project, const fs::p
             text += "\n" + miss.value("what", std::string()) + ": " + miss.value("reason", std::string());
         }
     }
+    if (!next.empty()) out["next"] = next;
     call->ok(text, out);
     return true;
 }
@@ -1293,7 +1419,7 @@ void editAnimatorControllerTool(const CallPtr& call) {
 
 // ------------------------------------------------------------------ control_animator
 
-void controlAnimatorTool(const CallPtr& call) {
+void controlAnimator(const CallPtr& call, bool last) {
     const Json& args = call->args();
     AnimatorTarget target;
     if (!resolveAnimator(call, target)) return;
@@ -1310,11 +1436,16 @@ void controlAnimatorTool(const CallPtr& call) {
                        "(\"stop\" puts the scene back).");
             return;
         }
+        const bool wasPreviewing = previewing(target.scene->id, target.entity);
         startPreview(target.project, target.scene, target.entity);
         std::string error;
         if (!system->preview(target.entity, 0.0f, &error)) {
-            stopPreview(target.project, target.scene->id, target.entity);
-            call->fail("Cannot preview: " + error);
+            // (read before the stop, which forgets the runtime)
+            const bool pending = animator_tools::bindPending(target.component->runtime.get());
+            // a preview running before the call outlives a load: the next attempt, or call, goes on with it
+            if (!pending || !wasPreviewing) stopPreview(target.project, target.scene->id, target.entity);
+            if (pending && !last) return;
+            call->fail("Cannot preview: " + (pending ? std::string(STILL_LOADING) : error));
             return;
         }
     }
@@ -1324,6 +1455,11 @@ void controlAnimatorTool(const CallPtr& call) {
         return;
     }
     std::vector<std::string> done, errors;
+    // the Variations' generator first, so a play in the same call picks from it
+    if (args.contains("seed")) {
+        instance->setRandomSeed((uint64_t)args["seed"].get<int64_t>());
+        done.push_back("seed " + std::to_string(args["seed"].get<int64_t>()));
+    }
     if (args.contains("parameters")) {
         for (auto it = args["parameters"].begin(); it != args["parameters"].end(); ++it) {
             const Json& v = it.value();
@@ -1333,8 +1469,10 @@ void controlAnimatorTool(const CallPtr& call) {
         }
     }
     if (args.contains("triggers")) {
+        const bool aged = args.contains("trigger_max_age") && args["trigger_max_age"].is_number();
+        const float maxAge = aged ? args["trigger_max_age"].get<float>() : -1.0f;
         for (const Json& t : args["triggers"]) {
-            if (instance->setTrigger(t.get<std::string>())) done.push_back("trigger " + t.get<std::string>());
+            if (instance->setTrigger(t.get<std::string>(), maxAge)) done.push_back("trigger " + t.get<std::string>());
             else errors.push_back("no parameter \"" + t.get<std::string>() + "\"");
         }
     }
@@ -1436,6 +1574,8 @@ void controlAnimatorTool(const CallPtr& call) {
     call->ok(std::to_string(done.size()) + " change(s)" + (target.playing ? "" : " on the edit preview") + ".",
              Json{{"applied", done}, {"previewing", !target.playing}, {"live", liveJson(target, *instance)}});
 }
+
+void controlAnimatorTool(const CallPtr& call) { onceBound(call, controlAnimator); }
 
 // ------------------------------------------------------------------ edit_avatar_mask / edit_montage
 
@@ -1678,8 +1818,90 @@ void editMontageTool(const CallPtr& call) {
 
 // ------------------------------------------------------------------ sample_animation_pose
 
-void sampleAnimationPoseTool(const CallPtr& call) {
+// Spring Bones on the GameObject or under it (the first in hierarchy order), NULL_ENTITY when none
+Entity springBonesUnder(Scene* scene, Entity entity) {
+    std::vector<Entity> stack = {entity};
+    while (!stack.empty()) {
+        const Entity current = stack.back();
+        stack.pop_back();
+        if (scene->findComponent<SpringBonesComponent>(current)) return current;
+        std::vector<Entity> children = getChildren(scene, current);
+        for (auto it = children.rbegin(); it != children.rend(); ++it) stack.push_back(*it);
+    }
+    return NULL_ENTITY;
+}
+
+// sample_animation_pose's simulate_seconds and impulse (skeleton-sharing-spring-bones-variations.md
+// R38): the chains simulated offline from the pose the scene holds now; `next` for a chain that
+// does not settle. False (the call failed) when there is no Spring Bones.
+bool simulateSpringsJson(const CallPtr& call, Scene* scene, Entity entity, Json& out, std::string& text) {
     const Json& args = call->args();
+    const Entity owner = springBonesUnder(scene, entity);
+    if (owner == NULL_ENTITY) {
+        call->fail("simulate_seconds: \"" + scene->getEntityName(entity) + "\" has no Spring Bones on it or under it "
+                   "(add_component {component: \"spring_bones\", preset, chain_roots}).");
+        return false;
+    }
+    const float seconds = args.value("simulate_seconds", 2.0f);
+    Vector3 impulse(0.0f, 0.0f, 0.0f);
+    if (args.contains("impulse")) impulse = Vector3(args["impulse"][0].get<float>(), args["impulse"][1].get<float>(), args["impulse"][2].get<float>());
+    const std::vector<SpringChainReport> reports = simulateSpringBones(scene, owner, scene->getComponent<SpringBonesComponent>(owner), seconds, impulse);
+    Json chains = Json::array();
+    std::vector<std::string> restless;
+    for (const SpringChainReport& report : reports) {
+        Json chain = {{"name", report.name}, {"root", report.root}};
+        if (!report.found) {
+            chain["error"] = "no bone named \"" + report.root + "\" under \"" + scene->getEntityName(owner) + "\"";
+            chains.push_back(chain);
+            continue;
+        }
+        chain["bones"] = report.bones;
+        chain["max_deflection_deg"] = report.maxDeflection;
+        chain["final_deflection_deg"] = report.finalDeflection;
+        chain["at_limit"] = report.atLimit;
+        chain["settled"] = report.settled;
+        chain["settle_seconds"] = report.settled ? Json(report.settleSeconds) : Json();
+        if (!report.settled) restless.push_back(report.name.empty() ? report.root : report.name);
+        chains.push_back(chain);
+    }
+    out["spring_bones"] = {{"entity", owner}, {"seconds", seconds}, {"impulse", {impulse.x, impulse.y, impulse.z}}, {"chains", chains}};
+    text = " Simulated " + std::to_string(reports.size()) + " Spring Bones chain(s) for " + std::to_string(seconds) + " s";
+    if (!restless.empty()) {
+        std::string names;
+        for (size_t i = 0; i < restless.size(); i++) names += (i ? ", " : "") + restless[i];
+        out["next"] = "Not settled after " + std::to_string(seconds) + " s: " + names + ". Raise its damping (and stiffness) with set_properties "
+                      "{springbones: {\"chains[i].damping\": ...}}, then simulate again.";
+        text += "; not settled: " + names + ".";
+    } else {
+        text += ", all settled.";
+    }
+    return true;
+}
+
+void sampleAnimationPose(const CallPtr& call, bool last) {
+    const Json& args = call->args();
+    const bool simulate = args.contains("simulate_seconds") || args.contains("impulse");
+    // Spring Bones without an Animator: the bones as the scene holds them
+    if (simulate) {
+        Project* project = call->ctx().project();
+        std::string error;
+        SceneProject* sceneProject = McpRefs::resolveScene(project, args.contains("scene") ? args["scene"] : Json(), error);
+        if (sceneProject && sceneProject->scene) {
+            const Entity entity = McpRefs::resolveEntity(sceneProject, args.contains("entity") ? args["entity"] : Json(), error);
+            if (entity != NULL_ENTITY && !sceneProject->scene->findComponent<AnimatorComponent>(entity)) {
+                if (args.contains("state") || args.contains("parameters") || args.contains("time") || args.contains("solo_layer")) {
+                    call->fail("state, parameters, time and solo_layer pose an Animator: \"" + sceneProject->scene->getEntityName(entity) +
+                               "\" has none, so its Spring Bones simulate from the bones as they are.");
+                    return;
+                }
+                Json out;
+                std::string text;
+                if (!simulateSpringsJson(call, sceneProject->scene, entity, out, text)) return;
+                call->ok("\"" + sceneProject->scene->getEntityName(entity) + "\":" + text + " (offline: the scene is unchanged).", out);
+                return;
+            }
+        }
+    }
     AnimatorTarget target;
     if (!resolveAnimator(call, target)) return;
     const std::string space = args.value("space", std::string("world"));
@@ -1695,7 +1917,9 @@ void sampleAnimationPoseTool(const CallPtr& call) {
     if (!live) {
         // edit mode: evaluate on the scene, read, put the scene back
         if (!system->preview(target.entity, 0.0f, &error)) {
-            call->fail("Cannot evaluate: " + error);
+            const bool pending = animator_tools::bindPending(target.component->runtime.get());
+            if (pending && !last) return;
+            call->fail("Cannot evaluate: " + (pending ? std::string(STILL_LOADING) : error));
             return;
         }
         sandbox = true;
@@ -1781,11 +2005,19 @@ void sampleAnimationPoseTool(const CallPtr& call) {
                 {"normalized_time", instance->currentState(0).normalizedTime}};
     if (solo >= 0) out["solo_layer"] = instance->controller->layers[(size_t)solo].name;
     if (!unknown.empty()) out["unknown_bones"] = unknown;
+    // Spring Bones from this pose (the scene holds it while the sandbox lasts)
+    std::string springText;
+    if (simulate && !simulateSpringsJson(call, target.scene->scene, target.entity, out, springText)) {
+        if (sandbox) system->restorePreview(target.entity);
+        return;
+    }
     if (sandbox) system->restorePreview(target.entity);
     call->ok(std::to_string(bones.size()) + " bone(s) of \"" + target.scene->scene->getEntityName(target.entity) + "\" at " +
              out["state"].get<std::string>() + (solo >= 0 ? ", layer \"" + out["solo_layer"].get<std::string>() + "\" alone" : std::string()) +
-             (space == "model" ? ", in the Animator's space" : "") + (sandbox ? " (evaluated in edit mode, scene unchanged)." : "."), out);
+             (space == "model" ? ", in the Animator's space" : "") + (sandbox ? " (evaluated in edit mode, scene unchanged)." : ".") + springText, out);
 }
+
+void sampleAnimationPoseTool(const CallPtr& call) { onceBound(call, sampleAnimationPose); }
 
 } // namespace
 
@@ -1819,7 +2051,7 @@ void registerAnimatorTools(McpRegistry& registry) {
             "from_player: a state per Animation Player clip.";
         tool.inputSchema = object({
             {"path", assetPath("")},
-            {"create", any("true, or {unity: an absolute Unity .controller}")},
+            {"create", any("{unity: absolute Unity .controller, mirror_x: false for 2D}")},
             {"from_player", entityRef("A GameObject with an Animation Player.")},
             {"ops", array(anyObject("{op, ...fields}"), "")},
             {"scene", sceneRef()}
@@ -1836,20 +2068,19 @@ void registerAnimatorTools(McpRegistry& registry) {
         tool.name = "control_animator";
         tool.title = "Control Animator";
         tool.description =
-            "parameters {name: value}, triggers, play {state, duration > 0 crossfades}, montage {path, rate, "
-            "section}, stop_montage, montage_section {jump | from, next}, ik {name: {target: [x,y,z] | null, weight, soften, twist, "
-            "hinge_axis, aim_offset}}, "
-            "layer_weights. Play mode: the game; edit mode: preview start (advance: s) / stop restores.";
+            "parameters {name: value}, triggers (trigger_max_age s; 0: next update only), play (duration>0 crossfades), montage, "
+            "stop_montage, montage_section {jump | from, next}, ik {name: {target: [x,y,z]|null, weight, soften, twist, hinge_axis, "
+            "aim_offset}}, layer_weights. Play: live; edit: preview (advance s), stop restores.";
         tool.inputSchema = object({
             {"entity", entityRef()}, {"scene", sceneRef()},
-            {"parameters", anyObject("")}, {"triggers", array(string(""), "")}, {"reset_triggers", array(string(""), "")},
+            {"parameters", anyObject("")}, {"triggers", array(string(""), "")}, {"trigger_max_age", number("")}, {"reset_triggers", array(string(""), "")},
             {"play", obj({{"state", string("")}, {"layer", integer("")}, {"normalized_time", number("")}, {"duration", number("")},
                           {"fixed_duration", boolean("")}, {"offset", number("")}}, {"state"})},
             {"montage", obj({{"path", assetPath("")}, {"rate", number("")}, {"section", string("")}}, {"path"})},
             {"stop_montage", boolean("")},
             {"montage_section", obj({{"jump", string("")}, {"from", string("")}, {"next", string("")}})},
             {"ik", anyObject("")}, {"layer_weights", anyObject("")},
-            {"preview", stringEnum("", {"start", "stop"})}, {"advance", number("", 0, 60)}
+            {"preview", stringEnum("", {"start", "stop"})}, {"advance", number("", 0, 60)}, {"seed", integer("")}
         }, {"entity"});
         tool.annotations.readOnly = false;
         tool.annotations.idempotent = false;
@@ -1866,7 +2097,7 @@ void registerAnimatorTools(McpRegistry& registry) {
             "left_/right_ arm, hand, fingers, leg: 0..1 | bool | null unsets}, root_hierarchy, paths {\"Hips/Spine\": weight | "
             "{weight, children} | null removes} from the masked GameObject, from_model (every path under a GameObject, "
             "from_model_weight), preview_model. Rules: jasper://docs/animator. One project undo step.";
-        tool.inputSchema = object({{"path", assetPath("")}, {"create", any("true, or {unity: an absolute Unity .mask}")}, {"default", number("", 0, 1)}, {"body_parts", anyObject("")},
+        tool.inputSchema = object({{"path", assetPath("")}, {"create", any("{unity: absolute Unity .mask}")}, {"default", number("", 0, 1)}, {"body_parts", anyObject("")},
                                    {"root_hierarchy", boolean("")}, {"paths", anyObject("")}, {"from_model", entityRef()},
                                    {"from_model_weight", number("", 0, 1)}, {"preview_model", string("")}, {"scene", sceneRef()}}, {"path"});
         tool.annotations.readOnly = false;
@@ -1903,10 +2134,12 @@ void registerAnimatorTools(McpRegistry& registry) {
             "World position and rotation [x,y,z,w] of an Animator's bones in its evaluated pose. Edit mode: state, parameters and "
             "time (seconds) choose the pose and the scene is restored after; play mode: the live pose. bones: paths or humanoid "
             "slots (left_hand); default every slot (humanoid) or every bone. space model: relative to the Animator's GameObject. "
-            "solo_layer: that layer's pose alone, unmasked.";
+            "solo_layer: that layer's pose alone, unmasked. simulate_seconds (impulse m/s): Spring Bones swing from that pose; per "
+            "chain deflection and settle time.";
         tool.inputSchema = object({{"entity", entityRef()}, {"scene", sceneRef()}, {"state", string("")}, {"layer", integer("")},
                                    {"parameters", anyObject("")}, {"time", number("", 0, 600)}, {"bones", array(string(""), "")},
-                                   {"space", withDefault(stringEnum("", {"world", "model"}), "world")}, {"solo_layer", string("")}}, {"entity"});
+                                   {"space", withDefault(stringEnum("", {"world", "model"}), "world")}, {"solo_layer", string("")},
+                                   {"simulate_seconds", number("", 0, 30)}, {"impulse", vec3("")}}, {"entity"});
         tool.annotations.readOnly = true;
         tool.annotations.idempotent = true;
         tool.allowedWhilePlaying = true;
@@ -2064,6 +2297,10 @@ double r6(float value) {
 }
 
 } // namespace
+
+bool bindPending(const anim::AnimatorInstance* instance) {
+    return instance && instance->controller && !instance->bindFailed;
+}
 
 Json controllerSummary(Project* project, const AnimatorAssetDocument& document) {
     const ControllerDef& def = document.controller();

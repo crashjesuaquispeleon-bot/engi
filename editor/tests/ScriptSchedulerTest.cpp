@@ -9,6 +9,7 @@
 #include "ScriptDataTestSupport.h"
 
 #include "Engine.h"
+#include "script/LuaHooks.h"
 #include "EngineTime.h"
 #include "Scene.h"
 #include "component/ActionComponent.h"
@@ -77,9 +78,11 @@ namespace {
             capture.root = system.root;
             swapped = jasperengine::SystemTestAccess::swap(&capture);
             Engine::pauseGameEvents(false);
-            Engine::setFixedDeltatime(1.0 / 60.0);
             Engine::setTimeScale(1.0f);
             Engine::setUpdateTime(1.0f / 60.0f);
+            // Start on a step boundary and use the exact same period for the frames.
+            Engine::restartGameClocks();
+            Engine::setFixedDeltatime(Engine::getUpdateTime());
             ScriptScheduler::clear();
             // the global Timer's timers (the C++ Scheduler)
             Scheduler::game().clear();
@@ -105,7 +108,7 @@ namespace {
             Engine::setFixedDeltatime(0.0);
             Engine::setTimeScale(1.0f);
             Engine::setUpdateTime(1.0f / 60.0f);
-            run("TestLog = nil; Kept = nil; if EngineLog then Log = EngineLog end; EngineLog = nil; collectgarbage('collect')");
+            run("TestLog = nil; Kept = nil; Fast = nil; if EngineLog then Log = EngineLog end; EngineLog = nil; collectgarbage('collect')");
             ::jasperengine::Logger::flush();   // nothing is delivered to the capture after it goes
             jasperengine::SystemTestAccess::swap(swapped);
             ScriptDataTest::TearDown();
@@ -298,6 +301,7 @@ TEST_F(CoroutineTest, WaitFramesCountsFrames) {
 
 TEST_F(CoroutineTest, WaitForFixedUpdateResumesAfterTheStepEveryOtherFrameAt30Hz) {
     Engine::setUpdateTime(1.0f / 30.0f);
+    Engine::setFixedDeltatime(Engine::getUpdateTime() * 0.5);
     addScript("Fixed", R"(
         local M = {}
         function M:init()
@@ -401,8 +405,7 @@ TEST_F(CoroutineTest, FixedStepCapFollowsMaximumDeltaTime) {
     EXPECT_EQ(Engine::getFixedStepCap(), 3) << "a lower cap still applies";
     Engine::setTimeScale(1.0f);
 
-    // the drops emptied the accumulator: one 60 Hz frame leaves the part of a step every other test
-    // starts from (a 1/60 s double frame is a hair short of the 1/60 s float step)
+    // The drops emptied the accumulator. A 1/60 s double frame is just short of the float step.
     Engine::setUpdateTime(1.0f / 60.0f);
     Engine::setFixedDeltatime(1.0 / 60.0);
     steps = 0;
@@ -465,15 +468,6 @@ TEST_F(CoroutineTest, WaitUntilAndWaitWhileWithAndWithoutTimeout) {
     frames(1);
     // the 0.1 s timeout ran out in the same frame (6 frames of 1/60 s): false
     EXPECT_EQ(log(), "now1true until6true while6true timeout6false");
-}
-
-TEST_F(CoroutineTest, WaitUntilTimeoutReturnsFalse) {
-    ASSERT_EQ(run(R"(
-        local base = F()
-        Coroutine.start(function() local ok = Coroutine.waitUntil(function() return false end, 0.1); Log("t" .. (F() - base) .. tostring(ok)) end)
-    )"), "");
-    frames(8);
-    EXPECT_EQ(log(), "t6false");
 }
 
 TEST_F(CoroutineTest, APredicateErrorEndsTheCoroutineWithATraceback) {
@@ -925,11 +919,13 @@ namespace {
     void countingHook(lua_State*, lua_Debug*) { hookCalls++; }
 }
 
+// the caller's hook is a client of the shared hook (eval_lua's timeout is one): a script's own
+// hook is never the engine's to take away (engine/libs/lua/PATCHES.md 2)
 TEST_F(CoroutineTest, OnlyTheFirstSegmentRunsUnderTheCallersHook) {
     hookCalls = 0;
-    lua_sethook(L, countingHook, LUA_MASKCOUNT, 1);
+    LuaHooks::arm(LuaHooks::Client::EvalTimeout, LUA_MASKCOUNT, 1, countingHook);
     ASSERT_EQ(run("Coroutine.start(function() local x = 0 for i = 1, 50 do x = x + i end Coroutine.nextFrame() for i = 1, 500 do x = x + i end Log(x) end)"), "");
-    lua_sethook(L, nullptr, 0, 0);
+    LuaHooks::disarm(LuaHooks::Client::EvalTimeout);
     const int during = hookCalls;
     EXPECT_GT(during, 50);
     frames(1);
@@ -1076,6 +1072,33 @@ TEST_F(CoroutineTest, TimeValues) {
     EXPECT_NEAR(Engine::getTimeSinceLevelLoad(), 2.0 * 0.02, 1e-6);
 }
 
+// #1033: ports read Engine.fixedDeltatime as Unity's Time.fixedDeltaTime; it is the capture frame
+// time, 0 in a game, so their motion stood still on a device. Its first Lua read of a Play warns
+// once, naming both Time names; writes and Time.captureDeltaTime stay silent, the value is unchanged.
+// Red: main read it silently
+TEST_F(CoroutineTest, LegacyFixedDeltatimeReadWarnsOncePerPlay) {
+    const std::string warning = "Engine.fixedDeltatime is the capture frame time";
+    Engine::resetApplicationState();   // a new Play
+    ASSERT_EQ(run("Engine.fixedDeltatime = 0.025"), "");
+    EXPECT_EQ(eval("return string.format('%.3f', Time.captureDeltaTime)"), "0.025");
+    EXPECT_EQ(countOf(logged(), warning), 0u) << logged();
+
+    EXPECT_EQ(eval("return string.format('%.3f', Engine.fixedDeltatime)"), "0.025");
+    ASSERT_EQ(run("Engine.fixedDeltatime = 0"), "");
+    EXPECT_EQ(eval("return Engine.fixedDeltatime"), "0.0");
+    std::string text = logged();
+    EXPECT_EQ(countOf(text, warning), 1u) << text;
+    EXPECT_NE(text.find("(now 0.025;"), std::string::npos) << text;
+    EXPECT_NE(text.find("Time.fixedDeltaTime for the fixed step, Time.captureDeltaTime for this value"), std::string::npos) << text;
+
+    Engine::resetApplicationState();   // the next Play warns again, once
+    EXPECT_EQ(eval("return Engine.fixedDeltatime"), "0.0");
+    EXPECT_EQ(eval("return Engine.fixedDeltatime"), "0.0");
+    text = logged();
+    EXPECT_EQ(countOf(text, warning), 2u) << text;
+    EXPECT_NE(text.find("(now 0;"), std::string::npos) << text;
+}
+
 TEST_F(CoroutineTest, NothingRunsWhileTheGameEventsArePaused) {
     ASSERT_EQ(run("Coroutine.start(function() Coroutine.waitRealtime(0.05) Log('real') end) Timer.after(0, function() Log('timer') end, {unscaled = true})"), "");
     Engine::pauseGameEvents(true);
@@ -1089,6 +1112,83 @@ TEST_F(CoroutineTest, NothingRunsWhileTheGameEventsArePaused) {
     // 0.05 s = 3 frames of unpaused time
     frames(1);
     EXPECT_EQ(log(), "timer real");
+}
+
+// Owner decision 2026-12-08: the editor's Pause (Project::pause: the game events paused, and now the
+// game time held) runs no script: onUpdate, onPostUpdate, onFixedUpdate, coroutines, waits and timers
+// stay where they were over paused frames, a Step (Project::beginStepFrame / endStepFrame) runs each
+// once, and Resume goes on. The same with main's pause, the game events alone, but for Time.frameCount,
+// which went on counting the paused frames there
+TEST_F(CoroutineTest, TheEditorsPauseRunsNoScriptAStepRunsOneFrame) {
+    addScript("Counter", R"(
+        local M = {}
+        function M:init()
+            Counts = {0, 0, 0, 0}   -- onUpdate, onPostUpdate, onFixedUpdate, a coroutine's frames
+            RegisterEngineEvent(self, "onUpdate")
+            RegisterEngineEvent(self, "onPostUpdate")
+            RegisterEngineEvent(self, "onFixedUpdate")
+            self:startCoroutine(function()
+                while true do Coroutine.nextFrame(); Counts[4] = Counts[4] + 1 end
+            end)
+        end
+        function M:onUpdate() Counts[1] = Counts[1] + 1 end
+        function M:onPostUpdate() Counts[2] = Counts[2] + 1 end
+        function M:onFixedUpdate() Counts[3] = Counts[3] + 1 end
+        return M
+    )");
+    start();
+    const auto counts = [this](){
+        std::vector<int> out;
+        for (int i = 1; i <= 4; i++) out.push_back(std::stoi(eval("return Counts[" + std::to_string(i) + "]")));
+        return out;
+    };
+    const auto plus = [](std::vector<int> values, int n){
+        for (int& value : values) value += n;
+        return values;
+    };
+    for (const bool held : {false, true}){
+        SCOPED_TRACE(held ? "the game time held" : "the game events alone (main's pause)");
+        frames(2);
+        // 0.04 s: the third frame of game time from here
+        ASSERT_EQ(run("Coroutine.start(function() Coroutine.wait(0.04) Log('waited') end) "
+                      "Timer.after(0.04, function() Log('timer') end)"), "");
+        const std::vector<int> before = counts();
+        const int frameCount = std::stoi(eval("return Time.frameCount"));
+        const auto pause = [held](){
+            Engine::pauseGameEvents(true);
+            if (held) Engine::setGameTimeHeld(true);
+        };
+
+        pause();
+        frames(20);
+        EXPECT_EQ(counts(), before) << "no script runs on a paused frame";
+        EXPECT_EQ(log(), "") << "and no game time passes for their waits and timers";
+        if (held) {
+            EXPECT_EQ(std::stoi(eval("return Time.frameCount")), frameCount);
+        }
+
+        // the Step: one frame with the game events on
+        Engine::pauseGameEvents(false);
+        frames(1);
+        pause();
+        EXPECT_EQ(counts(), plus(before, 1)) << "a Step runs each once, a fixed step too";
+        if (held) {
+            EXPECT_EQ(std::stoi(eval("return Time.frameCount")), frameCount + 1);
+        }
+        frames(20);
+        EXPECT_EQ(counts(), plus(before, 1));
+        EXPECT_EQ(log(), "");
+
+        Engine::pauseGameEvents(false);
+        frames(1);
+        EXPECT_EQ(counts(), plus(before, 2)) << "Resume goes on";
+        EXPECT_EQ(log(), "");
+        frames(1);
+        EXPECT_EQ(counts(), plus(before, 3));
+        EXPECT_EQ(countOf(log(), "waited"), 1u) << "the wait ends on its third frame of game time";
+        EXPECT_EQ(countOf(log(), "timer"), 1u);
+        clearLog();
+    }
 }
 
 // ================================================================== 13. C++

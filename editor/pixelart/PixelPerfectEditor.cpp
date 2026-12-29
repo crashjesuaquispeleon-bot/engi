@@ -7,7 +7,10 @@
 #include "Scene.h"
 #include "component/CameraComponent.h"
 #include "component/PixelPerfectCameraComponent.h"
+#include "component/RectTransformComponent.h"
 #include "component/UIComponent.h"
+#include "project/ProjectSettings.h"
+#include "pixelart/PixelArtSettings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,8 +26,8 @@ namespace jasperengine::editor::pixelart {
         width = (int)std::lround(viewWidth);
         height = (int)std::lround(viewHeight);
         if (width <= 0 || height <= 0){
-            width = (int)project.getCanvasWidth();
-            height = (int)project.getCanvasHeight();
+            width = (int)project.settings().getCanvasWidth();
+            height = (int)project.settings().getCanvasHeight();
         }
     }
 
@@ -37,14 +40,14 @@ namespace jasperengine::editor::pixelart {
             gameViewSize(project, width, height);
             int canvasWidth = 0, canvasHeight = 0;
             Rect view;
-            Engine::computeViewLayout(width, height, (int)project.getCanvasWidth(), (int)project.getCanvasHeight(), project.getScalingMode(),
+            Engine::computeViewLayout(width, height, (int)project.settings().getCanvasWidth(), (int)project.settings().getCanvasHeight(), project.settings().getScalingMode(),
                                       canvasWidth, canvasHeight, view);
-            const int referenceWidth = kept->referenceWidth > 0 ? (int)kept->referenceWidth : (int)project.getCanvasWidth();
-            const int referenceHeight = kept->referenceHeight > 0 ? (int)kept->referenceHeight : (int)project.getCanvasHeight();
+            const int referenceWidth = kept->referenceWidth > 0 ? (int)kept->referenceWidth : (int)project.settings().getCanvasWidth();
+            const int referenceHeight = kept->referenceHeight > 0 ? (int)kept->referenceHeight : (int)project.settings().getCanvasHeight();
             layout = jasperengine::pixelart::computeWorldPixelLayout((int)std::lround(view.getWidth()), (int)std::lround(view.getHeight()),
                                                                      referenceWidth, referenceHeight, Engine::getPixelPerfectForcedScale(),
                                                                      kept->assetsPixelsPerUnit > 0 ? (int)kept->assetsPixelsPerUnit
-                                                                                                   : project.getPixelsPerUnit());
+                                                                                                   : project.settings().getPixelsPerUnit());
             return layout.baseWidth > 0;
         }
         PixelPerfectViewRequest request;
@@ -52,8 +55,8 @@ namespace jasperengine::editor::pixelart {
             return false;
         // Use Project Canvas: the project's canvas (outside Play the Engine's is the editor view's)
         if (request.referenceWidth <= 0 || request.referenceHeight <= 0){
-            request.referenceWidth = (int)project.getCanvasWidth();
-            request.referenceHeight = (int)project.getCanvasHeight();
+            request.referenceWidth = (int)project.settings().getCanvasWidth();
+            request.referenceHeight = (int)project.settings().getCanvasHeight();
         }
         int width = 0, height = 0;
         gameViewSize(project, width, height);
@@ -128,7 +131,7 @@ namespace jasperengine::editor::pixelart {
                 return true;
         }
         return project && sceneProject && sceneProject->scene && sceneProject->sceneType == SceneType::SCENE_2D &&
-               project->getPixelArtSettings().enabled;
+               project->settings().getPixelArtSettings().enabled;
     }
 
     float pixelZoomScale(float zoom, int pixelsPerUnit){
@@ -211,7 +214,17 @@ namespace jasperengine::editor::pixelart {
             warnings.push_back(component->keepProjectCanvas
                                    ? "The scene's Fixed Resolution is not used while Keep Project Canvas draws the world directly."
                                    : "Overrides the scene's Fixed Resolution (kept, not used while this drives the camera).");
-        if (Engine::getPixelsPerUnit() > 1 && scene->getComponentArray<UIComponent>()->size() > 0)
+        // UI is a renderer with a RectTransform: a Text Mesh's is world text (S107 D1a T13)
+        const auto canvasUI = [scene](){
+            auto renderers = scene->getComponentArray<UIComponent>();
+            const ComponentId rectTransformId = scene->getComponentId<RectTransformComponent>();
+            for (size_t i = 0; i < renderers->size(); i++){
+                if (scene->getSignature(renderers->getEntity(i)).test(rectTransformId))
+                    return true;
+            }
+            return false;
+        };
+        if (Engine::getPixelsPerUnit() > 1 && canvasUI())
             warnings.push_back("Pixels Per Unit above 1 with UI in this scene: the UI stays in camera units (its texels are not "
                                "base pixels). Draw the HUD in a layer scene.");
         return warnings;

@@ -15,12 +15,17 @@
 #include "support/ModelFixtures.h"
 #include "support/TextureCorpus.h"
 
+#include "Scene.h"
+#include "animation/ClipBinding.h"
+#include "component/Transform.h"
 #include "model/GltfDocument.h"
 #include "model/ModelCooker.h"
 #include "model/ModelSourceDecode.h"
 #include "util/FbxImporter.h"
+#include "object/Model.h"
 #include "pool/MeshLodPool.h"
 #include "subsystem/GltfNormalize.h"
+#include "subsystem/MeshSystem.h"
 #include "tiny_gltf.h"
 
 #include "meshoptimizer.h"
@@ -32,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <set>
 
@@ -740,7 +746,13 @@ TEST(ModelCook, RecordsOpenEdgesAndFacetedNormals){
     // a flat shaded tube: two open rims of 16 edges, its 16 soft edges all drawn hard
     const fs::path flat = writeTube(scratch, true, "flat_tube.glb");
     ASSERT_TRUE(cookModel(flat, settings, cooked));
-    EXPECT_EQ(cooked.record.openMeshes, std::vector<std::string>{"Tube: 32 open edges"});
+    // its rims span about its whole side (a short pipe): open by design, no hole
+    ASSERT_EQ(cooked.record.openMeshes.size(), 1u);
+    const auto& tube = cooked.record.openMeshes.front();
+    // Equal-length loops can be reported in either order.
+    EXPECT_TRUE(tube == "Tube: 32 open edges in 2 loops, at its bottom (y 0); at its top (y 1)" ||
+                tube == "Tube: 32 open edges in 2 loops, at its top (y 1); at its bottom (y 0)") << tube;
+    EXPECT_TRUE(cooked.record.holedMeshes.empty());
     EXPECT_EQ(cooked.record.facetedMeshes, std::vector<std::string>{"Tube: 16 of 16 soft edges drawn hard"});
     // the record keeps them
     ModelCookRecord read;
@@ -748,6 +760,7 @@ TEST(ModelCook, RecordsOpenEdgesAndFacetedNormals){
     ASSERT_TRUE(ModelCookRecord::fromJson(cooked.record.toJson(), read));
     EXPECT_EQ(read.openMeshes, cooked.record.openMeshes);
     EXPECT_EQ(read.facetedMeshes, cooked.record.facetedMeshes);
+    EXPECT_EQ(read.holedMeshes, cooked.record.holedMeshes);
 
     // Normals Calculate makes its own: nothing faceted to tell
     ResolvedModelSettings calculate = settings;
@@ -772,7 +785,161 @@ TEST(ModelCook, RecordsOpenEdgesAndFacetedNormals){
     apart.json["meshes"].push_back({{"name", "Apart"}, {"primitives", primitives}});
     apart.json["nodes"] = GJson::array({{{"mesh", 0}}});
     ASSERT_TRUE(cookModel(writeSource(scratch, apart.glb(), "apart.glb"), settings, cooked));
-    EXPECT_EQ(cooked.record.openMeshes, std::vector<std::string>{"Apart: 9 open edges"});
+    ASSERT_EQ(cooked.record.openMeshes.size(), 1u);
+    EXPECT_EQ(cooked.record.openMeshes[0].rfind("Apart: 9 open edges in 3 loops, around x 0..1, y 0..1, z 0..0;", 0), 0u) << cooked.record.openMeshes[0];
+
+    // a kit pillar without its top cap (#585): the hole is recorded as one
+    GltfBuild pillar;
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    for (int i = 0; i < 16; i++){
+        const float a0 = 6.2831853f * (float)i / 16, a1 = 6.2831853f * (float)((i + 1) % 16) / 16;
+        const uint32_t base = (uint32_t)(positions.size() / 3);
+        positions.insert(positions.end(), {0.5f * std::cos(a0), 0.0f, 0.5f * std::sin(a0), 0.5f * std::cos(a1), 0.0f, 0.5f * std::sin(a1),
+                                           0.5f * std::cos(a1), 4.0f, 0.5f * std::sin(a1), 0.5f * std::cos(a0), 4.0f, 0.5f * std::sin(a0)});
+        indices.insert(indices.end(), {base, base + 2, base + 1, base, base + 3, base + 2});
+        // the bottom cap's slice
+        positions.insert(positions.end(), {0.0f, 0.0f, 0.0f});
+        indices.insert(indices.end(), {base + 4, base, base + 1});
+    }
+    GJson pillarPrimitive = {{"attributes", {{"POSITION", pillar.addFloats(positions, 3, gltf::ARRAY_BUFFER, true)}}},
+                             {"indices", pillar.addIndices(indices, gltf::UNSIGNED_SHORT)}};
+    pillar.json["meshes"].push_back({{"name", "Pillar"}, {"primitives", {pillarPrimitive}}});
+    pillar.json["nodes"] = GJson::array({{{"mesh", 0}}});
+    ASSERT_TRUE(cookModel(writeSource(scratch, pillar.glb(), "pillar.glb"), settings, cooked));
+    EXPECT_EQ(cooked.record.openMeshes, std::vector<std::string>{"Pillar: 16 open edges in 1 loop, at its top (y 4)"});
+    EXPECT_EQ(cooked.record.holedMeshes, cooked.record.openMeshes);
+}
+
+namespace {
+
+    // triangle soups (three floats a corner) for the open-surface rule; a corner is computed from
+    // its integer coordinates alone, so shared corners are the same bits
+    using Soup = std::vector<float>;
+    using Point = std::array<float, 3>;
+
+    void triangle(Soup& soup, const Point& a, const Point& b, const Point& c){
+        for (const Point* p : {&a, &b, &c})
+            soup.insert(soup.end(), p->begin(), p->end());
+    }
+
+    void quad(Soup& soup, const Point& a, const Point& b, const Point& c, const Point& d){
+        triangle(soup, a, b, c);
+        triangle(soup, a, c, d);
+    }
+
+    // a grid of n x n quads over [0, size]^2 in x and z, y from `height`
+    Soup grid(int n, float size, const std::function<float(float, float)>& height){
+        Soup soup;
+        auto at = [&](int i, int j) -> Point {
+            const float x = size * (float)i / (float)n, z = size * (float)j / (float)n;
+            return {x, height(x, z), z};
+        };
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                quad(soup, at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j));
+        return soup;
+    }
+
+    // a 16-sided pillar of radius 0.5 from y 0 to 4, with the caps asked for
+    Soup pillar(bool top, bool bottom){
+        Soup soup;
+        auto rim = [](int i, float y) -> Point {
+            const float angle = 6.2831853f * (float)(i % 16) / 16.0f;
+            return {0.5f * std::cos(angle), y, 0.5f * std::sin(angle)};
+        };
+        for (int i = 0; i < 16; i++){
+            quad(soup, rim(i, 0.0f), rim(i, 4.0f), rim(i + 1, 4.0f), rim(i + 1, 0.0f));
+            if (top) triangle(soup, {0.0f, 4.0f, 0.0f}, rim(i + 1, 4.0f), rim(i, 4.0f));
+            if (bottom) triangle(soup, {0.0f, 0.0f, 0.0f}, rim(i, 0.0f), rim(i + 1, 0.0f));
+        }
+        return soup;
+    }
+
+    // a unit cube's faces; without `lid` its +Y face is missing (a crate without its lid)
+    Soup box(bool lid){
+        Soup soup;
+        const Point p[8] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+        quad(soup, p[0], p[3], p[2], p[1]);
+        quad(soup, p[4], p[5], p[6], p[7]);
+        quad(soup, p[0], p[1], p[5], p[4]);
+        quad(soup, p[1], p[2], p[6], p[5]);
+        quad(soup, p[0], p[4], p[7], p[3]);
+        if (lid) quad(soup, p[3], p[7], p[6], p[2]);
+        return soup;
+    }
+
+    // a UV sphere of radius 1 (12 rings, 16 segments, fans at the poles) less its first triangle
+    Soup sphereLessATriangle(){
+        Soup soup;
+        constexpr int rings = 12, segments = 16;
+        auto at = [](int ring, int segment) -> Point {
+            if (ring == 0) return {0.0f, 1.0f, 0.0f};
+            if (ring == rings) return {0.0f, -1.0f, 0.0f};
+            const float polar = 3.14159265f * (float)ring / rings, azimuth = 6.2831853f * (float)(segment % segments) / segments;
+            return {std::sin(polar) * std::cos(azimuth), std::cos(polar), std::sin(polar) * std::sin(azimuth)};
+        };
+        for (int r = 0; r < rings; r++)
+            for (int s = 0; s < segments; s++){
+                if (r > 0) triangle(soup, at(r, s), at(r, s + 1), at(r + 1, s + 1));
+                if (r < rings - 1) triangle(soup, at(r, s), at(r + 1, s + 1), at(r + 1, s));
+            }
+        soup.erase(soup.begin(), soup.begin() + 9);
+        return soup;
+    }
+
+}
+
+// The Model Audit's open-surface rule (#585), one for cooked models and OBJ files: a hole in a
+// closed shape is a warning, a sheet open by design is information. Each shape with what it
+// should read as, and where the line says the loops are.
+TEST(ModelCook, OpenSurfacesTellHolesFromSheets){
+    struct Shape { const char* name; Soup soup; size_t openEdges; size_t loops; bool holed; const char* where; };
+    const std::vector<Shape> shapes = {
+        // flat: its one loop spans all of it
+        {"plane", grid(4, 2.0f, [](float, float){ return 0.0f; }), 16, 1, false, nullptr},
+        // a wall quad drawn from one side
+        {"wall", [](){ Soup s; quad(s, {0, 0, 0}, {4, 0, 0}, {4, 3, 0}, {0, 3, 0}); return s; }(), 4, 1, false, nullptr},
+        // two crossed quads that share no corner: a loop each, each spanning its quad
+        {"card", [](){ Soup s; quad(s, {-1, 0, 0}, {1, 0, 0}, {1, 2, 0}, {-1, 2, 0}); quad(s, {0, 0, -1}, {0, 0, 1}, {0, 2, 1}, {0, 2, -1}); return s; }(),
+         8, 2, false, nullptr},
+        // a bent sheet: its loop spans its projection, most of its area
+        {"leaf", grid(6, 1.0f, [](float x, float){ return 0.3f * (x - 0.5f) * (x - 0.5f); }), 24, 1, false, nullptr},
+        // a heightfield patch with a hill: its rim spans the ground under it
+        {"terrain", grid(8, 10.0f, [](float x, float z){ return 2.0f * std::exp(-((x - 5.0f) * (x - 5.0f) + (z - 5.0f) * (z - 5.0f)) / 8.0f); }),
+         32, 1, false, nullptr},
+        // a crate without its lid: a missing face of a closed shape, a fifth of it; open by design
+        // only when its inside is modelled, which then closes it, so a warning
+        {"crate without its lid", box(false), 4, 1, true, "at its top (y 1)"},
+        {"closed pillar", pillar(true, true), 0, 0, false, nullptr},
+        {"pillar without its top cap", pillar(false, true), 16, 1, true, "at its top (y 4)"},
+        // open bases are the norm in kit meshes (the face on the floor is never seen; a hole a
+        // player sees is on a side or on top): information, its line saying it is the bottom
+        {"pillar without its bottom cap", pillar(true, false), 16, 1, false, "at its bottom (y 0)"},
+        // both caps missing: the top is a hole whatever the bottom is
+        {"pillar without its caps", pillar(false, false), 32, 2, true, "at its top (y 4)"},
+        // a slab without its bottom and its two ends: one rim from the floor up its ends, no base
+        {"wall without its bottom and ends", [](){
+             Soup s;
+             quad(s, {0, 0, 0}, {0, 3, 0}, {4, 3, 0}, {4, 0, 0});
+             quad(s, {0, 0, 0.2f}, {4, 0, 0.2f}, {4, 3, 0.2f}, {0, 3, 0.2f});
+             quad(s, {0, 3, 0}, {0, 3, 0.2f}, {4, 3, 0.2f}, {4, 3, 0});
+             return s; }(), 8, 1, true, "around x 0..4, y 0..3, z 0..0.2"},
+        {"sphere less a triangle", sphereLessATriangle(), 3, 1, true, nullptr},
+    };
+    for (const Shape& shape : shapes){
+        const MeshSurfaceStats stats = ModelCooker::measureSurface(shape.soup, {}, 60.0f);
+        EXPECT_EQ(stats.openEdges, shape.openEdges) << shape.name;
+        EXPECT_EQ(stats.loops.size(), shape.loops) << shape.name;
+        EXPECT_EQ(stats.holed(), shape.holed) << shape.name;
+        if (shape.openEdges == 0)
+            continue;
+        const std::string line = ModelCooker::openSurfaceLine("Mesh", stats);
+        EXPECT_EQ(line.rfind("Mesh: " + std::to_string(shape.openEdges) + " open edges in " + std::to_string(shape.loops) + " loop", 0), 0u) << line;
+        if (shape.where){
+            EXPECT_NE(line.find(shape.where), std::string::npos) << shape.name << ": " << line;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Scale Factor (#95)
@@ -845,6 +1012,50 @@ TEST(ModelCook, ScaleFactorScalesPositionsTranslationsBindsAndKeys){
     Cooked unscaled;
     ASSERT_TRUE(cookModel(source, plain, unscaled));
     EXPECT_EQ(unscaled.doc.json()["nodes"][2]["translation"], GJson({0.0, 2.0, 0.0}));
+}
+
+TEST(ModelCook, CookKeepsCollapsedRootMarker){
+    // Collapse Single Root (spec S94 F51): the scene extra that makes the FBX's one top node the
+    // Model's own GameObject ships in every cook, so a game places the model as the editor does
+    ScratchDir scratch("model-cook-collapsed-root");
+    GltfBuild build;
+    GJson primitive = {{"attributes", {{"POSITION", build.addFloats({0, 0, 0, 1, 0, 0, 0, 1, 0}, 3, gltf::ARRAY_BUFFER, true)}}},
+                       {"indices", build.addIndices({0, 1, 2}, gltf::UNSIGNED_SHORT)}};
+    build.json["meshes"].push_back({{"name", "Tri"}, {"primitives", {primitive}}});
+    build.json["nodes"] = GJson::array({{{"name", "Toilet"}, {"mesh", 0}, {"translation", {0.0, 0.9, 0.0}}, {"children", {1}}},
+                                        {{"name", "Lid"}, {"mesh", 0}, {"translation", {0.0, 0.5, 0.0}}}});
+    build.json["scenes"] = GJson::array({{{"nodes", {0}}, {"extras", {{"jasperengineModelRoot", true}}}}});
+    build.json["scene"] = 0;
+    const fs::path source = writeSource(scratch, build.glb(), "collapsed.glb");
+
+    struct Case { const char* name; ResolvedModelSettings settings; };
+    std::vector<Case> cases = {{"lossless", modelCookSettingsOf(OptimizeMesh::Everything, MeshCompression::Lossless)},
+                               {"medium", modelCookSettingsOf(OptimizeMesh::Everything, MeshCompression::Medium, GenerateLods::Automatic)},
+                               {"off", modelCookSettingsOf(OptimizeMesh::Nothing, MeshCompression::Off)}};
+    cases.push_back({"scaled", modelCookSettingsOf(OptimizeMesh::Nothing, MeshCompression::Off)});
+    cases.back().settings.scaleFactor = 0.5f;
+    for (const Case& c : cases){
+        SCOPED_TRACE(c.name);
+        Cooked cooked;
+        ASSERT_TRUE(cookModel(source, c.settings, cooked));
+        const GJson& scenes = cooked.doc.json()["scenes"];
+        ASSERT_EQ(scenes.size(), 1u);
+        ASSERT_TRUE(scenes[0].contains("extras")) << scenes.dump();
+        EXPECT_EQ(scenes[0]["extras"].value("jasperengineModelRoot", false), true) << scenes.dump();
+
+        // the cooked file loads as the editor loads the import: the Model is the Toilet
+        const fs::path file = writeSource(scratch, cooked.glb, std::string("cooked_") + std::to_string(&c - cases.data()) + ".glb");
+        Scene scene;
+        Model model(&scene);
+        model.setPreserveHierarchy(true);
+        ASSERT_TRUE(scene.getSystem<MeshSystem>()->loadGLTF(model.getEntity(), file.string()));
+        const float height = 0.9f * c.settings.scaleFactor;
+        EXPECT_NEAR(scene.getComponent<Transform>(model.getEntity()).position.y, height, 1e-4f) << "the Toilet's own position is the Model's";
+        bool lidUnderModel = false;
+        for (Entity child : anim::getChildren(&scene, model.getEntity()))
+            lidUnderModel = lidUnderModel || scene.getEntityName(child) == "Lid";
+        EXPECT_TRUE(lidUnderModel) << "the Toilet's child hangs from the Model";
+    }
 }
 
 TEST(ModelCook, TangentsCalculateMikkt){
@@ -1000,42 +1211,14 @@ TEST(ModelCook, ReadsMeshoptCompressedSourcesAndRejectsCorruptStreams){
 }
 
 TEST(ModelCookBench, HundredThousandTrianglesUnderTwoSeconds){
-    // spec S53 R28: a 100k-triangle model cooks in under 2 s on one build-server core (the
-    // budget holds on the benchmark run, JASPER_TEST_PERF_SLACK; elsewhere it is printed)
+    // S53 R28: a 100k-triangle model cooks in under 2 s on one build-server core, then loads
+    // and normalizes as fast as its source. The benchmark run enforces both budgets.
     ScratchDir scratch("model-cook-bench");
     GltfBuild build;
     GridOptions grid;
     grid.quads = 224;      // 100,352 triangles
     grid.welded = false;
     // the primitive first: adding its accessors may move the JSON that holds "meshes"
-    const GJson primitive = addGridPrimitive(build, grid);
-    build.json["meshes"].push_back({{"name", "Terrain"}, {"primitives", GJson::array({primitive})}});
-    build.json["nodes"] = GJson::array({{{"mesh", 0}}});
-    const fs::path source = writeSource(scratch, build.glb());
-    for (MeshCompression compression : {MeshCompression::Lossless, MeshCompression::Medium}){
-        const auto start = std::chrono::steady_clock::now();
-        Cooked cooked;
-        ASSERT_TRUE(cookModel(source, modelCookSettingsOf(OptimizeMesh::Everything, compression, GenerateLods::Automatic), cooked));
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        EXPECT_EQ(cooked.record.after.triangles, 100352);
-        std::printf("[bench] cook of 100,352 triangles (%s, LODs) %.3f s (cook %.0f ms; budget 2 s); %.2f MB -> %.2f MB\n",
-                    meshCompressionName(compression), seconds, cooked.record.cookMs, cooked.record.sourceBytes / 1048576.0,
-                    cooked.record.diskBytes / 1048576.0);
-        if (perfSlack() > 0.0){
-            EXPECT_LE(cooked.record.cookMs / 1000.0, 2.0 * perfSlack());
-        }
-    }
-}
-
-TEST(ModelCookBench, ACookedModelLoadsNoSlowerThanItsSource){
-    // spec S53 R28: reading a file and normalising it, what a load does before any draw: the
-    // cook's decode against the source's larger file (the budget holds on the benchmark run,
-    // JASPER_TEST_PERF_SLACK; elsewhere it is printed)
-    ScratchDir scratch("model-cook-load-bench");
-    GltfBuild build;
-    GridOptions grid;
-    grid.quads = 224;      // 100,352 triangles
-    grid.welded = false;
     const GJson primitive = addGridPrimitive(build, grid);
     build.json["meshes"].push_back({{"name", "Terrain"}, {"primitives", GJson::array({primitive})}});
     build.json["nodes"] = GJson::array({{{"mesh", 0}}});
@@ -1059,13 +1242,22 @@ TEST(ModelCookBench, ACookedModelLoadsNoSlowerThanItsSource){
     };
     const double sourceSeconds = loadSeconds(source);
     for (MeshCompression compression : {MeshCompression::Lossless, MeshCompression::Medium}){
+        const auto start = std::chrono::steady_clock::now();
         Cooked cooked;
         ASSERT_TRUE(cookModel(source, modelCookSettingsOf(OptimizeMesh::Everything, compression, GenerateLods::Automatic), cooked));
-        const fs::path file = writeSource(scratch, cooked.glb, std::string("cooked_") + meshCompressionName(compression) + ".glb");
-        const double seconds = loadSeconds(file);
-        std::printf("[bench] load of 100,352 triangles: source %.1f ms, %s cook %.1f ms\n", sourceSeconds * 1000.0, meshCompressionName(compression), seconds * 1000.0);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        EXPECT_EQ(cooked.record.after.triangles, 100352);
+        std::printf("[bench] cook of 100,352 triangles (%s, LODs) %.3f s (cook %.0f ms; budget 2 s); %.2f MB -> %.2f MB\n",
+                    meshCompressionName(compression), seconds, cooked.record.cookMs, cooked.record.sourceBytes / 1048576.0,
+                    cooked.record.diskBytes / 1048576.0);
         if (perfSlack() > 0.0){
-            EXPECT_LE(seconds, sourceSeconds * perfSlack());
+            EXPECT_LE(cooked.record.cookMs / 1000.0, 2.0 * perfSlack());
+        }
+        const fs::path file = writeSource(scratch, cooked.glb, std::string("cooked_") + meshCompressionName(compression) + ".glb");
+        const double loadTime = loadSeconds(file);
+        std::printf("[bench] load of 100,352 triangles: source %.1f ms, %s cook %.1f ms\n", sourceSeconds * 1000.0, meshCompressionName(compression), loadTime * 1000.0);
+        if (perfSlack() > 0.0){
+            EXPECT_LE(loadTime, sourceSeconds * perfSlack());
         }
     }
 }

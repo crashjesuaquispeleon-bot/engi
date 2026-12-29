@@ -29,6 +29,9 @@ namespace jasperengine::player {
         bool silentAudio = false;
         bool failOnError = false;
         bool verifyContent = false;
+        // content bundles R28: a Development Build mounts unsigned bundle files (a release player
+        // ignores it)
+        bool allowUnsignedBundles = false;
         // 0: run until the game quits
         uint64_t quitAfter = 0;
         // 0: the last frame before quitting
@@ -37,6 +40,10 @@ namespace jasperengine::player {
         double fixedFps = 0.0;
         double readyTimeout = 120.0;
         std::filesystem::path screenshot;
+        // --screenshot-at: wall-clock seconds since launch (ascending), each the first frame drawn at
+        // or after it, written as <screenshotDir>/at-<i>.png (i from 0, in time order)
+        std::vector<double> screenshotsAt;
+        std::filesystem::path screenshotDir;
         // where a development player writes its audio capture sessions
         std::filesystem::path audioCapture;
         std::filesystem::path content;
@@ -64,6 +71,10 @@ namespace jasperengine::player {
         // --command (repeatable; web: ?command=... repeated): console lines run in order, one a
         // frame, from the ready frame (RunControl)
         std::vector<std::string> commands;
+        // --remote-console TOKEN (or the JASPERENGINE_REMOTE_CONSOLE environment variable, which
+        // player::launch reads when the option is absent): a development player listens for the
+        // editor's console lines (docs/specs/console-variables-and-remote-console.md R15-R18)
+        std::string remoteConsoleToken;
         // --perf-summary: the Performance summary's JSON file, written at quit and at each window
         // end (the web prints it instead: ?perf-summary=1)
         std::filesystem::path perfSummary;
