@@ -2765,6 +2765,52 @@ namespace {
     }
 }
 
+namespace {
+    // A scene factory written in Lua, kept in the registry of the state that registered it: a
+    // later state neither calls nor releases it
+    struct LuaSceneFactory {
+        int ref;
+        uint64_t generation;
+
+        bool live() const { return LuaBinding::getLuaState() && generation == LuaBinding::getLuaStateGeneration(); }
+
+        ~LuaSceneFactory() {
+            if (live()) luaL_unref(LuaBinding::getLuaState(), LUA_REGISTRYINDEX, ref);
+        }
+
+        void call() const {
+            if (!live()) return;
+            lua_State* L = LuaBinding::getLuaState();
+            lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+            if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+                Log::error("SceneManager.registerScene: %s", lua_tostring(L, -1));
+                lua_pop(L, 1);
+            }
+        }
+    };
+
+    std::function<void()> luaSceneFactory(lua_State* L, int index) {
+        luaL_checktype(L, index, LUA_TFUNCTION);
+        lua_pushvalue(L, index);
+        auto factory = std::make_shared<LuaSceneFactory>(LuaSceneFactory{0, LuaBinding::getLuaStateGeneration()});
+        factory->ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        return [factory]() { factory->call(); };
+    }
+
+    // SceneManager.registerScene(id, name, loadFunction [, addFunction])
+    int luaRegisterScene(lua_State* L) {
+        const uint32_t id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+        const std::string name = luaL_checkstring(L, 2);
+        luaL_checktype(L, 3, LUA_TFUNCTION);
+        const bool hasAdd = !lua_isnoneornil(L, 4);
+        if (hasAdd) luaL_checktype(L, 4, LUA_TFUNCTION);
+        std::function<void()> load = luaSceneFactory(L, 3);
+        if (hasAdd) SceneManager::registerScene(id, name, std::move(load), luaSceneFactory(L, 4));
+        else SceneManager::registerScene(id, name, std::move(load));
+        return 0;
+    }
+}
+
 void LuaBinding::registerCoreClasses(lua_State *L){
 #ifndef DISABLE_LUA_BINDINGS
 
@@ -4107,9 +4153,7 @@ void LuaBinding::registerCoreClasses(lua_State *L){
 
     luabridge::getGlobalNamespace(L)
         .beginClass<SceneManager>("SceneManager")
-        .addStaticFunction("registerScene",
-            luabridge::overload<uint32_t, const std::string&, std::function<void()>>(&SceneManager::registerScene),
-            luabridge::overload<uint32_t, const std::string&, std::function<void()>, std::function<void()>>(&SceneManager::registerScene))
+        .addStaticFunction("registerScene", &luaRegisterScene)
         .addStaticFunction("loadScene", 
             luabridge::overload<uint32_t>(&SceneManager::loadScene),
             luabridge::overload<const std::string&>(&SceneManager::loadScene))

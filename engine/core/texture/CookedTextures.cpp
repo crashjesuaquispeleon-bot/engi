@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "CookedTextures.h"
+#include "io/ResourcePack.h"
 
 #include "Log.h"
 #include "System.h"
@@ -151,6 +152,9 @@ std::string CookedTextures::activeFamily(){
 bool CookedTextures::find(const std::string& sourcePath, CookedTextureEntry& out){
     const std::string key = normalize(sourcePath);
     if (key.empty())
+        return false;
+    // a mod's image replaces the build's, so it is read from the source
+    if (ResourcePack::modded("asset://" + (TextureData::isFileValuesPath(key) ? TextureData::parseSvgScalePath(key) : key)))
         return false;
     CookedState& s = cookedState();
     Provider provider;

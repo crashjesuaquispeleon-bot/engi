@@ -65,8 +65,63 @@ print("Mi mod está cargado")
 Si dos mods cambian el mismo archivo, gana el de `priority` más alta. Para apagar un mod pon
 `"enabled": false` o borra su carpeta. Los cambios se ven al reiniciar el juego.
 
+## Crear cosas nuevas
+
+Un mod puede traer archivos que el juego no tiene (imágenes, modelos 3D `.glb`/`.gltf`/`.obj`,
+sonidos, scripts) y crear con ellos objetos, personajes y niveles. Guarda tus archivos en una
+carpeta propia (`assets/mods/mi-mod/`) para no chocar con otros mods.
+
+### Un personaje y música nuevos
+
+```lua
+local enemigo = {}
+
+function enemigo:onSceneLoaded()
+    self.cuerpo = Model(Engine.scene)
+    self.cuerpo:loadModel("mods/mi-mod/enemigo.glb")
+    self.x = 0
+
+    self.musica = AudioSource(Engine.scene)
+    self.musica:loadSound("mods/mi-mod/tema.mp3")
+    self.musica:play()
+end
+
+function enemigo:onUpdate()
+    if self.cuerpo then
+        self.x = self.x + Engine.deltatime      -- avanza solo
+        self.cuerpo:setPosition(self.x, 0, 0)
+    end
+end
+
+RegisterEngineEvent(enemigo, "onSceneLoaded")
+RegisterEngineEvent(enemigo, "onUpdate")
+```
+
+### Un escenario nuevo
+
+```lua
+local nivel   -- guárdalo en una variable, o Lua lo borra
+
+SceneManager.registerScene(9001, "NivelDelMod", function()
+    nivel = Scene()
+    local suelo = Primitive(nivel)
+    suelo:createBox(10, 1, 10)
+    Engine.scene = nivel
+end)
+```
+
+Para entrar: `SceneManager.loadScene("NivelDelMod")`, desde un botón o un evento (no al principio
+de `mod.lua`, porque después se carga el primer escenario del juego).
+
+### Reutilizar cosas del juego
+
+Usa su ruta o su nombre, por ejemplo `GameObject.instantiate("Enemigo")` para copiar un prefab.
+Solo están las cosas que el juego exportado usa.
+
 ## Límites
 
+- Los mods se hacen con archivos y código: no hay una pantalla del editor para crearlos, y no
+  pueden añadir escenas ni prefabs guardados desde el editor.
 - El botón **Play** del editor no carga mods: se prueban con el juego exportado.
 - No hay menú dentro del juego para activarlos.
 - En móvil y web no hay una forma práctica de añadirlos.

@@ -44,7 +44,7 @@ namespace jasperengine {
         // What is mounted, in load order
         static const std::vector<ModInfo>& mounted();
 
-        // Runs each mounted mod's mod.lua, in load order, each with globals of its own (reads
+        // Runs each mounted mod's mod.lua, before the first scene loads, in load order, each with globals of its own (reads
         // fall through to the game's), and sets the Lua global Mods. An error is logged and the
         // next mod still runs.
         static void runScripts();

@@ -46,7 +46,7 @@ mods/
 
 ## mod.lua
 
-Runs once, after the first scene has loaded, in load order. Each mod has its own globals (it reads
+Runs once, before the first scene loads, in load order. Each mod has its own globals (it reads
 the game's). The global `Mods` lists what is loaded: `id`, `name`, `version`, `description`.
 
 ```lua
@@ -65,8 +65,51 @@ end
 
 An error is written to the log and the next mod still loads.
 
+## Making new things
+
+A mod can add files the game does not have and create objects with the game's Lua API. Put its
+files under a folder of its own (`assets/mods/my-mod/`, `lua/mods/my-mod/`) so two mods do not
+collide.
+
+```lua
+local enemy = {}
+
+function enemy:onSceneLoaded()
+    self.body = Model(Engine.scene)
+    self.body:loadModel("mods/my-mod/enemy.glb")
+    self.body:setPosition(0, 0, 0)
+
+    self.music = AudioSource(Engine.scene)
+    self.music:loadSound("mods/my-mod/theme.mp3")
+    self.music:play()
+end
+
+RegisterEngineEvent(enemy, "onSceneLoaded")
+```
+
+A level of the mod's own (keep its `Scene` in a variable, or Lua frees it):
+
+```lua
+local level
+
+SceneManager.registerScene(9001, "ModLevel", function()
+    level = Scene()
+    local floor = Primitive(level)
+    floor:createBox(10, 1, 10)
+    Engine.scene = level
+end)
+```
+
+Go to it with `SceneManager.loadScene("ModLevel")` from a script or an event, not at the top of
+`mod.lua`: the game's start scene loads after `mod.lua` runs. Use a scene id the game does not.
+
+The game's own files and prefabs are reused by their path or name
+(`GameObject.instantiate("Enemy")`). An export holds only what the game uses.
+
 ## Limits
 
+- A mod is made of files and code; the editor has no mod-making screen, and a mod cannot add a
+  scene or prefab saved by the editor.
 - The editor's Play does not load mods: test with an exported game.
 - There is no in-game screen to turn mods on and off; a mod is turned off with `"enabled": false`
   or by removing its folder.

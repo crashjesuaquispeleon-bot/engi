@@ -92,6 +92,8 @@ namespace jasperengine {
         static const ContentLayer* contentLayer();
         // Player mods (mod/ModSystem.h): a second layer asked before the bundles' one, with the
         // same rules. contentLayer() stays the bundles' own.
+        // true when a mounted mod serves this path: the build's cooked copy of it must not stand in
+        static bool modded(const std::string& path);
         static void setModLayer(const ContentLayer* layer);
         // Whether the layer hides the path (ContentLayer::hides): readers of loose files ask it
         // before they open one; one atomic load without a layer

@@ -567,8 +567,9 @@ void runGame(const PlayerConfig& game, const ProjectHooks& hooks, const std::str
     }
     const GameScene* start = requested.empty() ? config.findScene(config.startScene) : config.findScene(requested);
     if (!start && !config.scenes.empty()) start = &config.scenes.front();
-    if (start) SceneManager::loadScene(start->id);
+    // before the first scene, so a mod's onSceneLoaded sees it too
     if (config.modSupport) ModSystem::runScripts();
+    if (start) SceneManager::loadScene(start->id);
 }
 
 void registerContent(const std::vector<GameScene>& scenes, const std::vector<GamePrefab>& prefabs) {

@@ -618,6 +618,13 @@ bool ResourcePack::list(const std::string& dir, std::vector<DirEntry>& out) {
     return true;
 }
 
+bool ResourcePack::modded(const std::string& path) {
+    const ContentLayer* mods = modLayerValue.load(std::memory_order_acquire);
+    if (!mods) return false;
+    const std::string key = getPackKey(path);
+    return !key.empty() && mods->contains(key) != ContentLayer::Hit::Build;
+}
+
 bool ResourcePack::view(const std::string& path, std::span<const uint8_t>& out) {
     std::string key;
     if (const ContentLayer* layer = activeLayer()) {

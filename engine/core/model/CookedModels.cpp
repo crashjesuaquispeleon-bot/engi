@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "CookedModels.h"
+#include "io/ResourcePack.h"
 
 #include "Log.h"
 #include "io/ContentFiles.h"
@@ -75,7 +76,7 @@ namespace {
 
 bool CookedModels::find(const std::string& sourcePath, CookedModelEntry& out){
     const std::string key = CookedTextures::normalize(sourcePath);
-    if (key.empty())
+    if (key.empty() || ResourcePack::modded("asset://" + key))
         return false;
     CookedModelState& s = cookedModelState();
     Provider provider;

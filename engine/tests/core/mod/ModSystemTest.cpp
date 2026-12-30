@@ -10,6 +10,11 @@
 #include "mod/ModSystem.h"
 #include "player/PlayerConfig.h"
 #include "script/LuaBinding.h"
+#include "Engine.h"
+#include "manager/SceneManager.h"
+#include "texture/CookedTextures.h"
+#include "GpuEnvironment.h"
+#include "TestSystem.h"
 
 #include "lua.hpp"
 
@@ -139,6 +144,110 @@ TEST_F(ModSystemFixture, ModScriptsRunInOrderWithGlobalsOfTheirOwnAndAnErrorStop
     EXPECT_EQ(global("loaded"), "2");
     EXPECT_EQ(global("seen"), "nil") << "a's global stayed a's";
     EXPECT_EQ(global("mine"), "<nil>");
+}
+
+// What a mod can make: content the game does not have (a picture, a 3D model, a sound, a Lua module, a
+// whole set built in a scene of its own) beside the game's own files.
+TEST_F(ModSystemFixture, AModMakesNewThingsAndReusesTheGames) {
+    const std::filesystem::path fixtures = std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures";
+    const std::filesystem::path png = fixtures.parent_path().parent_path().parent_path().parent_path() / "editor/resources/icons/linux";
+    std::filesystem::path picture;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(png))
+        if (entry.path().extension() == ".png") { picture = entry.path(); break; }
+    ASSERT_FALSE(picture.empty());
+    const auto copy = [this](const std::filesystem::path& from, const std::string& to) {
+        std::filesystem::create_directories((root / to).parent_path());
+        std::filesystem::copy_file(from, root / to);
+    };
+
+    copy(picture, "game/hero.png");
+    write("mods/m/mod.json", "{}");
+    copy(picture, "mods/m/assets/mods/m/monster.png");
+    copy(fixtures / "audio/sweep.mp3", "mods/m/assets/mods/m/song.mp3");
+    write("mods/m/assets/mods/m/rock.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    write("mods/m/lua/mods/m/enemies.lua", "return { boss = 'Gran Roca' }");
+    write("mods/m/mod.lua", R"(
+        local enemies = require("mods.m.enemies")
+        local mod = {}
+        function mod:onSceneLoaded()
+            local level = Scene()
+            local wall = Primitive(level)
+            wall:createBox(4, 2, 1)
+            Sprite(level):setTexture("mods/m/monster.png")
+            local mine = TextureData():loadTextureFromFile("mods/m/monster.png")
+            local games = TextureData():loadTextureFromFile("hero.png")
+            local none = TextureData():loadTextureFromFile("mods/m/nothing.png")
+            local rock = Model(level)
+            local model = rock:loadModel("mods/m/rock.obj")
+            local music = AudioSource(level)
+            local song = music:loadSound("mods/m/song.mp3") ~= 0
+            _G.result = string.format("%s %s %s %s %s %s", enemies.boss, tostring(mine), tostring(games),
+                                      tostring(model), tostring(song), tostring(none))
+        end
+        RegisterEngineEvent(mod, "onSceneLoaded")
+    )");
+
+    ASSERT_TRUE(test::GpuEnvironment::ensure()) << test::GpuEnvironment::unavailableReason();
+    test::TestSystem::get().setAssetPath((root / "game").string());
+    LuaBinding::recreateLuaState();
+    ModSystem::mount(ModSystem::scan({root / "mods"}));
+    ModSystem::runScripts();
+    Engine::onSceneLoaded.call();
+
+    lua_State* L = LuaBinding::getLuaState();
+    lua_getglobal(L, "result");
+    const std::string result = lua_isnil(L, -1) ? "<nil>" : lua_tostring(L, -1);
+    lua_pop(L, 1);
+    EXPECT_EQ(result, "Gran Roca true true true true false");
+
+    Engine::onSceneLoaded.clear();
+    LuaBinding::recreateLuaState();
+    test::TestSystem::get().setAssetPath("");
+}
+
+// An export keeps processed copies of its textures; a mod's picture must be read instead
+TEST_F(ModSystemFixture, AModsPictureReplacesTheBuildsProcessedCopy) {
+    CookedTextures::setProvider([](const std::string&, CookedTextureEntry&) { return true; }, "desktop");
+    write("m/mod.json", "{}");
+    write("m/assets/hero.png", "x");
+    CookedTextureEntry entry;
+    ASSERT_TRUE(CookedTextures::find("hero.png", entry));
+
+    ModSystem::mount(ModSystem::scan({root}));
+
+    EXPECT_FALSE(CookedTextures::find("hero.png", entry));
+    EXPECT_TRUE(CookedTextures::find("other.png", entry)) << "only the replaced one";
+    CookedTextures::setProvider(nullptr, "");
+}
+
+// A level of the mod's own: registered beside the game's scenes and loaded by name
+TEST_F(ModSystemFixture, AModAddsALevelAndGoesToIt) {
+    write("m/mod.json", "{}");
+    write("m/mod.lua", R"(
+        SceneManager.registerScene(9001, "ModLevel", function()
+            local level = Scene()
+            Primitive(level):createBox(10, 1, 10)
+            Engine.scene = level
+            _G.level = level
+            _G.built = true
+        end)
+        SceneManager.loadScene("ModLevel")
+    )");
+
+    ASSERT_TRUE(test::GpuEnvironment::ensure()) << test::GpuEnvironment::unavailableReason();
+    LuaBinding::recreateLuaState();
+    ModSystem::mount(ModSystem::scan({root}));
+    ModSystem::runScripts();
+    test::GpuEnvironment::drawFrames(3);
+
+    lua_State* L = LuaBinding::getLuaState();
+    lua_getglobal(L, "built");
+    EXPECT_TRUE(lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    EXPECT_EQ(SceneManager::getCurrentSceneName(), "ModLevel");
+
+    SceneManager::clearAll();
+    LuaBinding::recreateLuaState();
 }
 
 TEST(ModSupportSetting, IsOffUnlessGameJsonTurnsItOn) {

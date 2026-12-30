@@ -2178,6 +2178,10 @@ OVERRIDES.update({
                 "GameObject destroyed at the end of the frame), else `self` is made persistent and returned.",
                 "In init: `if GameObject.persistSingleton(self) ~= self then return end`."],
         'overloads': [([('self', 'ScriptInstance')], 'any')]},
+    ('SceneManager', 'registerScene'): {
+        'doc': ["Registers a scene built by a Lua function under an id and a name; loadScene runs it."],
+        'overloads': [([('id', 'integer'), ('name', 'string'), ('load', 'function')], 'nil'),
+                      ([('id', 'integer'), ('name', 'string'), ('load', 'function'), ('add', 'function')], 'nil')]},
     ('SceneManager', 'moveGameObjectToScene'): {
         'doc': ["Unity's MoveGameObjectToScene: a root GameObject goes to a running scene or the persistent scene",
                 "(at the next safe point, with its running state). False (logged) when the scene is not loaded."],
