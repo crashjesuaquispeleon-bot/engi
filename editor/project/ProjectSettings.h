@@ -359,6 +359,12 @@ namespace jasperengine::editor{
             "table's own fields are shared by every instance and every require() caller; each instance's self fields stay "
             "its own. Off (the default): every attached instance runs the file for itself.";
         void setSharedScriptModules(bool shared);
+        static constexpr const char* modSupportText =
+            "On: the built game loads the player's mods from mods/ (beside the game and in its data folder): "
+            "files that replace those under lua/ and assets/, and a mod.lua of their own. Mods are trusted code "
+            "with everything the game's Lua can do. Off (the default): no mod is read. Play in the editor loads none.";
+        void setModSupport(bool enabled);
+        bool isModSupport() const;
         bool isSharedScriptModules() const;
 
         void setPhysics2DEnabled(bool enabled);

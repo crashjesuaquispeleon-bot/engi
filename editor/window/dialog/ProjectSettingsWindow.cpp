@@ -4937,6 +4937,20 @@ void ProjectSettingsWindow::drawScriptingSettings() {
             }
         }
 
+        if (settingsui::beginRow("scripting.mod_support")) {
+            bool mods = m_project->settings().isModSupport();
+            if (projectBeginSettingsRow("Mod Support", mods)) {
+                mods = false;
+            }
+            ImGui::Checkbox("##ModSupport", &mods);
+            endSettingsRow(ProjectSettings::modSupportText);
+            if (mods != m_project->settings().isModSupport()) {
+                auto* command = new ProjectSettingsValuesCmd(m_project, {{"scripting.mod_support", mods}}, "Change Mod Support");
+                command->setNoMerge();
+                m_project->getProjectCommandHistory()->addCommand(command);
+            }
+        }
+
         // one undo step of the project; a Play started after it runs with it
         if (settingsui::beginRow("scripting.shared_script_modules")) {
             bool shared = m_project->settings().isSharedScriptModules();

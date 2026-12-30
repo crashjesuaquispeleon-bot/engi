@@ -501,3 +501,4 @@
 {"Control Schemes", "Esquemas de control"},
 {"Add Binding", "Añadir asignación"},
 {"Gamepad", "Mando"},
+{"Mod Support", "Soporte de mods"},

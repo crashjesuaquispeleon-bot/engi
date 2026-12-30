@@ -73,8 +73,60 @@ namespace {
     // the content bundles' layer: null without bundles, so a query pays one atomic load
     std::atomic<const ResourcePack::ContentLayer*> layerValue{nullptr};
 
+    // mods (mod/ModSystem.h): null unless the game takes them and the player has one
+    std::atomic<const ResourcePack::ContentLayer*> modLayerValue{nullptr};
+
+    // the mods' layer over the bundles' one, for the queries made while a mod is mounted
+    class ModsOverBundles final : public ResourcePack::ContentLayer {
+    public:
+        Hit contains(std::string_view key) const override {
+            return first([&](const ContentLayer& layer) { return layer.contains(key); });
+        }
+        Hit size(std::string_view key, uint64_t& out) const override {
+            return first([&](const ContentLayer& layer) { return layer.size(key, out); });
+        }
+        Hit read(std::string_view key, std::vector<unsigned char>& out) const override {
+            return first([&](const ContentLayer& layer) { return layer.read(key, out); });
+        }
+        Hit readOwned(std::string_view key, std::unique_ptr<unsigned char[]>& out, unsigned int& outSize) const override {
+            return first([&](const ContentLayer& layer) { return layer.readOwned(key, out, outSize); });
+        }
+        Hit view(std::string_view key, std::span<const uint8_t>& out) const override {
+            return first([&](const ContentLayer& layer) { return layer.view(key, out); });
+        }
+        Hit openRange(std::string_view key, std::shared_ptr<const ResourcePack::ContentRange>& out) const override {
+            return first([&](const ContentLayer& layer) { return layer.openRange(key, out); });
+        }
+        void list(const std::string& prefix, std::vector<ResourcePack::DirEntry>& out) const override {
+            if (const ContentLayer* mods = modLayerValue.load(std::memory_order_acquire)) mods->list(prefix, out);
+            if (const ContentLayer* bundles = layerValue.load(std::memory_order_acquire)) bundles->list(prefix, out);
+        }
+        long readIndex(std::string_view key, const std::function<void(const std::string&)>& each) const override {
+            const ContentLayer* bundles = layerValue.load(std::memory_order_acquire);
+            return bundles ? bundles->readIndex(key, each) : -1;
+        }
+        bool hides(std::string_view key) const override {
+            const ContentLayer* mods = modLayerValue.load(std::memory_order_acquire);
+            if (mods && mods->contains(key) != Hit::Build) return false;
+            const ContentLayer* bundles = layerValue.load(std::memory_order_acquire);
+            return bundles && bundles->hides(key);
+        }
+    private:
+        template <class Query>
+        static Hit first(Query&& query) {
+            if (const ContentLayer* mods = modLayerValue.load(std::memory_order_acquire)) {
+                const Hit hit = query(*mods);
+                if (hit != Hit::Build) return hit;
+            }
+            const ContentLayer* bundles = layerValue.load(std::memory_order_acquire);
+            return bundles ? query(*bundles) : Hit::Build;
+        }
+    };
+
     const ResourcePack::ContentLayer* activeLayer() {
-        return layerValue.load(std::memory_order_acquire);
+        if (!modLayerValue.load(std::memory_order_acquire)) return layerValue.load(std::memory_order_acquire);
+        static const ModsOverBundles stacked;
+        return &stacked;
     }
 
     // Keys are '/'-separated and relative to the export root. "." and ".." resolve
@@ -447,7 +499,12 @@ void ResourcePack::setContentLayer(const ContentLayer* layer) {
 }
 
 const ResourcePack::ContentLayer* ResourcePack::contentLayer() {
-    return activeLayer();
+    return layerValue.load(std::memory_order_acquire);
+}
+
+void ResourcePack::setModLayer(const ContentLayer* layer) {
+    modLayerValue.store(layer, std::memory_order_release);
+    contentGenerationValue.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool ResourcePack::hidden(std::string_view path) {

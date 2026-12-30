@@ -21,6 +21,8 @@
 #include "io/ContentFiles.h"
 #include "io/Data.h"
 #include "io/ResourcePack.h"
+#include "io/watch/FileWatcher.h"
+#include "mod/ModSystem.h"
 #include "io/StrippedAssets.h"
 #include "localization/Localization.h"
 #include "manager/PrefabManager.h"
@@ -524,6 +526,16 @@ void runGame(const PlayerConfig& game, const ProjectHooks& hooks, const std::str
     state.built = game;
     state.hooks = hooks;
     state.contentUrl = contentUrl;
+    // Player mods (docs/mods.md), before anything else reads content: the player's mods/ beside
+    // the game, then the one in the game's user data folder
+    if (game.modSupport && contentUrl == "content://") {
+        // (an empty path means "the working folder" to the platform, never the disk's root)
+        const std::string assets = System::instance().getAssetPath();
+        const std::string userData = System::instance().getUserDataPath();
+        std::vector<std::filesystem::path> roots = {(watch::pathFromUtf8(assets.empty() ? "" : assets + "/..") / "mods").lexically_normal()};
+        if (!userData.empty()) roots.push_back(watch::pathFromUtf8(userData) / "mods");
+        ModSystem::mount(ModSystem::scan(roots));
+    }
     // a build's own content only: a project's build reads the editor's cooked folder
     if (contentUrl == "content://") startBundles(state);
     const PlayerConfig& config = state.game;
@@ -556,6 +568,7 @@ void runGame(const PlayerConfig& game, const ProjectHooks& hooks, const std::str
     const GameScene* start = requested.empty() ? config.findScene(config.startScene) : config.findScene(requested);
     if (!start && !config.scenes.empty()) start = &config.scenes.front();
     if (start) SceneManager::loadScene(start->id);
+    if (config.modSupport) ModSystem::runScripts();
 }
 
 void registerContent(const std::vector<GameScene>& scenes, const std::vector<GamePrefab>& prefabs) {
@@ -669,6 +682,7 @@ void endGame() {
     PrefabManager::clearAll();
     ObjectManager::clearAll();
     state = RunningGame();
+    ModSystem::unmount();
     // the mounted bundles go with the game (a relaunch in the same process mounts them again)
     bundle::BundleRuntime::end();
 }

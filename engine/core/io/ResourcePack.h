@@ -90,6 +90,9 @@ namespace jasperengine {
         // alive while any read may still use it; setting it changes contentGeneration.
         static void setContentLayer(const ContentLayer* layer);
         static const ContentLayer* contentLayer();
+        // Player mods (mod/ModSystem.h): a second layer asked before the bundles' one, with the
+        // same rules. contentLayer() stays the bundles' own.
+        static void setModLayer(const ContentLayer* layer);
         // Whether the layer hides the path (ContentLayer::hides): readers of loose files ask it
         // before they open one; one atomic load without a layer
         static bool hidden(std::string_view path);

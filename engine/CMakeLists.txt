@@ -1553,6 +1553,7 @@ set(JASPERENGINE_SRCS
     core/EngineTime.cpp
     core/EngineTextEntry.cpp
     core/PlatformConfig.cpp
+    core/mod/ModSystem.cpp
     core/bundle/BundleCatalog.cpp
     core/bundle/BundleCatalogFile.cpp
     core/bundle/BundleContentCipher.cpp

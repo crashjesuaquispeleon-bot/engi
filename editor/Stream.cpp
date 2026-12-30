@@ -3122,6 +3122,9 @@ YAML::Node editor::Stream::encodeProject(Project* project) {
     if (project->settings().isSharedScriptModules()) {
         root["sharedScriptModules"] = true;
     }
+    if (project->settings().isModSupport()) {
+        root["modSupport"] = true;
+    }
     if (project->settings().isPhysics2DEnabled() != ProjectSettings::defaultPhysics2DEnabled) {
         root["physics2D"] = project->settings().isPhysics2DEnabled();
     }
@@ -4266,6 +4269,8 @@ void editor::Stream::decodeProject(Project* project, const YAML::Node& node, con
         }
         project->settings().setChangedPropertyDefaults(mode);
     }
+    project->settings().setModSupport(node["modSupport"] && node["modSupport"].IsScalar() &&
+                                    node["modSupport"].as<bool>(false));
     project->settings().setSharedScriptModules(node["sharedScriptModules"] && node["sharedScriptModules"].IsScalar() &&
                                     node["sharedScriptModules"].as<bool>(false));
 

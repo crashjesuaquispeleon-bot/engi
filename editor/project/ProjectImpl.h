@@ -212,6 +212,7 @@ namespace jasperengine::editor{
         std::vector<std::filesystem::path> scriptDirs;  // extra C++ include and source roots
         int cxxStandard;  // C++ standard for Play and exported builds
         ChangedPropertyDefaults changedPropertyDefaults = ChangedPropertyDefaults::Follow;
+        bool modSupport = false;  // Mod Support (docs/mods.md)
         bool sharedScriptModules = false;  // Shared Script Modules (#565): off in every project unless set
         bool physics2DEnabled;  // Box2D in exported builds; Play always has it
         bool physics3DEnabled;  // Jolt in exported builds; Play always has it

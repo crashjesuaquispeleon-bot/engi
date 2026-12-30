@@ -4457,6 +4457,22 @@ std::vector<Setting> mcpSettingsTable() {
         }
         {
             Setting s;
+            s.key = "scripting.mod_support";
+            s.type = "bool";
+            s.description = ProjectSettings::modSupportText;
+            s.get = [](SettingsContext& ctx) { return Json(ctx.project()->settings().isModSupport()); };
+            s.set = [](SettingsContext& ctx, const Json& value, bool apply, std::string& error) {
+                if (!value.is_boolean()) {
+                    error = "must be true or false";
+                    return false;
+                }
+                if (apply) ctx.project()->settings().setModSupport(value.get<bool>());
+                return true;
+            };
+            add(s);
+        }
+        {
+            Setting s;
             s.key = "scripting.shared_script_modules";
             s.type = "bool";
             s.description = ProjectSettings::sharedScriptModulesText;
@@ -5659,6 +5675,7 @@ const Placement placements[] = {
     {"scripting.script_dirs", "Scripting", "", "Script Directories", "c++ cpp"},
     {"scripting.cxx_standard", "Scripting", "", "C++ Standard", "cpp c++17 c++20 c++23"},
     {"scripting.changed_property_defaults", "Scripting", "", "Changed Property Defaults", "lua script property default keep follow serialized value"},
+    {"scripting.mod_support", "Scripting", "", "Mod Support", "mods modding minecraft user content lua override"},
     {"scripting.shared_script_modules", "Scripting", "", "Shared Script Modules", "lua require module chunk singleton local static shared state"},
     {"editor.version_control_files", "Editor", "Version Control", "Version Control Files", "git gitignore gitattributes vcs"},
     {"editor.vcs.provider", "Editor", "Version Control", "Provider", "git svn subversion vcs repository"},

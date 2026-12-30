@@ -7987,6 +7987,7 @@ void editor::Project::Impl::resetConfigs() {
     cxxStandard = ProjectSettings::defaultCxxStandard;
     changedPropertyDefaults = ProjectSettings::defaultChangedPropertyDefaults;
     sharedScriptModules = false;
+    modSupport = false;
     physics2DEnabled = ProjectSettings::defaultPhysics2DEnabled;
     physics3DEnabled = ProjectSettings::defaultPhysics3DEnabled;
     runtimeShadersEnabled = ProjectShaders::defaultRuntimeShadersEnabled;

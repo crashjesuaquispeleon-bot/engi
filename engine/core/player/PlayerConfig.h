@@ -126,6 +126,8 @@ namespace jasperengine::player {
         // Project Settings > Scripting > Shared Script Modules (#565, LuaBinding::setSharedScriptModules);
         // "scripting" written only when on
         bool sharedScriptModules = false;
+        // Project Settings > Player > Mod Support (docs/mods.md): the player's mods are loaded
+        bool modSupport = false;
         // the String Tables' manifest ("l10n/manifest.json") when the game has any (game-ui-localization.md D5)
         std::string localization;
         // the project's assets directory, project-relative ("assets"; empty: the project root),

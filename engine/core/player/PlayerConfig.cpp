@@ -155,6 +155,7 @@ json PlayerConfig::toJson() const {
     }
     if (sharedScriptModules)
         out["scripting"] = {{"sharedModules", true}};
+    if (modSupport) out["mods"] = {{"enabled", true}};
     if (!localization.empty()) out["localization"] = localization;
     if (!shaderForkAssetsDir.empty()) out["shaderForkAssetsDir"] = shaderForkAssetsDir;
     if (gamepadCursor != GamepadCursorSettings()){
@@ -388,6 +389,10 @@ bool PlayerConfig::fromJson(const json& in, PlayerConfig& out, std::string& erro
         if (const auto scripting = in.find("scripting"); scripting != in.end() && scripting->is_object()) {
             const auto shared = scripting->find("sharedModules");
             config.sharedScriptModules = shared != scripting->end() && shared->is_boolean() && shared->get<bool>();
+        }
+        if (const auto mods = in.find("mods"); mods != in.end() && mods->is_object()) {
+            const auto enabled = mods->find("enabled");
+            config.modSupport = enabled != mods->end() && enabled->is_boolean() && enabled->get<bool>();
         }
         if (const auto input = in.find("input"); input != in.end()) {
             config.inputDeadzone = input->value("deadzone", config.inputDeadzone);

@@ -36,6 +36,8 @@ namespace jasperengine::editor{
     void ProjectSettings::setChangedPropertyDefaults(ChangedPropertyDefaults mode) { impl->changedPropertyDefaults = mode; }
     ChangedPropertyDefaults ProjectSettings::getChangedPropertyDefaults() const { return impl->changedPropertyDefaults; }
     bool ProjectSettings::followsPropertyDefaults() const { return impl->changedPropertyDefaults == ChangedPropertyDefaults::Follow; }
+    void ProjectSettings::setModSupport(bool enabled) { impl->modSupport = enabled; }
+    bool ProjectSettings::isModSupport() const { return impl->modSupport; }
     void ProjectSettings::setSharedScriptModules(bool shared) { impl->sharedScriptModules = shared; }
     bool ProjectSettings::isSharedScriptModules() const { return impl->sharedScriptModules; }
     const Physics2DNewSceneSettings& ProjectSettings::getPhysics2DNewSceneSettings() const { return impl->physics2DNewScenes; }

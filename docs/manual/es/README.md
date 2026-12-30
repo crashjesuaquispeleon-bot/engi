@@ -18,6 +18,7 @@ Todo el manual junto: [MANUAL-COMPLETO.md](MANUAL-COMPLETO.md).
 | 10 | [Sonido, idiomas y datos](10-sonido-idiomas-datos.md) |
 | 11 | [Publicar, probar y optimizar](11-publicar-probar-optimizar.md) |
 | 12 | [Estilo PlayStation 1 en JasperEngine](12-estilo-ps1.md) |
+| 13 | [Mods](13-mods.md) |
 
 Aviso: se redactó leyendo la documentación del repositorio, sin abrir el editor. Cada capítulo termina con
 "Lo que este capítulo no pudo comprobar".
