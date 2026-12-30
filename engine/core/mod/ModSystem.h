@@ -27,6 +27,7 @@ namespace jasperengine {
         std::string description;
         int priority = 0;        // a higher priority wins a file both replace
         bool enabled = true;     // mod.json "enabled"
+        std::vector<std::string> dependencies;  // mod.json "requires": ids loaded before this one
         std::filesystem::path folder;
     };
 
@@ -41,12 +42,14 @@ namespace jasperengine {
         static void mount(const std::vector<ModInfo>& mods);
         static void unmount();
 
-        // What is mounted, in load order
+        // What is mounted, in load order: a mod after the ones it requires. A mod that requires a
+        // missing or disabled one, or is in a circle of requirements, is not mounted.
         static const std::vector<ModInfo>& mounted();
 
         // Runs each mounted mod's mod.lua, before the first scene loads, in load order, each with globals of its own (reads
-        // fall through to the game's), and sets the Lua global Mods. An error is logged and the
-        // next mod still runs.
+        // fall through to the game's), and sets the Lua global Mods. What a mod.lua returns is that
+        // mod's API, which Mods.get(id) gives to other mods and to the game. An error is logged and
+        // the next mod still runs.
         static void runScripts();
     };
 

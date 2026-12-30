@@ -34,6 +34,7 @@ mods/
     "version": "1.0",
     "description": "What it changes",
     "priority": 0,
+    "requires": [],
     "enabled": true
 }
 ```
@@ -105,6 +106,38 @@ Go to it with `SceneManager.loadScene("ModLevel")` from a script or an event, no
 
 The game's own files and prefabs are reused by their path or name
 (`GameObject.instantiate("Enemy")`). An export holds only what the game uses.
+
+## A mod's own API
+
+What `mod.lua` returns is the mod's API. Another mod, or the game's scripts, gets it with
+`Mods.get("<folder name>")`; nil when that mod is not there.
+
+```lua
+-- mods/weather/mod.lua
+local api = {}
+
+function api.setRain(on)
+    api.raining = on
+end
+
+return api
+```
+
+A mod that uses it lists it in its `mod.json`, `"requires": ["weather"]`, so it runs after it and
+is left out (with a warning in the log) when it is missing:
+
+```lua
+Mods.get("weather").setRain(true)
+```
+
+The game's scripts run whether or not the player has the mod, so they check:
+
+```lua
+local weather = Mods and Mods.get("weather")
+if weather then weather.setRain(true) end
+```
+
+`Mods` is nil in a game without Mod Support and in the editor's Play.
 
 ## Limits
 

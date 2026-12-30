@@ -118,6 +118,45 @@ de `mod.lua`, porque después se carga el primer escenario del juego).
 Usa su ruta o su nombre, por ejemplo `GameObject.instantiate("Enemigo")` para copiar un prefab.
 Solo están las cosas que el juego exportado usa.
 
+## Que un mod tenga su propia API
+
+Una **API** es un conjunto de funciones que un mod ofrece para que otros las usen. Se crea
+devolviendo una tabla al final de `mod.lua`:
+
+```lua
+-- mods/clima/mod.lua
+local api = {}
+
+function api.ponerLluvia(activada)
+    api.lloviendo = activada
+    print("Lluvia: " .. tostring(activada))
+end
+
+return api
+```
+
+Otro mod la usa indicando en su `mod.json` que la necesita:
+
+```json
+{ "requires": ["clima"] }
+```
+
+y llamándola por el nombre de la carpeta:
+
+```lua
+Mods.get("clima").ponerLluvia(true)
+```
+
+Con `requires`, el mod `clima` se carga antes. Si falta o está apagado, el mod que lo necesita no
+se carga y queda un aviso en el registro.
+
+Los scripts del juego también pueden usarla, comprobando antes que exista:
+
+```lua
+local clima = Mods and Mods.get("clima")
+if clima then clima.ponerLluvia(true) end
+```
+
 ## Límites
 
 - Los mods se hacen con archivos y código: no hay una pantalla del editor para crearlos, y no

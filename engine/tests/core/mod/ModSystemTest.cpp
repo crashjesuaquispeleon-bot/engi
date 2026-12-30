@@ -250,6 +250,43 @@ TEST_F(ModSystemFixture, AModAddsALevelAndGoesToIt) {
     LuaBinding::recreateLuaState();
 }
 
+TEST_F(ModSystemFixture, AModOffersAnApiThatTheModsRequiringItAndTheGameCanCall) {
+    // "a" sorts before "z", so only the requirement can put z first
+    write("a/mod.json", R"({"requires":["z"]})");
+    write("a/mod.lua", "_G.fromA = Mods.get('z').greet('a')");
+    write("z/mod.json", "{}");
+    write("z/mod.lua", "return { greet = function(who) return 'hi ' .. who end }");
+
+    LuaBinding::recreateLuaState();
+    ModSystem::mount(ModSystem::scan({root}));
+    ModSystem::runScripts();
+
+    lua_State* L = LuaBinding::getLuaState();
+    ASSERT_EQ(luaL_dostring(L, "return fromA, Mods.get('z').greet('game'), Mods.get('a'), Mods.get('none')"), LUA_OK)
+        << lua_tostring(L, -1);
+    EXPECT_STREQ(lua_tostring(L, -4), "hi a");
+    EXPECT_STREQ(lua_tostring(L, -3), "hi game");
+    EXPECT_TRUE(lua_isnil(L, -2)) << "a returned nothing";
+    EXPECT_TRUE(lua_isnil(L, -1));
+    lua_pop(L, 4);
+    LuaBinding::recreateLuaState();
+}
+
+TEST_F(ModSystemFixture, AModWhoseRequirementsAreNotMetIsNotLoaded) {
+    write("lonely/mod.json", R"({"requires":["absent"]})");
+    write("lonely/lua/lonely.lua", "x");
+    write("after/mod.json", R"({"requires":["lonely"]})");
+    write("one/mod.json", R"({"requires":["two"]})");
+    write("two/mod.json", R"({"requires":["one"]})");
+    write("fine/mod.json", "{}");
+
+    ModSystem::mount(ModSystem::scan({root}));
+
+    ASSERT_EQ(ModSystem::mounted().size(), 1u);
+    EXPECT_EQ(ModSystem::mounted()[0].id, "fine");
+    EXPECT_FALSE(ResourcePack::contains("lua://lonely.lua"));
+}
+
 TEST(ModSupportSetting, IsOffUnlessGameJsonTurnsItOn) {
     player::PlayerConfig config;
     EXPECT_FALSE(config.toJson().contains("mods"));

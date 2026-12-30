@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <set>
 #include <system_error>
 
 namespace jasperengine {
@@ -148,7 +149,43 @@ namespace jasperengine {
             out.description = text("description");
             if (const auto it = json.find("priority"); it != json.end() && it->is_number_integer()) out.priority = it->get<int>();
             if (const auto it = json.find("enabled"); it != json.end() && it->is_boolean()) out.enabled = it->get<bool>();
+            if (const auto it = json.find("requires"); it != json.end() && it->is_array()) {
+                for (const auto& id : *it)
+                    if (id.is_string()) out.dependencies.push_back(id.get<std::string>());
+            }
             return true;
+        }
+
+        // The enabled mods whose requirements are all met, each after the ones it requires,
+        // otherwise in the order given
+        std::vector<ModInfo> loadOrder(const std::vector<ModInfo>& mods) {
+            std::vector<ModInfo> waiting;
+            for (const ModInfo& mod : mods)
+                if (mod.enabled) waiting.push_back(mod);
+            std::vector<ModInfo> order;
+            std::set<std::string> loaded;
+            const auto ready = [&](const ModInfo& mod) {
+                return std::all_of(mod.dependencies.begin(), mod.dependencies.end(),
+                                   [&](const std::string& id) { return loaded.count(id) != 0; });
+            };
+            for (;;) {
+                const auto next = std::find_if(waiting.begin(), waiting.end(), ready);
+                if (next == waiting.end()) break;
+                loaded.insert(next->id);
+                order.push_back(std::move(*next));
+                waiting.erase(next);
+            }
+            for (const ModInfo& mod : waiting)
+                Log::warn("Mods: %s is not loaded: a mod it requires is missing, off or requires it back", mod.id.c_str());
+            return order;
+        }
+
+        // Mods.get(id): the value that mod's mod.lua returned, nil when none
+        int luaGetModApi(lua_State* L) {
+            luaL_checkstring(L, 1);
+            lua_settop(L, 1);
+            lua_rawget(L, lua_upvalueindex(1));
+            return 1;
         }
 
         void addModFiles(const ModInfo& mod, ModLayer& layer) {
@@ -186,11 +223,13 @@ namespace jasperengine {
     void ModSystem::mount(const std::vector<ModInfo>& mods) {
         ModState& state = modState();
         auto layer = std::make_unique<ModLayer>();
-        state.mods.clear();
+        state.mods = loadOrder(mods);
+        // files follow `mods` (priority), not the load order: a later one replaces an earlier one
         for (const ModInfo& mod : mods) {
-            if (!mod.enabled) continue;
+            const bool loaded = std::any_of(state.mods.begin(), state.mods.end(),
+                                            [&](const ModInfo& other) { return other.id == mod.id; });
+            if (!loaded) continue;
             addModFiles(mod, *layer);
-            state.mods.push_back(mod);
             Log::print("Mods: %s %s", mod.name.c_str(), mod.version.c_str());
         }
         if (layer->files.empty()) {
@@ -228,6 +267,11 @@ namespace jasperengine {
             lua_setfield(L, -2, "description");
             lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
         }
+        lua_newtable(L);                     // the mods' APIs, by id
+        lua_pushvalue(L, -1);
+        lua_pushcclosure(L, luaGetModApi, 1);
+        lua_setfield(L, -3, "get");
+        const int apis = luaL_ref(L, LUA_REGISTRYINDEX);
         lua_setglobal(L, "Mods");
 
         for (const ModInfo& mod : mods) {
@@ -246,11 +290,17 @@ namespace jasperengine {
             lua_setfield(L, -2, "__index");
             lua_setmetatable(L, -2);
             lua_setupvalue(L, -2, 1);        // _ENV of the chunk
-            if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+            if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
                 Log::error("Mods: %s", lua_tostring(L, -1));
                 lua_pop(L, 1);
+                continue;
             }
+            lua_rawgeti(L, LUA_REGISTRYINDEX, apis);
+            lua_insert(L, -2);
+            lua_setfield(L, -2, mod.id.c_str());
+            lua_pop(L, 1);
         }
+        luaL_unref(L, LUA_REGISTRYINDEX, apis);   // Mods.get keeps the table
     }
 
 }
